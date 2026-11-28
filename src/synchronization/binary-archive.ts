@@ -8,7 +8,7 @@ import { tarBlockBytes, tarChecksumValid, tarOctal, tarString } from "./tar-head
 
 const expandGzip = promisify(gunzip);
 const maximumEntries = 4_096;
-const maximumExpandedBytes = 128 * 1024 * 1024;
+const maximumExpandedBytes = 512 * 1024 * 1024;
 
 const checkedMember = (raw: string, directory: boolean, paths: Set<string>): string => {
   const path = directory && raw.endsWith("/") ? raw.slice(0, -1) : raw;
@@ -21,7 +21,7 @@ const checkedMember = (raw: string, directory: boolean, paths: Set<string>): str
 
 const extractTarMember = async (bytes: Buffer, entrypoint: string, signal: AbortSignal): Promise<Buffer | undefined> => {
   const expanded = await expandGzip(bytes, { maxOutputLength: maximumExpandedBytes }).catch((cause: unknown) => {
-    throw new Error("binary tar archive is invalid or exceeds the 128 MiB expansion limit", { cause });
+    throw new Error("binary tar archive is invalid or exceeds the 512 MiB expansion limit", { cause });
   });
   signal.throwIfAborted();
   const paths = new Set<string>();
@@ -80,7 +80,7 @@ const extractZipMember = async (bytes: Buffer, entrypoint: string, signal: Abort
       const directory = zipEntryIsDirectory(entry);
       const path = checkedMember(entry.fileName, directory, paths);
       expandedSize += entry.uncompressedSize;
-      if (expandedSize > maximumExpandedBytes) throw new Error("binary zip archive exceeds the 128 MiB expansion limit");
+      if (expandedSize > maximumExpandedBytes) throw new Error("binary zip archive exceeds the 512 MiB expansion limit");
       if (!directory && path === entrypoint) selected = entry;
     }
     if (selected === undefined) return undefined;

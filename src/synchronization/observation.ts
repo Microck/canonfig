@@ -400,7 +400,7 @@ export const observeFollowerResource = (
             yield* machine.validatePathWithinRoot({ root: home, path });
             const object = yield* machine.inspectPath(path);
             if (object.kind !== "regular") return { state: "unverifiable", reason: "Binary destination is not a regular file" } as const;
-            const bytes = yield* machine.readFile({ path, maximumBytes: 128 * 1024 * 1024 });
+            const bytes = yield* machine.readFile({ path, maximumBytes: 512 * 1024 * 1024 });
             const permissions = yield* machine.permissions(path);
             const source = recipeSourceDetails(binary.source);
             const integrity = source.archive?.executableIntegrity ?? source.integrity!;

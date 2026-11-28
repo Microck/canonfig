@@ -204,7 +204,7 @@ Use `method: "binary"` for a prebuilt executable distributed on its own or in an
 and `source: { source: "https://…", integrity: "sha256-…" }` with the real URL
 and full SRI digest. Bare executables also support SHA-512. The source URL must
 not contain credentials, a query, or a fragment. HTTPS redirects are allowed;
-downloads are limited to 128 MiB and 30 seconds.
+downloads are limited to 512 MiB and 30 seconds.
 
 Canonfig verifies the digest and native format before publishing the executable
 under `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows, with `.exe` appended
@@ -225,7 +225,7 @@ the executable inside the archive. For each digest, prefix the base64-encoded
 Canonfig checks the archive's digest before opening it and installs only the
 selected executable under the name in `package`. The executable digest lets
 Canonfig recognize the installed version offline. Archives can contain up to
-4,096 entries and expand to at most 128 MiB. Canonfig rejects unsafe paths,
+4,096 entries and expand to at most 512 MiB. Canonfig rejects unsafe paths,
 links, and special files. Tar archives must use regular tar headers without
 PAX or GNU extensions.
 

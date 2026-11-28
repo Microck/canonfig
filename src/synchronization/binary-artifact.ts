@@ -8,7 +8,7 @@ import { sha256BytesHex } from "../profile/profile-codec.ts";
 import { extractBinaryArchiveMember } from "./binary-archive.ts";
 import { incomingMessageRequest, verifyNpmArtifactBytes, type NpmArtifactRequest } from "./npm-artifact.ts";
 
-const maximumBytes = 128 * 1024 * 1024;
+const maximumBytes = 512 * 1024 * 1024;
 const timeoutMilliseconds = 30_000;
 
 export class BinaryArtifactError extends TaggedError<BinaryArtifactError>()("BinaryArtifactError", {
@@ -92,7 +92,7 @@ export const downloadBinaryArtifact = (recipe: ToolRecipeRef, request: NpmArtifa
         for await (const chunk of response.body) {
           signal.throwIfAborted();
           size += chunk.byteLength;
-          if (size > maximumBytes) throw new Error("binary artifact exceeds 128 MiB limit");
+          if (size > maximumBytes) throw new Error("binary artifact exceeds 512 MiB limit");
           chunks.push(chunk);
         }
         const downloaded = Buffer.concat(chunks, size);
