@@ -62,6 +62,7 @@ import {
 import { MachineState } from "./machine-state.service.ts";
 import { relocateFileContent, writeFileContent } from "./file-content.ts";
 import { installDestinationDirectories } from "./install-destinations.ts";
+import { linuxSystemExecutable } from "./system-executable.ts";
 import {
   guardEntryName,
   removeTemporaryEntriesAt,
@@ -973,10 +974,11 @@ const systemdBackend = (
   environment: ReadonlyArray<ProcessEnvironmentEntry>,
 ): SchedulerBackend => {
   const unitDirectory = join(home, ".config", "systemd", "user");
+  const searchPath = environmentValue(environment, "PATH");
   const systemctl = environmentValue(environment, "CANONFIG_SYSTEMCTL")
-    ?? "/usr/bin/systemctl";
+    ?? linuxSystemExecutable("systemctl", searchPath);
   const loginctl = environmentValue(environment, "CANONFIG_LOGINCTL")
-    ?? "/usr/bin/loginctl";
+    ?? linuxSystemExecutable("loginctl", searchPath);
   // Persistent=true timers remember their last trigger in this stamp file.
   const timerStampDirectory = join(
     environmentValue(environment, "XDG_DATA_HOME") ?? join(home, ".local", "share"),

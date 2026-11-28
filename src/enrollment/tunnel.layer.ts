@@ -7,6 +7,7 @@ import { isAbsolute, join, resolve } from "node:path";
 
 import { Effect, Layer, Schema } from "effect";
 
+import { linuxSystemExecutable } from "../machine/system-executable.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { probeSourceDescriptor } from "./follower-client.ts";
 import {
@@ -536,7 +537,8 @@ const runSystemdCommand = (
     });
   });
 
-const systemctl = (): string => process.env.CANONFIG_SYSTEMCTL ?? "/usr/bin/systemctl";
+const systemctl = (): string =>
+  process.env.CANONFIG_SYSTEMCTL ?? linuxSystemExecutable("systemctl", process.env.PATH);
 
 // A transient unit unloads as soon as SSH exits, which can happen between
 // `show` and `stop` when SSH fails at once (for example a host-key refusal).
@@ -597,7 +599,7 @@ const spawnSystemdTunnel = async (
   const environment = ["PATH", "SSH_AUTH_SOCK"].flatMap((name) =>
     process.env[name] === undefined ? [] : [`--setenv=${name}=${process.env[name]}`]
   );
-  await runSystemdCommand(process.env.CANONFIG_SYSTEMD_RUN ?? "/usr/bin/systemd-run", [
+  await runSystemdCommand(process.env.CANONFIG_SYSTEMD_RUN ?? linuxSystemExecutable("systemd-run", process.env.PATH), [
     "--user", "--collect", "--service-type=exec", `--unit=${unit}`,
     "--property=KillMode=control-group",
     `--property=TimeoutStopSec=${killGraceMilliseconds}ms`,

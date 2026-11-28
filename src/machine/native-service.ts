@@ -11,6 +11,7 @@ import { stableRuntimeExecutable } from "../schedule/schedule-command.ts";
 import type { MachineStateError } from "./machine-state.errors.ts";
 import { MachineState } from "./machine-state.service.ts";
 import type { MachinePlatform, ProcessEnvironmentEntry, ProcessResult } from "./machine-state.types.ts";
+import { linuxSystemExecutable } from "./system-executable.ts";
 import {
   decodeWindowsTaskXml,
   windowsAccountPrincipal,
@@ -492,7 +493,7 @@ export const nativeServiceHost = (
       });
 
     const systemd = (): NativeServiceManager => {
-      const systemctl = environment.CANONFIG_SYSTEMCTL ?? "/usr/bin/systemctl";
+      const systemctl = environment.CANONFIG_SYSTEMCTL ?? linuxSystemExecutable("systemctl", environment.PATH);
       const busMessage =
         `the systemd user manager is not reachable: this session has no user session bus (DBUS_SESSION_BUS_ADDRESS or $XDG_RUNTIME_DIR/bus). `
         + `Run this from a login session of ${user}, or enable linger with \`loginctl enable-linger ${user}\` so the user manager runs without a login, then retry.`;
