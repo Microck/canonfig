@@ -1,0 +1,28 @@
+import { accessSync, constants as filesystemConstants } from "node:fs";
+import { join, posix } from "node:path";
+
+// Checked before PATH so a user's PATH cannot shadow a system tool. NixOS has
+// no /usr/bin/systemctl; its system profile is /run/current-system/sw/bin.
+const systemDirectories = ["/usr/bin", "/bin", "/run/current-system/sw/bin"];
+
+const isExecutable = (candidate: string): boolean => {
+  try {
+    accessSync(candidate, filesystemConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Absolute path of a Linux system tool such as `systemctl`. Falls back to
+ * `/usr/bin/<name>` when it is nowhere, so the spawn error names the tool.
+ */
+export const linuxSystemExecutable = (
+  name: string,
+  searchPath = "",
+  executable: (candidate: string) => boolean = isExecutable,
+): string =>
+  [...new Set([...systemDirectories, ...searchPath.split(":").filter(posix.isAbsolute)])]
+    .map((directory) => join(directory, name))
+    .find(executable) ?? join("/usr/bin", name);

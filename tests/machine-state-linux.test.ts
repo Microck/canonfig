@@ -28,6 +28,7 @@ import { describe, expect, it } from "vitest";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { CredentialStorageError } from "../src/machine/machine-state.errors.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
+import { linuxSystemExecutable } from "../src/machine/system-executable.ts";
 import { nativeSecretStoreLayer } from "../src/secrets/native-secret-store.ts";
 import { machineStateContract } from "./contract/machine-state.contract.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
@@ -78,6 +79,28 @@ describe("npm executable discovery", () => {
       }))));
       expect(found.path.absolute).toBe(process.execPath);
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe("system tool discovery", () => {
+  const installed = (...paths: string[]) => (candidate: string) => paths.includes(candidate);
+
+  it("finds systemctl in the NixOS system profile when /usr/bin has none", () => {
+    expect(linuxSystemExecutable("systemctl", "", installed("/run/current-system/sw/bin/systemctl")))
+      .toBe("/run/current-system/sw/bin/systemctl");
+  });
+
+  it("prefers system directories over PATH and ignores relative PATH entries", () => {
+    expect(linuxSystemExecutable("systemctl", "./bin:/home/u/bin", installed(
+      "/home/u/bin/systemctl", "/usr/bin/systemctl", "bin/systemctl",
+    ))).toBe("/usr/bin/systemctl");
+    expect(linuxSystemExecutable("loginctl", "./bin:/opt/systemd/bin", installed(
+      "bin/loginctl", "/opt/systemd/bin/loginctl",
+    ))).toBe("/opt/systemd/bin/loginctl");
+  });
+
+  it("names /usr/bin when the tool is nowhere", () => {
+    expect(linuxSystemExecutable("systemd-run", "/opt/bin", installed())).toBe("/usr/bin/systemd-run");
   });
 });
 

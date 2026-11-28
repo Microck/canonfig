@@ -2,6 +2,15 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Linux
+
+- `canonfig schedule`, `canonfig watch` and the managed enrollment tunnel now
+  find `systemctl`, `loginctl` and `systemd-run` outside `/usr/bin`, such as in
+  `/run/current-system/sw/bin` on NixOS or elsewhere on `PATH`, so scheduled
+  sync and the folder watcher can be installed there.
+
 ## v7.10.0 - 2026-11-28
 
 ### Windows
