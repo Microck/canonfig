@@ -4,6 +4,13 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Tool recipes
+
+- Raised the verified binary artifact download, archive expansion, and
+  installed-binary verification limit from 128 MiB to 512 MiB so larger static
+  CLI archives (such as `codebase-memory-mcp`) can be installed through
+  `binary` recipes.
+
 ### Linux
 
 - `canonfig schedule`, `canonfig watch`, `canonfig source service`, and the

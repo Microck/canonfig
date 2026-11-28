@@ -96,7 +96,7 @@ const zipArchive = (members: readonly ArchiveFixtureMember[]): Buffer => {
 };
 
 const archiveFor = (format: ArchiveFormat) => format === "zip" ? zipArchive : tarArchive;
-const maximumExpandedBytes = 128 * 1024 * 1024;
+const maximumExpandedBytes = 512 * 1024 * 1024;
 
 describe.each(formats)("%s binary archives", (format) => {
   const archive = archiveFor(format);
@@ -172,7 +172,7 @@ it("caps gzip expansion before reading tar headers", async () => {
   const bytes = gzipSync(Buffer.alloc(maximumExpandedBytes + 1));
   const recipe = archiveRecipeFor("tar.gz", bytes, Buffer.alloc(0));
   const error = await Effect.runPromise(Effect.flip(downloadBinaryArtifact(recipe, transport(bytes))));
-  expect(error.message).toContain("128 MiB expansion limit");
+  expect(error.message).toContain("512 MiB expansion limit");
 });
 
 it("rejects a tar hardlink", async () => {
