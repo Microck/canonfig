@@ -99,15 +99,24 @@ describe("system tool discovery", () => {
     ))).toBe("/opt/systemd/bin/loginctl");
   });
 
-  it("skips a directory named like the tool and keeps searching PATH", () => {
+  it.skipIf(process.platform === "win32")("skips directories and non-executable files and accepts symlinked executables", () => {
     const root = mkdtempSync(join(tmpdir(), "canonfig-system-tool-"));
     try {
       const name = "canonfig-test-systemctl";
       mkdirSync(join(root, "first", name), { recursive: true });
       mkdirSync(join(root, "second"));
-      writeFileSync(join(root, "second", name), "#!/bin/sh\n", { mode: 0o755 });
-      expect(linuxSystemExecutable(name, `${join(root, "first")}:${join(root, "second")}`))
-        .toBe(join(root, "second", name));
+      mkdirSync(join(root, "store"));
+      mkdirSync(join(root, "third"));
+      const nonExecutable = join(root, "second", name);
+      writeFileSync(nonExecutable, "#!/bin/sh\n");
+      chmodSync(nonExecutable, 0o644);
+      const target = join(root, "store", name);
+      writeFileSync(target, "#!/bin/sh\n");
+      chmodSync(target, 0o755);
+      const linked = join(root, "third", name);
+      symlinkSync(target, linked);
+      expect(linuxSystemExecutable(name, `${join(root, "first")}:${join(root, "second")}:${join(root, "third")}`))
+        .toBe(linked);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

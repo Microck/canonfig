@@ -1,5 +1,5 @@
 import { accessSync, constants as filesystemConstants, statSync } from "node:fs";
-import { join, posix } from "node:path";
+import { posix } from "node:path";
 
 // Checked before PATH so a user's PATH cannot shadow a system tool. NixOS has
 // no /usr/bin/systemctl; its system profile is /run/current-system/sw/bin.
@@ -24,6 +24,7 @@ export const linuxSystemExecutable = (
   searchPath = "",
   executable: (candidate: string) => boolean = isExecutable,
 ): string =>
-  [...new Set([...systemDirectories, ...searchPath.split(":").filter(posix.isAbsolute)])]
-    .map((directory) => join(directory, name))
-    .find(executable) ?? join("/usr/bin", name);
+  [...new Set(
+    [...systemDirectories, ...searchPath.split(":").filter(posix.isAbsolute)]
+      .map((directory) => posix.join(directory, name)),
+  )].find(executable) ?? posix.join("/usr/bin", name);
