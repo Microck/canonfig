@@ -1,4 +1,4 @@
-import { accessSync, constants as filesystemConstants } from "node:fs";
+import { accessSync, constants as filesystemConstants, statSync } from "node:fs";
 import { join, posix } from "node:path";
 
 // Checked before PATH so a user's PATH cannot shadow a system tool. NixOS has
@@ -8,7 +8,8 @@ const systemDirectories = ["/usr/bin", "/bin", "/run/current-system/sw/bin"];
 const isExecutable = (candidate: string): boolean => {
   try {
     accessSync(candidate, filesystemConstants.X_OK);
-    return true;
+    // A searchable directory also passes X_OK.
+    return statSync(candidate).isFile();
   } catch {
     return false;
   }

@@ -99,6 +99,18 @@ describe("system tool discovery", () => {
     ))).toBe("/opt/systemd/bin/loginctl");
   });
 
+  it("skips a directory named like the tool and keeps searching PATH", () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-system-tool-"));
+    try {
+      const name = "canonfig-test-systemctl";
+      mkdirSync(join(root, "first", name), { recursive: true });
+      mkdirSync(join(root, "second"));
+      writeFileSync(join(root, "second", name), "#!/bin/sh\n", { mode: 0o755 });
+      expect(linuxSystemExecutable(name, `${join(root, "first")}:${join(root, "second")}`))
+        .toBe(join(root, "second", name));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("names /usr/bin when the tool is nowhere", () => {
     expect(linuxSystemExecutable("systemd-run", "/opt/bin", installed())).toBe("/usr/bin/systemd-run");
   });
