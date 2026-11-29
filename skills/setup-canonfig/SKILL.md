@@ -24,6 +24,9 @@ On the user's computer, run `canonfig --version`, `canonfig status --json`, and
 - Read known global config files and skill directories for installed harnesses
   using detected roots and the installed version's adapters. Parse configs as
   data and keep credentials out of chat, tables, and command arguments.
+- List the logins of installed command-line tools: API keys and tokens kept in
+  each tool's own config file (`~/.config/<tool>/`, or the macOS and Windows
+  config folders). Record the file, format, and key names, never the values.
 
 Show one inventory table. Name excluded harnesses separately and mark any
 unreadable category `Unchecked`.
@@ -97,7 +100,9 @@ the installed schema. Start a new local folder with
 `{"version":1,"harnesses":[...]}` in `canonfig.jsonc`, shared instructions in
 `AGENTS.md`, and complete skill trees in `skills/<name>/`. Translate only reviewed items. Map MCP credentials to `{ "fromSecret": "name" }`
 (for shared secrets) or `{ "fromEnv": "NAME" }`, never plaintext tokens or API
-keys, and list any missing env vars or unsupported options in the review. Avoid
+keys, and list any missing env vars or unsupported options in the review. Sync
+each tool login with the tool-login steps in
+[operate-canonfig](../operate-canonfig/SKILL.md). Avoid
 OS-specific absolute paths in shared MCPs or hooks, declare `tools` plus
 `requires` for stdio MCP binaries, and review each hook command and trigger
 before migrating it.

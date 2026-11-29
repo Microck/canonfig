@@ -2,6 +2,16 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Agent skills
+
+- `setup-canonfig` now lists the logins of installed command-line tools, and
+  `setup-canonfig` and `operate-canonfig` sync each one through a `config`
+  resource holding a `fromSecret` reference. A Follower Machine that holds the
+  secret, through `canonfig:secrets` enrollment or a local
+  `canonfig secrets set`, gets those tools signed in instead of only installed.
+
 ## v7.10.1 - 2026-11-28
 
 ### Tool recipes
