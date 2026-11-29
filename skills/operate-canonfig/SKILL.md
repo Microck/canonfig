@@ -51,6 +51,19 @@ a second, so describe the change and get approval before you write the file.
 `canonfig watch enable|disable` turns automatic apply on or off; a Follower
 refuses both.
 
+Tool-login steps: a tool that logs in needs its login synced too, or it is
+installed but signed out on every other machine.
+
+1. Store the value on the Source through stdin before planning:
+   `printf '%s' "$VALUE" | canonfig secrets set <name>`.
+2. Add a `config` resource that writes `{ "fromSecret": "<name>" }` into the
+   tool's own config file. When that file's path differs by OS, add one
+   resource per OS and list the others in each machine's `excludeResources`.
+3. Each Follower needs the secret: enrollment in `canonfig:secrets`, or
+   `canonfig secrets set <name>` on that machine. Otherwise its sync stops on
+   the missing secret.
+4. Confirm with the tool's auth status command on every machine.
+
 Use `--no-input --json` only for noninteractive callers. Keep Takeover
 Snapshots enabled unless `--no-backup` is explicitly approved. `Converged`
 proves files are verified on disk; `clientLoaded` stays `not-verified`, so

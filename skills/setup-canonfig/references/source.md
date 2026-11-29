@@ -51,6 +51,9 @@ Keep these rules while authoring:
 - Keep MCP secrets as `{ "fromSecret": "name" }` or `{ "fromEnv": "NAME" }`
   references (publication rejects literal credentials). Never embed plaintext
   tokens or API keys in `canonfig.jsonc` or `local/local.jsonc`.
+- Sync each tool login from the inventory with the tool-login steps in
+  [operate-canonfig](../../operate-canonfig/SKILL.md), so Followers get the
+  tools signed in, not just installed.
 - Review every hook script and stdio MCP command because they run on every
   Follower. Avoid OS-specific absolute paths (such as `/home/...`) in shared
   entries, and link every stdio MCP binary to a `tools.<id>` entry via
