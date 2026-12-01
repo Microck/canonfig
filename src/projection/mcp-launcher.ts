@@ -112,7 +112,7 @@ export const projectWindowsNpmCommand = (name: string, server: McpServer, path: 
   if (server.transport !== "stdio" || !isWindowsNpmCommand(server.command) || usesSharedSecret(server)) return server;
   const override = Object.entries(server.env).reverse().find(([key]) => key.toUpperCase() === "PATH")?.[1];
   // A harness can supply different fromEnv values in each session.
-  if (override !== undefined && !Predicate.isString(override)) return mcpRunLauncher(name, server, "win32");
+  if (override !== undefined && typeof override !== "string") return mcpRunLauncher(name, server, "win32");
   const invocation = windowsNpmCommand(server, { PATH: override ?? path }, process.execPath, true, server.cwd);
   // npm may be installed after sync. Resolve it at launch in that case.
   if (!invocation) return mcpRunLauncher(name, server, "win32");
