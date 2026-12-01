@@ -735,6 +735,7 @@ export const executeControlledProcess = (
         })(),
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
       });
       // First stop cause wins. Later timeout/abort observations cannot replace
       // the reason that actually initiated process-tree termination.

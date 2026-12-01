@@ -234,8 +234,7 @@ describe.skipIf(process.platform !== "win32")("Windows credential staging owners
     const child = `
       import { Effect, Layer, Redacted } from "effect";
       import { windowsMachineStateLayer } from ${moduleUrl("machine/windows.layer.ts")};
-      import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
-import { MachineState } from ${moduleUrl("machine/machine-state.service.ts")};
+      import { MachineState } from ${moduleUrl("machine/machine-state.service.ts")};
       import { stateRepositoryLayer } from ${moduleUrl("state/state-repository.layer.ts")};
       import { StateRepository } from ${moduleUrl("state/state-repository.service.ts")};
       await Effect.runPromise(Effect.gen(function*() {
@@ -556,8 +555,7 @@ describe.skipIf(process.platform !== "win32")("Windows file permission ownership
       ).href);
       await writeFile(script, `
         import { Effect } from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve("effect")).href)};
-        import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
-import { MachineState } from ${moduleUrl("machine/machine-state.service.ts")};
+        import { MachineState } from ${moduleUrl("machine/machine-state.service.ts")};
         import { windowsMachineStateLayer } from ${moduleUrl("machine/windows.layer.ts")};
         await Effect.runPromise(Effect.gen(function*() {
           const machine = yield* MachineState;

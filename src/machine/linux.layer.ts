@@ -299,6 +299,7 @@ const runCredentialCommand = (
         env: environmentObject(environment, additions),
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
       });
       const output: Array<Buffer> = [];
       const errors: Array<Buffer> = [];
@@ -731,6 +732,7 @@ const runBoundedProcess = (
             "pipe",
           ],
           detached: process.platform !== "win32",
+          windowsHide: true,
         });
         const terminate = (reason: Error): void => {
           if (failure !== undefined) return;

@@ -192,7 +192,7 @@ export const finishFleetSync = Effect.fn("Fleet.finishSync")(function*(succeeded
 /** Reload the activated tree, preserving the original sync's IO, arguments and exit status. */
 export const restartFleetSync = (root: string, args: readonly string[]) => Effect.tryPromise({
   try: (signal) => new Promise<number>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(root, "dist/runtime/main.js"), ...args], { stdio: "inherit", signal });
+    const child = spawn(process.execPath, [join(root, "dist/runtime/main.js"), ...args], { stdio: "inherit", signal, windowsHide: true });
     child.once("error", reject);
     child.once("exit", (code, termination) => resolve(code ?? (termination === "SIGINT" ? 130 : 143)));
   }), catch: fleetFailure,
