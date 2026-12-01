@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
-import { realpathSync, statSync } from "node:fs";
 import { constants } from "node:os";
-import { delimiter, dirname, join, posix, win32 } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 
-import { Effect, Predicate, Redacted } from "effect";
+import { Cache, Effect, Predicate, Redacted } from "effect";
 
+import { findNpxCli, windowsNpxCommand, missingNpxMessage } from "../machine/npm-command.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import { loadCanonicalFolder } from "../projection/folder.ts";
+import { loadMcpServer } from "../projection/folder.ts";
 import type { McpServer, SecretValue } from "../projection/model.ts";
 import { loadNamedSecret } from "../secrets/secret-bindings.ts";
 import { runtimeMachineLayer } from "./layers.ts";
@@ -29,7 +29,7 @@ export interface McpInvocation {
   readonly cwd?: string | undefined;
 }
 
-export const resolveMcpValue = (value: SecretValue, environment: NodeJS.ProcessEnv) =>
+export const resolveMcpValue = (value: SecretValue, environment: NodeJS.ProcessEnv, load = loadNamedSecret) =>
   Effect.gen(function*() {
     if (Predicate.isString(value)) return value;
     if ("fromEnv" in value) {
@@ -44,7 +44,7 @@ export const resolveMcpValue = (value: SecretValue, environment: NodeJS.ProcessE
       `Secret ${value.fromSecret} could not be read. Unlock the native credential store in this session and retry canonfig secrets sync.`,
       MCP_RUN_EXIT.storage,
     );
-    const loaded = yield* loadNamedSecret(value.fromSecret).pipe(Effect.mapError(storageFailure));
+    const loaded = yield* load(value.fromSecret).pipe(Effect.mapError(storageFailure));
     if (loaded === undefined) return yield* Effect.fail(new McpRunError(
       `Secret ${value.fromSecret} is missing. Run canonfig secrets sync on an enrolled follower in canonfig:secrets, or canonfig secrets set ${value.fromSecret}, then restart this MCP server.`,
       MCP_RUN_EXIT.missingSecret,
@@ -52,35 +52,29 @@ export const resolveMcpValue = (value: SecretValue, environment: NodeJS.ProcessE
     return Redacted.value(loaded);
   });
 
-const missingNpxError = () => new McpRunError(
-  "Cannot find npm's npx-cli.js. Install npm for the running Node executable or put the installed npx on PATH, then restart this MCP server.",
-  MCP_RUN_EXIT.launch,
-);
+const missingNpxError = () => new McpRunError(missingNpxMessage, MCP_RUN_EXIT.launch);
 
-/** Resolve npm's JS entrypoint, not a shell wrapper, across Node installations. */
 export const npxCliPath = (
-  node: string, platform: NodeJS.Platform = process.platform, searchPath: string = process.env.PATH ?? "",
+  node: string, platform = process.platform, searchPath = process.env.PATH ?? "",
 ): string => {
-  const paths = platform === "win32" ? win32 : posix;
-  const bin = paths.dirname(node);
-  const npmEntry = ["node_modules", "npm", "bin", "npx-cli.js"];
-  const candidates = [
-    platform === "win32" ? paths.join(bin, ...npmEntry) : paths.join(bin, "..", "lib", ...npmEntry),
-    paths.join(bin, "npx"),
-    paths.join(bin, "..", "libexec", "lib", ...npmEntry),
-    ...searchPath.split(paths.delimiter).filter(Boolean).flatMap((directory) =>
-      platform === "win32" ? [paths.join(directory, ...npmEntry)] : [paths.join(directory, "npx")]),
-  ];
-  for (const candidate of candidates) {
-    try {
-      const resolved = realpathSync(candidate);
-      if (paths.basename(resolved) === "npx-cli.js" && statSync(resolved).isFile()) return resolved;
-    } catch {
-      // Try the next installation location when this one is absent or unreadable.
-    }
-  }
-  throw missingNpxError();
+  const cli = findNpxCli(node, platform, searchPath);
+  if (!cli) throw missingNpxError();
+  return cli;
 };
+
+const resolveFields = (fields: Readonly<Record<string, SecretValue>>, environment: NodeJS.ProcessEnv) =>
+  Effect.gen(function*() {
+    const entries = Object.entries(fields);
+    // Share repeated references within one launch. The next launch sees any rotation.
+    const secrets = yield* Cache.make({ lookup: loadNamedSecret, capacity: entries.length });
+    const resolved = yield* Effect.forEach(entries, ([name, value]) =>
+      resolveMcpValue(value, environment, (key) => Cache.get(secrets, key)).pipe(
+        Effect.map((text) => [name, text] as const),
+        Effect.result,
+      ), { concurrency: 2 });
+    // Report the first authored failure even when a later read finishes first.
+    return yield* Effect.forEach(resolved, Effect.fromResult);
+  });
 
 /** The returned invocation is private process input, never a plan or log payload. */
 export const resolveMcpInvocation = (
@@ -91,15 +85,16 @@ export const resolveMcpInvocation = (
 ) => Effect.gen(function*() {
   const env = { ...environment };
   if (server.transport === "stdio") {
-    for (const [name, value] of Object.entries(server.env)) {
-      const resolved = yield* resolveMcpValue(value, environment);
+    for (const [name, resolved] of yield* resolveFields(server.env, environment)) {
       if (platform === "win32") {
         const folded = name.toUpperCase();
         for (const key of Object.keys(env)) if (key.toUpperCase() === folded) delete env[key];
       }
       env[name] = resolved;
     }
-    return { command: server.command, args: server.args, cwd: server.cwd, env } satisfies McpInvocation;
+    const command = windowsNpxCommand(server, env, node, platform === "win32");
+    if (!command) return yield* Effect.fail(missingNpxError());
+    return { command: command.command, args: command.args, cwd: server.cwd, env } satisfies McpInvocation;
   }
   // npm invokes package bins through their shebang. Pin that lookup to the
   // same Node even when a GUI-launched harness has no interactive shell PATH.
@@ -112,27 +107,26 @@ export const resolveMcpInvocation = (
   const args = [npx, "-y", "--silent", `mcp-remote@${MCP_REMOTE_VERSION}`, server.url,
     "--silent", "--transport", server.transport === "sse" ? "sse-only" : "http-only"];
   let index = 0;
-  for (const [name, value] of Object.entries(server.headers)) {
+  for (const [name, value] of yield* resolveFields(server.headers, environment)) {
     const variable = `CANONFIG_MCP_HEADER_${index++}`;
-    env[variable] = yield* resolveMcpValue(value, environment);
+    env[variable] = value;
     args.push("--header", `${name}:\${${variable}}`);
   }
   return { command: node, args, env } satisfies McpInvocation;
 });
 
-/** Uses the same folder loader, allowlist and explicit overlays as projection. */
+/** Read only the MCP configuration, including allowed local overlays. */
 export const prepareMcpRun = (name: string, environment: NodeJS.ProcessEnv = process.env) =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
     const directories = yield* machine.userDirectories().pipe(Effect.mapError(() =>
       new McpRunError("Home directory is unavailable. Check this session's home directory.", MCP_RUN_EXIT.configuration)));
     const folder = join(directories.home.absolute, ".canonfig");
-    const loaded = yield* Effect.tryPromise({
-      try: () => loadCanonicalFolder(folder),
+    const server = yield* Effect.tryPromise({
+      try: () => loadMcpServer(folder, name),
       // Schema failures can include authored literals. Do not print their payload.
       catch: () => new McpRunError(`Cannot load ${folder}. Check canonfig.jsonc and local/local.jsonc with canonfig sync before retrying.`, MCP_RUN_EXIT.configuration),
     });
-    const server = loaded.model.mcp.find(([candidate]) => candidate === name)?.[1];
     if (server === undefined) return yield* Effect.fail(new McpRunError(
       `Unknown or disabled MCP server ${name}. Check the applied ~/.canonfig/canonfig.jsonc and allowed local overlays.`,
       MCP_RUN_EXIT.configuration,

@@ -22,7 +22,7 @@ import { mcpProxyAuthorization, projectedMcpServer, readMcpProxyBinding } from "
 import type { CanonicalModel, McpServer } from "../src/projection/model.ts";
 import { projectSurfaces } from "../src/projection/plan.ts";
 import { checkMcpEntries } from "../src/runtime/mcp-check.ts";
-import { launchMcp, MCP_REMOTE_VERSION, MCP_RUN_EXIT, npxCliPath, resolveMcpInvocation, resolveMcpValue } from "../src/runtime/mcp-run.ts";
+import { launchMcp, prepareMcpRun, MCP_REMOTE_VERSION, MCP_RUN_EXIT, npxCliPath, resolveMcpInvocation, resolveMcpValue } from "../src/runtime/mcp-run.ts";
 import { scheduleCommand } from "../src/schedule/schedule-command.ts";
 
 const roots: string[] = [];
@@ -173,6 +173,16 @@ describe("canonfig mcp run", () => {
     expect(readFileSync(join(f.folder, "canonfig.log"), "utf8")).not.toContain(f.token);
   });
 
+  it("prepares a named server even when an unrelated skill cannot load", async () => {
+    const f = await fixture();
+    f.writeConfig({ echo: hashServer });
+    mkdirSync(join(f.folder, "skills", "incomplete"), { recursive: true });
+    await expect(loadCanonicalFolder(f.folder)).rejects.toThrow("has no SKILL.md");
+    const launch = await Effect.runPromise(prepareMcpRun("echo", f.env).pipe(Effect.provide(f.machine)));
+    expect(launch.command).toBe(process.execPath);
+    expect(launch.env.TOKEN).toBe(f.token);
+  });
+
   it("passes stdin and stdout MCP frames through without Canonfig output", async () => {
     const f = await fixture();
     f.writeConfig({ echo: { ...hashServer, args: ["-e", "process.stdin.pipe(process.stdout)"] } });
@@ -185,13 +195,18 @@ describe("canonfig mcp run", () => {
     expect(child.stderr).toBe("");
   });
 
-  it.skipIf(process.platform !== "win32")("finds an installed npm beside a Windows Node path with spaces", () => {
+  it("uses the installed npm with literal arguments for Windows stdio servers", async () => {
     const root = mkdtempSync(join(tmpdir(), "canonfig npm "));
     roots.push(root);
     const cli = join(root, "node_modules", "npm", "bin", "npx-cli.js");
     mkdirSync(dirname(cli), { recursive: true });
     writeFileSync(cli, "process.exit(0)");
-    expect(npxCliPath(join(root, "node.exe"), "win32", "")).toBe(realpathSync(cli));
+    const f = await fixture();
+    const node = join(root, "node.exe");
+    const args = ["-y", "package", "with spaces", "%TOKEN%", "&", "!TOKEN!"];
+    const server: McpServer = { transport: "stdio", command: "npx", args, env: { TOKEN: { fromSecret: "github.token" } } };
+    const invocation = await Effect.runPromise(resolveMcpInvocation(server, {}, node, "win32").pipe(Effect.provide(f.machine)));
+    expect(invocation).toMatchObject({ command: node, args: [realpathSync(cli), ...args], env: { TOKEN: f.token } });
   });
 
   it.skipIf(process.platform === "win32").each(["standard", "libexec", "bin-symlink", "path-symlink"] as const)(
@@ -269,6 +284,14 @@ describe("canonfig mcp run", () => {
     expect(child.stderr).toContain("Secret missing.token is missing");
     expect(child.stderr).toContain("canonfig secrets sync");
     expect(child.stderr).not.toContain(f.token);
+  });
+
+  it("reports the first declared binding failure when lookups overlap", async () => {
+    const f = await fixture();
+    const server: McpServer = { transport: "stdio", command: "unused", args: [],
+      env: { FIRST: { fromSecret: "unknown" }, SECOND: { fromEnv: "ABSENT" } } };
+    const error = await Effect.runPromise(resolveMcpInvocation(server, {}).pipe(Effect.provide(f.machine), Effect.flip));
+    expect(error.exitCode).toBe(MCP_RUN_EXIT.missingSecret);
   });
 
   it("fails closed when credential storage is unreadable", async () => {

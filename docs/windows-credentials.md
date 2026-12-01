@@ -1,7 +1,10 @@
 # Windows native credential execution
 
 MachineState enrollment and shared-secret transfer use the native Windows
-Credential Manager generic credential API through a fixed PowerShell helper.
+Credential Manager generic credential API. Reads use a C# console program
+cached under `%LOCALAPPDATA%\canonfig\native`. Concurrent launches share
+the first compilation. If the machine cannot compile or start the program,
+Canonfig reads through PowerShell. Writes and removals also use PowerShell.
 Secret values enter over UTF-8 standard input. Credential names are hashed
 into Canonfig-owned targets.
 

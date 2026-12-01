@@ -8,6 +8,8 @@ import { Effect, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { RootContext } from "../src/projection/harness.ts";
+import { findNpxCli } from "../src/machine/npm-command.ts";
+import { projectWindowsNpx } from "../src/projection/mcp-launcher.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { checkMcpEntries, readHarnessMcpEntries, responseEvents, withLauncherSecrets, type McpEntry } from "../src/runtime/mcp-check.ts";
 
@@ -79,6 +81,23 @@ const fixtureHome = () => {
 
 const read = (context: RootContext, harnesses: Parameters<typeof readHarnessMcpEntries>[0]["harnesses"], environment: NodeJS.ProcessEnv = {}) =>
   readHarnessMcpEntries({ context, folder: join(context.home, ".canonfig"), harnesses, environment: { PATH: process.env.PATH, ...environment }, cwd: context.home });
+
+it("projects and checks a bare Windows npx command with the same literal argument list", async () => {
+  const { home, context } = fixtureHome();
+  const args = ["-y", "package with spaces", "%TOKEN%", "&", "!TOKEN!"];
+  const server = { transport: "stdio" as const, command: "npx", args, env: {} };
+  const path = join(home, "npm prefix");
+  const bin = join(path, "node_modules", "npm", "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "npx-cli.js"), "");
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { fixture: server } }));
+  const cli = findNpxCli(process.execPath, "win32", path);
+  expect(cli).toBeDefined();
+  const invocation = { command: process.execPath, args: [cli, ...args] };
+  expect(projectWindowsNpx("fixture", server, path)).toMatchObject(invocation);
+  const [entry] = await read({ ...context, platform: "windows" }, ["claude-code"], { PATH: path });
+  expect(entry?.launch).toMatchObject({ kind: "stdio", ...invocation });
+});
 
 describe.skipIf(process.platform === "win32")("MCP server check", () => {
   it("launches what each harness declares and reports one result per distinct launch", async () => {

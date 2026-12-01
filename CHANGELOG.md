@@ -4,6 +4,11 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### MCP servers
+
+- MCP launchers skip unrelated skills at startup and read Windows credentials through a cached helper.
+- On Windows, MCP servers configured with `npx` start through Node in projected harness configurations and MCP checks.
+
 ### Agent skills
 
 - `setup-canonfig` now lists the logins of installed command-line tools, and
