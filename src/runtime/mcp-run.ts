@@ -4,7 +4,7 @@ import { delimiter, dirname, join } from "node:path";
 
 import { Cache, Effect, Predicate, Redacted } from "effect";
 
-import { findNpxCli, windowsNpxCommand, missingNpxMessage } from "../machine/npm-command.ts";
+import { findNpxCli, windowsNpmCommand, missingNpxMessage } from "../machine/npm-command.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { loadMcpServer } from "../projection/folder.ts";
 import type { McpServer, SecretValue } from "../projection/model.ts";
@@ -92,7 +92,7 @@ export const resolveMcpInvocation = (
       }
       env[name] = resolved;
     }
-    const command = windowsNpxCommand(server, env, node, platform === "win32");
+    const command = windowsNpmCommand(server, env, node, platform === "win32", server.cwd ?? process.cwd());
     if (!command) return yield* Effect.fail(missingNpxError());
     return { command: command.command, args: command.args, cwd: server.cwd, env } satisfies McpInvocation;
   }
