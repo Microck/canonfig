@@ -1,5 +1,5 @@
-import { realpathSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const missingNpxMessage =
   "Cannot find npm's npx-cli.js. Install npm for the running Node executable or put the installed npx on PATH, then restart this MCP server.";
@@ -34,12 +34,83 @@ interface Command {
   readonly args: ReadonlyArray<string>;
 }
 
-/** Windows ships npx.cmd. Launch its JavaScript entrypoint without cmd.exe reparsing arguments. */
-export function windowsNpxCommand(
-  invocation: Command, environment: Readonly<Record<string, string | undefined>>, node = process.execPath, windows = process.platform === "win32",
+/** Only bare names can refer to an npm shim through PATH. */
+export const isWindowsNpmCommand = (command: string): boolean =>
+  command.length > 0 && !/^\.{1,2}$/u.test(command) && !/[\\/:*?"<>|]/u.test(command) && !/\.(?:bat|cmd|com|exe)$/iu.test(command);
+
+// Match npm's Node cmd-shim prologue as a whole. A batch file can do setup or
+// choose a different interpreter before an otherwise identical final line.
+const nodeShimPrefix = String.raw`@ECHO off
+GOTO start
+:find_dp0
+SET dp0=%~dp0
+EXIT /b
+:start
+SETLOCAL
+CALL :find_dp0
+
+IF EXIST "%dp0%\node.exe" (
+  SET "_prog=%dp0%\node.exe"
+) ELSE (
+  SET "_prog=node"
+  SET PATHEXT=%PATHEXT:;.JS;=;%
+)
+
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" `;
+
+const jsFile = /\.[cm]?js$/iu;
+// Forward self-contained runtime flags only. Other Node options can evaluate
+// code, preload modules or consume the script path as their own operand.
+const safeNodeFlag = /^--(?:enable-source-maps|no-warnings|trace-warnings|preserve-symlinks(?:-main)?|experimental-strip-types|max-old-space-size=\d+)$/u;
+
+function nodeShimArgs(shim: string): string[] | undefined {
+  const batch = readFileSync(shim, "utf8").replaceAll("\r\n", "\n").trimEnd();
+  if (!batch.startsWith(nodeShimPrefix)) return undefined;
+  const call = /^([^"\r\n]*)"%dp0%\\([^"%:\r\n]+)" %\*$/u.exec(batch.slice(nodeShimPrefix.length));
+  if (!call) return undefined;
+  const flags = call[1]!.trim().split(/\s+/u).filter(Boolean);
+  const target = call[2]!;
+  if (!flags.every((flag) => safeNodeFlag.test(flag)) || !jsFile.test(target)) return undefined;
+
+  const parts = target.split(/[\\/]/u);
+  if (parts.some((part) => part === ".." || part === "")) return undefined;
+  const directory = realpathSync(dirname(shim));
+  const script = realpathSync(join(directory, ...parts));
+  const inside = relative(directory, script);
+  if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return undefined;
+  return jsFile.test(script) && statSync(script).isFile() ? [...flags, script] : undefined;
+}
+
+/** Resolve installed npm launchers without passing any arguments through cmd.exe. */
+export function windowsNpmCommand(
+  invocation: Command, environment: Readonly<Record<string, string | undefined>>, node = process.execPath,
+  windows = process.platform === "win32", cwd?: string,
 ): Command | undefined {
-  if (!windows || invocation.command.toLowerCase() !== "npx") return invocation;
+  if (!windows || !isWindowsNpmCommand(invocation.command)) return invocation;
   const pathKey = Object.keys(environment).find((key) => key.toUpperCase() === "PATH");
-  const cli = findNpxCli(node, "win32", pathKey === undefined ? "" : environment[pathKey] ?? "");
-  return cli === undefined ? undefined : { command: node, args: [cli, ...invocation.args] };
+  const path = pathKey === undefined ? "" : environment[pathKey] ?? "";
+  if (invocation.command.toLowerCase() === "npx") {
+    const cli = findNpxCli(node, "win32", path);
+    return cli === undefined ? undefined : { command: node, args: [cli, ...invocation.args] };
+  }
+  for (const entry of path.split(";").filter(Boolean)) {
+    const directory = entry.replace(/^"(.*)"$/u, "$1");
+    // A harness can start in a different directory from the projection process.
+    if (!isAbsolute(directory) && cwd === undefined) return invocation;
+    const base = resolve(cwd ?? "", directory, invocation.command);
+    try {
+      if ([".com", ".exe"].some((ext) => statSync(base + ext, { throwIfNoEntry: false })?.isFile())) return invocation;
+      const shim = base + ".cmd";
+      const stat = statSync(shim, { throwIfNoEntry: false });
+      if (!stat?.isFile()) continue;
+      // Generated shims are small. Avoid reading an arbitrary batch program into memory.
+      if (stat.size > 64 * 1024) return invocation;
+      const args = nodeShimArgs(shim);
+      return args ? { command: node, args: [...args, ...invocation.args] } : invocation;
+    } catch {
+      // An unreadable shim or a missing target cannot be translated.
+      return invocation;
+    }
+  }
+  return invocation;
 }

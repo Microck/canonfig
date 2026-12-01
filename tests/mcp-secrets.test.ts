@@ -209,6 +209,25 @@ describe("canonfig mcp run", () => {
     expect(invocation).toMatchObject({ command: node, args: [realpathSync(cli), ...args], env: { TOKEN: f.token } });
   });
 
+  it("launches a global npm shim with its Node flags, literal arguments and shared secret", async () => {
+    const f = await fixture();
+    const cli = join(f.root, "node_modules", "semrush-cli", "dist", "cli.js");
+    mkdirSync(dirname(cli), { recursive: true });
+    const args = ["mcp", "two words", "%TOKEN%", "&", "!TOKEN!"];
+    writeFileSync(cli, `
+      const assert = require("node:assert/strict");
+      assert.deepEqual(process.argv.slice(2), ${JSON.stringify(args)});
+      assert.equal(process.env.TOKEN, ${JSON.stringify(f.token)});
+      assert.deepEqual(process.execArgv, ["--no-warnings"]);
+    `);
+    const shim = readFileSync("tests/fixtures/npm-node-shim.cmd", "utf8").replace('"%_prog%" ', '"%_prog%" --no-warnings ');
+    writeFileSync(join(f.root, "semrush.cmd"), shim);
+    const server: McpServer = { transport: "stdio", command: "semrush", args, env: { TOKEN: { fromSecret: "github.token" } } };
+    const invocation = await Effect.runPromise(resolveMcpInvocation(server, { Path: f.root }, process.execPath, "win32").pipe(Effect.provide(f.machine)));
+    expect(invocation).toMatchObject({ command: process.execPath, args: ["--no-warnings", realpathSync(cli), ...args] });
+    expect(await launchMcp(invocation, "win32")).toBe(0);
+  });
+
   it.skipIf(process.platform === "win32").each(["standard", "libexec", "bin-symlink", "path-symlink"] as const)(
     "resolves the installed npx JavaScript entrypoint in a %s layout", (layout) => {
       const root = mkdtempSync(join(tmpdir(), "canonfig-npm-"));

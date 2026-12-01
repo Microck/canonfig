@@ -51,7 +51,7 @@ import { adapterFor } from "./adapters/index.ts";
 import { commandSkill, groupProjectedSkillNames, skillDirectoryFiles } from "./adapters/shared-documents.ts";
 import { CanonicalFolderError, itemResourceId, type KeyClaim, type LoadedFolder, mapStoredSecrets, storedSecretNames } from "./folder.ts";
 import { diagnoseMcpConfiguration } from "./mcp-diagnostics.ts";
-import { mcpProxyBindingFile, projectWindowsNpx, proxyMcpServer, readMcpProxyBinding } from "./mcp-launcher.ts";
+import { mcpProxyBindingFile, projectWindowsNpmCommand, proxyMcpServer, readMcpProxyBinding } from "./mcp-launcher.ts";
 import { pathsFor, reservedResourcePaths, settingsSurfaceOf, supportedCategories, within } from "./layout-metadata.ts";
 import type {
   ConfigFormat,
@@ -409,7 +409,7 @@ export const projectSurfaces = (
         ]);
       }
       if (context.platform === "windows" && !loaded.local.preserveMcp.has(harness)) {
-        mcp = mcp.map(([name, server]) => [name, projectWindowsNpx(name, server, context.environment("PATH"))]);
+        mcp = mcp.map(([name, server]) => [name, projectWindowsNpmCommand(name, server, context.environment("PATH"))]);
       }
       // The command category controls translation independently of authored skills.
       const generated = adapter.descriptor.capabilities.commands === "translated" && scoped.commands.length > 0

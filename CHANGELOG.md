@@ -7,7 +7,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 ### MCP servers
 
 - MCP launchers skip unrelated skills at startup and read Windows credentials through a cached helper.
-- On Windows, MCP servers configured with `npx` start through Node in projected harness configurations and MCP checks.
+- On Windows, MCP servers configured with `npx` or a globally installed npm CLI such as `semrush` start through Node in projected harness configurations, `canonfig mcp run`, and MCP checks.
 
 ### Agent skills
 

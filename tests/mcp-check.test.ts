@@ -1,7 +1,7 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { Effect, Schema } from "effect";
@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { RootContext } from "../src/projection/harness.ts";
 import { findNpxCli } from "../src/machine/npm-command.ts";
-import { projectWindowsNpx } from "../src/projection/mcp-launcher.ts";
+import { projectWindowsNpmCommand } from "../src/projection/mcp-launcher.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { checkMcpEntries, readHarnessMcpEntries, responseEvents, withLauncherSecrets, type McpEntry } from "../src/runtime/mcp-check.ts";
 
@@ -94,9 +94,69 @@ it("projects and checks a bare Windows npx command with the same literal argumen
   const cli = findNpxCli(process.execPath, "win32", path);
   expect(cli).toBeDefined();
   const invocation = { command: process.execPath, args: [cli, ...args] };
-  expect(projectWindowsNpx("fixture", server, path)).toMatchObject(invocation);
+  expect(projectWindowsNpmCommand("fixture", server, path)).toMatchObject(invocation);
   const [entry] = await read({ ...context, platform: "windows" }, ["claude-code"], { PATH: path });
   expect(entry?.launch).toMatchObject({ kind: "stdio", ...invocation });
+});
+
+const npmShim = readFileSync("tests/fixtures/npm-node-shim.cmd", "utf8");
+const shimTarget = String.raw`node_modules\semrush-cli\dist\cli.js`;
+
+it("projects a global Windows npm CLI and completes its MCP handshake", async () => {
+  const { home, context } = fixtureHome();
+  const server = { transport: "stdio" as const, command: "semrush", args: ["mcp"], env: { FIXTURE_TOOLS: "search" } };
+  const path = join(home, "npm prefix");
+  const script = join(path, ...shimTarget.split("\\"));
+  mkdirSync(dirname(script), { recursive: true });
+  writeFileSync(script, SERVER);
+  writeFileSync(join(path, "semrush.cmd"), npmShim.replace(/\r?\n/gu, "\r\n"));
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { fixture: server } }));
+  const invocation = { command: process.execPath, args: [realpathSync(script), "mcp"] };
+  expect(projectWindowsNpmCommand("fixture", server, path)).toMatchObject(invocation);
+  const entries = await read({ ...context, platform: "windows" }, ["claude-code"], { PATH: path });
+  expect(entries[0]?.launch).toMatchObject(invocation);
+  expect(await checkMcpEntries(entries, 10_000)).toMatchObject([{ status: "pass", tools: 1 }]);
+
+  const native = join(home, "native");
+  mkdirSync(native);
+  for (const extension of ["exe", "com"]) {
+    const executable = join(native, `semrush.${extension}`);
+    writeFileSync(executable, "");
+    expect(projectWindowsNpmCommand("fixture", server, `${native};${path}`)).toEqual(server);
+    rmSync(executable);
+  }
+});
+
+it("leaves unrecognized batch programs and unsafe npm targets unresolved", () => {
+  const { home, script } = fixtureHome();
+  const prefix = join(home, "bin");
+  mkdirSync(prefix);
+  writeFileSync(join(prefix, "valid.js"), "");
+  writeFileSync(join(prefix, "other.txt"), "");
+  mkdirSync(join(prefix, "directory.js"));
+  const valid = npmShim.replace(shimTarget, "valid.js");
+  const shims = [
+    "@echo off\necho custom batch\n",
+    valid.replace("SETLOCAL", "SETLOCAL\necho custom setup"),
+    valid.replace('"%_prog%" ', '"%_prog%" --require=other '),
+    npmShim.replace(shimTarget, String.raw`..\server.cjs`),
+    npmShim.replace(shimTarget, "other.txt"),
+    npmShim.replace(shimTarget, "directory.js"),
+  ];
+  // Creating file symlinks on Windows requires a privilege CI may not grant.
+  if (process.platform !== "win32") {
+    symlinkSync(script, join(prefix, "outside.cjs"));
+    shims.push(npmShim.replace(shimTarget, "outside.cjs"));
+  }
+  const server = { transport: "stdio" as const, command: "semrush", args: ["mcp"], env: {} };
+  for (const shim of shims) {
+    writeFileSync(join(prefix, "semrush.cmd"), shim);
+    expect(projectWindowsNpmCommand("fixture", server, prefix)).toEqual(server);
+  }
+  writeFileSync(join(prefix, "semrush.cmd"), valid);
+  for (const command of ["semrush.cmd", "semrush.bat", ".\\semrush"]) {
+    expect(projectWindowsNpmCommand("fixture", { ...server, command }, prefix)).toEqual({ ...server, command });
+  }
 });
 
 describe.skipIf(process.platform === "win32")("MCP server check", () => {

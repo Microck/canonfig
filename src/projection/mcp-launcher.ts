@@ -5,7 +5,7 @@ import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { Predicate, Schema } from "effect";
-import { windowsNpxCommand } from "../machine/npm-command.ts";
+import { isWindowsNpmCommand, windowsNpmCommand } from "../machine/npm-command.ts";
 import { windowsPowerShellExecutable } from "../machine/windows-credentials.ts";
 import { scheduleCommand } from "../schedule/schedule-command.ts";
 import type { McpServer, RemoteMcpServer } from "./model.ts";
@@ -108,14 +108,15 @@ export const projectedMcpServer = (
   name: string, server: McpServer, platform: NodeJS.Platform = process.platform,
 ): McpServer => usesSharedSecret(server) ? mcpRunLauncher(name, server, platform) : server;
 
-export const projectWindowsNpx = (name: string, server: McpServer, path: string | undefined): McpServer => {
-  if (server.transport !== "stdio" || server.command.toLowerCase() !== "npx" || usesSharedSecret(server)) return server;
+export const projectWindowsNpmCommand = (name: string, server: McpServer, path: string | undefined): McpServer => {
+  if (server.transport !== "stdio" || !isWindowsNpmCommand(server.command) || usesSharedSecret(server)) return server;
   const override = Object.entries(server.env).reverse().find(([key]) => key.toUpperCase() === "PATH")?.[1];
   // A harness can supply different fromEnv values in each session.
   if (override !== undefined && !Predicate.isString(override)) return mcpRunLauncher(name, server, "win32");
-  const invocation = windowsNpxCommand(server, { PATH: override ?? path }, process.execPath, true);
+  const invocation = windowsNpmCommand(server, { PATH: override ?? path }, process.execPath, true, server.cwd);
   // npm may be installed after sync. Resolve it at launch in that case.
-  return invocation ? { ...server, ...invocation } : mcpRunLauncher(name, server, "win32");
+  if (!invocation) return mcpRunLauncher(name, server, "win32");
+  return invocation === server ? server : { ...server, ...invocation };
 };
 
 function mcpRunLauncher(name: string, server: McpServer, platform: NodeJS.Platform): McpServer {
