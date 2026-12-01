@@ -6,6 +6,7 @@ import { Effect, Option, Predicate, Schema } from "effect";
 
 import { redactText } from "../cli/redaction.ts";
 import { isSecretField } from "../secrets/credential-policy.ts";
+import { missingNpxMessage, windowsNpxCommand } from "../machine/npm-command.ts";
 import { terminateProcessTree } from "../machine/linux.layer.ts";
 import { adapterFor } from "../projection/adapters/index.ts";
 import { detectHarnesses, emptyModel } from "../projection/detect.ts";
@@ -245,10 +246,13 @@ const launchOf = (
       return { env: { ...inherited, ...declared }, sensitive: [...Object.entries(declared), ...definedValues(names)] };
     })();
     if (variables === undefined) return { kind: "invalid", reason: "its env_vars must name local environment variables" };
+    const invocation = windowsNpxCommand({
+      command: resolve(parts[0]), args: [...parts.slice(1), ...args].map(resolve),
+    }, variables.env, process.execPath, platform === "windows");
+    if (!invocation) return { kind: "invalid", reason: missingNpxMessage };
     return {
       kind: "stdio",
-      command: resolve(parts[0]),
-      args: [...parts.slice(1), ...args].map(resolve),
+      ...invocation,
       env: variables.env,
       codexWindows: windowsCodex || undefined,
       // Harnesses start servers in the session's folder unless one is configured.

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -14,9 +14,10 @@ import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { Cause, Effect, Fiber, Layer, Redacted } from "effect";
 import { openAnchoredDirectory } from "../src/machine/anchored-directory.ts";
+import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
 import { makeWindowsAclWorker, windowsAclWorkerModules, windowsAclWorkerScript } from "../src/machine/windows-acl-worker.ts";
-import { windowsCredentialAssemblyScript, windowsCredentialNativeSource, windowsPowerShellExecutable } from "../src/machine/windows-credentials.ts";
+import { readWindowsCredential, windowsCredentialReader, windowsCredentialAssemblyScript, windowsCredentialNativeSource, windowsPowerShellExecutable } from "../src/machine/windows-credentials.ts";
 import { ActionId, ResourceId, RunId, resourcesOwner, surfaceResourceId } from "../src/domain/brand.ts";
 import { CredentialStorageError } from "../src/machine/machine-state.errors.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
@@ -1189,6 +1190,53 @@ describe.skipIf(process.platform === "win32")("Windows ACL worker protocol", () 
   }, 30_000);
 });
 
+describe("Windows credential reader cache", () => {
+  it("publishes one complete executable for simultaneous first reads", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "canonfig-wincred-build-"));
+    try {
+      const prepare = windowsCredentialReader(directory, async (source, output) => {
+        expect(await readFile(source, "utf8")).toContain("public static int Main()");
+        // A second compiler would fail the exclusive create, even if it won the rename.
+        await writeFile(join(directory, "compile-count"), "one", { flag: "wx" });
+        await writeFile(output, "complete fixture");
+      });
+      const readers = await Promise.all(Array.from({ length: 9 }, () => Effect.runPromise(prepare)));
+      expect(new Set(readers).size).toBe(1);
+      expect(await readFile(readers[0]!, "utf8")).toBe("complete fixture");
+      expect((await readdir(directory)).sort()).toEqual([win32.basename(readers[0]!), "compile-count", "wincred-build.sqlite"].sort());
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("uses a cached executable, preserves vault failures and falls back on build or start failure", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "canonfig-wincred-read-"));
+    const windows = process.platform === "win32";
+    const shell = windows ? win32.join(process.env.SystemRoot!, "System32", "cmd.exe") : "/bin/sh";
+    try {
+      const codes = await Effect.runPromise(Effect.gen(function*() {
+        const machine = yield* MachineState;
+        const read = (exit: number) => readWindowsCredential(directory, join(directory, "missing-framework"), (absolute) =>
+          machine.runProcess({
+            executable: { platform: "linux", absolute },
+            arguments: windows ? ["/d", "/c", `exit ${exit}`] : ["-c", `exit ${exit}`],
+            timeoutMilliseconds: 5_000, maximumOutputBytes: 1024,
+          }), () => Effect.succeed({ exitCode: 42, signal: null, standardOutput: Buffer.alloc(0), standardError: Buffer.alloc(0) }));
+        const noCompiler = yield* read(0);
+        const reader = yield* windowsCredentialReader(directory, (_, output) => copyFile(shell, output));
+        const warm = yield* read(0);
+        const vaultFailure = yield* read(1);
+        yield* Effect.promise(async () => { await unlink(reader); await mkdir(reader); });
+        const cannotStart = yield* read(0);
+        return [noCompiler, warm, vaultFailure, cannotStart].map(({ exitCode }) => exitCode);
+      }).pipe(Effect.provide(linuxMachineStateLayer())));
+      expect(codes).toEqual([42, 0, 1, 42]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
 describe.skipIf(process.platform !== "win32")("Windows Credential Manager generation lifetime", () => {
   it("holds the selected generation through a concurrent rotation and reclaims chunks after removal", async () => {
     const root = await mkdtemp(join(tmpdir(), "canonfig-native-credential-"));
@@ -1198,7 +1246,7 @@ describe.skipIf(process.platform !== "win32")("Windows Credential Manager genera
       Effect.runPromise(Effect.flatMap(MachineState, operation).pipe(Effect.provide(layer)));
     const name = `canonfig-rotation-fixture-${randomUUID()}`;
     const previous = "first fixture".repeat(700);
-    const replacement = "second fixture".repeat(650);
+    const replacement = "第二 fixture 🔐".repeat(650);
     const store = (value: string) => use((machine) => machine.storeCredential({ name, value: Redacted.make(value) }));
     const children: Array<{ child: ReturnType<typeof spawn>; completed: Promise<unknown> }> = [];
     try {
@@ -1282,6 +1330,12 @@ if (!(Test-Part $env:CANONFIG_TEST_PART)){throw 'The orphan fixture was not crea
         expect(await reader.completed).toMatchObject({ code: 0, output: previous });
         expect(await writer.completed).toMatchObject({ code: 0 });
         expect(await load()).toBe(replacement);
+        const withoutPowerShell = windowsMachineStateLayer({ environment: [
+          ...variables, { name: "CANONFIG_POWERSHELL", value: join(root, "missing-powershell.exe") },
+        ] });
+        const cached = await Effect.runPromise(Effect.flatMap(MachineState, (machine) => machine.loadCredential({ reference }))
+          .pipe(Effect.provide(withoutPowerShell)));
+        expect(Redacted.value(cached)).toBe(replacement);
 
         await runNative(nativeChecks + activePart + `
 if (Test-Part ${JSON.stringify(oldPart)}){throw 'The retired generation survived rotation'}

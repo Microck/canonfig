@@ -1,6 +1,15 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { release } from "node:os";
-import { win32 } from "node:path";
+import { dirname, join, win32 } from "node:path";
+import { promisify } from "node:util";
+
+import { Effect, Option, Schedule } from "effect";
+import type { MachineStateError } from "./machine-state.errors.ts";
+import type { ProcessResult } from "./machine-state.types.ts";
+
 const build = Number(release().split(".")[2]);
 const windows10Arm64 = process.platform === "win32" && process.arch === "arm64"
   && build >= 19000 && build < 22000;
@@ -355,6 +364,84 @@ public static class CanonfigWinCred
     }
 }
 `;
+// Keep the cold compiler independent of PowerShell's edition. The .NET Framework
+// x86 compiler also runs under Windows 10 ARM64's x86 emulation.
+const readerPlatform = windows10Arm64 ? "x86" : "anycpu";
+const readerSource = windowsCredentialNativeSource + String.raw`
+public static class CredentialReader
+{
+    public static int Main()
+    {
+        try
+        {
+            string value = CanonfigWinCred.Load(Environment.GetEnvironmentVariable("CANONFIG_TARGET"));
+            using (var output = new System.IO.StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false, true)))
+                output.Write(value);
+            return 0;
+        }
+        catch (Exception) { return 1; }
+    }
+}
+`;
+const readerName = `CanonfigWinCred-${createHash("sha256").update(readerSource).update(readerPlatform).digest("hex").slice(0, 16)}.exe`;
+
+export function windowsCredentialReader(
+  directory: string,
+  compile: (source: string, executable: string) => Promise<void>,
+) {
+  const executable = join(directory, readerName);
+  return Effect.gen(function*() {
+    if (existsSync(executable)) return executable;
+    yield* Effect.tryPromise(() => mkdir(directory, { recursive: true }));
+    const { withSqliteWriteLock } = yield* Effect.tryPromise(() => import("../state/sqlite-write-lock.ts"));
+    // A killed compiler releases its transaction. The next reader sees either
+    // the complete published executable or a cache miss, never a partial build.
+    yield* withSqliteWriteLock(join(directory, "wincred-build.sqlite"), Effect.tryPromise(async () => {
+      if (existsSync(executable)) return;
+      const staging = await mkdtemp(join(directory, "wincred-"));
+      try {
+        const source = join(staging, "reader.cs");
+        const output = join(staging, readerName);
+        await writeFile(source, readerSource);
+        await compile(source, output);
+        await rename(output, executable);
+      } finally {
+        await rm(staging, { recursive: true, force: true });
+      }
+    }).pipe(Effect.uninterruptible), (cause) => cause).pipe(
+      Effect.retry({
+        while: (cause) => cause instanceof Error && "errcode" in cause && cause.errcode === 5, // SQLITE_BUSY
+        schedule: Schedule.spaced("50 millis"),
+      }),
+      Effect.timeout(windowsCredentialTimeoutMilliseconds),
+    );
+    return executable;
+  });
+}
+
+const compileWindowsCredentialReader = (systemRoot: string) => async (source: string, executable: string) => {
+  const compiler = win32.join(systemRoot, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe");
+  await promisify(execFile)(compiler, ["/nologo", "/target:exe", `/platform:${readerPlatform}`, `/out:${executable}`, source], {
+    cwd: dirname(source), windowsHide: true, timeout: windowsCredentialTimeoutMilliseconds,
+  });
+};
+
+export function readWindowsCredential(
+  directory: string, systemRoot: string,
+  run: (executable: string) => Effect.Effect<ProcessResult, MachineStateError>,
+  fallback: () => Effect.Effect<ProcessResult, MachineStateError>,
+) {
+  return Effect.gen(function*() {
+    const reader = yield* windowsCredentialReader(directory, compileWindowsCredentialReader(systemRoot)).pipe(Effect.option);
+    if (Option.isNone(reader)) return yield* fallback();
+    const read = yield* run(reader.value).pipe(Effect.catchTag("ProcessStartError", () => Effect.succeed(undefined)));
+    // Main returns 1 for a vault failure. Other exit codes can come from the
+    // CLR loader before Main ever runs. Only reads may be retried this way.
+    if (read?.exitCode === 0 || read?.exitCode === 1) return read;
+    return yield* fallback();
+  });
+}
+
 export const windowsCredentialAssemblyScript = (source = windowsCredentialNativeSource): string => {
   const assemblyName = `CanonfigWinCred-${createHash("sha256").update(source).digest("hex").slice(0, 16)}`;
   const prelude = [

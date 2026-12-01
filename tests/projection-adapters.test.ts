@@ -554,6 +554,7 @@ describe("adapter goldens", () => {
               encoding: "utf8",
               timeout: Math.max(1, timeoutMs + 1000),
               maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
@@ -689,6 +690,7 @@ describe("adapter goldens", () => {
               encoding: "utf8",
               timeout: Math.max(1, timeoutMs + 1000),
               maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
@@ -788,6 +790,7 @@ describe("adapter goldens", () => {
               encoding: "utf8",
               timeout: Math.max(1, timeoutMs + 1000),
               maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
@@ -1160,6 +1163,7 @@ describe("adapter goldens", () => {
               encoding: "utf8",
               timeout: Math.max(1, timeoutMs + 1000),
               maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
@@ -1627,6 +1631,7 @@ describe("adapter goldens", () => {
               encoding: "utf8",
               timeout: Math.max(1, timeoutMs + 1000),
               maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();

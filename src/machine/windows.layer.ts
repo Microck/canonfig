@@ -38,7 +38,7 @@ import {
   type MachineStateError,
 } from "./machine-state.errors.ts";
 import { MachineState } from "./machine-state.service.ts";
-import { windowsCredentialScript, windowsCredentialTimeoutMilliseconds, windowsPowerShellExecutable } from "./windows-credentials.ts";
+import { readWindowsCredential, windowsCredentialScript, windowsCredentialTimeoutMilliseconds, windowsPowerShellExecutable } from "./windows-credentials.ts";
 import { relocateFileContent, writeFileContent } from "./file-content.ts";
 import {
   makeWindowsAclWorker,
@@ -1304,19 +1304,17 @@ export const windowsMachineStateLayer = (
             )),
           );
         }).pipe(Effect.uninterruptible, Effect.mapError(withSymlinkPrerequisite));
-      const secureStoreAvailable = Effect.promise(() =>
-        options.credentialStoreAccess !== "unavailable"
-          && process.platform === "win32"
-          ? access(powershell).then(() => true).catch(() => false)
-          : Promise.resolve(false)
-      );
+      const nativeCredentialsEnabled = process.platform === "win32" && options.credentialStoreAccess !== "unavailable";
+      const credentialStoreUnavailable = () => new HumanActionRequiredError({
+        action: "configure Windows credential storage",
+        recovery: "Run on Windows with Credential Manager available, or explicitly select the local-file credential policy.",
+      });
+      const secureStoreAvailable = Effect.promise(() => nativeCredentialsEnabled
+        ? access(powershell).then(() => true).catch(() => false)
+        : Promise.resolve(false));
       const requirePowerShell = Effect.gen(function*() {
         if (yield* secureStoreAvailable) return powershell;
-        return yield* new HumanActionRequiredError({
-          action: "configure Windows credential storage",
-          recovery:
-            "Run on Windows with Credential Manager available, or explicitly select the local-file credential policy.",
-        });
+        return yield* credentialStoreUnavailable();
       });
       const runPowerShell = (
         script: string,
@@ -2037,10 +2035,16 @@ export const windowsMachineStateLayer = (
           }
           return Effect.gen(function*() {
             const key = yield* credentialKey(input.reference);
-            yield* requirePowerShell;
-            const result = yield* runCredentialScript(windowsCredentialScript("load"), [
-              { name: "CANONFIG_TARGET", value: `dev.canonfig.${key}` },
-            ]);
+            if (!nativeCredentialsEnabled) return yield* credentialStoreUnavailable();
+            const target = [{ name: "CANONFIG_TARGET", value: `dev.canonfig.${key}` }];
+            const result = yield* readWindowsCredential(
+              win32.join(localAppData, "canonfig", "native"), environmentValue(environment, "SystemRoot") ?? "C:\\Windows",
+              (absolute) => machine.runProcess({
+                executable: { platform: "linux", absolute }, arguments: [], environment: target,
+                timeoutMilliseconds: windowsCredentialTimeoutMilliseconds, maximumOutputBytes: 1024 * 1024,
+              }),
+              () => requirePowerShell.pipe(Effect.andThen(() => runCredentialScript(windowsCredentialScript("load"), target))),
+            );
             if (result.exitCode !== 0) {
               return yield* new HumanActionRequiredError({
                 action: "provide Windows credential",
