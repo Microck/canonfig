@@ -29,6 +29,23 @@ canonfig source publish --reviewer "$USER"
 | `directory` | Every file under the `source` directory. | `replace` (default): Canonfig owns the whole directory. `append-local`: Canonfig owns only the entries it writes. |
 | `config` | Only the `keys`, merged into a `json`, `toml`, or `yaml` file. Every other key stays. A value can be a [shared secret](#put-a-shared-secret-in-a-config-file). | Always merged. Keys are written like [settings](/docs/reference/canonfig-folder#settings). |
 
+Use a string target for the same path on every platform, or specify the paths
+for the platforms where the resource should apply:
+
+```jsonc
+"target": {
+  "linux": "~/.config/gh/hosts.yml",
+  "macos": "~/.config/gh/hosts.yml",
+  "windows": "~/AppData/Roaming/GitHub CLI/hosts.yml"
+}
+```
+
+A missing platform skips the resource on that machine. If Canonfig already
+applied the resource there, it leaves the output and its ownership in place.
+All three resource kinds accept this form. Overlap checks compare resources
+that apply on the same platform and also protect outputs still owned by
+skipped resources.
+
 Each resource is published and mirrored like any other item and is not
 affected by `surfaces`. A resource no group names reaches every Follower
 Machine; once a group names `resources/<id>`, it reaches only the Follower
@@ -86,12 +103,15 @@ file. Its message names the resource and the secret: on a Follower, run
 `canonfig secrets sync`, or store the value on this machine with
 `canonfig secrets set kagi-api-key`, then sync again.
 
+When setting a nested key in YAML or JSON, Canonfig can replace a null parent
+with a mapping. Other scalar values and lists still block that edit.
+
 A file that holds a secret and no longer parses is reported without the
 parser's message, since that message can quote the secret.
 
 ## Limits
 
-- `target` starts with `~/` and has no `.` or `..` segment. Two resources may
+- Each target path starts with `~/` and has no `.` or `..` segment. Two resources may
   not overlap, and case does not tell them apart: `~/Notes` and `~/notes` are
   the same place on macOS and Windows.
 - Every existing folder on the way to a target must be a real directory, not a

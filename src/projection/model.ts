@@ -1,4 +1,4 @@
-import type { ConfigValue } from "../domain/resource.ts";
+import type { ConfigValue, Platform } from "../domain/resource.ts";
 
 /**
  * The Canonical Model: everything `~/.canonfig/` says, after `local/` is
@@ -157,11 +157,13 @@ export type AppendLocalCategory = (typeof APPEND_LOCAL_CATEGORIES)[number];
  * (`resources.<id>` in canonfig.jsonc). `target` is home-relative as
  * authored (`~/.gitconfig`); projection resolves it on each machine.
  */
+export type FolderResourceTarget = string | Readonly<Partial<Record<Platform, string>>>;
+
 export type FolderResource<File = SkillFile> =
   | {
     readonly id: string;
     readonly kind: "file";
-    readonly target: string;
+    readonly target: FolderResourceTarget;
     readonly policy: "replace" | "append-local";
     /** The authored file, relative to the folder (`files/gitconfig`). */
     readonly source: string;
@@ -170,7 +172,7 @@ export type FolderResource<File = SkillFile> =
   | {
     readonly id: string;
     readonly kind: "directory";
-    readonly target: string;
+    readonly target: FolderResourceTarget;
     readonly policy: "replace" | "append-local";
     readonly source: string;
     /** Relative to `source`, forward slashes. */
@@ -179,7 +181,7 @@ export type FolderResource<File = SkillFile> =
   | {
     readonly id: string;
     readonly kind: "config";
-    readonly target: string;
+    readonly target: FolderResourceTarget;
     readonly format: "json" | "toml" | "yaml";
     /** A value may hold `{ "fromSecret": name }`; projection resolves it on each machine. */
     readonly keys: ReadonlyArray<SettingsKey>;

@@ -2,6 +2,17 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Synchronization
+
+- A resource can use different target paths on Linux, macOS, and Windows. Leaving a platform out skips the resource and keeps any output already applied there.
+- Config resources can set nested keys under a null value in YAML or JSON while keeping unrelated settings.
+
+### Shared secrets
+
+- Run a tool with `canonfig tool run` to pass shared secrets to that tool as environment variables.
+
 ## v7.10.2 - 2026-12-01
 
 ### MCP servers

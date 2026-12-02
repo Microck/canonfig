@@ -19,6 +19,7 @@ const COMMAND_ACTIONS = new Map<string, ReadonlySet<string>>([
   ["profile", new Set(["list", "show"])],
   ["schedule", new Set(["remove", "set", "status"])],
   ["secrets", new Set(["bootstrap", "help", "list", "remove", "set", "sync"])],
+  ["tool", new Set(["run"])],
   ["source", new Set(["init", "invite", "publish", "revoke", "scan", "serve"])],
 ]);
 const SINGLE_COMMANDS = new Set([

@@ -10,7 +10,7 @@ import {
   isSecretField,
 } from "../secrets/credential-policy.ts";
 import { jsonPathText } from "./profile-codec.ts";
-import { SecretNameSchema } from "../secrets/secret-store.ts";
+import { SecretNameSchema } from "../domain/brand.ts";
 
 const isString = Schema.is(Schema.String);
 const isScalar = Schema.is(Schema.Union([Schema.Number, Schema.Boolean]));
