@@ -16,6 +16,21 @@ export interface DraftFile { path: string; content: string; encoding: "text" | "
 export interface ExactDraft { json?: string; files: DraftFile[] }
 export interface AuthoredItem { resource: Resource; configPath?: (string | number)[]; value?: Schema.Json; itemPath?: string; exact?: ExactDraft }
 export const MCP_HARNESSES_LABEL = "Target harnesses";
+export const RESOURCE_TARGET_PLATFORMS = [
+  ["linux", "Linux target"], ["macos", "macOS target"], ["windows", "Windows target"],
+] as const;
+
+export const hasPlatformTargets = (detail: Resource["detail"]) =>
+  RESOURCE_TARGET_PLATFORMS.some(([, label]) => Object.hasOwn(detail, label));
+
+export function authoredTarget(detail: Resource["detail"]): string | Record<string, string> | undefined {
+  if (!hasPlatformTargets(detail)) return detail.Target;
+  return Object.fromEntries(RESOURCE_TARGET_PLATFORMS.flatMap(([platform, label]) => {
+    const path = detail[label]?.trim();
+    return path ? [[platform, path]] : [];
+  }));
+}
+
 const fields: Partial<Record<ItemCategory, Record<string, string>>> = {
   rules: { description: "Description", paths: "Paths", activation: "Activation" },
   skills: { name: "Name", description: "Description" },
@@ -31,6 +46,10 @@ function representable(category: ItemCategory, value: Record<string, Schema.Json
   const known = fields[category];
   return known !== undefined && Object.entries(value).every(([key, entry]) => {
     if (!(key in known)) return false;
+    if (key === "target" && entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+      return Object.entries(entry).every(([platform, path]) =>
+        RESOURCE_TARGET_PLATFORMS.some(([name]) => name === platform) && typeof path === "string" && path.trim() === path);
+    }
     if (key === "keys") return entry !== null && typeof entry === "object" && !Array.isArray(entry);
     if (key === "matcher") return entry !== null && typeof entry === "object" && !Array.isArray(entry) && Object.entries(entry).every(([name, values]) => name === "capabilities" && Array.isArray(values) && values.every((value) => typeof value === "string" && !value.includes(",") && value.trim() === value));
     if (key === "writable") return typeof entry === "boolean";
@@ -45,7 +64,10 @@ function details(category: ItemCategory, value: Record<string, Schema.Json>): Re
     if (!label || key === "keys" || key === "name" || key === "id") return [];
     if (key === "matcher") return [[label, strings(object(entry).capabilities).join(", ")]];
     if (Array.isArray(entry)) return [[label, entry.join(key === "args" || key === "run" ? " " : ", ")]];
-    if (key === "target" && typeof entry === "object") return [[label, JSON.stringify(entry)]];
+    if (key === "target" && typeof entry === "object") {
+      const targets = object(entry);
+      return RESOURCE_TARGET_PLATFORMS.flatMap(([platform, label]) => typeof targets[platform] === "string" ? [[label, targets[platform]]] : []);
+    }
     return [[label, String(entry)]];
   }));
 }
@@ -104,6 +126,10 @@ export function fieldValue(resource: Resource): Record<string, Schema.Json> {
       const isStdio = (resource.detail.Transport ?? "stdio") === "stdio";
       if (isStdio ? key === "url" : key === "command" || key === "args") continue;
     }
+    if (resource.category === "resources") {
+      const isConfig = resource.detail.Type === "config";
+      if (key === "target" || (isConfig ? key === "source" || key === "policy" : key === "format")) continue;
+    }
     const text = resource.detail[label];
     if (text === undefined || text === "" || key === "keys") continue;
     values[key] = key === "matcher" ? { capabilities: text.split(",").map((value) => value.trim()).filter(Boolean) } : listFields[key] ? text.split(",").map((value) => value.trim()).filter(Boolean) : key === "args" || key === "run" ? text.trim().split(/\s+/) : key === "writable" ? text === "true" : text;
@@ -112,7 +138,11 @@ export function fieldValue(resource: Resource): Record<string, Schema.Json> {
   if (resource.category === "hooks") values.id = resource.id.slice(6);
   const keys = Object.fromEntries(Object.entries(resource.keys ?? {}).map(([key, text]) => { try { return [key, Schema.decodeUnknownSync(Schema.Json)(JSON.parse(text))]; } catch { return [key, text]; } }));
   if (resource.category === "settings") return keys;
-  if (resource.category === "resources" && values.kind === "config") values.keys = keys;
+  if (resource.category === "resources") {
+    const target = authoredTarget(resource.detail);
+    if (target !== undefined) values.target = target;
+    if (values.kind === "config") values.keys = keys;
+  }
   return values;
 }
 export function itemWrite(snapshot: GuiProfileSnapshot, before: Resource | undefined, next: Resource, exact?: ExactDraft, remove = false): typeof GuiProfileConfigWrite.Type {
@@ -128,7 +158,7 @@ export function itemWrite(snapshot: GuiProfileSnapshot, before: Resource | undef
       const prior = object(original?.value);
       const updated = object(value);
       for (const [key, label] of Object.entries(fields[next.category] ?? {})) {
-        if (key !== "id" && key !== "keys" && Object.hasOwn(prior, key) && before.detail[label] === next.detail[label]) updated[key] = prior[key]!;
+        if (key !== "id" && key !== "keys" && key !== "target" && Object.hasOwn(prior, key) && before.detail[label] === next.detail[label]) updated[key] = prior[key]!;
       }
       value = updated;
     }

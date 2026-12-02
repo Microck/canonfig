@@ -32,7 +32,7 @@ import {
   type Resource,
 } from "@/shared/metadata";
 import { sharedKey, useSharedState, useWorkspace } from "./store";
-import { authoredItems, draftFiles, fieldValue, MCP_HARNESSES_LABEL, type ExactDraft } from "./profile-authoring";
+import { authoredItems, authoredTarget, draftFiles, fieldValue, hasPlatformTargets, MCP_HARNESSES_LABEL, RESOURCE_TARGET_PLATFORMS, type ExactDraft } from "./profile-authoring";
 import type { GuiProfileSnapshot } from "../../../src/gui/contract/profile";
 import { TARGET_IDS } from "../../../src/projection/model";
 import { GuiRequestError } from "../gui-client";
@@ -147,7 +147,11 @@ const FIELDS: Record<ItemCategory, FieldSpec[]> = {
       options: ["file", "directory", "config"],
       hint: "file: one file from ~/.canonfig/files/.\ndirectory: every file under a folder there.\nconfig: only the keys below, merged into a JSON, TOML or YAML file. Every other key stays.",
     },
-    { label: "Target", key: "target", required: true, placeholder: "~/.gitconfig", hint: "Where it goes on each machine, written ~/...\nNot inside ~/.canonfig, ~/.agents or any harness's folder." },
+    { label: "Target", key: "target", required: true, placeholder: "~/.gitconfig", hint: "Where it goes on each machine, written ~/...\nNot inside ~/.canonfig, ~/.agents or any harness's folder.", shown: (detail) => !hasPlatformTargets(detail) },
+    ...RESOURCE_TARGET_PLATFORMS.map(([platform, label]) => ({
+      label, key: platform, placeholder: "~/.gitconfig", shown: hasPlatformTargets,
+      hint: "Leave blank to skip this platform.",
+    })),
     { label: "Source", key: "source", required: true, placeholder: "files/gitconfig", hint: "Its content, under ~/.canonfig/files/.", shown: (d) => !isConfig(d) },
     {
       label: "Policy",
@@ -215,9 +219,11 @@ function summaryOf(r: Resource): string {
     case "credentials":
       return "local reference";
     case "resources": {
-      if (!isConfig(d)) return `${d.Target}, ${d.Policy ?? "replace"}`;
+      const target = authoredTarget(d);
+      const paths = typeof target === "object" ? Object.keys(target).join(", ") : target ?? "";
+      if (!isConfig(d)) return `${paths}, ${d.Policy ?? "replace"}`;
       const n = Object.keys(r.keys ?? {}).length;
-      return `${d.Target}, merges ${n} ${n === 1 ? "key" : "keys"}`;
+      return `${paths}, merges ${n} ${n === 1 ? "key" : "keys"}`;
     }
   }
 }
@@ -280,11 +286,7 @@ function preview(r: Resource): { where: string; text: string } | null {
   }
   if (r.category === "credentials") return { where, text: `${key}: ${JSON.stringify({ reference: d.Reference ?? "" })}` };
   if (r.category === "resources") {
-    // The authored entry as the how-to writes it: `policy` only when it isn't the default replace.
-    const entry = isConfig(d)
-      ? { kind: "config", target: d.Target, format: d.Format, keys: Object.fromEntries(Object.entries(r.keys ?? {}).map(([k, v]) => [k, JSON.parse(jsonValue(v))])) }
-      : { kind: d.Type, target: d.Target, source: d.Source, ...(d.Policy === "append-local" ? { policy: "append-local" } : {}) };
-    return { where, text: `${key}: ${JSON.stringify(entry, null, 2)}` };
+    return { where, text: `${key}: ${JSON.stringify(fieldValue(r), null, 2)}` };
   }
   return null;
 }
@@ -684,6 +686,7 @@ const RESOURCE_SOURCE = /^files\/(?:[^/\\\0]+\/)*[^/\\\0]+$/;
 function resourcePathError(
   field: "Target" | "Source", value: string, name: string, others: Resource[],
   layout?: Pick<GuiProfileSnapshot, "reservedPaths" | "caseSensitive">,
+  platform?: (typeof RESOURCE_TARGET_PLATFORMS)[number][0],
 ): string | null {
   const label = `resources.${name || "new"}`;
   const dotted = (segments: string[]) => segments.some((s) => s === "." || s === "..");
@@ -696,9 +699,15 @@ function resourcePathError(
   const overlaps = (left: string, right: string) =>
     left === right || left.startsWith(right + "/") || right.startsWith(left + "/");
   const foldedTarget = value.toLowerCase();
-  const sibling = others.find((r) => r.category === "resources" && r.change !== "removed"
-    && overlaps(foldedTarget, (r.detail.Target ?? "").toLowerCase()));
-  if (sibling) return `${sibling.id} already writes there: “${label}.target ${value} overlaps ${sibling.id.replace("/", ".")}.target ${sibling.detail.Target}”.`;
+  for (const resource of others) {
+    if (resource.category !== "resources" || resource.change === "removed") continue;
+    const target = authoredTarget(resource.detail);
+    const candidates = typeof target === "object"
+      ? platform === undefined ? Object.values(target) : [target[platform]]
+      : [target];
+    const clash = candidates.find((candidate) => candidate && overlaps(foldedTarget, candidate.toLowerCase()));
+    if (clash !== undefined) return `${resource.id} already writes there: “${label}.target ${value} overlaps ${resource.id.replace("/", ".")}.target ${clash}”.`;
+  }
   const target = layout?.caseSensitive ? value : foldedTarget;
   const reserved = layout?.reservedPaths.find(({ path }) => overlaps(target, path));
   return reserved
@@ -725,6 +734,17 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
   const returnFocus = useRef<HTMLElement | null>(null);
   const [tried, setTried] = useState(false);
   const setDetail = (k: string, v: string) => setDraft((d) => ({ ...d, detail: { ...d.detail, [k]: v } }));
+  const setPlatformTargets = (enabled: boolean) => setDraft((resource) => {
+    const detail = { ...resource.detail };
+    if (enabled) {
+      for (const [, label] of RESOURCE_TARGET_PLATFORMS) detail[label] = detail.Target ?? "";
+      delete detail.Target;
+    } else {
+      detail.Target = RESOURCE_TARGET_PLATFORMS.map(([, label]) => detail[label]).find((path) => path?.trim()) ?? "";
+      for (const [, label] of RESOURCE_TARGET_PLATFORMS) delete detail[label];
+    }
+    return { ...resource, detail };
+  });
   const setMcpHarnesses = (harnesses: string[]) => setDraft((resource) => {
     const detail = { ...resource.detail };
     if (harnesses.length === 0) delete detail[MCP_HARNESSES_LABEL];
@@ -800,7 +820,15 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
   const fieldError = (f: FieldSpec) => {
     const value = draft.detail[f.label]?.trim() ?? "";
     if (f.required && !value) return `Enter ${f.label === "URL" ? "the URL" : `a ${f.label.toLowerCase()}`}.`;
-    return category === "resources" && (f.label === "Target" || f.label === "Source") ? resourcePathError(f.label, value, trimmed, others, ws.profileLive?.snapshot ?? ws.demoProjection) : null;
+    if (category !== "resources") return null;
+    const layout = ws.profileLive?.snapshot ?? ws.demoProjection;
+    if (f.label === "Target" || f.label === "Source") return resourcePathError(f.label, value, trimmed, others, layout);
+    const platform = RESOURCE_TARGET_PLATFORMS.find(([, label]) => label === f.label)?.[0];
+    if (platform === undefined) return null;
+    if (value) return resourcePathError("Target", value, trimmed, others, ws.demoProjection && platform === "linux" ? layout : undefined, platform);
+    return platform === "linux" && RESOURCE_TARGET_PLATFORMS.every(([, label]) => !draft.detail[label]?.trim())
+      ? "Enter a target for at least one platform."
+      : null;
   };
   const asWritten: Resource = { ...draft, id, path: itemPath(category, trimmed) };
 
@@ -1008,8 +1036,11 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
         {ws.profileLive && category === "mcp" && draft.detail.Transport === "streamable-http" && !exactContent && (
           <Button type="button" variant="outline" size="sm" onClick={editItemJson}>Edit MCP JSON</Button>
         )}
-        {ws.profileLive && category === "resources" && !exactContent && (
-          <Button type="button" variant="outline" size="sm" onClick={editItemJson}>Edit resource JSON</Button>
+        {category === "resources" && !exactContent && (
+          <Label htmlFor="resource-platform-targets" className="flex items-center gap-2">
+            <Checkbox id="resource-platform-targets" checked={hasPlatformTargets(draft.detail)} onCheckedChange={(checked) => setPlatformTargets(checked === true)} />
+            Use different paths by platform
+          </Label>
         )}
         {ws.profileLive && category === "hooks" && !exactContent && (exact ? <ExactItemFields value={exact} onChange={setExact} path={`hooks/${trimmed}.sh`} /> : <Button type="button" variant="outline" size="sm" onClick={() => setExact({ files: [] })}>Add supporting files</Button>)}
         {ws.profileLive && category === "skills" && !isNew && !exact && <Button type="button" variant="outline" size="sm" disabled={dirty} onClick={() => setExact({ files: draftFiles(snapshot?.items.find((item) => item.path === authored?.itemPath)?.files ?? []) })}>Edit full file tree</Button>}

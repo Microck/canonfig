@@ -34,7 +34,7 @@ The production entry is `ui/src/live-app.tsx`, selected through Vite's build-sel
 | Limit an MCP server to specific harnesses | Profile → Items → MCP server. Set Target harnesses or edit `harnesses` in the server JSON when the item uses the JSON editor. | Local → MCP server. Set `harnesses` in the local server JSON. Published scopes arrive through Sync. | Available after setup |
 | Machine-readable preview and submission (`report-issue`) | CLI | CLI | CLI |
 | Launch a tool with secret-backed environment variables | Profile → Tools → Edit JSON, Secrets to store values, then `canonfig tool run <id>` in the terminal | Apply the Source's setting in Sync, then launch it from the terminal | Terminal launcher available when a Canonical Folder declares the tool |
-| Author a platform-specific resource target | Profile → Items → Edit resource JSON | Existing Sync plan and apply | Available after setup |
+| Author a platform-specific resource target | Profile → Items → Use different paths by platform | Existing Sync plan and apply | Available after setup |
 | Launch an MCP server with `canonfig mcp run` | Harness-managed CLI process | Harness-managed CLI process | Harness-managed CLI process |
 | Supervise the shared Streamable HTTP MCP proxy | `canonfig mcp proxy` in the login session | `canonfig mcp proxy` in the login session | The same command can start before the first sync |
 | Enable the proxy for an MCP server | Profile → MCP server → Edit MCP JSON | Apply the Source's setting using Sync, or use the JSON editor in Local settings for an allowed local MCP entry | Available in Profile after Source setup |

@@ -36,6 +36,31 @@ test("the public demo automatically applies new Source changes", async ({ app, b
   await expect(automaticApply).not.toBeVisible();
 });
 
+test("the public demo saves and reopens a platform-specific resource target", async ({ app, screen }) => {
+  await app.open("/demo/");
+  await screen.getByRole("link", /^Profile/).tap();
+  const resource = screen.getByRole("button", /resources[./]ruff/);
+  await resource.tap();
+
+  await screen.getByRole("checkbox", { name: "Use different paths by platform" }).tap();
+  const linux = screen.getByRole("textbox", { name: "Linux target" });
+  const macos = screen.getByRole("textbox", { name: "macOS target" });
+  const windows = screen.getByRole("textbox", { name: "Windows target" });
+  await expect(linux).toHaveValue("~/.config/ruff/ruff.toml");
+  await macos.fill("");
+  await windows.fill("~/AppData/Roaming/ruff/ruff.toml");
+  await screen.getByRole("button", { name: "Save to the folder" }).tap();
+  await expect(screen.getByText("Saved resources/ruff", { exact: true })).toBeVisible();
+
+  await screen.getByRole("link", { name: "Overview", exact: true }).tap();
+  await screen.getByRole("link", /^Profile/).tap();
+  await resource.tap();
+  await expect(screen.getByRole("checkbox", { name: "Use different paths by platform", checked: true })).toBeVisible();
+  await expect(linux).toHaveValue("~/.config/ruff/ruff.toml");
+  await expect(macos).toHaveValue("");
+  await expect(windows).toHaveValue("~/AppData/Roaming/ruff/ruff.toml");
+});
+
 test("the public demo automatically retires an applied rule", async ({ app, screen }) => {
   await app.open("/demo/source/sync");
   await screen.getByRole("switch", { name: "Apply changes automatically" }).tap();
