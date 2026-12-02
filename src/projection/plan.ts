@@ -223,6 +223,14 @@ export interface HarnessPlan {
   readonly layout: HarnessLayout;
 }
 
+const projectionOverlap = (platform: RootContext["platform"]) => {
+  const paths = pathsFor(platform);
+  // macOS and Windows file systems ignore case by default.
+  const fold = (path: string) => platform === "linux" ? path : path.toLowerCase();
+  return (left: string, right: string) =>
+    within(paths, fold(left), fold(right)) || within(paths, fold(right), fold(left));
+};
+
 /**
  * Authored `resources.<id>` as surfaces of the `resources` pseudo-harness.
  * A target resolves under this machine's home directory and must stay clear
@@ -236,11 +244,7 @@ export const projectResources = (model: CanonicalModel, context: RootContext, co
     if (model.resources.length === 0) return [];
     const paths = pathsFor(context.platform);
     const reserved = reservedResourcePaths(context, model);
-    // macOS and Windows file systems ignore case by default, so `~/.Codex`
-    // is `~/.codex` there; compare folded paths on those platforms.
-    const fold = (path: string) => context.platform === "linux" ? path : path.toLowerCase();
-    const overlaps = (left: string, right: string) =>
-      within(paths, fold(left), fold(right)) || within(paths, fold(right), fold(left));
+    const overlaps = projectionOverlap(context.platform);
     const surfaces: Array<ProjectedSurface> = [];
     for (const resource of model.resources) {
       const selected = resourceTargetFor(resource.target, context.platform);
@@ -849,6 +853,19 @@ export const buildProjection = (
     const resourcesWithoutTarget = new Set(loaded.model.resources
       .filter(({ target }) => resourceTargetFor(target, context.platform) === undefined)
       .map(({ id }) => surfaceResourceId(resourcesOwner, id)));
+    const isHeldAuthoredResource = (record: AppliedResourceRecord) =>
+      excludedResources.has(record.resource) || resourcesWithoutTarget.has(record.resource);
+    const heldAuthoredResources = appliedResources.filter(isHeldAuthoredResource);
+    const overlaps = projectionOverlap(context.platform);
+    for (const { harness, surface } of projected.surfaces) {
+      const conflict = heldAuthoredResources.find(({ target }) => target !== undefined && overlaps(target, surface.target));
+      if (conflict !== undefined) {
+        return yield* new ProjectionHumanActionError({
+          harness,
+          message: `${surfaceResourceId(harness, surface.id)} targets ${surface.target}, which overlaps ${conflict.target} still owned by ${conflict.resource}. Choose a different target or review and release the held resource before syncing.`,
+        });
+      }
+    }
     // Hermes projects each skill as its own `skill.<name>` surface. An excluded one is not
     // projected, and a copy Canonfig wrote earlier is held as it is: not written, checked or retired.
     const isExcludedSkillSurface = (harness: string, surface: string) =>
@@ -858,8 +875,7 @@ export const buildProjection = (
       return surface !== undefined && isExcludedSkillSurface(surface.harness, surface.surface);
     };
     const isHeldSurface = (record: AppliedResourceRecord) => isHeldHarness(record)
-      || excludedResources.has(record.resource)
-      || resourcesWithoutTarget.has(record.resource)
+      || isHeldAuthoredResource(record)
       || isHeldSkill(record);
     // preserveMcp keeps model.mcp (agent files still name its servers) and drops only the native
     // MCP maps: their keys are never written, and keys Canonfig owned before are given back.

@@ -42,8 +42,9 @@ for the platforms where the resource should apply:
 
 A missing platform skips the resource on that machine. If Canonfig already
 applied the resource there, it leaves the output and its ownership in place.
-All three resource kinds accept this form. Overlap checks compare resources that apply on the
-same platform.
+All three resource kinds accept this form. Overlap checks compare resources
+that apply on the same platform and also protect outputs still owned by
+skipped resources.
 
 Each resource is published and mirrored like any other item and is not
 affected by `surfaces`. A resource no group names reaches every Follower

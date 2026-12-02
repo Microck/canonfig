@@ -185,12 +185,23 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
     expect(leaks(everythingElse(followerHome, [kagi, firecrawl, parallel]))).toEqual([]);
 
     const beforeOmission = readFileSync(parallel, "utf8");
-    await profile({ parallel: { ...resources.parallel, target: { windows: resources.parallel.target.windows } } });
+    const windowsOnly = { ...resources.parallel, target: { windows: resources.parallel.target.windows } };
+    await profile({ parallel: windowsOnly });
     await publish();
     expect(JSON.stringify(await sync("apply"))).toContain("Converged");
     expect(readFileSync(parallel, "utf8")).toBe(beforeOmission);
+    const localEdit = beforeOmission.replace(values.parallel, "local-auth");
+    await writeFile(parallel, localEdit);
+    await profile({
+      parallel: windowsOnly,
+      collision: { ...resources.parallel, target: { linux: resources.parallel.target.linux } },
+    });
+    await publish();
+    const blocked = await follower.runPromise(Effect.flip(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode: "apply", noInput: false }))));
+    expect(blocked.message).toContain("still owned by harness:resources:parallel");
+    expect(readFileSync(parallel, "utf8")).toBe(localEdit);
+
     // A later drifted edit still blocks writes when Linux applicability returns.
-    await writeFile(parallel, beforeOmission.replace(values.parallel, "local-auth"));
     await profile();
     await publish();
     expect(JSON.stringify(await sync("plan"))).toContain("drift-conflict");
