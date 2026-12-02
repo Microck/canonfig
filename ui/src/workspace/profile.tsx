@@ -720,6 +720,7 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
   const setDraft = (update: Resource | ((current: Resource) => Resource)) => send({ kind: "Change", update: (draft) => ({ ...draft, resource: typeof update === "function" ? update(draft.resource) : update }) });
   const setName = (name: string) => send({ kind: "Change", update: (draft) => ({ ...draft, name }) });
   const setExact = (exact: ExactDraft) => send({ kind: "Change", update: (draft) => ({ ...draft, content: exact.json !== undefined ? { kind: "ExactConfig", json: exact.json, files: exact.files } : draft.resource.category === "hooks" ? { kind: "Structured", rows: [], supporting: exact.files } : { kind: "ExactFiles", files: exact.files } }) });
+  const editItemJson = () => setExact({ json: JSON.stringify(fieldValue(draft), null, 2), files: [] });
   const [confirmRemove, setConfirmRemove] = useState(false);
   const returnFocus = useRef<HTMLElement | null>(null);
   const [tried, setTried] = useState(false);
@@ -1005,7 +1006,10 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
           ? <p className="text-sm text-muted-foreground">To limit this server, add a harness list such as <code className="font-mono">"harnesses": ["codex"]</code>.</p>
           : <McpHarnessPicker value={listOf(draft.detail[MCP_HARNESSES_LABEL])} onChange={setMcpHarnesses} />)}
         {ws.profileLive && category === "mcp" && draft.detail.Transport === "streamable-http" && !exactContent && (
-          <Button type="button" variant="outline" size="sm" onClick={() => setExact({ json: JSON.stringify(fieldValue(draft), null, 2), files: [] })}>Edit MCP JSON</Button>
+          <Button type="button" variant="outline" size="sm" onClick={editItemJson}>Edit MCP JSON</Button>
+        )}
+        {ws.profileLive && category === "resources" && !exactContent && (
+          <Button type="button" variant="outline" size="sm" onClick={editItemJson}>Edit resource JSON</Button>
         )}
         {ws.profileLive && category === "hooks" && !exactContent && (exact ? <ExactItemFields value={exact} onChange={setExact} path={`hooks/${trimmed}.sh`} /> : <Button type="button" variant="outline" size="sm" onClick={() => setExact({ files: [] })}>Add supporting files</Button>)}
         {ws.profileLive && category === "skills" && !isNew && !exact && <Button type="button" variant="outline" size="sm" disabled={dirty} onClick={() => setExact({ files: draftFiles(snapshot?.items.find((item) => item.path === authored?.itemPath)?.files ?? []) })}>Edit full file tree</Button>}

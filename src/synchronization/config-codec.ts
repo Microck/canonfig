@@ -22,6 +22,7 @@ import {
   configValueAt,
   configValuesEqual,
   isConfigObject,
+  nestConfigValue,
 } from "./config-value.ts";
 
 export { ConfigRepresentationError } from "./config-value.ts";
@@ -186,7 +187,7 @@ export const setConfigPath = (
   let parent = document;
   for (const segment of segments.slice(0, -1)) {
     const child = parent[segment];
-    if (child === undefined) {
+    if (child === undefined || child === null) {
       const created: ConfigDocument = {};
       parent[segment] = created;
       parent = created;
@@ -259,10 +260,20 @@ const removeYaml = (document: Document, segments: ReadonlyArray<string>): void =
   }
 };
 
-const setYaml = (document: Document, segments: ReadonlyArray<string>, value: ConfigJson): void => {
+const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: ConfigJson): void => {
+  let existing: unknown = document.contents;
+  let depth = 0;
+  while (depth < requested.length && isMap(existing)) {
+    existing = existing.get(requested[depth]!, true);
+    depth += 1;
+  }
+  // Write the mapping where the null lived so the parent node's comment and
+  // anchor can be preserved by the same replacement code as any other edit.
+  const nullParent = depth < requested.length && isScalar(existing) && existing.value === null;
+  const segments = nullParent ? requested.slice(0, depth) : requested;
+  const value = nullParent ? nestConfigValue(requested.slice(depth), desired) : desired;
   const current = configValueAt(yamlMapping(document), segments);
   if (current !== undefined && configValuesEqual(current, value)) return;
-  const existing = document.getIn(segments, true);
   if (isMap(existing) && isConfigObject(value) && isConfigObject(current)) {
     // Edit a mapping key by key so its anchor, comments and untouched entries stay.
     for (const [key, entry] of Object.entries(value)) setYaml(document, [...segments, key], entry);

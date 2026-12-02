@@ -6,7 +6,7 @@ import { access, unlink } from "node:fs/promises";
 import { Effect, Redacted, Schema } from "effect";
 import { TaggedError } from "../domain/tagged-error.ts";
 
-import { CredentialReference } from "../domain/brand.ts";
+import { CredentialReference, SecretNameSchema } from "../domain/brand.ts";
 import { credentialFailureDetail, UnconfirmedPublicationError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { MachinePath } from "../machine/machine-state.types.ts";
@@ -16,12 +16,6 @@ export const maximumSharedSecrets = 128;
 export const maximumSecretBytes = 16 * 1024;
 export const maximumSharedSecretPayloadBytes = 1024 * 1024;
 const maximumManifestBytes = 256 * 1024;
-
-export const SecretNameSchema = Schema.String.check(
-  Schema.isMinLength(1),
-  Schema.isMaxLength(128),
-  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u),
-);
 
 const SecretValueSchema = Schema.String.check(
   Schema.isMinLength(1),

@@ -256,6 +256,16 @@ describe("in-place config edits", () => {
       .toThrow(/without changing values outside the owned keys/u);
   });
 
+  it("replaces a null JSON parent while keeping neighboring text", () => {
+    const text = '{ "users": { "operator": null /* login */, "other": true } }';
+    const edit = { sets: sets({ "users.operator.login": "local" }) };
+    const written = editConfigText("json", text, edit);
+    expect(written).toBe('{ "users": { "operator": {"login":"local"} /* login */, "other": true } }');
+    expect(editConfigText("json", written, edit)).toBe(written);
+    expect(() => editConfigText("json", '{"users":{"operator":false}}', edit)).toThrow(/non-object/u);
+    expect(() => editConfigText("yaml", "users:\n  operator: []\n", edit)).toThrow(/non-object/u);
+  });
+
   it("addresses a literal dotted key with an escaped path", () => {
     const document: ConfigDocument = {};
     setConfigPath(document, "amp\\.mcpServers.docs", "x");

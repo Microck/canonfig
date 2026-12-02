@@ -40,7 +40,14 @@ function representable(category: ItemCategory, value: Record<string, Schema.Json
   });
 }
 function details(category: ItemCategory, value: Record<string, Schema.Json>): Record<string, string> {
-  return Object.fromEntries(Object.entries(value).flatMap(([key, entry]) => fields[category]?.[key] && key !== "keys" && key !== "name" && key !== "id" ? [[fields[category]![key], key === "matcher" ? strings(object(entry).capabilities).join(", ") : Array.isArray(entry) ? entry.join(key === "args" || key === "run" ? " " : ", ") : String(entry)]] : []));
+  return Object.fromEntries(Object.entries(value).flatMap(([key, entry]) => {
+    const label = fields[category]?.[key];
+    if (!label || key === "keys" || key === "name" || key === "id") return [];
+    if (key === "matcher") return [[label, strings(object(entry).capabilities).join(", ")]];
+    if (Array.isArray(entry)) return [[label, entry.join(key === "args" || key === "run" ? " " : ", ")]];
+    if (key === "target" && typeof entry === "object") return [[label, JSON.stringify(entry)]];
+    return [[label, String(entry)]];
+  }));
 }
 export function draftFiles(files: GuiProfileSnapshot["items"][number]["files"]): DraftFile[] {
   return files.map((file) => { try { return { path: file.path, content: decodeText(file.base64), encoding: "text", executable: file.executable }; } catch { return { path: file.path, content: file.base64, encoding: "base64", executable: file.executable }; } });

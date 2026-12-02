@@ -2,16 +2,15 @@ import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 
 import { parse as parseJsonc, type ParseError, printParseErrorCode } from "jsonc-parser";
-import { Schema } from "effect";
+import { Predicate, Schema } from "effect";
 
 import { type ContentDigest, ProfileId } from "../domain/brand.ts";
 import { configPathIssue, configPathsOverlap } from "../domain/config-path.ts";
 import { AuthoredVerificationInputSchema } from "../domain/profile.ts";
-import { AgentInstallBounds, ConfigValue, LoginRequirement, ToolRecipeRef } from "../domain/resource.ts";
+import { AgentInstallBounds, ConfigValue, EnvironmentName, LoginRequirement, Platform, StoredSecretBinding, ToolEnvironment, ToolRecipeRef } from "../domain/resource.ts";
 import { isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
 import { canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
-import { SecretNameSchema } from "../secrets/secret-store.ts";
 import { isConfigScalar } from "../synchronization/config-value.ts";
 import { parseMarkdownDocument } from "./frontmatter.ts";
 import { isMcpProxyUpstream, usesSharedSecret } from "./mcp-launcher.ts";
@@ -27,6 +26,7 @@ import {
   type CanonicalModel,
   type CommandDocument,
   type FolderResource,
+  type FolderResourceTarget,
   type HarnessSettings,
   type Hook,
   type McpServer,
@@ -67,14 +67,10 @@ const namePattern = /^[A-Za-z0-9][A-Za-z0-9_-]*$/u;
 const identifier = Schema.String.check(
   Schema.isPattern(namePattern, { expected: "letters, digits, '-' or '_'" }),
 );
-const environmentName = Schema.String.check(
-  Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/u, { expected: "an environment variable name" }),
-);
-const StoredSecretInput = Schema.Struct({ fromSecret: SecretNameSchema });
 const SecretValueInput = Schema.Union([
   Schema.String,
-  Schema.Struct({ fromEnv: environmentName, default: Schema.optional(Schema.String) }),
-  StoredSecretInput,
+  Schema.Struct({ fromEnv: EnvironmentName, default: Schema.optional(Schema.String) }),
+  StoredSecretBinding,
 ]);
 const SecretMap = Schema.Record(Schema.String, SecretValueInput);
 const ToolList = Schema.Array(Schema.NonEmptyString);
@@ -153,6 +149,7 @@ const SettingsMap = Schema.Record(Schema.String, Schema.Record(Schema.String, Co
 const ToolInput = Schema.Struct({
   executable: Schema.NonEmptyString,
   recipes: Schema.Array(ToolRecipeRef),
+  env: Schema.optional(ToolEnvironment),
   login: Schema.optional(LoginRequirement),
   agentInstall: Schema.optional(AgentInstallBounds),
   verify: Schema.optional(AuthoredVerificationInputSchema),
@@ -220,10 +217,15 @@ export const parseOverlay = (entry: string): ParsedOverlay => {
 
 /** A home-relative path segment list: no empty, `.` or `..` segment, no backslash or NUL. */
 const relativeSegments = /^(?:[^/\\\0]+\/)*[^/\\\0]+$/u;
-const ResourceTarget = Schema.String.check(Schema.isPattern(
+const ResourcePath = Schema.String.check(Schema.isPattern(
   new RegExp(`^~/${relativeSegments.source.slice(1)}`, "u"),
   { expected: "a path under the home directory, written ~/..." },
 ));
+const ResourceTarget = Schema.Union([
+  ResourcePath,
+  Schema.Struct({ linux: Schema.optional(ResourcePath), macos: Schema.optional(ResourcePath), windows: Schema.optional(ResourcePath) })
+    .check(Schema.makeFilter((targets) => Object.keys(targets).length > 0 || "Expected at least one platform target")),
+]);
 const ResourceSource = Schema.String.check(Schema.isPattern(
   new RegExp(`^files/${relativeSegments.source.slice(1)}`, "u"),
   { expected: "a path under files/, for example files/gitconfig" },
@@ -785,7 +787,7 @@ const checkedKeys = (
 };
 
 const isConfigArray = (value: ConfigValue): value is ReadonlyArray<ConfigValue> => Array.isArray(value);
-const isStoredSecret = Schema.is(StoredSecretInput);
+const isStoredSecret = Schema.is(StoredSecretBinding);
 
 /**
  * A config resource value may hold `{ "fromSecret": "<name>" }` anywhere a
@@ -1089,6 +1091,25 @@ const targetsOverlap = (left: string, right: string) => {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 };
 
+export const resourceTargetFor = (target: FolderResourceTarget, platform: Platform): string | undefined =>
+  Predicate.isString(target) ? target : target[platform];
+
+const validateResourceTargets = (
+  id: string, authoredTarget: FolderResourceTarget, resources: ReadonlyArray<Pick<FolderResource, "id" | "target">>, path: string,
+): void => {
+  for (const platform of Platform.literals) {
+    const target = resourceTargetFor(authoredTarget, platform);
+    if (target === undefined) continue;
+    if (target.slice(2).split("/").some(dotSegment)) throw failure(path, `resources.${id}.target ${target} has a . or .. segment`);
+    for (const other of resources) {
+      const existing = resourceTargetFor(other.target, platform);
+      if (existing !== undefined && targetsOverlap(existing, target)) {
+        throw failure(path, `resources.${id}.target ${target} overlaps resources.${other.id}.target ${existing} on ${platform}`);
+      }
+    }
+  }
+};
+
 /**
  * `resources.<id>`: each target is a home-relative path with no `.` or `..`
  * segment, no two targets overlap, and every file source exists under
@@ -1103,9 +1124,7 @@ const loadResources = async <File extends { readonly executable: boolean }>(
   const resources: Array<FolderResource<File>> = [];
   for (const [id, input] of Object.entries(inputs ?? {}).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) {
     const label = `resources.${id}`;
-    if (input.target.slice(2).split("/").some(dotSegment)) throw failure(path, `${label}.target ${input.target} has a . or .. segment`);
-    const overlap = resources.find((other) => targetsOverlap(other.target, input.target));
-    if (overlap !== undefined) throw failure(path, `${label}.target ${input.target} overlaps resources.${overlap.id}.target ${overlap.target}`);
+    validateResourceTargets(id, input.target, resources, path);
     if (input.kind === "config") {
       const keys = checkedKeys(input.keys, label, path);
       for (const key of keys) checkSecretReferences(key.value, `${label} key ${key.path}`, path);

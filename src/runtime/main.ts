@@ -51,6 +51,10 @@ if (process.platform === "win32") {
 }
 
 const arguments_ = process.argv.slice(2);
+const toolCommand = arguments_[0] === "tool";
+const toolSeparator = toolCommand ? arguments_.indexOf("--") : -1;
+const canonfigArguments = toolSeparator < 0 ? arguments_ : arguments_.slice(0, toolSeparator);
+const format = canonfigArguments.includes("--json") ? "json" : "human";
 const selfUpdateCommand = arguments_.filter((arg) => arg !== "--json")[0] === "self-update";
 const installedRoot = fileURLToPath(new URL("../../", import.meta.url));
 let lease: ManagedCommandLease | undefined;
@@ -63,12 +67,12 @@ if (!selfUpdateCommand) {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const {renderCliResult}=await import("../cli/render.ts");
-    process.stderr.write(renderCliResult({command:"runtime",message,exitCode:2},arguments_.includes("--json")?"json":"human"));
+    process.stderr.write(renderCliResult({command:"runtime",message,exitCode:2},format));
     process.exit(2);
   }
 }
 // Capture only the original non-secret command line, before reading stdin.
-installCommandLog(arguments_);
+installCommandLog(canonfigArguments);
 
 const nodeCliIo: CliIo = {
   writeStdout: (text) => process.stdout.write(text),
@@ -78,7 +82,6 @@ const nodeCliIo: CliIo = {
   },
 };
 
-const format = arguments_.includes("--json") ? "json" : "human";
 
 /**
  * Runs one program under the Effect runtime, which is loaded only here.
@@ -133,13 +136,13 @@ const writeUsageFailure = async (message: string): Promise<void> => {
 // Help and --version are answered here, before any command graph loads. The
 // groups with their own dispatchers answer their own help, and a positional
 // invitation is refused below even when --help accompanies it.
-const explicitHelp = groupHelpRequested(arguments_);
-const globalVersion = !explicitHelp && (arguments_.includes("--version") || arguments_.includes("-V"));
+const explicitHelp = groupHelpRequested(canonfigArguments);
+const globalVersion = !explicitHelp && (canonfigArguments.includes("--version") || canonfigArguments.includes("-V"));
 const separateDispatcher = selfUpdateCommand || isSecretsCommand(arguments_)
   || isInstallerCommand(arguments_) || isSkillsCommand(arguments_);
 const early = isPublicEnrollmentCommand(arguments_) || (separateDispatcher && !globalVersion)
   ? undefined
-  : helpOrVersion(arguments_);
+  : helpOrVersion(canonfigArguments);
 
 if (early !== undefined) {
   // Help lists every command group, including the private enrollment pipe and
@@ -148,8 +151,8 @@ if (early !== undefined) {
   nodeCliIo.setExitCode(early.exitCode);
 } else if (
   !nodeRuntimeIsSupported(process.versions.node)
-  && !arguments_.includes("--help")
-  && !arguments_.includes("-h")
+  && !canonfigArguments.includes("--help")
+  && !canonfigArguments.includes("-h")
   && !(isSecretsCommand(arguments_) && arguments_.length === 1)
   && !isPublicEnrollmentCommand(arguments_)
 ) {
@@ -216,6 +219,11 @@ if (early !== undefined) {
   process.removeListener("SIGINT", exitBeforeRuntime);
   process.removeListener("SIGTERM", exitBeforeRuntime);
   nodeCliIo.setExitCode(await runMcpCli(arguments_.slice(1), lease?.close));
+} else if (toolCommand) {
+  const { runToolCli } = await import("./tool-run.ts");
+  process.removeListener("SIGINT", exitBeforeRuntime);
+  process.removeListener("SIGTERM", exitBeforeRuntime);
+  nodeCliIo.setExitCode(await runToolCli(arguments_.slice(1), lease?.close));
 } else if (isInstallerCommand(arguments_)) {
   const installer = await import("./installer-cli.ts");
   const installerArgv = installerArguments(arguments_);

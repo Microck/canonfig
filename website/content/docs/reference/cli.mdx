@@ -1173,6 +1173,39 @@ so harnesses initialize a new session at the new destination.
 Harnesses use a separate local access token for each route. Keep their
 configuration files and the binding file private.
 
+## Tool launcher
+
+Declare a tool in the Source Machine's `~/.canonfig/canonfig.jsonc`. Add an
+`env` entry for each environment variable the tool reads.
+
+```jsonc
+"tools": {
+  "cloudflare": {
+    "executable": "cf",
+    "recipes": [],
+    "env": { "CLOUDFLARE_API_TOKEN": { "fromSecret": "cloudflare-api-token" } }
+  }
+}
+```
+
+Store the value with `canonfig secrets set cloudflare-api-token`. On an enrolled
+Follower Machine, apply the published revision and sync secrets through
+`canonfig:secrets`. Launch the tool by its declared ID:
+
+```bash
+canonfig tool run cloudflare -- --version
+```
+
+Pass tool arguments after `--`. Canonfig gives the values to the child process
+in its environment and leaves your shell environment unchanged. The tool can
+read the values and pass them to its own children. Canonfig returns the tool's
+exit code. If a secret is missing, the credential store is unavailable, or the
+tool cannot start, Canonfig exits with 20, 21, or 22 respectively.
+
+For a shorter interactive command, set a shell alias such as
+`alias cf='canonfig tool run cloudflare --'`. In PowerShell, use
+`function cf { canonfig tool run cloudflare -- @args }`.
+
 ## Shared secrets
 
 ```bash

@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
-import { ToolId } from "./brand.ts";
+import { SecretNameSchema, ToolId } from "./brand.ts";
+import { isReservedConfigSegment } from "./config-path.ts";
 import {
   AutomaticRecipeMethod as AutomaticRecipeMethodSchema,
   RecipeSourceMetadata as RecipeSourceMetadataSchema,
@@ -66,6 +67,22 @@ export const policyCompatibleWithKind = (kind: ResourceKind, policy: ApplyPolicy
 /** Platform selector for installation recipes and path mapping. */
 export const Platform = Schema.Literals(["linux", "macos", "windows"]);
 export type Platform = Schema.Schema.Type<typeof Platform>;
+
+export const EnvironmentName = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/u, { expected: "an environment variable name" }),
+);
+export const StoredSecretBinding = Schema.Struct({ fromSecret: SecretNameSchema });
+const isEnvironmentName = Schema.is(EnvironmentName);
+export const ToolEnvironment = Schema.Record(Schema.String, StoredSecretBinding).check(
+  Schema.makeFilter((env) => {
+    const names = Object.keys(env);
+    const invalid = names.find((name) => !isEnvironmentName(name) || isReservedConfigSegment(name));
+    if (invalid !== undefined) return { path: [invalid], issue: "Invalid or reserved environment variable name" };
+    return new Set(names.map((name) => name.toUpperCase())).size === names.length
+      || "Environment variable names must be distinct even on Windows, where case is ignored";
+  }),
+);
+export type ToolEnvironment = Schema.Schema.Type<typeof ToolEnvironment>;
 
 export const RecipeMethod = RecipeMethodSchema;
 export type RecipeMethod = Schema.Schema.Type<typeof RecipeMethod>;
@@ -138,9 +155,7 @@ export const ConfigValue: Schema.Codec<ConfigValue> = Schema.suspend(() => Schem
   Schema.Boolean,
   Schema.Array(ConfigValue),
   Schema.Record(Schema.String, ConfigValue).check(Schema.makeFilter((value) => {
-    const reserved = Object.keys(value).find((key) =>
-      ["__proto__", "constructor", "prototype"].includes(key)
-    );
+    const reserved = Object.keys(value).find(isReservedConfigSegment);
     return reserved === undefined
       ? undefined
       : { path: [reserved], issue: "config value contains a reserved prototype field" };

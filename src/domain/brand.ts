@@ -102,6 +102,12 @@ export type CertificateFingerprint = Schema.Schema.Type<typeof CertificateFinger
 export const SourceSignature = ReferenceText.pipe(Schema.brand("SourceSignature"));
 export type SourceSignature = Schema.Schema.Type<typeof SourceSignature>;
 
+export const SecretNameSchema = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(128),
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u),
+);
+
 export const ToolId = IdentifierText.pipe(Schema.brand("ToolId"));
 export type ToolId = Schema.Schema.Type<typeof ToolId>;
 

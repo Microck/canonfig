@@ -361,6 +361,20 @@ describe("tool version policy", () => {
   });
 });
 
+describe("tool secret environment", () => {
+  it.each([
+    { TOKEN: "literal" },
+    { TOKEN: { fromSecret: "example", extra: true } },
+    { "INVALID=NAME": { fromSecret: "example" } },
+    { constructor: { fromSecret: "example" } },
+    { TOKEN: { fromSecret: "example" }, token: { fromSecret: "other" } },
+  ])("rejects invalid tool environment %j", (env) => {
+    const tools = { example: { executable: "example", recipes: [], env } };
+    expect(() => decodeFolderConfig("canonfig.jsonc", JSON.stringify({ version: 1, harnesses: [], tools })))
+      .toThrow(/env/u);
+  });
+});
+
 describe("authored resource targets", () => {
   const config = (resources: Readonly<Record<string, FolderResourceInput>>) =>
     JSON.stringify({ version: 1, harnesses: [], resources });
@@ -404,6 +418,33 @@ describe("authored resource targets", () => {
       "files/a.md": "a\n",
     });
     await expect(loadCanonicalFolder(root)).rejects.toThrow(/overlaps resources\.\w+\.target/u);
+  });
+
+  it("selects only the current platform's paths and allows different platforms to reuse a target", async () => {
+    const resource = { kind: "config", format: "json", keys: { enabled: true } } as const;
+    const root = folder({ "canonfig.jsonc": config({
+      shared: { ...resource, target: { linux: "~/.shared", windows: "~/settings.json" } },
+      mac: { ...resource, target: { macos: "~/.shared" } },
+    }) });
+    const { model } = await loadCanonicalFolder(root);
+    for (const [platform, expected] of [["linux", "/home/dana/.shared"], ["macos", "/home/dana/.shared"], ["windows", "C:\\Users\\dana\\settings.json"]] as const) {
+      const paths = platform === "windows" ? win32 : posix;
+      const home = platform === "windows" ? "C:\\Users\\dana" : "/home/dana";
+      const context = { platform, home, appData: paths.join(home, "data"), environment: () => undefined, join: paths.join };
+      const projected = await Effect.runPromise(projectResources(model, context, "canonfig.jsonc"));
+      expect(projected.map(({ surface }) => surface.target)).toEqual([expected]);
+    }
+
+    writeFileSync(join(root, "canonfig.jsonc"), config({
+      windows: { ...resource, target: { windows: "~/.local/settings.json" } },
+      portable: { ...resource, target: "~/.local" },
+    }));
+    await expect(loadCanonicalFolder(root)).rejects.toThrow(/overlaps.*on windows/u);
+  });
+
+  it.each([{}, { macos: "relative" }, { windows: "~/../escape" }, { win32: "~/tool.json" }])("rejects malformed target maps %j", async (target) => {
+    const root = folder({ "canonfig.jsonc": config({ tool: { kind: "config", target, format: "json", keys: {} } }) });
+    await expect(loadCanonicalFolder(root)).rejects.toThrow(/target/u);
   });
 
   it("refuses a case-only spelling of a harness directory on a Windows machine, and not on Linux", async () => {

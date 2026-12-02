@@ -49,7 +49,7 @@ import type {
 } from "../synchronization/synchronization.types.ts";
 import { adapterFor } from "./adapters/index.ts";
 import { commandSkill, groupProjectedSkillNames, skillDirectoryFiles } from "./adapters/shared-documents.ts";
-import { CanonicalFolderError, itemResourceId, type KeyClaim, type LoadedFolder, mapStoredSecrets, storedSecretNames } from "./folder.ts";
+import { resourceTargetFor, CanonicalFolderError, itemResourceId, type KeyClaim, type LoadedFolder, mapStoredSecrets, storedSecretNames } from "./folder.ts";
 import { diagnoseMcpConfiguration } from "./mcp-diagnostics.ts";
 import { mcpProxyBindingFile, projectWindowsNpmCommand, proxyMcpServer, readMcpProxyBinding } from "./mcp-launcher.ts";
 import { pathsFor, reservedResourcePaths, settingsSurfaceOf, supportedCategories, within } from "./layout-metadata.ts";
@@ -243,19 +243,21 @@ export const projectResources = (model: CanonicalModel, context: RootContext, co
       within(paths, fold(left), fold(right)) || within(paths, fold(right), fold(left));
     const surfaces: Array<ProjectedSurface> = [];
     for (const resource of model.resources) {
-      const target = paths.join(context.home, ...resource.target.slice("~/".length).split("/"));
+      const selected = resourceTargetFor(resource.target, context.platform);
+      if (selected === undefined) continue;
+      const target = paths.join(context.home, ...selected.slice("~/".length).split("/"));
       const clash = reserved.find((entry) => overlaps(entry.path, target));
       if (clash !== undefined) {
         return yield* new CanonicalFolderError({
           path: configPath,
-          message: `resources.${resource.id}.target ${resource.target} overlaps ${clash.path}, which belongs to ${clash.owner}; author harness configuration through the folder instead`,
+          message: `resources.${resource.id}.target ${selected} overlaps ${clash.path}, which belongs to ${clash.owner}; author harness configuration through the folder instead`,
         });
       }
       const sibling = surfaces.find((other) => overlaps(other.surface.target, target));
       if (sibling !== undefined) {
         return yield* new CanonicalFolderError({
           path: configPath,
-          message: `resources.${resource.id}.target ${resource.target} overlaps resources.${sibling.surface.id} at ${sibling.surface.target} on this machine's file system`,
+          message: `resources.${resource.id}.target ${selected} overlaps resources.${sibling.surface.id} at ${sibling.surface.target} on this machine's file system`,
         });
       }
       const base = { harness: resourcesOwner, root: context.home };

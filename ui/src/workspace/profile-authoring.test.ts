@@ -62,6 +62,20 @@ describe("shared profile authoring", () => {
       assert.deepEqual(itemWrite(state, entry.resource, entry.resource, entry.exact).edits, []);
     }
   });
+  it("changes a portable resource target to a platform map in the exact editor", () => {
+    const config = { kind: "config", target: "~/settings.json", format: "json", keys: { enabled: true } };
+    const state = snapshot("AGENTS.md", "", { resources: { prefs: config } });
+    const entry = authoredItems(state).find(({ resource }) => resource.id === "resources/prefs")!;
+    const target = { linux: "~/.config/prefs.json", windows: "~/AppData/Roaming/prefs.json" };
+    const exact = { files: [], json: JSON.stringify({ ...fieldValue(entry.resource), target }) };
+    assert.deepEqual(itemWrite(state, entry.resource, entry.resource, exact).edits, [
+      { path: ["resources", "prefs", "target"], value: target },
+    ]);
+    const revised = snapshot("AGENTS.md", "", { resources: { prefs: { ...config, target } } });
+    const saved = authoredItems(revised).find(({ resource }) => resource.id === "resources/prefs")!;
+    assert.equal(saved.resource.detail.Target, JSON.stringify(target));
+    assert.deepEqual(JSON.parse(saved.exact!.json!).target, target);
+  });
   it("enables the proxy and preserves the harness selection when a structured MCP draft switches to JSON", () => {
     const state: GuiProfileSnapshot = {
       config: { mcp: { server: { transport: "stdio", command: "node", args: ["mcp.js"] } } },
