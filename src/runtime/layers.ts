@@ -1433,7 +1433,7 @@ const followerCommandsLayer = (
       localPreservation: (change) => mapFailure(localPreservation({
         folder: dirname(statePath), scope: "local", statePath,
       }, change).pipe(Effect.provideService(MachineState, machine))).pipe(Effect.map(payload)),
-      status: (follower, options) =>
+      status: (follower) =>
         follower === undefined
           ? mapFailure(
             repository.getFollowerSynchronizationConfiguration(),
@@ -1455,18 +1455,10 @@ const followerCommandsLayer = (
                   stateDirectory: join(dirname(statePath), "tunnel"),
                 }));
                 if (configuration === undefined) {
-                  const [recovery, lastRun, watch] = yield* mapFailure(Effect.all([
+                  const [recovery, lastRun, watcher] = yield* mapFailure(Effect.all([
                     repository.loadRecovery(localProjectionFollower),
                     repository.latestCompletedRun(localProjectionFollower),
-                    Effect.gen(function*() {
-                      if (options?.includeWatch === false) return undefined;
-                      const owner = yield* runLockHolder(watcherLease);
-                      if (owner !== undefined) {
-                        return { state: "running" as const, detail: "The running folder watcher applies saved changes automatically." };
-                      }
-                      const { state, detail } = yield* watches.status();
-                      return { state, detail };
-                    }),
+                    runLockHolder(watcherLease),
                   ]));
                   const notReached = (detail: string) => ({
                     reached: false,
@@ -1476,7 +1468,7 @@ const followerCommandsLayer = (
                     machineRole,
                     activeRecovery: recovery === undefined ? null : openRunReport(recovery, yield* runLockHolder(statePath)),
                     lastRun: lastRun ?? null,
-                    watch,
+                    watch: { state: watcher === undefined ? "not-running" : "running" },
                     fleetUpdate: yield* Effect.try({ try: () => readFleetUpdate(statePath), catch: (cause) => new CliCommandFailure({ category: "human-action-required", message: String(cause) }) }),
                     lifecycle: {
                       discovered: notReached("no Source endpoint is configured"),

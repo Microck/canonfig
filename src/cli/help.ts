@@ -35,6 +35,8 @@ export interface HelpGroup {
 
 export const uiUsage = "ui [--port <n>] [--tailnet | --host <address>] [--origin <https-url>] [--no-open]";
 
+export const secretsHelpCommands = ["set", "list", "remove", "sync", "bootstrap"] as const;
+
 export const helpGroups: ReadonlyArray<HelpGroup> = [
   {
     title: "Report an issue",
@@ -504,13 +506,15 @@ const helpFor = (arguments_: ReadonlyArray<string>): string => {
   if (!arguments_.includes("--json")) {
     return group === undefined ? helpText : renderGroupHelp(helpHeader, programName, group);
   }
+  const secrets = area === "secrets";
   return JSON.stringify({
     schema: "canonfig.cli/v1",
-    command: "help",
+    command: secrets ? "secrets.help" : "help",
     status: "success",
     exitCode: CliExitCode.success,
-    message: group === undefined ? "Canonfig command help" : group.title,
+    message: secrets ? "secrets.help completed" : group?.title ?? "Canonfig command help",
     data: {
+      commands: secrets ? secretsHelpCommands : undefined,
       helpGroups: group === undefined ? helpGroups : [group],
       exitCodes: [
         { exitCode: CliExitCode.success, category: "success" },

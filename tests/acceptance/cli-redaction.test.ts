@@ -175,7 +175,7 @@ describe("credential-safe CLI output", () => {
         command: "sync.apply",
         message: `failed on ${marker2}`,
         data,
-        exitCode: CliExitCode.actionFailed,
+        exitCode: CliExitCode.verificationOrApplyFailure,
       }, format, [marker2]);
       expect(output).not.toContain(marker2);
       expect(output).toContain("[REDACTED]");
@@ -207,7 +207,7 @@ describe("credential-safe CLI output", () => {
         command: "sync.apply",
         message: `failed on ${marker}`,
         data,
-        exitCode: CliExitCode.actionFailed,
+        exitCode: CliExitCode.verificationOrApplyFailure,
       }, format);
       expect(output).not.toContain(marker);
       if (format === "json") JSON.parse(output);
@@ -223,7 +223,7 @@ describe("credential-safe CLI output", () => {
       command: "sync.apply",
       message: "failed",
       data,
-      exitCode: CliExitCode.actionFailed,
+      exitCode: CliExitCode.verificationOrApplyFailure,
     }, "json");
     expect(output).not.toContain(marker);
     expect(() => JSON.parse(output)).not.toThrow();

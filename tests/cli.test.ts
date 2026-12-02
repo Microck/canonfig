@@ -1018,7 +1018,7 @@ it.each(["skills", "secrets", "installer", "self-update", "report-issue"])("answ
     });
     expect(check.status).toBe(0);
     expect(JSON.parse(check.stdout)).toMatchObject({
-      command: "help", data: {
+      command: area === "secrets" ? "secrets.help" : "help", data: {
         helpGroups: [{ areas: [area] }],
         exitCodes: expect.arrayContaining([{ exitCode: 4, category: "conflict-or-drift" }]),
         globalOptions: expect.arrayContaining([expect.objectContaining({ flags: ["--no-input"] })]),

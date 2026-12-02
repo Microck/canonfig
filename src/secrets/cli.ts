@@ -3,6 +3,7 @@ import type { Readable } from "node:stream";
 import { Effect, Predicate } from "effect";
 
 import type { CliIo } from "../cli/cli.ts";
+import { secretsHelpCommands } from "../cli/help.ts";
 import { renderCliResult } from "../cli/render.ts";
 import {
   CliExitCode,
@@ -412,7 +413,7 @@ export const writeSecretsHelp = (arguments_: ReadonlyArray<string>, io: CliIo): 
     io,
     arguments_.includes("--json"),
     "secrets.help",
-    { commands: ["set", "list", "remove", "sync", "bootstrap"] },
+    { commands: secretsHelpCommands },
     secretsHelpText,
   );
 

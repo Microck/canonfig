@@ -32,7 +32,7 @@ export const sessionRoutes = Effect.gen(function*() {
         category: "conflict-or-drift", message: issueReportingPreferenceBusy,
       }) : preferenceFailure(),
     })),
-    queryRoute(guiEndpoints.status, () => commands.status(undefined, { includeWatch: false }).pipe(
+    queryRoute(guiEndpoints.status, () => commands.status(undefined).pipe(
       Effect.map((status) => {
         const data = sanitizeCliData(status);
         return { ...objectOf(data), next: nextSteps("status", data) };

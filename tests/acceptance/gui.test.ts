@@ -261,7 +261,7 @@ describe("canonfig ui command", () => {
     expect(await requestStatus(`${server.origin}/api/session`, { Cookie: cookie, Host: "127.0.0.1" })).toBe(403);
   }, 60_000);
 
-  it("returns the CLI status payload unchanged for an initialized Source", async () => {
+  it("returns the CLI status payload and next steps for an initialized Source", async () => {
     const machine = fixture();
     const initialized = machine.invoke(["source", "init"]);
     expect(initialized.status, initialized.stdout + initialized.stderr).toBe(0);
@@ -276,6 +276,7 @@ describe("canonfig ui command", () => {
     expect(await session.json()).toEqual({ role: "source", machineName: hostname(), version: programVersion, folderPath: join(machine.home, ".canonfig") });
     const status = await fetch(`${server.origin}/api/status`, { headers });
     expect(status.status).toBe(200);
-    expect(await status.json()).toEqual(JSON.parse(cliStatus.stdout).data);
+    const { data, next } = JSON.parse(cliStatus.stdout);
+    expect(await status.json()).toEqual({ ...data, next });
   }, 90_000);
 });
