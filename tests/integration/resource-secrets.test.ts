@@ -137,12 +137,12 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
 
     const childArgs = ["-e",
       `const hash = require("node:crypto").createHash("sha256").update(process.env.EXAMPLE_TOKEN).digest("hex");
-       process.stdout.write(hash + ":" + process.argv[1]); process.exitCode = 17;`,
-      "--", "--version",
+       process.stdout.write(hash + ":" + process.argv.slice(1).join(",")); process.exitCode = 17;`,
+      "--", "--version", "--no-input",
     ];
     const launchSource = () => spawnSync(process.execPath, [
       "--import", pathToFileURL(resolve("node_modules/tsx/dist/loader.mjs")).href, resolve("src/runtime/main.ts"),
-      "tool", "run", "example", "--", ...childArgs,
+      "--no-input", "tool", "run", "example", "--", ...childArgs,
     ], {
       env: { ...process.env, HOME: sourceHome, USERPROFILE: sourceHome, CANONFIG_LOCAL_CREDENTIAL_ROOT: join(sourceHome, "credentials"),
         EXAMPLE_TOKEN: "inherited", CANONFIG_LOG_FILE: join(sourceHome, ".canonfig", "tool.log") },
@@ -152,7 +152,7 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
       expect(child.error).toBeUndefined();
       expect(child.stderr).toBe("");
       expect(child.status).toBe(17);
-      expect(child.stdout).toBe(`${createHash("sha256").update(value).digest("hex")}:--version`);
+      expect(child.stdout).toBe(`${createHash("sha256").update(value).digest("hex")}:--version,--no-input`);
     };
     const checkFollowerLaunch = async (value: string) => {
       const invocation = await follower.runPromise(prepareToolRun("example", childArgs, { EXAMPLE_TOKEN: "inherited" }));

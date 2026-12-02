@@ -998,6 +998,7 @@ export const synchronizeFollower = Effect.fn(
   const base = {
     mode,
     planDigest,
+    noBackup: projection.noBackup === true ? true : undefined,
     revision: selected.id,
     downloadedBlobs: fetched.downloadedBlobs,
     reusedBlobs: fetched.reusedBlobs,

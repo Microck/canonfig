@@ -33,7 +33,7 @@ const report = (operation: Effect.Effect<CliPayload, CliCommandFailure>) => oper
   Effect.map((value) => ({ report: toJson(value), error: null })),
   Effect.catch((error) => error.details === undefined
     ? Effect.fail(error)
-    : Effect.succeed({ report: toJson(error.details), error: failureBody(error.category, error.message) })),
+    : Effect.succeed({ report: toJson(error.details), error: failureBody(error.category, error.message, error.code) })),
 );
 
 /** Installer CLI deliberately classifies every non-human failure as configuration. */

@@ -20,8 +20,7 @@ export const guiQueriesLayer = (folderPath: string) => Layer.effect(GuiQueries, 
         repository.getEnrollmentSource(),
         repository.getFollowerSynchronizationConfiguration(),
       ]).pipe(Effect.mapError((error) => {
-        const failure = describeRuntimeError(error);
-        return new CliCommandFailure({ category: failure.category, message: failure.message });
+        return new CliCommandFailure(describeRuntimeError(error));
       }));
       return {
         role: follower !== undefined ? "follower" : source !== undefined ? "source" : "unconfigured",

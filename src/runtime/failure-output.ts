@@ -13,6 +13,7 @@ export const runtimeFailureResult = (
   const storageFailure = error instanceof StateInitializationError;
   return {
     command,
+    code: storageFailure ? error._tag : undefined,
     message: storageFailure
       ? error.message
       : "Canonfig could not initialize or complete this command due to an internal error.",

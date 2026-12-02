@@ -29,11 +29,17 @@ await build({
   target: "node24",
 });
 
-// Compress internal decoder, setup, skills and projection identifiers while retaining
+// Compress internal CLI, decoder, setup, skills and projection identifiers while retaining
 // exports and Function.name values. This keeps the corrective work within
 // the existing package-size budgets without removing checks or features.
 await build({
-  entryPoints: ["dist/machine/installed-scheduler-command.js", ...globSync("dist/runtime/self-update/**/*.js"), ...globSync("dist/{projection,setup,skills}/**/*.js")].sort(),
+  entryPoints: [
+    "dist/cli/cli.js",
+    "dist/cli/human-summary.js",
+    "dist/machine/installed-scheduler-command.js",
+    ...globSync("dist/runtime/self-update/**/*.js"),
+    ...globSync("dist/{projection,setup,skills}/**/*.js"),
+  ].sort(),
   outbase: "dist",
   outdir: "dist",
   allowOverwrite: true,

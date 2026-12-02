@@ -36,6 +36,13 @@ test("the public demo automatically applies new Source changes", async ({ app, b
   await expect(automaticApply).not.toBeVisible();
 });
 
+test("the public demo shows how to review a Follower Machine's drift", async ({ app, screen }) => {
+  await app.open("/demo/source/machines/list");
+  await screen.getByText("studio", { exact: true, visible: true }).tap();
+  await expect(screen.getByRole("heading", { name: "Settle the local edit on studio" })).toBeVisible();
+  await expect(screen.getByText("canonfig sync --plan", { exact: true, visible: true })).toBeVisible();
+});
+
 test("the public demo saves and reopens a platform-specific resource target", async ({ app, screen }) => {
   await app.open("/demo/");
   await screen.getByRole("link", /^Profile/).tap();

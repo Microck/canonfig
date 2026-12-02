@@ -1,5 +1,6 @@
+import { groupHelpRequested } from "../runtime/command-routing.ts";
 import { buildIdentity } from "../runtime/build-identity.ts";
-import { CliExitCode } from "./exit-codes.ts";
+import { CliExitCode, cliFailureCategories, exitCodeForFailure } from "./exit-codes.ts";
 
 // This module and its imports load no Effect and no command graph: the
 // entrypoint answers help and --version from here before importing anything
@@ -33,6 +34,8 @@ export interface HelpGroup {
 }
 
 export const uiUsage = "ui [--port <n>] [--tailnet | --host <address>] [--origin <https-url>] [--no-open]";
+
+export const secretsHelpCommands = ["set", "list", "remove", "sync", "bootstrap"] as const;
 
 export const helpGroups: ReadonlyArray<HelpGroup> = [
   {
@@ -157,7 +160,7 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     title: "Synchronization",
     areas: ["sync"],
     usage: [
-      "sync [--plan | --apply] [--no-input] [--no-backup]",
+      "sync [--plan | --apply [--expect-plan <digest>]] [--no-backup]",
       "sync --plan --review-local [--no-backup]",
     ],
     notes: [
@@ -353,8 +356,8 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "setup plan --role <source|follower> [--scope <full|cli-only>] [--file <path>...]",
       "  [--mode <simple|advanced>] [--intent <text>]",
       "  [--harness <id>...] [--import <harness|item-id>... | --import-all | --no-import]",
-      "setup approve --approver <name>",
-      "setup apply",
+      "setup approve --approver <name> [--expect-plan <digest>]",
+      "setup apply [--expect-plan <digest>]",
       "setup status",
     ],
     notes: [
@@ -449,10 +452,15 @@ const exitCodeSummary = [
 ];
 
 const globalOptions = [
+  { flags: ["-h", "--help"], description: "Show help for the selected command group or every group" },
+  { flags: ["-V", "--version"], description: "Show version" },
+  { flags: ["--json"], description: "Emit the stable canonfig.cli/v1 JSON envelope" },
+  { flags: ["--no-input"], description: "Run without interactive prompts" },
+];
+
+const globalOptionLines = [
   "Global options:",
-  "  -h, --help     Show help; after a command group, show that group's help",
-  "  -V, --version  Show version",
-  "  --json         Emit the stable canonfig.cli/v1 JSON envelope",
+  ...globalOptions.map(({ flags, description }) => `  ${flags.join(", ").padEnd(14)} ${description}`),
 ];
 
 const usageBlock = (group: HelpGroup, program: string, prefix: string): ReadonlyArray<string> =>
@@ -472,7 +480,7 @@ export const renderGlobalHelp = (header: string, program: string): string => [
     ...usageBlock(group, program, "  "),
     "",
   ]),
-  ...globalOptions,
+  ...globalOptionLines,
   "",
   ...exitCodeSummary,
   "",
@@ -489,7 +497,7 @@ export const renderGroupHelp = (header: string, program: string, group: HelpGrou
   ...usageBlock(group, program, "  "),
   ...(group.notes === undefined ? [] : ["", ...group.notes]),
   "",
-  ...globalOptions,
+  ...globalOptionLines,
   "",
   `Run '${program} --help' for every command group.`,
   "",
@@ -505,7 +513,26 @@ const helpText = renderGlobalHelp(helpHeader, programName);
 const helpFor = (arguments_: ReadonlyArray<string>): string => {
   const area = arguments_.find((argument) => !argument.startsWith("-"));
   const group = area === undefined ? undefined : helpGroupFor(area);
-  return group === undefined ? helpText : renderGroupHelp(helpHeader, programName, group);
+  if (!arguments_.includes("--json")) {
+    return group === undefined ? helpText : renderGroupHelp(helpHeader, programName, group);
+  }
+  const secrets = area === "secrets";
+  return JSON.stringify({
+    schema: "canonfig.cli/v1",
+    command: secrets ? "secrets.help" : "help",
+    status: "success",
+    exitCode: CliExitCode.success,
+    message: secrets ? "secrets.help completed" : group?.title ?? "Canonfig command help",
+    data: {
+      commands: secrets ? secretsHelpCommands : undefined,
+      helpGroups: group === undefined ? helpGroups : [group],
+      exitCodes: [
+        { exitCode: CliExitCode.success, category: "success" },
+        ...cliFailureCategories.map((category) => ({ exitCode: exitCodeForFailure(category), category })),
+      ],
+      globalOptions,
+    },
+  });
 };
 
 export type HelpOrVersionOutcome =
@@ -516,7 +543,8 @@ export type HelpOrVersionOutcome =
 export const helpOrVersion = (
   arguments_: ReadonlyArray<string>,
 ): HelpOrVersionOutcome | undefined => {
-  if (arguments_.length === 0 || arguments_.includes("--help") || arguments_.includes("-h")) {
+  if (arguments_.length === 0 || arguments_.includes("--help") || arguments_.includes("-h")
+    || (arguments_.includes("--json") && groupHelpRequested(arguments_))) {
     return { _tag: "Help", text: helpFor(arguments_), exitCode: CliExitCode.success };
   }
   if (arguments_.includes("--version") || arguments_.includes("-V")) {

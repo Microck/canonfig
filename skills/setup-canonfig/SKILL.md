@@ -20,7 +20,7 @@ On the user's computer, run `canonfig --version`, `canonfig status --json`, and
   sandbox, say so and hand off the commands instead.
 - If `data.machineRole.role` in the status output is `source` or `follower`,
   show its state and switch to [operate-canonfig](../operate-canonfig/SKILL.md).
-  Section 4 there holds the exit code table for every command below.
+  Section 4 explains how to handle failures and recovery.
 - If `~/.canonfig/` already holds unenrolled local config, start from it.
 - Read known global config files and skill directories for installed harnesses
   using detected roots and the installed version's adapters. Parse configs as
@@ -157,8 +157,9 @@ Write the approved `~/.canonfig/` folder (and any `local/local.jsonc` settings)
 on the real machine if it was drafted in a disposable `HOME`, then run
 `canonfig sync --plan --json` there. If additions, removals, or targets differ
 from the approved preview, show the updated diff and ask again. Keep Takeover
-Snapshots enabled, then run `canonfig sync --apply --no-input --json`. On a
-nonzero exit, leave recovery evidence intact and follow the exit code table.
+Snapshots enabled, then run `canonfig sync --apply --no-input --json --expect-plan <digest>`
+with the reviewed `data.planDigest`. On a nonzero exit, keep recovery evidence and read the failure
+category and next steps on stderr.
 
 Re-run `canonfig sync --plan --json` to confirm `data.plan.actions` is empty,
 and inspect the projected output for each harness. If the user asks whether

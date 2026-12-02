@@ -52,15 +52,20 @@ describe("Canonfig foundation CLI", () => {
     "renders group help for %s --help",
     (area) => {
       const global = evaluateCli(["--help"]);
-      for (const arguments_ of [[area, "--help"], ["--json", area, "-h"]]) {
-        const outcome = evaluateCli(arguments_);
-        expect(outcome._tag).toBe("Help");
-        if (outcome._tag !== "Help" || global._tag !== "Help") continue;
-        expect(outcome.exitCode).toBe(0);
-        expect(outcome.text).not.toBe(global.text);
-        expect(outcome.text).toMatch(new RegExp(`^  ${programName} ${area}( |$)`, "mu"));
-        expect(outcome.text).toContain(`Run '${programName} --help' for every command group.`);
-      }
+      const outcome = evaluateCli([area, "--help"]);
+      expect(outcome).toMatchObject({ _tag: "Help", exitCode: 0 });
+      if (outcome._tag !== "Help" || global._tag !== "Help") return;
+      expect(outcome.text).not.toBe(global.text);
+      expect(outcome.text).toMatch(new RegExp(`^  ${programName} ${area}( |$)`, "mu"));
+      expect(outcome.text).toContain(`Run '${programName} --help' for every command group.`);
+
+      const structured = evaluateCli(["--json", area, "-h"]);
+      expect(structured).toMatchObject({ _tag: "Help", exitCode: 0 });
+      if (structured._tag !== "Help") return;
+      expect(JSON.parse(structured.text)).toMatchObject({
+        schema: "canonfig.cli/v1", command: "help", exitCode: 0,
+        data: { helpGroups: [{ areas: expect.arrayContaining([area]) }] },
+      });
     },
   );
 

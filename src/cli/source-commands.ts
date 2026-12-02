@@ -20,6 +20,7 @@ export class CliCommandFailure extends Data.TaggedError(
   "CliCommandFailure",
 )<{
   readonly category: CliFailureCategory;
+  readonly code?: string | undefined;
   readonly message: string;
   readonly details?: CliPayload | undefined;
   readonly deferredFleetCheck?: string | undefined;

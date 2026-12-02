@@ -47,6 +47,7 @@ import {
   type CliPayload,
 } from "./source-commands.ts";
 import { SetupCommands, type SetupImportRequest } from "./setup-commands.ts";
+import { noninteractiveArguments } from "../runtime/command-routing.ts";
 import { helpOrVersion, uiUsage, type HelpOrVersionOutcome } from "./help.ts";
 import { BlobTransferProgress } from "../enrollment/blob-transfer-progress.ts";
 import { humanTransferProgress } from "./transfer-progress.ts";
@@ -101,6 +102,7 @@ export type CliCommand =
   | {
     readonly _tag: "Synchronize";
     readonly mode: "plan" | "apply";
+    readonly expectedPlanDigest?: string | undefined;
     readonly noInput: boolean;
     /** Only the rendered native job passes this; it keys the fire evidence. */
     readonly scheduled: boolean;
@@ -176,8 +178,8 @@ export type CliCommand =
     readonly harnesses?: ReadonlyArray<string> | undefined;
     readonly imports: SetupImportRequest;
   }
-  | { readonly _tag: "SetupApprove"; readonly approver: string }
-  | { readonly _tag: "SetupApply" }
+  | { readonly _tag: "SetupApprove"; readonly approver: string; readonly planDigest?: string | undefined }
+  | { readonly _tag: "SetupApply"; readonly planDigest?: string | undefined }
   | { readonly _tag: "SetupStatus" }
   | { readonly _tag: "ProfileList" }
   | {
@@ -533,21 +535,20 @@ const evaluateSetupCommand = (
   format: CliOutputFormat,
 ): CliOutcome => {
   if (action === "apply" || action === "status") {
-    const options = parseOptions(rest, new Set(), new Set());
-    if (options.positionals.length > 0) {
-      return invalid(`setup ${action} accepts no arguments`);
-    }
-    return command({
-      _tag: action === "apply" ? "SetupApply" : "SetupStatus",
-    }, format);
+    const options = parseOptions(rest, new Set(action === "apply" ? ["--expect-plan"] : []), new Set());
+    if (options.positionals.length > 0) return invalid(`setup ${action} accepts no positional arguments`);
+    return command(action === "apply"
+      ? { _tag: "SetupApply", planDigest: one(options, "--expect-plan") }
+      : { _tag: "SetupStatus" }, format);
   }
   if (action === "approve") {
-    const options = parseOptions(rest, new Set(["--approver"]), new Set());
+    const options = parseOptions(rest, new Set(["--approver", "--expect-plan"]), new Set());
     if (options.positionals.length > 0) {
       return invalid("setup approve accepts only named options");
     }
     return command({
       _tag: "SetupApprove",
+      planDigest: one(options, "--expect-plan"),
       approver: one(options, "--approver", true)!,
     }, format);
   }
@@ -839,6 +840,7 @@ const evaluateLocalCommand = (arguments_: ReadonlyArray<string>, format: CliOutp
 const evaluateCommand = (
   arguments_: ReadonlyArray<string>,
   format: CliOutputFormat,
+  noInput: boolean,
 ): CliOutcome => {
   const [area, action, ...rest] = arguments_;
   try {
@@ -904,24 +906,29 @@ const evaluateCommand = (
     if (area === "sync") {
       const options = parseOptions(
         arguments_.slice(1),
-        new Set(),
+        new Set(["--expect-plan"]),
         // --scheduled is set by the rendered native job; typing it by hand
         // is harmless but pointless without the scheduler's provenance.
-        new Set(["--plan", "--apply", "--no-input", "--scheduled", "--no-backup", "--review-local"]),
+        new Set(["--plan", "--apply", "--scheduled", "--no-backup", "--review-local"]),
       );
       if (options.positionals.length > 0) return invalid("sync accepts no positional arguments");
       if (options.switches.has("--plan") && options.switches.has("--apply")) {
         return invalid("--plan and --apply are mutually exclusive");
       }
+      const expectedPlanDigest = one(options, "--expect-plan");
+      if (expectedPlanDigest !== undefined && !options.switches.has("--apply")) {
+        return invalid("--expect-plan requires --apply");
+      }
       // Reviews hold exact local text for a person to read before applying.
       if (options.switches.has("--review-local")
-        && (options.switches.has("--apply") || options.switches.has("--scheduled") || options.switches.has("--no-input"))) {
+        && (options.switches.has("--apply") || options.switches.has("--scheduled") || noInput)) {
         return invalid("--review-local requires an interactive --plan, not --apply, --scheduled, or --no-input");
       }
       return command({
         _tag: "Synchronize",
+        expectedPlanDigest,
         mode: options.switches.has("--apply") ? "apply" : "plan",
-        noInput: options.switches.has("--no-input"),
+        noInput,
         scheduled: options.switches.has("--scheduled"),
         noBackup: options.switches.has("--no-backup"),
         reviewLocal: options.switches.has("--review-local"),
@@ -1004,9 +1011,9 @@ const evaluateCommand = (
       return command({ _tag: "Abandon" }, format);
     }
     if (area === "recover") {
-      const options = parseOptions(arguments_.slice(1), new Set(), new Set(["--no-input"]));
+      const options = parseOptions(arguments_.slice(1), new Set(), new Set());
       if (options.positionals.length > 0) return invalid("recover accepts no positional arguments");
-      return command({ _tag: "Recover", noInput: options.switches.has("--no-input") }, format);
+      return command({ _tag: "Recover", noInput }, format);
     }
     if (area === "status") {
       const options = parseOptions(arguments_.slice(1), new Set(["--follower"]), new Set());
@@ -1028,12 +1035,12 @@ const evaluateCommand = (
       const options = parseOptions(
         arguments_.slice(1),
         new Set(["--timeout-ms"]),
-        new Set(["--no-input"]),
+        new Set(),
       );
       if (options.positionals.length > 0) return invalid("doctor accepts no positional arguments");
       return command({
         _tag: "Doctor",
-        noInput: options.switches.has("--no-input"),
+        noInput,
         timeoutMilliseconds: parsePositiveInteger(
           one(options, "--timeout-ms") ?? "5000",
           "doctor timeout",
@@ -1076,10 +1083,10 @@ export const evaluateCli = (arguments_: ReadonlyArray<string>): CliOutcome => {
   const isOutputFlag = (argument: string, index: number) =>
     argument === "--json" && arguments_[index - 1] !== "--argument";
   const format: CliOutputFormat = arguments_.some(isOutputFlag) ? "json" : "human";
-  const rest = arguments_.filter((argument, index) => !isOutputFlag(argument, index));
-  const outcome = rest.length === 0
+  const { args, noInput } = noninteractiveArguments(arguments_.filter((argument, index) => !isOutputFlag(argument, index)));
+  const outcome = args.length === 0
     ? invalid("Missing command")
-    : evaluateCommand(rest, format);
+    : evaluateCommand(args, format, noInput);
   return outcome._tag === "InvalidInput" ? { ...outcome, format } : outcome;
 };
 
@@ -1181,6 +1188,7 @@ const executeCommand = Effect.fn("Cli.executeCommand")(function*(
     case "Synchronize":
       return yield* follower.synchronize({
         mode: value.mode,
+        expectedPlanDigest: value.expectedPlanDigest,
         noInput: value.noInput,
         scheduled: value.scheduled,
         noBackup: value.noBackup,
@@ -1225,8 +1233,8 @@ const executeCommand = Effect.fn("Cli.executeCommand")(function*(
         harnesses: value.harnesses,
         imports: value.imports,
       });
-    case "SetupApprove": return yield* setup.approve({ approver: value.approver });
-    case "SetupApply": return yield* setup.apply();
+    case "SetupApprove": return yield* setup.approve({ approver: value.approver, planDigest: value.planDigest });
+    case "SetupApply": return yield* setup.apply(value.planDigest === undefined ? undefined : { planDigest: value.planDigest });
     case "SetupStatus": return yield* setup.status();
     case "ProfileList": return yield* source.listProfiles();
     case "ProfileShow": return yield* source.inspectProfile(value.revision);
@@ -1340,7 +1348,7 @@ export const runCli = Effect.fn("runCli")(function*(
         ),
         onFailure: (error) => finishFleetSync(false, started.startedAt).pipe(Effect.andThen(Effect.fail(
           started.deferredCheck === undefined ? error : new CliCommandFailure({
-            category: error.category, message: error.message, details: error.details, deferredFleetCheck: started.deferredCheck,
+            category: error.category, code: error.code, message: error.message, details: error.details, deferredFleetCheck: started.deferredCheck,
           }),
         ))),
       }));
@@ -1356,6 +1364,7 @@ export const runCli = Effect.fn("runCli")(function*(
         command: name,
         message: withFleetCheck(failure.message, failure.deferredFleetCheck),
         data: failure.details,
+        code: failure.code,
         exitCode: exitCodeForFailure(failure.category),
       }),
       onSuccess: (data) => ({

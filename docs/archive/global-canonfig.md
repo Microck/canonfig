@@ -2,7 +2,7 @@
 
 Status (2026-12-02): finished. This plan is a record of how the work was staged, not a description of the current code. [ADR 0003](../adr/0003-global-canonfig-folder.md) holds the decision and [global-folder.md](../global-folder.md) describes the implementation. The `file:line` references below point at code that has since moved or gone. The code differs from this plan in these places:
 
-- Phase 2: retention keeps the first harness snapshot, the first folder snapshot and the four most recent, not a flat five. The authoring allowlist also reads `files/`.
+- Phase 2: retention keeps the first harness snapshot, the first folder snapshot and the four most recent, not a flat five. The authoring allowlist also reads `files/`. Applied resource IDs use `harness:<harness>:<surface>`, including `harness:resources:<id>` for authored resources.
 - Phase 5: `append-local`, `sync --review-local`, the `overlay` commands and authored `file`, `directory` and `config` resources were restored on 2026-11-05 (ADR 0003, sections 10 and 11). They exist in the current code.
 - Phase 6: the GUI calls real services (ADR 0001). Only the `/demo/` build is simulated. Release notes are in `CHANGELOG.md`; there is no `RELEASE_NOTES.md`.
 

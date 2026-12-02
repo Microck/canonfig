@@ -33,7 +33,7 @@ What a user wants is neither. They have one personal agent setup (instructions, 
   .backups/             takeover snapshots (section 6)
   .reviews/             private append-local adoption reviews (section 11)
   .runtime/             generated hook runner
-  state.sqlite, setup.json, policy.json, canonfig.log, installers/, skills-sources.json
+  state.sqlite, setup.json, canonfig.log, installers/, skills-sources.json
 ```
 
 The compiler reads only the eight authoring entries at the top (an allowlist, not a denylist). Everything else under `~/.canonfig/` is machine-local by definition and never published, mirrored or replaced. The canonical model is the existing harness model (`src/harness-configuration/core/schema-types.ts:97-112`) minus `project`, with rules, agents and commands discovered from their directories instead of listed. YAML authoring is dropped; `canonfig.jsonc` is the one format, edited by hand or by the GUI's comment-preserving writer.

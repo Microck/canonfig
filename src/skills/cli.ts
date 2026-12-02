@@ -1,10 +1,10 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { automaticSkillUpdates, type AutomaticSkillOptions } from "./automatic.ts";
-import { CliExitCode } from "../cli/exit-codes.ts";
-import { CanonfigError, errorMessage } from "./errors.ts";
+import { CliExitCode, exitCodeForFailure } from "../cli/exit-codes.ts";
+import { CanonfigError, describeSkillFailure } from "./errors.ts";
 import type { CliIo } from "../cli/cli.ts";
-import { commandFailureExitCode, renderCommandResult, toCliPayload } from "../cli/command-output.ts";
+import { renderCommandResult, toCliPayload } from "../cli/command-output.ts";
 import { checkSkills, listSkills, trackSkill, updateSkills } from "./manager.ts";
 import { exitForReplacement, type ManagedCommandLease } from "../runtime/self-update/coordination.ts";
 
@@ -45,7 +45,7 @@ const defaultLocation = () => ({ root: path.join(homedir(), ".canonfig"), config
 export function parseSkillsArguments(args: readonly string[]) {
   const filtered = args.filter((arg) => arg !== "--json" && arg !== "--no-input");
   const command = filtered[0] ?? "help";
-  if (command === "help" || args.includes("--help") || args.includes("-h")) return { command: "help", location: defaultLocation(), values: new Map<string, string>(), names: [] as string[], apply: false };
+  if (command === "help" || args.includes("--help") || args.includes("-h")) return { command: "help", location: defaultLocation(), values: new Map<string, string>(), names: Array<string>(), apply: false };
   if (!["track", "list", "check", "update", "auto"].includes(command)) throw new CanonfigError("SKILL_COMMAND_UNKNOWN", `Unknown skills command: ${command}`);
   const values = new Map<string, string>(); const names: string[] = [];
   let apply = false; let dryRun = false; let once = false;
@@ -120,11 +120,8 @@ export async function runSkillsCli(args: readonly string[], io: CliIo, signal?: 
     renderCommandResult(io, { command: `skills.${command}`, message: apply ? "Skill updates applied" : "Skill update preview", data: toCliPayload({ applied: apply, skills: checks }), exitCode: conflicts ? CliExitCode.conflictOrDrift : CliExitCode.success, json,
       human: checks.length ? checks.map((check) => `${check.name}: ${apply && check.status === "update-available" ? "updated" : check.status} (+${check.added.length} ~${check.changed.length} -${check.removed.length})`).join("\n") + (apply ? "\n" : "\nPreview only. Use update --apply to write; local edits will block the entire selected update.\n") : "No skills tracked. Nothing changed.\n" });
   } catch (error) {
-    const code = error instanceof CanonfigError ? error.code : undefined;
-    const exitCode = code === "SKILL_FETCH_FAILED" ? CliExitCode.transport
-      : code === "SKILL_RECOVERY_REQUIRED" ? CliExitCode.humanActionRequired
-      : code === "SKILL_VERIFY_FAILED" ? CliExitCode.verificationOrApplyFailure
-      : commandFailureExitCode(code);
-    renderCommandResult(io, { command: `skills.${command}`, message: errorMessage(error), data: error instanceof CanonfigError ? { code: error.code } : undefined, exitCode, json });
+    const { category, code, message } = describeSkillFailure(error);
+    const exitCode = exitCodeForFailure(category);
+    renderCommandResult(io, { command: `skills.${command}`, message, code, data: code === undefined ? undefined : { code }, exitCode, json });
   }
 }

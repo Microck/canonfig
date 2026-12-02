@@ -7,6 +7,7 @@ import type {
 export interface LifecycleState {
   readonly reached: boolean;
   readonly detail: string;
+  readonly revision?: string;
 }
 
 export interface OpenRunOwner {
@@ -92,12 +93,14 @@ export const followerConvergence = (
 ): LifecycleState => {
   if (openRun !== undefined) {
     return {
+      ...reported,
       reached: false,
       detail: `run ${openRun.run} is ${openRun.owner === undefined ? "interrupted" : "in progress"} (${String(openRun.finishedActions)} of ${String(openRun.totalActions)} actions finished); ${openRun.next}`,
     };
   }
   if (lastOutcome !== undefined && lastOutcome !== "Converged") {
     return {
+      ...reported,
       reached: false,
       detail: `the last synchronization run ended ${lastOutcome}; ${reported.detail}`,
     };

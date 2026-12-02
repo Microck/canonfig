@@ -194,6 +194,7 @@ const commandFailure = (
   const described = describeRuntimeError(error);
   return new CliCommandFailure({
     category: category ?? described.category,
+    code: described.code,
     message: described.message,
   });
 };
@@ -422,15 +423,17 @@ const sourceCommandsLayer = (folder: string): Layer.Layer<
           const identity = yield* Effect.result(sourceIdentity);
           const inspected = yield* Effect.result(mapFailure(sourceService.status(Result.getOrUndefined(identity))));
           if (Result.isFailure(identity) && identity.failure._tag === "SourceCredentialMismatchError") {
-            const { category, message } = describeRuntimeError(identity.failure);
+            const { category, code, message } = describeRuntimeError(identity.failure);
             if (Result.isFailure(inspected)) {
               return yield* new CliCommandFailure({
                 category,
+                code,
                 message: `${message} Source service status could not be read: ${inspected.failure.message}`,
               });
             }
             return yield* new CliCommandFailure({
               category,
+              code,
               message,
               details: payload(inspected.success),
             });
@@ -613,6 +616,7 @@ const followerCommandsLayer = (
     const agentResolution = yield* AgentResolution;
     const tunnel = yield* Tunnel;
     const stateDirectory = dirname(statePath);
+    const watcherLease = join(stateDirectory, "watch");
     const watches = yield* watchService({ stateDirectory });
     // A Follower's folder is its Source's mirror, applied on the sync schedule.
     // Checked again before every pass, since the machine can enroll while a
@@ -749,6 +753,7 @@ const followerCommandsLayer = (
       if (outcome === "HumanActionRequired") {
         return Effect.fail(new CliCommandFailure({
           category: "human-action-required",
+          code: outcome,
           message: withDiagnostics("synchronization requires human action"),
           details: payload(value),
         }));
@@ -756,6 +761,7 @@ const followerCommandsLayer = (
       if (outcome === "FollowerDrift") {
         return Effect.fail(new CliCommandFailure({
           category: "conflict-or-drift",
+          code: outcome,
           message: withDiagnostics("follower drift conflicts with the selected revision"),
           details: payload(value),
         }));
@@ -763,6 +769,7 @@ const followerCommandsLayer = (
       if (outcome === "Failed" || outcome === "Interrupted") {
         return Effect.fail(new CliCommandFailure({
           category: "verification-or-apply-failure",
+          code: outcome,
           message: withDiagnostics(outcome === "Interrupted"
             ? "synchronization was interrupted"
             : "synchronization failed"),
@@ -1448,12 +1455,20 @@ const followerCommandsLayer = (
                   stateDirectory: join(dirname(statePath), "tunnel"),
                 }));
                 if (configuration === undefined) {
+                  const [recovery, lastRun, watcher] = yield* mapFailure(Effect.all([
+                    repository.loadRecovery(localProjectionFollower),
+                    repository.latestCompletedRun(localProjectionFollower),
+                    runLockHolder(watcherLease),
+                  ]));
                   const notReached = (detail: string) => ({
                     reached: false,
                     detail,
                   });
                   return {
                     machineRole,
+                    activeRecovery: recovery === undefined ? null : openRunReport(recovery, yield* runLockHolder(statePath)),
+                    lastRun: lastRun ?? null,
+                    watch: { state: watcher === undefined ? "not-running" : "running" },
                     fleetUpdate: yield* Effect.try({ try: () => readFleetUpdate(statePath), catch: (cause) => new CliCommandFailure({ category: "human-action-required", message: String(cause) }) }),
                     lifecycle: {
                       discovered: notReached("no Source endpoint is configured"),
@@ -1465,9 +1480,10 @@ const followerCommandsLayer = (
                     tunnel: tunnelReport,
                   };
                 }
-                const [state, appliedResources] = yield* Effect.all([
+                const [state, appliedResources, lastRun] = yield* Effect.all([
                   mapFailure(repository.loadState(configuration.follower.id)),
                   mapFailure(repository.loadAppliedResources(configuration.follower.id)),
+                  mapFailure(repository.latestCompletedRun(configuration.follower.id)),
                 ]);
                 const revisions = [...new Set(
                   appliedResources.map((resource) => resource.revision),
@@ -1483,9 +1499,6 @@ const followerCommandsLayer = (
                   appliedRevisions: revisions,
                 }).pipe(Effect.provideService(MachineState, machine));
                 const receipt = yield* completionReceipt(configuration);
-                const deployment = yield* mapFailure(
-                  repository.latestDeploymentReceipt(configuration.follower.id),
-                );
                 const openRun = state.activeRecovery === undefined
                   ? undefined
                   : openRunReport(state.activeRecovery, yield* runLockHolder(statePath));
@@ -1500,7 +1513,8 @@ const followerCommandsLayer = (
                   fleetUpdate: yield* Effect.try({ try: () => readFollowerFleet(statePath), catch: (cause) => new CliCommandFailure({ category: "human-action-required", message: String(cause) }) }),
                   enrollmentLifecycle: configuration.lifecycle._tag,
                   enrollmentRecovery: configuration.lifecycle._tag === "RollbackPending" ? rollbackRecoveryDetail : undefined,
-                  activeRecovery: openRun,
+                  activeRecovery: openRun ?? null,
+                  lastRun: lastRun ?? null,
                   lifecycle: {
                     ...lifecycle,
                     enrolled: configuration.lifecycle._tag === "RollbackPending"
@@ -1508,7 +1522,7 @@ const followerCommandsLayer = (
                     converged: followerConvergence(
                       lifecycle.converged,
                       openRun,
-                      deployment?.outcome,
+                      lastRun?.outcome.outcome,
                     ),
                   },
                   tunnel: tunnelReport,
@@ -1528,8 +1542,9 @@ const followerCommandsLayer = (
                       : undefined;
                     const base = {
                       ...state,
+                      lastRun: (yield* mapFailure(repository.latestCompletedRun(follower))) ?? null,
                       activeRecovery: state.activeRecovery === undefined
-                        ? undefined
+                        ? null
                         : openRunReport(state.activeRecovery, yield* runLockHolder(statePath)),
                     };
                     return receipt === undefined
@@ -1731,44 +1746,49 @@ const followerCommandsLayer = (
           Effect.andThen(mapFailure(schedules.remove())),
           Effect.map(payload),
         ),
-      watch: (input) => Effect.gen(function*() {
-        yield* refuseFollowerWatch;
-        // One pass is the ordinary unattended apply. A failed pass is reported
-        // and recorded, and the watcher waits for the next change; only a
-        // change of role, or a defect, stops it.
-        const pass = async (): Promise<WatchPass> => {
-          const release = input.hold();
-          try {
-            // Enrolling while the watcher runs turns this folder into a mirror: stop.
-            const refusal = await Effect.runPromise(refuseFollowerWatch.pipe(Effect.flip, Effect.option));
-            if (Option.isSome(refusal)) throw refusal.value;
-            const result = await Effect.runPromise(service.synchronize({ mode: "apply", noInput: true }).pipe(
-              Effect.match({
-                onSuccess: (): WatchPass => ({ at: new Date().toISOString(), outcome: "applied", message: "applied the Canonical Folder" }),
-                onFailure: (failure): WatchPass => ({ at: new Date().toISOString(), outcome: "failed", message: failure.message, category: failure.category }),
-              }),
-            ));
-            await Effect.runPromise(recordWatchPass(stateDirectory, result).pipe(Effect.ignore));
-            return result;
-          } finally {
-            release();
-          }
-        };
-        // Interrupting the command (SIGINT, SIGTERM) aborts the watcher and then
-        // waits for it, so a pass that is applying finishes before the runtime
-        // tears down its layers. Effect.tryPromise would not wait.
-        let stoppedBy: CliCommandFailure | undefined;
-        yield* runCancellablePromise((signal) =>
-          watchFolder(folderOf(statePath), pass, input.report, signal).catch((cause: Error) => {
-            stoppedBy = cause instanceof CliCommandFailure ? cause : new CliCommandFailure({
-              category: "internal",
-              message: `the folder watcher stopped: ${cause.message}`,
-            });
-          })
+      watch: (input) => {
+        const operation = Effect.gen(function*() {
+          // One pass is the ordinary unattended apply. A failed pass is reported
+          // and recorded, and the watcher waits for the next change; only a
+          // change of role, or a defect, stops it.
+          const pass = async (): Promise<WatchPass> => {
+            const release = input.hold();
+            try {
+              // Enrolling while the watcher runs turns this folder into a mirror: stop.
+              const refusal = await Effect.runPromise(refuseFollowerWatch.pipe(Effect.flip, Effect.option));
+              if (Option.isSome(refusal)) throw refusal.value;
+              const result = await Effect.runPromise(service.synchronize({ mode: "apply", noInput: true }).pipe(
+                Effect.match({
+                  onSuccess: (): WatchPass => ({ at: new Date().toISOString(), outcome: "applied", message: "applied the Canonical Folder" }),
+                  onFailure: (failure): WatchPass => ({ at: new Date().toISOString(), outcome: "failed", message: failure.message, category: failure.category }),
+                }),
+              ));
+              await Effect.runPromise(recordWatchPass(stateDirectory, result).pipe(Effect.ignore));
+              return result;
+            } finally {
+              release();
+            }
+          };
+          // Interrupting the command (SIGINT, SIGTERM) aborts the watcher and then
+          // waits for it, so a pass that is applying finishes before the runtime
+          // tears down its layers. Effect.tryPromise would not wait.
+          let stoppedBy: CliCommandFailure | undefined;
+          yield* runCancellablePromise((signal) =>
+            watchFolder(folderOf(statePath), pass, input.report, signal).catch((cause: Error) => {
+              stoppedBy = cause instanceof CliCommandFailure ? cause : new CliCommandFailure({
+                category: "internal",
+                message: `the folder watcher stopped: ${cause.message}`,
+              });
+            })
+          );
+          if (stoppedBy !== undefined) return yield* stoppedBy;
+          return payload({ stopped: true });
+        });
+        return refuseFollowerWatch.pipe(
+          Effect.andThen(withRunLock(watcherLease, "watch", operation)),
+          Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)),
         );
-        if (stoppedBy !== undefined) return yield* stoppedBy;
-        return payload({ stopped: true });
-      }),
+      },
       // Exit codes follow `source service status`: a watcher that is installed
       // but not applying changes needs a person (3), a stale definition is drift (4).
       watchStatus: () => mapFailure(watches.status()).pipe(Effect.flatMap((status) =>

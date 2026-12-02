@@ -872,6 +872,7 @@ export const failureTaxonomy = {
 
 /** The failure class and message for a tagged error reaching the CLI boundary. */
 export interface RuntimeFailureDescription {
+  readonly code?: string | undefined;
   readonly category: CliFailureCategory;
   readonly message: string;
 }
@@ -902,6 +903,7 @@ export const describeRuntimeError = (
   const { category, message } = descriptor(error);
   return {
     category,
+    code: error._tag,
     message: message.length > 0 ? message : `an unexpected ${error._tag} occurred`,
   };
 };

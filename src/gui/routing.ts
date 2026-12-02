@@ -12,9 +12,10 @@ export const EmptyBody = Schema.Record(Schema.String, Schema.Never);
 // Allow the reader's aggregate byte budget in base64, plus bounded JSON fields and edits.
 export const maximumAuthoringBodyBytes = 4 * Math.ceil(maximumAuthoringBytes / 3) + 1024 * 1024;
 
-export const failureBody = (category: CliFailureCategory, message: string): GuiError => ({
-  category, message: redactText(message), exitCode: exitCodeForFailure(category),
-});
+export const failureBody = (category: CliFailureCategory, message: string, code?: string): GuiError => {
+  const failure = { category, message: redactText(message), exitCode: exitCodeForFailure(category) };
+  return code === undefined ? failure : { ...failure, code };
+};
 
 /** Reuse CLI classification for authoring and other domain errors at route boundaries. */
 export const commandFailure = (error: TaggedRuntimeError): CliCommandFailure =>

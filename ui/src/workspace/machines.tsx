@@ -1,3 +1,4 @@
+import { nextSteps } from "../../../src/cli/next-steps";
 // Machines: the map or list, the machine detail panel,
 // adding a machine (invite), changing a machine's groups (new invitation + `enroll --replace`), and revoke.
 import { lazy, Suspense, useEffect, useReducer, useRef, useState, type ComponentProps, type ReactNode } from "react";
@@ -70,6 +71,11 @@ const COLS_NARROW_MIN = 112 + 90 + 120 + 72 + 180 + 100 + 5 * 12 + 32;
  */
 const PINNED = cn("sticky left-0 z-[1] -ml-[10px] self-stretch flex items-center bg-panel pl-[10px]", ROW_FILL, "before:rounded-r-none");
 
+const demoSynchronizationStep = (outcome: "FollowerDrift" | "Failed"): string => {
+  const [step] = nextSteps("status", { lastRun: { outcome: { outcome } } }) ?? [];
+  return step?.actor === "agent" ? step.command : "";
+};
+
 /** What someone has to do for a follower that needs attention, and where. The Source can only explain it. */
 export function nextStep(f: Follower): { title: string; body: ReactNode; command: string } | null {
   switch (f.state) {
@@ -82,7 +88,7 @@ export function nextStep(f: Follower): { title: string; body: ReactNode; command
             to share it, or move it into {f.name}'s local folder to keep it there only. Run this on {f.name} to see what it holds.
           </>
         ),
-        command: "canonfig sync --plan",
+        command: demoSynchronizationStep("FollowerDrift"),
       };
     case "human-action":
       return {
@@ -100,7 +106,7 @@ export function nextStep(f: Follower): { title: string; body: ReactNode; command
       return {
         title: `Look at the failed update on ${f.name}`,
         body: <>Canonfig put back what it changed. Run this on {f.name} to see what it would do next.</>,
-        command: "canonfig sync --plan",
+        command: demoSynchronizationStep("Failed"),
       };
     default:
       return null;

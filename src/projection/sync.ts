@@ -566,6 +566,7 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
     mode,
     origin: { folder: loaded.model.folder, digest: loaded.digest },
     planDigest,
+    noBackup: options.noBackup === true ? true : undefined,
     harnesses: planned.harnesses.map((entry) => ({ harness: entry.harness, root: entry.layout.root })),
     notInstalled: notInstalled.length === 0 ? undefined : notInstalled,
     takeovers: takeoverSummary(planned.takeovers, backup),

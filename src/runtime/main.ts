@@ -16,6 +16,7 @@ import {
   skillsArguments,
   installerArguments,
   groupHelpRequested,
+  noninteractiveArguments,
   secretsArguments,
   isInstallerCommand,
   isSecretsCommand,
@@ -50,7 +51,8 @@ if (process.platform === "win32") {
   process.on("SIGHUP", () => process.emit("SIGTERM", "SIGTERM"));
 }
 
-const arguments_ = process.argv.slice(2);
+const originalArguments = process.argv.slice(2);
+const { args: arguments_, noInput } = noninteractiveArguments(originalArguments);
 const toolCommand = arguments_[0] === "tool";
 const toolSeparator = toolCommand ? arguments_.indexOf("--") : -1;
 const canonfigArguments = toolSeparator < 0 ? arguments_ : arguments_.slice(0, toolSeparator);
@@ -67,7 +69,9 @@ if (!selfUpdateCommand) {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const {renderCliResult}=await import("../cli/render.ts");
-    process.stderr.write(renderCliResult({command:"runtime",message,exitCode:2},format));
+    process.stderr.write(renderCliResult({
+      command: "runtime", message, exitCode: CliExitCode.usageOrConfiguration,
+    }, format));
     process.exit(2);
   }
 }
@@ -140,7 +144,7 @@ const explicitHelp = groupHelpRequested(canonfigArguments);
 const globalVersion = !explicitHelp && (canonfigArguments.includes("--version") || canonfigArguments.includes("-V"));
 const separateDispatcher = selfUpdateCommand || isSecretsCommand(arguments_)
   || isInstallerCommand(arguments_) || isSkillsCommand(arguments_);
-const early = isPublicEnrollmentCommand(arguments_) || (separateDispatcher && !globalVersion)
+const early = isPublicEnrollmentCommand(arguments_) || (separateDispatcher && !globalVersion && !(explicitHelp && format === "json"))
   ? undefined
   : helpOrVersion(canonfigArguments);
 
@@ -189,7 +193,7 @@ if (early !== undefined) {
     // static graph.
     const { secretRuntimeLayer } = await import("../secrets/runtime-layer.ts");
     await runMain((effect) =>
-      secrets.runSecretsCli(secretsArgv, nodeCliIo).pipe(
+      secrets.runSecretsCli(secretsArgv, nodeCliIo, process.stdin, noInput).pipe(
         effect.Effect.provide(secretRuntimeLayer()),
       ),
       `secrets.${secretsArgv.filter((value) => value !== "--json")[0] ?? "help"}`,
@@ -298,13 +302,13 @@ if (early !== undefined) {
   );
 } else {
   const { evaluateCli, runCli, commandName } = await import("../cli/cli.ts");
-  const outcome = evaluateCli(arguments_);
+  const outcome = evaluateCli(originalArguments);
 
   if (outcome._tag === "Command") {
     await runMain((effect) =>
       effect.Effect.promise(() => import("./layers.ts")).pipe(
         effect.Effect.flatMap(({ runtimeLayer }) =>
-          runCli(arguments_, nodeCliIo, lease).pipe(
+          runCli(originalArguments, nodeCliIo, lease).pipe(
             // `source serve` is the one command that outlives its own effect:
             // it returns once the loopback server is listening and the process
             // must then stay up to serve. Waiting on the exit code rather than

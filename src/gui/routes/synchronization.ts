@@ -7,7 +7,6 @@ import { FollowerCommands } from "../../cli/follower-commands.ts";
 import { redactText } from "../../cli/redaction.ts";
 import { CliCommandFailure, type CliPayload } from "../../cli/source-commands.ts";
 import { RunId } from "../../domain/brand.ts";
-import { localProjectionFollower } from "../../domain/synchronization.ts";
 import { MachineState } from "../../machine/machine-state.service.ts";
 import { sha256BytesHex } from "../../profile/profile-codec.ts";
 import { MAXIMUM_ARCHIVE_BYTES } from "../../projection/archive.ts";
@@ -151,10 +150,6 @@ export const synchronizationRoutes = Effect.gen(function*() {
     mutationRoute("POST", "/api/sync/reviews", EmptyBody, () => start(commands.synchronize({ mode: "plan", noInput: false, reviewLocal: true })), 202),
     mutationRoute("POST", "/api/recovery", EmptyBody, () => start(commands.recover({ noInput: false })), 202),
     mutationRoute("POST", "/api/recovery/abandon", EmptyBody, () => start(commands.abandon()), 202),
-    queryRoute("/api/local/synchronization", () => role(["source", "unconfigured"]).pipe(
-      Effect.andThen(repository.loadOpenRunIdentity(localProjectionFollower)),
-      Effect.mapError(commandFailure), Effect.map((run) => ({ activeRecovery: run === undefined ? null : { run: run.run } })),
-    )),
     queryRoute("/api/schedule", () => follower(commands.scheduleStatus()).pipe(
       Effect.map((status) => ({ ...Schema.decodeUnknownSync(GuiSynchronizationResult)(status), machineTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone })),
     )),

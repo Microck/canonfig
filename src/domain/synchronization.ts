@@ -893,17 +893,6 @@ export const findActionCycle = (
   return null;
 };
 
-/** Exit codes for the CLI, mapped from outcomes. */
-export const ExitCode = {
-  success: 0,
-  invalidInput: 2,
-  drift: 3,
-  humanAction: 4,
-  interrupted: 5,
-  operationalFailure: 1,
-} as const;
-export type ExitCode = (typeof ExitCode)[keyof typeof ExitCode];
-
 /** Agent policy schema re-exported for the profile authoring boundary. */
 export { AgentPolicy } from "./identity.ts";
 

@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
 import { CliExitCode } from "./exit-codes.ts";
+import { isList, objectOf, recordsOf, type NextStep, type PayloadRecord } from "./next-steps.ts";
 import type { CliPayload } from "./source-commands.ts";
 
 /**
@@ -11,38 +12,12 @@ import type { CliPayload } from "./source-commands.ts";
  * hidden from a person who did not ask for JSON.
  */
 
-type PayloadRecord = { readonly [key: string]: CliPayload | undefined };
-
-const isList = (value: CliPayload | undefined): value is ReadonlyArray<CliPayload> =>
-  Array.isArray(value);
-
-/** The object member of the CliPayload union, or undefined for every other member. */
-const objectOf = (value: CliPayload | undefined): PayloadRecord | undefined => {
-  if (
-    value === undefined
-    || value === null
-    || isList(value)
-    || Schema.is(Schema.String)(value)
-    || Schema.is(Schema.Number)(value)
-    || Schema.is(Schema.Boolean)(value)
-  ) return undefined;
-  return value;
-};
-
 const textOf = (value: CliPayload | undefined): string | undefined =>
   Schema.is(Schema.String)(value)
     ? value
     : Schema.is(Schema.Number)(value) || Schema.is(Schema.Boolean)(value)
     ? String(value)
     : undefined;
-
-const recordsOf = (value: CliPayload | undefined): ReadonlyArray<PayloadRecord> =>
-  isList(value)
-    ? value.flatMap((entry) => {
-      const object = objectOf(entry);
-      return object === undefined ? [] : [object];
-    })
-    : [];
 
 /** Machine fields that only make sense to a program; `--json` keeps them. */
 const machineOnlyKeys: ReadonlyArray<string> = ["canonicalBytes", "encoded", "signature"];
@@ -365,7 +340,7 @@ const summarizeSync = (data: PayloadRecord, outline: Outline): boolean => {
   outlineRest(
     outline,
     data,
-    ["mode", "revision", "downloadedBlobs", "reusedBlobs", "plan", "outcome", "agentResolutions", "warnings", "clientSteps", "adoptionReviews", "origin", "harnesses", "notInstalled", "takeovers", "snapshot"],
+    ["mode", "noBackup", "revision", "downloadedBlobs", "reusedBlobs", "plan", "outcome", "agentResolutions", "warnings", "clientSteps", "adoptionReviews", "origin", "harnesses", "notInstalled", "takeovers", "snapshot"],
   );
   const adoptionReviews = recordsOf(data.adoptionReviews);
   if (adoptionReviews.length > 0) {
@@ -390,9 +365,6 @@ const summarizeSync = (data: PayloadRecord, outline: Outline): boolean => {
     for (const step of clientSteps) {
       outline.lines.push(`  - ${textOf(step.client) ?? "client"} ${textOf(step.target) ?? ""}: ${textOf(step.step) ?? ""}`);
     }
-  }
-  if (data.mode === "plan" && actions.length > 0) {
-    outline.lines.push("", "Apply these actions with: canonfig sync --apply");
   }
   return true;
 };
@@ -589,15 +561,7 @@ const summarizeSetup = (data: PayloadRecord, outline: Outline): boolean => {
     ],
   );
   const stage = textOf(data.stage);
-  const pending = items.some((item) =>
-    (textOf(item.status) ?? statuses.get(textOf(item.id)) ?? "pending") === "pending"
-  );
   if (stage !== undefined) outline.lines.push(`next stage: ${stage}`);
-  if (role !== undefined && !approved) {
-    outline.lines.push("", "Review the plan, then approve it with: canonfig setup approve --approver <name>");
-  } else if (role !== undefined && pending) {
-    outline.lines.push("", "Apply the approved plan with: canonfig setup apply");
-  }
   return true;
 };
 
@@ -657,6 +621,7 @@ export const renderHumanSummary = (
   message: string,
   exitCode: CliExitCode,
   data: CliPayload | undefined,
+  next?: ReadonlyArray<NextStep>,
 ): string => {
   const outline = newOutline();
   if (data !== undefined) {
@@ -666,6 +631,10 @@ export const renderHumanSummary = (
     if (!summarized) outlineValue(outline, "", "", data, 0);
   }
   const lines = [message, ...outline.lines];
+  if (next !== undefined && next.length > 0) {
+    lines.push("", "Next steps:");
+    for (const step of next) lines.push(`  ${step.actor === "agent" ? step.command : step.instructions} (${step.why})`);
+  }
   if (exitCode !== CliExitCode.success) {
     lines.push(`exit ${exitCode}: ${failureLabels[exitCode] ?? "failure"}`);
   }

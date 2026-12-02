@@ -2,6 +2,7 @@ import { Context, type Effect } from "effect";
 
 import type {
   AppliedResourceRecord,
+  SynchronizationOutcome,
 } from "../domain/synchronization.ts";
 import type {
   ContentDigest,
@@ -220,6 +221,13 @@ export class StateRepository extends Context.Service<StateRepository, {
   readonly loadRevisionApproval: (
     revision: ProfileRevisionId,
   ) => Effect.Effect<RevisionApprovalRecord | undefined, StateRepositoryError>;
+  readonly latestCompletedRun: (
+    follower: FollowerId,
+  ) => Effect.Effect<{
+    readonly run: RunId;
+    readonly revision: ProfileRevisionId;
+    readonly outcome: SynchronizationOutcome;
+  } | undefined, StateRepositoryError>;
   readonly loadRunEvidence: (
     run: RunId,
   ) => Effect.Effect<RunEvidenceSummary | undefined, StateRepositoryError>;

@@ -1,7 +1,8 @@
 # Agent ergonomics plan
 
-Status: proposal. None of the changes is built. "Current state" describes the
-code at v7.10.2 (`src/cli/help.ts:10`).
+Status: implemented for [#522](https://github.com/Microck/canonfig/issues/522).
+The sections below preserve the v7.10.2 baseline and the design for the
+additive `canonfig.cli/v1` changes.
 
 ## Problem
 
