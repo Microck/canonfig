@@ -2,6 +2,20 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### CLI
+
+- JSON failures include a category and give the error code when available. Skills report recoverable path and filesystem failures with the appropriate exit codes.
+- Use `--help --json` to read command groups, global options, and exit categories from your installed version.
+- Every command accepts `--no-input`. When reporting an issue with `--stdin`, close the pipe within 10 seconds.
+- Review a sync or setup plan and pass its digest with `--expect-plan` to refuse changed plans before applying or approving them.
+
+### Synchronization
+
+- Status reports the last completed run and any open recovery on every machine. It also shows the authorized revision on a Follower Machine and watcher state on a Source Machine or before setup.
+- Status, sync, recovery, abandonment and setup report the next steps they can identify. An apply command in this output includes the plan digest it applies.
+
 ## v7.10.2 - 2026-12-01
 
 ### MCP servers

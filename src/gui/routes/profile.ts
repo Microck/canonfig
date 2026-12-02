@@ -2,8 +2,6 @@ import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { Effect, Schema } from "effect";
 import { CliCommandFailure, SourceCommands } from "../../cli/source-commands.ts";
-import { commandFailureExitCode } from "../../cli/command-output.ts";
-import type { CliFailureCategory } from "../../cli/exit-codes.ts";
 import { ProfileRevisionId } from "../../domain/brand.ts";
 import type { ProfileRevision } from "../../domain/profile.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
@@ -16,7 +14,7 @@ import { readAuthoringItems, writeAuthoringItems, editAuthoringConfig, type Auth
 import { emptyModel } from "../../projection/detect.ts";
 import { rootContext } from "../../projection/plan.ts";
 import { projectionProfileMetadata } from "../../projection/layout-metadata.ts";
-import { CanonfigError } from "../../skills/errors.ts";
+import { describeSkillFailure } from "../../skills/errors.ts";
 import { listSkills, trackSkill, checkSkills, updateSkills, skillUpdateOperations } from "../../skills/manager.ts";
 import { GuiProfileConfigWrite, GuiProfileValidationRequest, GuiProfileWrite, GuiPublicationRequest, GuiRevisionSelection, GuiScanAcceptance, GuiSkillSelection, GuiSkillTrack, GuiSkillUpdate, profileEndpoints } from "../contract/profile.ts";
 import { GuiOperations } from "../operations.ts";
@@ -49,12 +47,7 @@ export const profileRoutes = Effect.gen(function*() {
   const skillCall = <A>(run: (location: { root: string; config: string }) => Promise<A>) => target.pipe(
     Effect.flatMap((location) => Effect.tryPromise({
       try: () => run({ root: location.folder, config: "skills-sources.json" }),
-      catch: (error) => {
-        const code = error instanceof CanonfigError ? error.code : undefined;
-        const categories = { 0: "internal", 1: "internal", 2: "usage-or-configuration", 3: "human-action-required", 4: "conflict-or-drift", 5: "authentication-or-revocation", 6: "transport", 7: "verification-or-apply-failure" } satisfies Record<number, CliFailureCategory>;
-        const exit = code === "SKILL_FETCH_FAILED" ? 6 : code === "SKILL_RECOVERY_REQUIRED" ? 3 : code === "SKILL_VERIFY_FAILED" ? 7 : commandFailureExitCode(code);
-        return new CliCommandFailure({ category: categories[exit], message: error instanceof Error ? error.message : String(error) });
-      },
+      catch: (error) => new CliCommandFailure(describeSkillFailure(error)),
     })),
     Effect.map(asJson),
   );

@@ -23,6 +23,7 @@ export const renderCommandResult = (
     readonly message: string;
     readonly data?: CliPayload | undefined;
     readonly exitCode: CliExitCodeValue;
+    readonly code?: string | undefined;
     readonly json: boolean;
     readonly human?: string | undefined;
   },
@@ -33,6 +34,7 @@ export const renderCommandResult = (
       message: input.message,
       data: input.data,
       exitCode: input.exitCode,
+      code: input.code,
     }, "json")
     : (input.human === undefined ? renderCliResult({
       command: input.command,
@@ -43,22 +45,4 @@ export const renderCommandResult = (
   if (input.exitCode === CliExitCode.success) io.writeStdout(rendered);
   else io.writeStderr(rendered);
   io.setExitCode(input.exitCode);
-};
-
-/**
- * Map a `CanonfigError` code to the CLI exit-code taxonomy by its naming
- * convention. `undefined` (any other thrown value) is an internal defect.
- */
-export const commandFailureExitCode = (code: string | undefined): CliExitCodeValue => {
-  if (code === undefined) return CliExitCode.internal;
-  if (/CONFLICT|COLLISION|EDITED|ESCAPE|STALE/u.test(code)) {
-    return CliExitCode.conflictOrDrift;
-  }
-  if (/APPLY|WRITE|ROLLBACK/u.test(code)) {
-    return CliExitCode.verificationOrApplyFailure;
-  }
-  if (/INVALID|NOT_ALLOWED|NOT_FOUND|UNKNOWN|REQUIRED|EMPTY|PARSE/u.test(code)) {
-    return CliExitCode.usageOrConfiguration;
-  }
-  return CliExitCode.internal;
 };

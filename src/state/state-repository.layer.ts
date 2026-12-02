@@ -2547,6 +2547,23 @@ const makeRepository = Effect.gen(function*() {
       };
     },
   );
+  const latestCompletedRun = Effect.fn("StateRepository.latestCompletedRun")(function*(follower: FollowerIdType) {
+    const rows = yield* sql`
+      SELECT id, revision_id, outcome_json
+      FROM synchronization_runs
+      WHERE follower_id = ${follower} AND phase = 'Complete'
+      ORDER BY completed_at DESC, rowid DESC
+      LIMIT 1
+    `.pipe(Effect.mapError(sqlError("load latest completed run")));
+    const [row] = yield* decodeRows(
+      Schema.Struct({ id: RunId, revision_id: ProfileRevisionId, outcome_json: Schema.String }),
+      rows, "latest completed run", follower,
+    );
+    if (row === undefined) return undefined;
+    const outcome = yield* parseJson(SynchronizationOutcomeSchema, row.outcome_json, "run outcome", row.id);
+    return { run: row.id, revision: row.revision_id, outcome };
+  });
+
   const loadRunEvidence = Effect.fn("StateRepository.loadRunEvidence")(
     function*(run: RunIdType): Effect.fn.Return<RunEvidenceSummary | undefined, StateRepositoryError> {
       const rows = yield* sql`
@@ -3022,6 +3039,7 @@ const makeRepository = Effect.gen(function*() {
     loadDeploymentReceipt,
     latestDeploymentReceipt,
     loadRevisionApproval,
+    latestCompletedRun,
     loadRunEvidence,
     loadRecovery,
     listOpenRunFollowers,

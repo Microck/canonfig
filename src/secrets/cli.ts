@@ -387,6 +387,7 @@ const writeFailure = (
   io.writeStderr(renderCliResult({
     command,
     message: error.message,
+    code: error._tag,
     data: { category: error.category, operation: error.operation },
     exitCode,
   }, json ? "json" : "human"));
@@ -419,6 +420,7 @@ export const runSecretsCli = (
   arguments_: ReadonlyArray<string>,
   io: CliIo,
   input: SecretInputStream = process.stdin,
+  noInput = false,
 ): Effect.Effect<void, never, MachineState | StateRepository> => {
   const json = arguments_.includes("--json");
   const positional = arguments_.filter((argument) => argument !== "--json");
@@ -434,6 +436,7 @@ export const runSecretsCli = (
       if (rest.length !== 1) return yield* usageError("usage: canonfig secrets set <name>");
       // Reject a bad name before the user pipes or types the value.
       const name = yield* decodeSecretName(rest[0]!);
+      if (noInput && input.isTTY) return yield* usageError("--no-input requires a secret piped on standard input");
       const value = yield* readSecretInput(name, input, io.writeStderr);
       const secret = yield* storeSecret(name, value, "local");
       writeSuccess(

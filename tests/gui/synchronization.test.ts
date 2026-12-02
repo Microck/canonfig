@@ -528,7 +528,7 @@ for (const role of ["source", "unconfigured"] as const) {
     const privateText = "Private local instructions that must stay on disk\n";
     write(target, privateText);
     const api = await gui(machine);
-    expect((await api.call("/api/local/synchronization")).status).toBe(200);
+    expect((await api.call("/api/status")).status).toBe(200);
     for (const path of ["/api/sync/plan", "/api/sync/apply", "/api/sync/reviews", "/api/recovery", "/api/recovery/abandon"]) {
       expect((await api.call(path, "POST", { unexpected: true })).status).toBe(400);
     }
@@ -552,7 +552,11 @@ for (const role of ["source", "unconfigured"] as const) {
     const preferences = join(machine.folder, "local/local.jsonc");
     mkdirSync(preferences, { recursive: true });
     expect((await api.operation("/api/backups/restore", { snapshot: backups.snapshots[0] })).state).toBe("failed");
-    expect((await api.call("/api/local/synchronization")).payload).toMatchObject({ activeRecovery: { run: expect.any(String) } });
+    expect((await api.call("/api/status")).payload).toMatchObject({
+      activeRecovery: { run: expect.any(String) },
+      lastRun: { run: expect.any(String), revision: expect.any(String), outcome: { outcome: "Converged" } },
+      next: [{ actor: "agent", command: "canonfig recover --no-input", mutates: true }],
+    });
     const refusedAbandon = await api.operation("/api/recovery/abandon");
     expect(refusedAbandon.state).toBe("failed");
     expect(refusedAbandon.failure?.message).toContain("recover");
@@ -566,7 +570,7 @@ for (const role of ["source", "unconfigured"] as const) {
     const abandoned = await api.operation("/api/recovery/abandon");
     expect(abandoned.state, JSON.stringify(abandoned)).toBe("succeeded");
     expect(abandoned.result).toMatchObject({ abandoned: true });
-    expect((await api.call("/api/local/synchronization")).payload).toEqual({ activeRecovery: null });
+    expect((await api.call("/api/status")).payload).toMatchObject({ activeRecovery: null });
     if (role === "source") {
       const exported = Schema.decodeUnknownSync(GuiArchiveDownload)((await api.call("/api/exports", "POST", { includeHarnesses: false })).payload);
       const archive = join(machine.home, "folder.tar.gz");
@@ -604,7 +608,7 @@ it("rejects changed Source plans before takeover and applies only a fresh review
   expect(changedFolder.state).toBe("failed");
   expect(changedFolder.failure).toMatchObject({ category: "conflict-or-drift", exitCode: 4 });
   expect((await api.call("/api/backups")).payload).toEqual({ snapshots: [] });
-  expect((await api.call("/api/local/synchronization")).payload).toEqual({ activeRecovery: null });
+  expect((await api.call("/api/status")).payload).toMatchObject({ activeRecovery: null });
   const second = Schema.decodeUnknownSync(approval)((await api.operation("/api/sync/plan")).result);
   write(target, "New local instructions\n");
   const changedTarget = await api.operation("/api/sync/apply", second);

@@ -804,7 +804,7 @@ export interface FollowerLifecycleReport {
   readonly selected: FollowerLifecycleState;
   readonly reachable: FollowerLifecycleState;
   readonly enrolled: FollowerLifecycleState;
-  readonly converged: FollowerLifecycleState;
+  readonly converged: FollowerLifecycleState & { readonly revision?: string };
 }
 const appliesPublishedRevision = (applied: string, published: string): boolean =>
   applied === published || applied.startsWith(`${published}:view:`);
@@ -879,7 +879,7 @@ export const queryFollowerLifecycle = (
     const latest = revisions?.revisions
       .filter((revision) => revision.profileId === input.profile)
       .sort((left, right) => right.sequence - left.sequence)[0];
-    const converged: FollowerLifecycleState = latest === undefined
+    const converged: FollowerLifecycleReport["converged"] = latest === undefined
       ? {
         reached: false,
         detail: revisions === undefined
@@ -887,9 +887,10 @@ export const queryFollowerLifecycle = (
           : `profile ${input.profile} has no authorized revision`,
       }
       : input.appliedRevisions.some((applied) => appliesPublishedRevision(applied, latest.id))
-      ? { reached: true, detail: `applied revision ${latest.id}` }
+      ? { reached: true, detail: `applied revision ${latest.id}`, revision: latest.id }
       : {
         reached: false,
+        revision: latest.id,
         detail: input.appliedRevisions.length === 0
           ? `revision ${latest.id} has never been applied`
           : `revision ${latest.id} is not applied`,

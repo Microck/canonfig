@@ -13,7 +13,10 @@ usage and notes.
 | --- | --- |
 | `-h`, `--help` | Show help. After a command group, show that group's help. |
 | `-V`, `--version` | Show the version. With `--json`, also show the build identity. |
+| `--no-input` | Run without interactive prompts. For `secrets set`, pipe the value on standard input. |
 | `--json` | Print the `canonfig.cli/v1` [JSON envelope](#json-envelope). Allowed anywhere in the command. |
+
+Run `canonfig --help --json` for the installed version’s command groups, global options and exit categories. Add a command group to narrow the response.
 
 Human output starts with a one-line message, then one line per action,
 resource, or check. A failure ends with a line such as
@@ -49,7 +52,7 @@ tell a refusal from a crash.
 ## Report a Canonfig issue
 
 Preview a report with `canonfig report-issue --stdin`. Pipe in a UTF-8 JSON
-object with a single-line `title` and a Markdown `body`. For example, save a
+object with a single-line `title` and a Markdown `body`. The pipe must close within 10 seconds. For example, save a
 report as `issue.json` with these fields:
 
 ```json
@@ -546,7 +549,7 @@ it, reports it, exits 4, and leaves its projections as they were last applied.
 | --- | --- |
 | `--plan` | Default. Computes a plan without changing the mirror or managed targets. On a Follower, it downloads Profile Revision data to the local cache. |
 | `--apply` | Applies the plan and verifies every resource. Cannot be combined with `--plan`. |
-| `--no-input` | Never prompts. |
+| `--expect-plan <digest>` | With `--apply`, require the reviewed `data.planDigest` from `sync --plan --json`. A changed plan exits 4 before application. |
 | `--no-backup` | Takes over harness surfaces without a takeover snapshot. |
 | `--review-local` | With `--plan` only: writes each append-local first adoption's exact texts to a private JSON file under `~/.canonfig/.reviews/` and lists the files. Refused with `--apply`, `--scheduled`, or `--no-input` (exit 2). See [Keep a machine's own instructions and skills](/docs/how-to/keep-local-content). |
 | `--scheduled` | Set only by the native schedule, which runs `sync --apply --no-input --scheduled`. |
@@ -833,7 +836,14 @@ while a run is open or interrupted, or when the last run did not converge. On
 the Source Machine, `--follower <id>` reports that Follower Machine's
 enrollment.
 
-`status --json` includes `completionReceipt`, which separates: signed
+`status --json` includes `activeRecovery` and `lastRun` for the local machine. The
+last run includes its ID, revision, and recorded outcome, including any Human
+Action Required steps and Follower Drift. On a Follower Machine,
+`lifecycle.converged.revision` identifies the authorized revision when known.
+On a Source Machine or before enrollment, `watch.state` reports whether a
+watcher is applying saved changes.
+
+The Follower Machine’s `completionReceipt` which separates: signed
 publication, apply result, client-load evidence, native scheduling, and journal
 verification. `secondRunNoOp` is true only when the latest converged run
 changed nothing. `scheduled` stays `pending` until a scheduled run has
@@ -993,7 +1003,9 @@ or `--role follower` on a Source Machine, with the same messages as
 it exits 2 before any item runs and leaves `setup.json` unchanged.
 A `full` plan for the Source Machine fails early
 when the credential store cannot hold the Source Machine's keys. `setup approve` approves the
-current plan, including the exact content of every `--file`. `setup apply`
+current plan, including the exact content of every `--file`. Pass
+`--expect-plan <digest>` to `setup approve` or `setup apply` to bind the write to
+the plan you reviewed. If it changed, the command exits 4. `setup apply`
 runs the next stages; run it again to continue. If a discovery file changed
 after approval, apply clears the approval without running anything: plan and
 approve again.
@@ -1307,13 +1319,21 @@ On Windows, bind npm to `node.exe` plus `npm-cli.js`; see
   "status": "success",
   "exitCode": 0,
   "message": "status completed",
-  "data": {}
+  "data": {},
+  "next": []
 }
 ```
 
 Successes go to standard output and failures to standard error. A usage error
 with `--json` is an envelope with `status` `"error"` and `exitCode` `2`. Every
-command group, including `secrets`, uses this schema. Secret-like fields are
+command group, including `secrets`, uses this schema. Failures include
+`category` and include `code` when Canonfig can identify a stable error.
+`status`, `sync`, `recover`, `abandon` and `setup` include a `next` array with
+agent commands or recorded human instructions. Each entry explains why the
+step applies, and an agent entry says whether the command mutates state.
+An empty array gives no evidence of Convergence.
+
+Secret-like fields are
 removed from `data` before printing. With `CANONFIG_DEBUG=1`, an internal
 failure adds `data.diagnostic`; review it before you share it, because it can
 contain paths.

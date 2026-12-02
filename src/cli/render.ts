@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 
-import { CliExitCode } from "./exit-codes.ts";
+import { CliExitCode, failureCategoryForExitCode, type CliFailureCategory } from "./exit-codes.ts";
+import { nextSteps, type NextStep } from "./next-steps.ts";
 import { renderHumanSummary } from "./human-summary.ts";
 import { isEnvironmentReference, isSecretField } from "../secrets/credential-policy.ts";
 import { redactArguments, redactText } from "./redaction.ts";
@@ -13,6 +14,7 @@ export interface CliResult {
   readonly message: string;
   readonly data?: CliPayload | undefined;
   readonly exitCode: CliExitCode;
+  readonly code?: string | undefined;
 }
 
 interface RenderEnvelope {
@@ -20,6 +22,9 @@ interface RenderEnvelope {
   command: string;
   status: string;
   exitCode: CliExitCode;
+  category?: CliFailureCategory;
+  code?: string;
+  next?: ReadonlyArray<NextStep>;
   message: string;
   data?: CliPayload | undefined;
 }
@@ -169,6 +174,7 @@ export const renderCliResult = (
     ? undefined
     : sanitizeCliData(result.data, secrets, harnessBindings);
   const message = redactText(result.message, known);
+  const next = nextSteps(result.command, data, result.exitCode, result.code);
   if (format === "json") {
     const envelope: RenderEnvelope = {
       schema: "canonfig.cli/v1",
@@ -177,10 +183,15 @@ export const renderCliResult = (
       exitCode: result.exitCode,
       message,
     };
+    if (result.exitCode !== CliExitCode.success) {
+      envelope.category = failureCategoryForExitCode(result.exitCode);
+      if (result.code !== undefined) envelope.code = result.code;
+    }
     if (data !== undefined) envelope.data = data;
+    if (next !== undefined) envelope.next = next;
     return `${JSON.stringify(envelope)}\n`;
   }
   // A usage failure already ends with the help hint; its exit code adds nothing.
   if (result.command === "usage") return `${message}\n`;
-  return renderHumanSummary(result.command, message, result.exitCode, data);
+  return renderHumanSummary(result.command, message, result.exitCode, data, next);
 };

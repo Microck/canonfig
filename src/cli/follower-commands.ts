@@ -162,6 +162,7 @@ export interface FollowerCommandsService {
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly status: (
     follower?: FollowerId,
+    options?: { readonly includeWatch: boolean },
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly setAgentPolicy: (
     policy: AgentPolicy,

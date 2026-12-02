@@ -26,7 +26,7 @@ canonfig doctor --no-input --timeout-ms 5000 --json
 Read the role from `data.machineRole.role` in `status --json`: `source`,
 `follower`, or `unconfigured` (unenrolled local). A command run on the wrong
 role exits 2. `doctor` exits nonzero when any probe fails; read `data.probes`.
-`canonfig <group> --help` lists that group's flags on the installed version.
+`canonfig --help --json` lists the installed command groups, global options and exit categories. Give it a group name to narrow the response.
 
 ## 2. Edit and sync
 
@@ -42,15 +42,15 @@ A plan exits 0 even when it holds blockers. Read
 `data.plan.actions[].detail.kind`: `drift-conflict`, `human-action`, and
 `agent-task` actions stop the apply, so resolve them first (section 4). Show
 the user every affected harness surface, Takeover Snapshot, MCP list change,
-tool install, and blocker. Apply only after approval:
+tool install, and blocker. Apply only after approval, using the reviewed `data.planDigest`:
 
 ```bash
-canonfig sync --apply
+canonfig sync --apply --expect-plan <digest>
 canonfig status --json
 ```
 
-Check `canonfig watch status --json` on a Source or unenrolled machine. When
-`data.state` is `running`, every saved change to `~/.canonfig/` applies within
+Check `data.watch.state` in `canonfig status --json` on a Source or unenrolled machine. When
+it is `running`, every saved change to `~/.canonfig/` applies within
 about a second, so describe the change and get approval before you write the
 file. `canonfig watch enable|disable` turns automatic apply on or off. A
 Follower refuses `watch enable`; `watch disable` still removes a watcher
@@ -98,24 +98,23 @@ changed.
   It refuses before writing if a surface was edited after Canonfig last applied
   it.
 
-## 4. Exit codes: handle stops without losing work
+## 4. Handle stops without losing work
 
-Branch on the exit code. With `--json`, exit 0 writes the `canonfig.cli/v1`
-envelope to stdout; any other exit writes it to stderr with `exitCode`,
-`message`, and often `data`. This table is the reference for all three skills.
+Read `category`, `code` when present, and `next` in JSON failures on stderr.
+Read `next` on success too. An empty array says nothing about convergence.
+Show recorded human instructions to the user. Get approval for commands that
+write, and keep the digest from the plan the user approved.
 
-| Exit | Outcome | What to do |
-| ---: | --- | --- |
-| 0 | Success | Continue. For `sync --plan`, still read the actions (section 2). |
-| 1 | Internal defect | Keep the evidence and report it (section 5). |
-| 2 | Usage or configuration | Fix what `message` names: a flag, the machine's role, a config error, or a Source and Follower on different `major.minor` versions. |
-| 3 | **Human Action Required** | Show the recorded resource, reason, and exact non-secret step (login, locked credential store, parse error, changed pinned root, `local/` name collision). Re-plan after the user completes it. |
-| 4 | **Follower Drift** | Keep the local file and show the conflict. Let the user choose: keep the Source version (move local copy aside, then sync), promote the change on the Source, or keep it machine-local under `~/.canonfig/local/` with another name (when `local.allow` admits that category) and restore the mirror copy. Never force-overwrite drift. |
-| 4 | Open run (`run still open`) | An earlier run was interrupted. On a Follower, `canonfig status --json` shows it as `data.activeRecovery`. After approval, resume from the journal with `canonfig recover` (or `canonfig recover --no-input --json`). Only if Canonfig reports it cannot be recovered, get approval to run `canonfig abandon` and then `canonfig sync --apply`. |
-| 4 | Run lock held | Wait for the named PID to finish, then retry. Keep lock and state files. |
-| 5 | Authentication or revocation | The Follower credential or invitation was refused. Keep the pins. Get a fresh invitation from the Source and re-enroll ([multi-machine](references/multi-machine.md)). |
-| 6 | Transport | The Source did not answer. Check the Source service and `canonfig tunnel status`, then retry. |
-| 7 | Verification or apply failure | The run failed or was interrupted, or `schedule run` timed out. Run `canonfig status --json`, then treat it as an open run. |
+- Preserve local edits on Follower Drift. Show the conflict and let the user
+  choose whether to publish the edit on the Source, move it to allowed local
+  configuration, or move it aside and apply the Source version. Never force-overwrite drift.
+- Read `status --json` for `data.activeRecovery`. Wait for a live owner. Get
+  approval before running `canonfig recover` on an interrupted run. Only offer abandonment if recovery
+  cannot finish, and explain that abandonment keeps the files as they are.
+- Keep the existing identity pins after an authentication refusal. Obtain a
+  fresh invitation before re-enrolling. For transport failures, check the
+  Source service and any managed tunnel.
+- Preserve evidence of internal defects and follow section 5.
 
 ## 5. Report a Canonfig bug
 

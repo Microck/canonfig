@@ -48,9 +48,6 @@ export const GuiWatchStatus = Schema.Struct({
   lastPass: Schema.optionalKey(WatchPass),
 });
 export type GuiWatchStatus = typeof GuiWatchStatus.Type;
-export const GuiLocalSynchronization = Schema.Struct({
-  activeRecovery: Schema.NullOr(Schema.Struct({ run: Schema.String })),
-});
 export const GuiScheduleRequest = Schema.Union([
   Schema.Struct({ profileDefault: Schema.Literal(true) }),
   Schema.Struct({ schedule: SyncScheduleSchema }),

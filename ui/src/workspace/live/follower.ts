@@ -1,6 +1,6 @@
 import { useCallback, useContext, useRef, useState } from "react";
 import { Schema } from "effect";
-import { GuiArchiveDownload, GuiBackups, GuiHarnessReport, GuiLocalItems, GuiLocalSynchronization, GuiScheduleStatus, GuiSecrets, GuiSecretSummary, GuiSecretRemoval, GuiSecretSync, GuiSynchronizationResult, GuiWatchStatus } from "../../../../src/gui/contract/synchronization";
+import { GuiArchiveDownload, GuiBackups, GuiHarnessReport, GuiLocalItems, GuiScheduleStatus, GuiSecrets, GuiSecretSummary, GuiSecretRemoval, GuiSecretSync, GuiSynchronizationResult, GuiWatchStatus } from "../../../../src/gui/contract/synchronization";
 import { GuiEnrollment, GuiInvitationInspection } from "../../../../src/gui/contract/enrollment";
 import { GuiOperationTicket, type GuiOperation } from "../../../../src/gui/contract/operations";
 import { GuiRequestError, type GuiSession, type GuiStatus, type WorkspaceBackend } from "../../gui-client";
@@ -76,7 +76,6 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
   const tunnel = useLiveResource(backend, "/api/tunnel", GuiSynchronizationResult, follower);
   const enrollment = useLiveResource(backend, "/api/enrollment", GuiEnrollment, follower);
   const secrets = useLiveResource(backend, "/api/secrets", GuiSecrets, follower);
-  const localSynchronization = useLiveResource(backend, "/api/local/synchronization", GuiLocalSynchronization, !follower);
   const watch = useLiveResource(backend, "/api/watch", GuiWatchStatus, session.role !== "unconfigured");
   const resources = useContext(LiveResourcesContext);
   // Stable, so the Local sync page's refresh timer isn't restarted on every render.
@@ -104,7 +103,7 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
   const excluded = [...(harnesses.data?.excluded ?? [])];
   const overlayItems = strings(config.overlays);
   const items = localItems(local.data);
-  const recovery = follower ? status?.activeRecovery : localSynchronization.data?.activeRecovery;
+  const recovery = status?.activeRecovery;
   const interrupted = recovery !== undefined && recovery !== null;
   const run = async (action: (signal: AbortSignal) => Promise<unknown>) => {
     let succeeded = false;
@@ -202,7 +201,7 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
   const actionError = { loading: false, error: actions.state.error ?? inspectionActions.state.error };
   return {
     followerLive: live,
-    followerState: resourceState([tunnel, enrollment, secrets, localSynchronization, actionError]),
+    followerState: resourceState([tunnel, enrollment, secrets, actionError]),
     followerStates: {
       harnesses: resourceState([harnesses, actionError]), local: resourceState([harnesses, local, overlays, actionError]),
       schedule: resourceState([schedule, actionError]), backups: resourceState([backups, actionError]),

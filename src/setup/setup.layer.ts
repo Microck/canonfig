@@ -18,6 +18,7 @@ import {
   setupStatus,
   type SetupStatus,
 } from "./setup.controller.ts";
+import { isSetupApproved, nextEligibleSetupStage } from "./setup.plan.ts";
 import { SetupError } from "./setup.errors.ts";
 import type { SetupJournal } from "./setup.types.ts";
 
@@ -26,13 +27,8 @@ const toPayload = (value: SetupJournal | SetupStatus): CliPayload =>
     JSON.parse(JSON.stringify(value)),
   );
 
-const setupFailure = (error: SetupError): CliCommandFailure => {
-  const described = describeRuntimeError(error);
-  return new CliCommandFailure({
-    category: described.category,
-    message: described.message,
-  });
-};
+const setupFailure = (error: SetupError): CliCommandFailure =>
+  new CliCommandFailure(describeRuntimeError(error));
 
 /**
  * The setup command graph. Only the local machine state, enrollment and the
@@ -73,7 +69,9 @@ export const setupCommandsLayer = (
           Effect.provideService(StateRepository, repository),
           Effect.mapBoth({
             onFailure: setupFailure,
-            onSuccess: (value) => toPayload(value),
+            onSuccess: (journal) => toPayload({
+              ...journal, approved: isSetupApproved(journal), stage: nextEligibleSetupStage(journal),
+            }),
           }),
         );
       return SetupCommands.of({

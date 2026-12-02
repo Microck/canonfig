@@ -194,6 +194,7 @@ const commandFailure = (
   const described = describeRuntimeError(error);
   return new CliCommandFailure({
     category: category ?? described.category,
+    code: described.code,
     message: described.message,
   });
 };
@@ -422,15 +423,17 @@ const sourceCommandsLayer = (folder: string): Layer.Layer<
           const identity = yield* Effect.result(sourceIdentity);
           const inspected = yield* Effect.result(mapFailure(sourceService.status(Result.getOrUndefined(identity))));
           if (Result.isFailure(identity) && identity.failure._tag === "SourceCredentialMismatchError") {
-            const { category, message } = describeRuntimeError(identity.failure);
+            const { category, code, message } = describeRuntimeError(identity.failure);
             if (Result.isFailure(inspected)) {
               return yield* new CliCommandFailure({
                 category,
+                code,
                 message: `${message} Source service status could not be read: ${inspected.failure.message}`,
               });
             }
             return yield* new CliCommandFailure({
               category,
+              code,
               message,
               details: payload(inspected.success),
             });
@@ -613,6 +616,7 @@ const followerCommandsLayer = (
     const agentResolution = yield* AgentResolution;
     const tunnel = yield* Tunnel;
     const stateDirectory = dirname(statePath);
+    const watcherLease = join(stateDirectory, "watch");
     const watches = yield* watchService({ stateDirectory });
     // A Follower's folder is its Source's mirror, applied on the sync schedule.
     // Checked again before every pass, since the machine can enroll while a
@@ -749,6 +753,7 @@ const followerCommandsLayer = (
       if (outcome === "HumanActionRequired") {
         return Effect.fail(new CliCommandFailure({
           category: "human-action-required",
+          code: outcome,
           message: withDiagnostics("synchronization requires human action"),
           details: payload(value),
         }));
@@ -756,6 +761,7 @@ const followerCommandsLayer = (
       if (outcome === "FollowerDrift") {
         return Effect.fail(new CliCommandFailure({
           category: "conflict-or-drift",
+          code: outcome,
           message: withDiagnostics("follower drift conflicts with the selected revision"),
           details: payload(value),
         }));
@@ -763,6 +769,7 @@ const followerCommandsLayer = (
       if (outcome === "Failed" || outcome === "Interrupted") {
         return Effect.fail(new CliCommandFailure({
           category: "verification-or-apply-failure",
+          code: outcome,
           message: withDiagnostics(outcome === "Interrupted"
             ? "synchronization was interrupted"
             : "synchronization failed"),
@@ -1426,7 +1433,7 @@ const followerCommandsLayer = (
       localPreservation: (change) => mapFailure(localPreservation({
         folder: dirname(statePath), scope: "local", statePath,
       }, change).pipe(Effect.provideService(MachineState, machine))).pipe(Effect.map(payload)),
-      status: (follower) =>
+      status: (follower, options) =>
         follower === undefined
           ? mapFailure(
             repository.getFollowerSynchronizationConfiguration(),
@@ -1448,12 +1455,28 @@ const followerCommandsLayer = (
                   stateDirectory: join(dirname(statePath), "tunnel"),
                 }));
                 if (configuration === undefined) {
+                  const [recovery, lastRun, watch] = yield* mapFailure(Effect.all([
+                    repository.loadRecovery(localProjectionFollower),
+                    repository.latestCompletedRun(localProjectionFollower),
+                    Effect.gen(function*() {
+                      if (options?.includeWatch === false) return undefined;
+                      const owner = yield* runLockHolder(watcherLease);
+                      if (owner !== undefined) {
+                        return { state: "running" as const, detail: "The running folder watcher applies saved changes automatically." };
+                      }
+                      const { state, detail } = yield* watches.status();
+                      return { state, detail };
+                    }),
+                  ]));
                   const notReached = (detail: string) => ({
                     reached: false,
                     detail,
                   });
                   return {
                     machineRole,
+                    activeRecovery: recovery === undefined ? null : openRunReport(recovery, yield* runLockHolder(statePath)),
+                    lastRun: lastRun ?? null,
+                    watch,
                     fleetUpdate: yield* Effect.try({ try: () => readFleetUpdate(statePath), catch: (cause) => new CliCommandFailure({ category: "human-action-required", message: String(cause) }) }),
                     lifecycle: {
                       discovered: notReached("no Source endpoint is configured"),
@@ -1465,9 +1488,10 @@ const followerCommandsLayer = (
                     tunnel: tunnelReport,
                   };
                 }
-                const [state, appliedResources] = yield* Effect.all([
+                const [state, appliedResources, lastRun] = yield* Effect.all([
                   mapFailure(repository.loadState(configuration.follower.id)),
                   mapFailure(repository.loadAppliedResources(configuration.follower.id)),
+                  mapFailure(repository.latestCompletedRun(configuration.follower.id)),
                 ]);
                 const revisions = [...new Set(
                   appliedResources.map((resource) => resource.revision),
@@ -1483,9 +1507,6 @@ const followerCommandsLayer = (
                   appliedRevisions: revisions,
                 }).pipe(Effect.provideService(MachineState, machine));
                 const receipt = yield* completionReceipt(configuration);
-                const deployment = yield* mapFailure(
-                  repository.latestDeploymentReceipt(configuration.follower.id),
-                );
                 const openRun = state.activeRecovery === undefined
                   ? undefined
                   : openRunReport(state.activeRecovery, yield* runLockHolder(statePath));
@@ -1500,7 +1521,8 @@ const followerCommandsLayer = (
                   fleetUpdate: yield* Effect.try({ try: () => readFollowerFleet(statePath), catch: (cause) => new CliCommandFailure({ category: "human-action-required", message: String(cause) }) }),
                   enrollmentLifecycle: configuration.lifecycle._tag,
                   enrollmentRecovery: configuration.lifecycle._tag === "RollbackPending" ? rollbackRecoveryDetail : undefined,
-                  activeRecovery: openRun,
+                  activeRecovery: openRun ?? null,
+                  lastRun: lastRun ?? null,
                   lifecycle: {
                     ...lifecycle,
                     enrolled: configuration.lifecycle._tag === "RollbackPending"
@@ -1508,7 +1530,7 @@ const followerCommandsLayer = (
                     converged: followerConvergence(
                       lifecycle.converged,
                       openRun,
-                      deployment?.outcome,
+                      lastRun?.outcome.outcome,
                     ),
                   },
                   tunnel: tunnelReport,
@@ -1528,8 +1550,9 @@ const followerCommandsLayer = (
                       : undefined;
                     const base = {
                       ...state,
+                      lastRun: (yield* mapFailure(repository.latestCompletedRun(follower))) ?? null,
                       activeRecovery: state.activeRecovery === undefined
-                        ? undefined
+                        ? null
                         : openRunReport(state.activeRecovery, yield* runLockHolder(statePath)),
                     };
                     return receipt === undefined
@@ -1768,7 +1791,7 @@ const followerCommandsLayer = (
         );
         if (stoppedBy !== undefined) return yield* stoppedBy;
         return payload({ stopped: true });
-      }),
+      }).pipe((operation) => mapFailure(withRunLock(watcherLease, "watch", operation))),
       // Exit codes follow `source service status`: a watcher that is installed
       // but not applying changes needs a person (3), a stale definition is drift (4).
       watchStatus: () => mapFailure(watches.status()).pipe(Effect.flatMap((status) =>

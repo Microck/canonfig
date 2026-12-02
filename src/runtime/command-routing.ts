@@ -6,6 +6,27 @@
  * this module must stay free of Effect and of every command module.
  */
 
+export const noninteractiveArguments = (args: ReadonlyArray<string>) => {
+  const remaining: string[] = [];
+  let noInput = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index]!;
+    if (argument === "--") {
+      remaining.push(...args.slice(index));
+      break;
+    }
+    if (argument === "--no-input") {
+      noInput = true;
+      continue;
+    }
+    remaining.push(argument);
+    if (argument === "--argument" && index + 1 < args.length) {
+      remaining.push(args[++index]!);
+    }
+  }
+  return { args: remaining, noInput };
+};
+
 export const isSecretsCommand = (arguments_: ReadonlyArray<string>): boolean =>
   arguments_.filter((value) => value !== "--json")[0] === "secrets";
 

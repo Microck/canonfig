@@ -50,7 +50,6 @@ async function syncPage(initial: WatchState, role: "source" | "follower" = "sour
     if (incoming.method === "OPTIONS") { outgoing.end(); return; }
     if (incoming.url === "/api/status") { outgoing.end(JSON.stringify({ machineRole: { role }, lifecycle: {}, tunnel: null })); return; }
     if (incoming.url === "/api/tunnel") { outgoing.end(JSON.stringify({ lifecycle: "not-configured" })); return; }
-    if (incoming.url === "/api/local/synchronization") { outgoing.end(JSON.stringify({ activeRecovery: null })); return; }
     if (incoming.url !== "/api/watch") {
       outgoing.statusCode = 404; outgoing.end(JSON.stringify({ category: "internal", exitCode: 1, message: `Unexpected request ${incoming.url}` })); return;
     }

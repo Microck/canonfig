@@ -11,35 +11,24 @@ export const CliExitCode = {
 
 export type CliExitCode = (typeof CliExitCode)[keyof typeof CliExitCode];
 
-export const cliFailureCategories = [
-  "usage-or-configuration",
-  "human-action-required",
-  "conflict-or-drift",
-  "authentication-or-revocation",
-  "transport",
-  "verification-or-apply-failure",
-  "internal",
-] as const;
+const failureExitCodes = {
+  "internal": CliExitCode.internal,
+  "usage-or-configuration": CliExitCode.usageOrConfiguration,
+  "human-action-required": CliExitCode.humanActionRequired,
+  "conflict-or-drift": CliExitCode.conflictOrDrift,
+  "authentication-or-revocation": CliExitCode.authenticationOrRevocation,
+  "transport": CliExitCode.transport,
+  "verification-or-apply-failure": CliExitCode.verificationOrApplyFailure,
+} as const;
 
-export type CliFailureCategory = (typeof cliFailureCategories)[number];
+export type CliFailureCategory = keyof typeof failureExitCodes;
+export const cliFailureCategories = Object.keys(failureExitCodes) as ReadonlyArray<CliFailureCategory>;
 
-export const exitCodeForFailure = (
-  category: CliFailureCategory,
-): Exclude<CliExitCode, 0> => {
-  switch (category) {
-    case "usage-or-configuration":
-      return CliExitCode.usageOrConfiguration;
-    case "human-action-required":
-      return CliExitCode.humanActionRequired;
-    case "conflict-or-drift":
-      return CliExitCode.conflictOrDrift;
-    case "authentication-or-revocation":
-      return CliExitCode.authenticationOrRevocation;
-    case "transport":
-      return CliExitCode.transport;
-    case "verification-or-apply-failure":
-      return CliExitCode.verificationOrApplyFailure;
-    case "internal":
-      return CliExitCode.internal;
-  }
+export const exitCodeForFailure = (category: CliFailureCategory): Exclude<CliExitCode, 0> =>
+  failureExitCodes[category];
+
+export const failureCategoryForExitCode = (exitCode: Exclude<CliExitCode, 0>): CliFailureCategory => {
+  const category = cliFailureCategories.find((category) => exitCodeForFailure(category) === exitCode);
+  if (category === undefined) throw new RangeError(`Unknown CLI exit code: ${exitCode}`);
+  return category;
 };

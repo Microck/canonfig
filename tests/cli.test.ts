@@ -1,5 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer, Schema } from "effect";
@@ -446,6 +447,7 @@ describe("typed CLI command boundary", () => {
       command: "usage",
       status: "error",
       exitCode: CliExitCode.usageOrConfiguration,
+      category: "usage-or-configuration",
       message: "--plan and --apply are mutually exclusive",
     });
   });
@@ -490,7 +492,7 @@ describe("typed CLI command boundary", () => {
     for (
       const arguments_ of [
         ["schedule", "status", "--executable", "/x"],
-        ["agent", "policy", "--no-input"],
+        ["agent", "policy", "--unknown"],
       ]
     ) {
       const result = await execute(arguments_);
@@ -680,6 +682,7 @@ describe("CLI rendering and exit semantics", () => {
       exitCode: CliExitCode.success,
       data: {
         mode: "plan",
+        planDigest: "a".repeat(64),
         revision: "workstation:abc",
         downloadedBlobs: 1,
         reusedBlobs: 0,
@@ -706,9 +709,27 @@ describe("CLI rendering and exit semantics", () => {
     expect(rendered).toContain("write-config");
     expect(rendered).toContain("~/.codex/config.toml  keys: model");
     expect(rendered).toMatch(/\n {6}retains: mcp_servers\.old\n {6}mcp_servers\.old stays because ownership narrowed\n/u);
-    expect(rendered).toContain("Apply these actions with: canonfig sync --apply");
+    expect(rendered).toContain(`canonfig sync --apply --expect-plan ${"a".repeat(64)}`);
     expect(rendered).not.toContain("encoded");
     expect(rendered).not.toContain("{");
+  });
+
+  it("emits the recorded human instruction instead of recommending a blocked apply", () => {
+    const rendered = renderCliResult({
+      command: "sync.plan", message: "Synchronization plan", exitCode: CliExitCode.success,
+      data: { planDigest: "a".repeat(64), plan: { actions: [
+        { kind: "human-action", detail: { kind: "human-action", instructions: "Sign in to GitHub.", reason: "The tool is signed out." } },
+      ] } },
+    }, "json");
+    expect(JSON.parse(rendered).next).toMatchInlineSnapshot(`
+      [
+        {
+          "actor": "human",
+          "instructions": "Sign in to GitHub.",
+          "why": "The tool is signed out.",
+        },
+      ]
+    `);
   });
 
   it("shows which newer tool version an at-least pin keeps", () => {
@@ -974,6 +995,41 @@ describe("automatic secret synchronization result", () => {
 });
 
 
+it("routes an explicit plan digest and the global noninteractive flag", () => {
+  const digest = "f".repeat(64);
+  expect(evaluateCli(["--no-input", "sync", "--apply", "--expect-plan", digest]))
+    .toMatchObject({ command: { mode: "apply", expectedPlanDigest: digest, noInput: true } });
+  expect(evaluateCli(["sync", "--plan", "--expect-plan", digest])).toMatchObject({ _tag: "InvalidInput" });
+  expect(evaluateCli(["setup", "--no-input", "approve", "--approver", "dana", "--expect-plan", digest]))
+    .toMatchObject({ command: { _tag: "SetupApprove", planDigest: digest } });
+  expect(evaluateCli(["setup", "apply", "--expect-plan", digest, "--no-input"]))
+    .toMatchObject({ command: { _tag: "SetupApply", planDigest: digest } });
+  expect(evaluateCli(["agent", "harness", "custom", "--executable", "/opt/agent", "--argument", "--", "--no-input"]))
+    .toMatchObject({ command: { configuration: { arguments: ["--"] } } });
+});
+
+it.each(["skills", "secrets", "installer", "self-update", "report-issue"])("answers %s JSON help in the entrypoint", (area) => {
+  const home = mkdtempSync(join(tmpdir(), "canonfig-help-"));
+  try {
+    const check = spawnSync(process.execPath, ["--import", "tsx", "src/runtime/main.ts", "--no-input", area, "--help", "--json"], {
+      cwd: new URL("..", import.meta.url),
+      encoding: "utf8",
+      env: { ...process.env, HOME: home, USERPROFILE: home, CANONFIG_LOG: "off" },
+    });
+    expect(check.status).toBe(0);
+    expect(JSON.parse(check.stdout)).toMatchObject({
+      command: "help", data: {
+        helpGroups: [{ areas: [area] }],
+        exitCodes: expect.arrayContaining([{ exitCode: 4, category: "conflict-or-drift" }]),
+        globalOptions: expect.arrayContaining([expect.objectContaining({ flags: ["--no-input"] })]),
+      },
+    });
+    expect(readdirSync(home)).toEqual([]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 it.each([
   [["source", "init", "extra"], "canonfig source init accepts no arguments"],
   [["profile", "list", "extra"], "canonfig profile list accepts no arguments"],
@@ -1175,6 +1231,31 @@ describe("report-issue command", () => {
     expect(preview.status).toBe(CliExitCode.usageOrConfiguration);
     expect(preview.stdout).toBe("");
   });
+
+  it("rejects a pipe left open without echoing its contents", async () => {
+    const home = mkdtempSync(join(tmpdir(), "canonfig-report-"));
+    const child = spawn(process.execPath, ["--import", "tsx", "src/runtime/main.ts", "report-issue", "--stdin", "--json"], {
+      cwd: new URL("..", import.meta.url),
+      env: { ...process.env, HOME: home, USERPROFILE: home, GH_CONFIG_DIR: home, CANONFIG_LOG: "off" },
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    const close = once(child, "close");
+    const deadline = setTimeout(() => child.kill("SIGKILL"), 16_000);
+    try {
+      child.stdin.write(input);
+      const [code] = await close;
+      expect(code).toBe(CliExitCode.usageOrConfiguration);
+      expect(JSON.parse(stderr)).toMatchObject({
+        category: "usage-or-configuration",
+        message: "Standard input did not close within 10 seconds. Pipe a complete JSON report into --stdin.",
+      });
+      expect(stderr).not.toContain("discard-this");
+    } finally {
+      clearTimeout(deadline);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 18_000);
 
   it("requires GitHub CLI for explicit submission", () => {
     const submission = runReport(["report-issue", "--stdin", "--submit", "--json"]);

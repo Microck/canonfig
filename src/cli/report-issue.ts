@@ -20,6 +20,7 @@ import { type CliOutputFormat, type CliResult, renderCliResult } from "./render.
 const childProcessDebug = debuglog("child_process");
 const standaloneGitHubToken = /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/gu;
 const issueNumber = /^[1-9]\d*$/u;
+const reportInputDeadlineMilliseconds = 10_000;
 const maximumInputBytes = 60 * 1024;
 const maximumTitleLength = 256;
 const maximumBodyLength = 65_536;
@@ -233,11 +234,14 @@ export async function runReportIssueCli(
   }
 
   // Parser and stream errors can quote the input or contain local paths.
-  const draft = await readDraft(input, signal).catch(() => undefined);
+  const inputDeadline = AbortSignal.timeout(reportInputDeadlineMilliseconds);
+  const draft = await readDraft(input, AbortSignal.any([signal, inputDeadline])).catch(() => undefined);
   if (signal.aborted) return;
   if (draft === undefined) {
     write({
-      message: "Pipe a UTF-8 JSON report of at most 60 KiB into --stdin with a nonempty, single-line title and a nonempty Markdown body.",
+      message: inputDeadline.aborted
+        ? "Standard input did not close within 10 seconds. Pipe a complete JSON report into --stdin."
+        : "Pipe a UTF-8 JSON report of at most 60 KiB into --stdin with a nonempty, single-line title and a nonempty Markdown body.",
       exitCode: CliExitCode.usageOrConfiguration,
     });
     return;

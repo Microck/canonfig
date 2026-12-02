@@ -105,7 +105,7 @@ const receiptStages = [
 /** Persisted status survives a new browser session; operation tickets do not. */
 export function PersistentStatusEvidence({ status }: { status: GuiStatus }) {
   const receipt = status.completionReceipt;
-  const recovery = status.activeRecovery;
+  const recovery = status.activeRecovery ?? undefined;
   const hasRecovery = recovery !== undefined || status.enrollmentRecovery !== undefined;
   if (status.machineRole.role !== "follower" || (!receipt && !hasRecovery)) return null;
   return <div className="mt-4 space-y-5">
