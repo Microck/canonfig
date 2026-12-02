@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { spawnSync } from "node:child_process";
 
 import { Effect, Layer, ManagedRuntime, Schema } from "effect";
 import { parse as parseToml } from "smol-toml";
@@ -18,6 +21,7 @@ import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
 import type { FolderResourceInput } from "../../src/projection/folder.ts";
 import { runtimeLayer } from "../../src/runtime/layers.ts";
+import { prepareToolRun } from "../../src/runtime/tool-run.ts";
 import { SECRET_SHARE_GROUP, storeSecret } from "../../src/secrets/secret-store.ts";
 
 /**
@@ -77,11 +81,14 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
       keys: { "auth.api_key": { fromSecret: "kagi" }, "auth.region": "eu" } },
     firecrawl: { kind: "config", target: "~/.config/firecrawl-cli/credentials.json", format: "json",
       keys: { apiKey: { fromSecret: "firecrawl" }, keys: ["static", { fromSecret: "firecrawl" }] } },
-    parallel: { kind: "config", target: "~/.config/parallel/auth.yaml", format: "yaml", keys: { token: { fromSecret: "parallel" } } },
+    parallel: { kind: "config", target: { linux: "~/.config/parallel/auth.yaml", windows: "~/AppData/parallel/auth.yaml" },
+      format: "yaml", keys: { "github\\.com.users.operator.token": { fromSecret: "parallel" } } },
+    skipped: { kind: "config", target: { windows: "~/.skipped.json" }, format: "json", keys: { token: { fromSecret: "unused" } } },
   } satisfies Readonly<Record<string, FolderResourceInput>>;
+  const tools = { example: { executable: process.execPath, recipes: [], env: { EXAMPLE_TOKEN: { fromSecret: "kagi" } } } };
   const profile = (extra: Readonly<Record<string, FolderResourceInput>> = {}) => writeFile(
     join(sourceHome, ".canonfig", "canonfig.jsonc"),
-    JSON.stringify({ version: 1, profile: { id: "cli-auth", name: "CLI auth" }, harnesses: [], resources: { ...resources, ...extra } }),
+    JSON.stringify({ version: 1, profile: { id: "cli-auth", name: "CLI auth" }, harnesses: [], tools, resources: { ...resources, ...extra } }),
   );
   const publish = () => source.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.publish({ reviewer: "test" })));
   const sync = (mode: "plan" | "apply") =>
@@ -103,6 +110,9 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
     await mkdir(join(followerHome, ".config", "kagi-cli"), { recursive: true });
     await writeFile(kagi, "[ui]\ntheme = \"dark\"\n", { mode: 0o644 });
 
+    await mkdir(join(followerHome, ".config", "parallel"), { recursive: true });
+    await writeFile(parallel, "github.com:\n  users:\n    operator: # logins\n    other: kept\n");
+
     // The follower holds no secret yet. A plan reads only this machine's
     // store, so it names the missing secret; an apply refreshes shared
     // secrets before the file run, so one apply materializes every file.
@@ -113,14 +123,43 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
     expect(JSON.stringify(applied)).toContain("Converged");
     expect(parseToml(readFileSync(kagi, "utf8"))).toEqual({ ui: { theme: "dark" }, auth: { api_key: values.kagi, region: "eu" } });
     expect(JSON.parse(readFileSync(firecrawl, "utf8"))).toEqual({ apiKey: values.firecrawl, keys: ["static", values.firecrawl] });
-    expect(parseYaml(readFileSync(parallel, "utf8"))).toEqual({ token: values.parallel });
+    expect(parseYaml(readFileSync(parallel, "utf8"))).toEqual({ "github.com": { users: { operator: { token: values.parallel }, other: "kept" } } });
+    expect(readFileSync(parallel, "utf8")).toContain("# logins");
     for (const path of [kagi, firecrawl, parallel]) expect(owner(path), path).toBe(0o600);
 
     // The revision, plans, results, mirrored folder, state database, logs and
     // run artifacts on both machines carry the references, never the values.
     expect(leaks(JSON.stringify([published, planned, applied]))).toEqual([]);
-    expect(JSON.parse(readFileSync(join(followerHome, ".canonfig", "canonfig.jsonc"), "utf8").replace(/^\/\/.*$/gmu, "")).resources.kagi.keys)
-      .toEqual(resources.kagi.keys);
+    const mirror = JSON.parse(readFileSync(join(followerHome, ".canonfig", "canonfig.jsonc"), "utf8").replace(/^\/\/.*$/gmu, ""));
+    expect(mirror.resources).toEqual(resources);
+    expect(mirror.tools).toEqual(tools);
+    expect(existsSync(join(followerHome, ".skipped.json"))).toBe(false);
+
+    const childArgs = ["-e",
+      `const hash = require("node:crypto").createHash("sha256").update(process.env.EXAMPLE_TOKEN).digest("hex");
+       process.stdout.write(hash + ":" + process.argv.slice(1).join(",")); process.exitCode = 17;`,
+      "--", "--version", "--no-input",
+    ];
+    const launchSource = () => spawnSync(process.execPath, [
+      "--import", pathToFileURL(resolve("node_modules/tsx/dist/loader.mjs")).href, resolve("src/runtime/main.ts"),
+      "--no-input", "tool", "run", "example", "--", ...childArgs,
+    ], {
+      env: { ...process.env, HOME: sourceHome, USERPROFILE: sourceHome, CANONFIG_LOCAL_CREDENTIAL_ROOT: join(sourceHome, "credentials"),
+        EXAMPLE_TOKEN: "inherited", CANONFIG_LOG_FILE: join(sourceHome, ".canonfig", "tool.log") },
+      encoding: "utf8", timeout: 20_000,
+    });
+    const checkLaunch = (child: ReturnType<typeof launchSource>, value: string) => {
+      expect(child.error).toBeUndefined();
+      expect(child.stderr).toBe("");
+      expect(child.status).toBe(17);
+      expect(child.stdout).toBe(`${createHash("sha256").update(value).digest("hex")}:--version,--no-input`);
+    };
+    const checkFollowerLaunch = async (value: string) => {
+      const invocation = await follower.runPromise(prepareToolRun("example", childArgs, { EXAMPLE_TOKEN: "inherited" }));
+      checkLaunch(spawnSync(invocation.command, invocation.args, { env: invocation.env, encoding: "utf8", timeout: 20_000 }), value);
+    };
+    checkLaunch(launchSource(), values.kagi);
+    await checkFollowerLaunch(values.kagi);
     expect(leaks(everythingElse(followerHome, [kagi, firecrawl, parallel]))).toEqual([]);
 
     // The Source projects its own folder from its own store the same way.
@@ -141,8 +180,32 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
     const rotation = await sync("apply");
     expect(JSON.stringify(rotation)).toContain("Converged");
     expect(parseToml(readFileSync(kagi, "utf8"))).toMatchObject({ ui: { theme: "dark" }, auth: { api_key: rotated } });
+    await checkFollowerLaunch(rotated);
     expect(leaks(JSON.stringify(rotation))).toEqual([]);
     expect(leaks(everythingElse(followerHome, [kagi, firecrawl, parallel]))).toEqual([]);
+
+    const beforeOmission = readFileSync(parallel, "utf8");
+    const windowsOnly = { ...resources.parallel, target: { windows: resources.parallel.target.windows } };
+    await profile({ parallel: windowsOnly });
+    await publish();
+    expect(JSON.stringify(await sync("apply"))).toContain("Converged");
+    expect(readFileSync(parallel, "utf8")).toBe(beforeOmission);
+    const localEdit = beforeOmission.replace(values.parallel, "local-auth");
+    await writeFile(parallel, localEdit);
+    await profile({
+      parallel: windowsOnly,
+      collision: { ...resources.parallel, target: { linux: resources.parallel.target.linux } },
+    });
+    await publish();
+    const blocked = await follower.runPromise(Effect.flip(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode: "apply", noInput: false }))));
+    expect(blocked.message).toContain("still owned by harness:resources:parallel");
+    expect(readFileSync(parallel, "utf8")).toBe(localEdit);
+
+    // A later drifted edit still blocks writes when Linux applicability returns.
+    await profile();
+    await publish();
+    expect(JSON.stringify(await sync("plan"))).toContain("drift-conflict");
+    await writeFile(parallel, beforeOmission);
 
     // A secret the Source never stored stops the sync before any write and names the fix.
     await profile({ gitquarry: { kind: "config", target: "~/.config/gitquarry/credentials.toml", format: "toml", keys: { token: { fromSecret: "gitquarry" } } } });

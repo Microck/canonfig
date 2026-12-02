@@ -1489,7 +1489,7 @@ export const configMergeContent = (
           message: `cannot merge config ${target}: ${
             configFailureDetail(
               config.holdsSecrets === true || context.previouslyHeldSecrets === true,
-              error instanceof Error ? error.message : String(error),
+              error instanceof Error ? error : String(error),
             )
           }. The file was left unchanged.`,
         }),

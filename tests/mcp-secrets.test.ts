@@ -22,7 +22,8 @@ import { mcpProxyAuthorization, projectedMcpServer, readMcpProxyBinding } from "
 import type { CanonicalModel, McpServer } from "../src/projection/model.ts";
 import { projectSurfaces } from "../src/projection/plan.ts";
 import { checkMcpEntries } from "../src/runtime/mcp-check.ts";
-import { launchMcp, prepareMcpRun, MCP_REMOTE_VERSION, MCP_RUN_EXIT, npxCliPath, resolveMcpInvocation, resolveMcpValue } from "../src/runtime/mcp-run.ts";
+import { LAUNCH_EXIT, resolveLaunchValue } from "../src/runtime/interactive-process.ts";
+import { launchMcp, prepareMcpRun, MCP_REMOTE_VERSION, npxCliPath, resolveMcpInvocation } from "../src/runtime/mcp-run.ts";
 import { scheduleCommand } from "../src/schedule/schedule-command.ts";
 
 const roots: string[] = [];
@@ -256,7 +257,7 @@ describe("canonfig mcp run", () => {
     expect(() => npxCliPath(join(root, "bin", "node"), "linux", "")).toThrow("Install npm");
     const error = await Effect.runPromise(resolveMcpInvocation(remote, { PATH: "" }, join(root, "bin", "node"), "linux")
       .pipe(Effect.provide(f.machine), Effect.match({ onFailure: (failure) => failure, onSuccess: () => undefined })));
-    expect(error).toMatchObject({ exitCode: MCP_RUN_EXIT.launch, message: expect.stringContaining("Install npm") });
+    expect(error).toMatchObject({ exitCode: LAUNCH_EXIT.launch, message: expect.stringContaining("Install npm") });
   });
 
   it.each(["win32", "linux", "darwin"] as const)("replaces environment aliases only on Windows (%s)", async (platform) => {
@@ -274,7 +275,7 @@ describe("canonfig mcp run", () => {
   it.each(["C:\\Tools\\server.cmd", "C:\\Tools With Spaces\\server.BAT", "server.CmD"])(
     "rejects Windows batch command %s with an actionable error", async (command) => {
       await expect(launchMcp({ command, args: ["%TOKEN%", "!TOKEN!", "& whoami", "\""], env: {} }, "win32"))
-        .rejects.toMatchObject({ name: "McpRunError", exitCode: MCP_RUN_EXIT.launch,
+        .rejects.toMatchObject({ name: "ProcessLaunchError", exitCode: LAUNCH_EXIT.launch,
           message: expect.stringContaining("use node.exe") });
     },
   );
@@ -298,7 +299,7 @@ describe("canonfig mcp run", () => {
     const f = await fixture();
     f.writeConfig({ echo: { ...hashServer, env: { TOKEN: { fromSecret: "missing.token" } } } });
     const child = invoke(f.env);
-    expect(child.status).toBe(MCP_RUN_EXIT.missingSecret);
+    expect(child.status).toBe(LAUNCH_EXIT.missingSecret);
     expect(child.stdout).toBe("");
     expect(child.stderr).toContain("Secret missing.token is missing");
     expect(child.stderr).toContain("canonfig secrets sync");
@@ -310,7 +311,7 @@ describe("canonfig mcp run", () => {
     const server: McpServer = { transport: "stdio", command: "unused", args: [],
       env: { FIRST: { fromSecret: "unknown" }, SECOND: { fromEnv: "ABSENT" } } };
     const error = await Effect.runPromise(resolveMcpInvocation(server, {}).pipe(Effect.provide(f.machine), Effect.flip));
-    expect(error.exitCode).toBe(MCP_RUN_EXIT.missingSecret);
+    expect(error.exitCode).toBe(LAUNCH_EXIT.missingSecret);
   });
 
   it("fails closed when credential storage is unreadable", async () => {
@@ -318,7 +319,7 @@ describe("canonfig mcp run", () => {
     f.writeConfig({ echo: hashServer });
     rmSync(f.credentials, { recursive: true });
     const child = invoke(f.env);
-    expect(child.status).toBe(MCP_RUN_EXIT.storage);
+    expect(child.status).toBe(LAUNCH_EXIT.storage);
     expect(child.stdout).toBe("");
     expect(child.stderr).toContain("Secret github.token could not be read");
     expect(child.stderr).not.toContain(f.token);
@@ -327,9 +328,9 @@ describe("canonfig mcp run", () => {
   it("reports unknown servers and failed executable starts", async () => {
     const f = await fixture();
     f.writeConfig({ echo: { ...hashServer, command: join(f.root, "not-installed") } });
-    expect(invoke(f.env, "unknown").status).toBe(MCP_RUN_EXIT.configuration);
+    expect(invoke(f.env, "unknown").status).toBe(LAUNCH_EXIT.configuration);
     const child = invoke(f.env);
-    expect(child.status).toBe(MCP_RUN_EXIT.launch);
+    expect(child.status).toBe(LAUNCH_EXIT.launch);
     expect(child.stdout).toBe("");
     expect(child.stderr).not.toContain(f.token);
   });
@@ -407,7 +408,7 @@ describe("canonfig mcp proxy", () => {
         }),
       });
     })).pipe(Layer.provide(f.machine));
-    const resolved = await Effect.runPromise(resolveMcpValue({ fromSecret: "github.token" }, {}).pipe(Effect.provide(rotatingStore)));
+    const resolved = await Effect.runPromise(resolveLaunchValue({ fromSecret: "github.token" }, {}, "restart this MCP server").pipe(Effect.provide(rotatingStore)));
     expect(resolved).toBe(replacement);
     expect(reads).toHaveLength(2);
     expect(reads[0]).toBe(f.reference);

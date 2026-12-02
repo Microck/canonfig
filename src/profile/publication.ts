@@ -305,6 +305,7 @@ export const folderProfile = async (folder: string, observedFiles?: ReadonlyMap<
         kind: "tool",
         toolId: id,
         recipes: tool.recipes,
+        env: tool.env,
         login: tool.login ?? { required: false },
         agentInstall: tool.agentInstall,
       },

@@ -22,6 +22,7 @@ import {
   configValueAt,
   configValuesEqual,
   isConfigObject,
+  nestConfigValue,
 } from "./config-value.ts";
 
 export { ConfigRepresentationError } from "./config-value.ts";
@@ -39,14 +40,26 @@ const formatName = { json: "JSON", toml: "TOML", yaml: "YAML" } satisfies Record
 /** The owner-only mode of a config file that holds values resolved from the secret store. */
 export const secretConfigMode = 0o600;
 
+/** Failed verification can report the requested paths without quoting file contents. */
+export class ConfigOwnershipError extends ConfigRepresentationError {
+  constructor(format: ConfigFormat, paths: ReadonlyArray<string>) {
+    super(`cannot edit the ${formatName[format]} file in place without changing values outside the owned keys. Check the requested paths ${paths.map((path) => JSON.stringify(path)).join(", ")} for shared YAML anchors or inline tables, then run synchronization again`);
+  }
+}
+
 /**
  * The detail of a failure to parse, edit or verify a config file. A file that
  * holds resolved secrets gets none of the parser's message: the YAML and TOML
  * parsers quote the offending line, which can be a secret, and the message
- * reaches plans, logs and the state database.
+ * reaches plans, logs and the state database. Ownership failures contain
+ * only the paths the resource requested, so those diagnostics are safe.
  */
-export const configFailureDetail = (holdsSecrets: boolean | undefined, message: string): string =>
-  holdsSecrets === true ? "the details are withheld because the file holds shared secrets" : message;
+export const configFailureDetail = (holdsSecrets: boolean | undefined, failure: string | Error): string => {
+  if (holdsSecrets === true && !(failure instanceof ConfigOwnershipError)) {
+    return "the details are withheld because the file holds shared secrets";
+  }
+  return failure instanceof Error ? failure.message : failure;
+};
 
 /**
  * YAML 1.1 readers (PyYAML, and so Python clients) resolve these plain scalars
@@ -186,7 +199,7 @@ export const setConfigPath = (
   let parent = document;
   for (const segment of segments.slice(0, -1)) {
     const child = parent[segment];
-    if (child === undefined) {
+    if (child === undefined || child === null) {
       const created: ConfigDocument = {};
       parent[segment] = created;
       parent = created;
@@ -259,10 +272,20 @@ const removeYaml = (document: Document, segments: ReadonlyArray<string>): void =
   }
 };
 
-const setYaml = (document: Document, segments: ReadonlyArray<string>, value: ConfigJson): void => {
+const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: ConfigJson): void => {
+  let existing: unknown = document.contents;
+  let depth = 0;
+  while (depth < requested.length && isMap(existing)) {
+    existing = existing.get(requested[depth]!, true);
+    depth += 1;
+  }
+  // Write the mapping where the null lived so the parent node's comment and
+  // anchor can be preserved by the same replacement code as any other edit.
+  const nullParent = depth < requested.length && isScalar(existing) && existing.value === null;
+  const segments = nullParent ? requested.slice(0, depth) : requested;
+  const value = nullParent ? nestConfigValue(requested.slice(depth), desired) : desired;
   const current = configValueAt(yamlMapping(document), segments);
   if (current !== undefined && configValuesEqual(current, value)) return;
-  const existing = document.getIn(segments, true);
   if (isMap(existing) && isConfigObject(value) && isConfigObject(current)) {
     // Edit a mapping key by key so its anchor, comments and untouched entries stay.
     for (const [key, entry] of Object.entries(value)) setYaml(document, [...segments, key], entry);
@@ -366,9 +389,7 @@ export const editConfigText = (
     );
   }
   if (!configValuesEqual(written, expected)) {
-    throw new ConfigRepresentationError(
-      `cannot edit the ${formatName[format]} file in place without changing values outside the owned keys; an owned key probably shares a YAML anchor or an inline table with other values. Move the owned keys out of the shared value, then run synchronization again`,
-    );
+    throw new ConfigOwnershipError(format, [...removes, ...edit.sets.map(({ path }) => path)]);
   }
   return output;
 };

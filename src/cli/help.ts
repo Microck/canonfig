@@ -64,6 +64,16 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     ],
   },
   {
+    title: "Tool launcher",
+    areas: ["tool"],
+    usage: ["tool run <id> [-- <args...>]"],
+    notes: [
+      "Launch a declared tool with secrets from tools.<id>.env in its environment.",
+      "Pass all child arguments after --. The command returns the child's exit code.",
+      "Exit 20: missing secret; 21: credential store unavailable; 22: child could not start.",
+    ],
+  },
+  {
     title: "Browser interface",
     areas: ["ui"],
     usage: [uiUsage],

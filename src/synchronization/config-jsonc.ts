@@ -260,12 +260,13 @@ export const setJsoncValue = (text: string, segments: ReadonlyArray<string>, val
     if (found === undefined) {
       return insertMember(text, node, segments[index]!, nestConfigValue(segments.slice(index + 1), value));
     }
-    if (index === segments.length - 1) {
-      const target = found.member.value;
+    const target = found.member.value;
+    if (index === segments.length - 1 || (target.kind === "scalar" && text.slice(target.start, target.end) === "null")) {
+      const replacement = nestConfigValue(segments.slice(index + 1), value);
       const keyLine = lineStart(text, found.member.keyStart);
       const rendered = text.slice(keyLine, found.member.keyStart).trim().length === 0
-        ? render(value, indentationAt(text, found.member.keyStart), indentUnit(text), eolOf(text))
-        : JSON.stringify(value);
+        ? render(replacement, indentationAt(text, found.member.keyStart), indentUnit(text), eolOf(text))
+        : JSON.stringify(replacement);
       return text.slice(0, target.start) + rendered + text.slice(target.end);
     }
     node = found.member.value;

@@ -15,6 +15,7 @@ import {
   ResourceKind as ResourceKindSchema,
   AgentInstallBounds,
   ConfigValue,
+  ToolEnvironment,
   ToolRecipeRef,
   policyCompatibleWithKind,
   type Platform,
@@ -125,7 +126,7 @@ export type ResourceSpecInput =
   | { readonly kind: "file"; readonly source: string; readonly executable?: boolean | undefined; readonly mode?: number | undefined }
   | { readonly kind: "config"; readonly format: "toml" | "json" | "yaml"; readonly keys: ReadonlyArray<{ readonly path: string; readonly value: ConfigValue }> }
   | { readonly kind: "skill"; readonly name: string; readonly files: ReadonlyArray<ManagedFileInput> }
-  | { readonly kind: "tool"; readonly toolId: string; readonly recipes: ReadonlyArray<{ readonly platform: Platform; readonly method: RecipeMethod; readonly package: string; readonly version?: string | undefined; readonly versionPolicy?: RecipeVersionPolicy | undefined; readonly indexPolicy?: RecipeIndexPolicy | undefined; readonly buildPolicy?: Schema.Schema.Type<typeof BuildPolicySchema> | undefined; readonly source?: RecipeSource | undefined; readonly upstream?: string | undefined; readonly architecture?: string | undefined; readonly artifactDigest?: string | undefined; readonly entrypoint?: string | undefined; readonly dependencyPolicy?: string | undefined; readonly executionContext?: string | undefined }>; readonly login?: { readonly required: boolean; readonly howTo?: string | undefined } | undefined; readonly agentInstall?: { readonly paths: ReadonlyArray<string>; readonly origins?: ReadonlyArray<string> | undefined } | undefined }
+  | { readonly kind: "tool"; readonly toolId: string; readonly env?: ToolEnvironment | undefined; readonly recipes: ReadonlyArray<{ readonly platform: Platform; readonly method: RecipeMethod; readonly package: string; readonly version?: string | undefined; readonly versionPolicy?: RecipeVersionPolicy | undefined; readonly indexPolicy?: RecipeIndexPolicy | undefined; readonly buildPolicy?: Schema.Schema.Type<typeof BuildPolicySchema> | undefined; readonly source?: RecipeSource | undefined; readonly upstream?: string | undefined; readonly architecture?: string | undefined; readonly artifactDigest?: string | undefined; readonly entrypoint?: string | undefined; readonly dependencyPolicy?: string | undefined; readonly executionContext?: string | undefined }>; readonly login?: { readonly required: boolean; readonly howTo?: string | undefined } | undefined; readonly agentInstall?: { readonly paths: ReadonlyArray<string>; readonly origins?: ReadonlyArray<string> | undefined } | undefined }
   | { readonly kind: "credential"; readonly reference: string };
 
 export type VerificationInput =
@@ -173,7 +174,7 @@ export type PublishedResourceSpec =
   | { readonly kind: "file"; readonly blob: BlobId; readonly bytes: number; readonly executable: boolean; readonly mode?: number | undefined }
   | { readonly kind: "config"; readonly format: "toml" | "json" | "yaml"; readonly keys: ReadonlyArray<{ readonly path: string; readonly value: ConfigValue }> }
   | { readonly kind: "skill"; readonly name: string; readonly files: ReadonlyArray<PublishedSkillFile> }
-  | { readonly kind: "tool"; readonly toolId: string; readonly recipes: Extract<ResourceSpecInput, { readonly kind: "tool" }>["recipes"]; readonly login?: Extract<ResourceSpecInput, { readonly kind: "tool" }>["login"]; readonly agentInstall?: Extract<ResourceSpecInput, { readonly kind: "tool" }>["agentInstall"] }
+  | { readonly kind: "tool"; readonly toolId: string; readonly env?: ToolEnvironment | undefined; readonly recipes: Extract<ResourceSpecInput, { readonly kind: "tool" }>["recipes"]; readonly login?: Extract<ResourceSpecInput, { readonly kind: "tool" }>["login"]; readonly agentInstall?: Extract<ResourceSpecInput, { readonly kind: "tool" }>["agentInstall"] }
   | { readonly kind: "credential"; readonly reference: string };
 
 export interface PublishedResource {
@@ -231,6 +232,7 @@ export const ResourceSpecInputSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("tool"),
     toolId: ToolId,
+    env: Schema.optional(ToolEnvironment),
     recipes: Schema.Array(ToolRecipeRef),
     login: Schema.optional(AuthoringLoginSchema),
     agentInstall: Schema.optional(AgentInstallBounds),
@@ -358,6 +360,7 @@ export const PublishedResourceSpecSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("tool"),
     toolId: ToolId,
+    env: Schema.optional(ToolEnvironment),
     recipes: Schema.Array(ToolRecipeRef),
     login: Schema.optional(AuthoringLoginSchema),
     agentInstall: Schema.optional(AgentInstallBounds),
@@ -1215,12 +1218,13 @@ const normalizeResourceSpec = (spec: ResourceSpecInput): ResourceSpecInput => {
         }),
         login: spec.login ?? { required: false },
       };
-      if (spec.agentInstall === undefined) return normalized;
+      const withEnvironment = spec.env === undefined ? normalized : { ...normalized, env: spec.env };
+      if (spec.agentInstall === undefined) return withEnvironment;
       const paths = uniqueSorted(spec.agentInstall.paths);
       const agentInstall = spec.agentInstall.origins === undefined
         ? { paths }
         : { paths, origins: uniqueSorted(spec.agentInstall.origins) };
-      return { ...normalized, agentInstall };
+      return { ...withEnvironment, agentInstall };
     }
     case "credential":
       return { kind: spec.kind, reference: spec.reference };

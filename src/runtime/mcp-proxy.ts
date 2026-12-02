@@ -20,7 +20,7 @@ import {
 } from "../projection/mcp-launcher.ts";
 import type { RemoteMcpServer } from "../projection/model.ts";
 import { parseMcpProxyArguments } from "./command-routing.ts";
-import { MCP_RUN_EXIT, McpRunError, resolveMcpValue } from "./mcp-run.ts";
+import { LAUNCH_EXIT, ProcessLaunchError, resolveLaunchValue } from "./interactive-process.ts";
 import type { ManagedCommandLease } from "./self-update/coordination.ts";
 
 const clientHeaders = [
@@ -46,11 +46,11 @@ const connectionHeaders = (message: IncomingMessage): ReadonlySet<string> =>
 const upstreamHeaders = (server: RemoteMcpServer, headers: Headers) =>
   Effect.gen(function*() {
     for (const [name, value] of Object.entries(server.headers)) {
-      if (blockedUpstreamHeaders.has(name.toLowerCase())) return yield* Effect.fail(new McpRunError(
+      if (blockedUpstreamHeaders.has(name.toLowerCase())) return yield* Effect.fail(new ProcessLaunchError(
         "MCP proxy upstream configuration contains a transport header.",
-        MCP_RUN_EXIT.configuration,
+        LAUNCH_EXIT.configuration,
       ));
-      headers.set(name, yield* resolveMcpValue(value, process.env));
+      headers.set(name, yield* resolveLaunchValue(value, process.env, "restart this MCP server"));
     }
     return headers;
   });
@@ -185,7 +185,7 @@ const serve = (
       if (route === undefined) return reject(response, 404, "MCP proxy route not found.");
       if ("expired" in route) return reject(response, 404, "MCP session expired. Initialize a new session.");
       const { headers } = route;
-      if (headers instanceof McpRunError) return reject(response, 503, headers.message);
+      if (headers instanceof ProcessLaunchError) return reject(response, 503, headers.message);
       // Forward to the configured destination verbatim. Client paths, query
       // strings, Host and Authorization can never select an upstream.
       const upstream = await requestUpstream(route.url, method, headers, request, abort.signal);
@@ -209,7 +209,7 @@ const serve = (
             resolve();
           });
         }),
-        catch: () => new McpRunError(`Cannot bind the MCP proxy at ${origin}. Stop the process already using this port or choose a free port before first start.`, MCP_RUN_EXIT.launch),
+        catch: () => new ProcessLaunchError(`Cannot bind the MCP proxy at ${origin}. Stop the process already using this port or choose a free port before first start.`, LAUNCH_EXIT.launch),
       }),
       () => Effect.promise(() => new Promise<void>((resolve) => {
         server.close(() => resolve());
@@ -225,21 +225,21 @@ export const runMcpProxy = (
   Effect.scoped(Effect.gen(function*() {
     const parsed = parseMcpProxyArguments(args);
     if (parsed === undefined) {
-      return yield* Effect.fail(new McpRunError("Usage: canonfig mcp proxy [--port <1-65535>]", MCP_RUN_EXIT.configuration));
+      return yield* Effect.fail(new ProcessLaunchError("Usage: canonfig mcp proxy [--port <1-65535>]", LAUNCH_EXIT.configuration));
     }
     const requested = parsed.port;
     const machine = yield* MachineState;
     const directories = yield* machine.userDirectories().pipe(Effect.mapError(() =>
-      new McpRunError("Home directory is unavailable.", MCP_RUN_EXIT.configuration)));
+      new ProcessLaunchError("Home directory is unavailable.", LAUNCH_EXIT.configuration)));
     const folder = join(directories.home.absolute, ".canonfig");
     // A new Follower needs a local binding to plan its first projection,
     // before it has an applied MCP configuration to serve.
     const binding = yield* Effect.tryPromise({
       try: () => readMcpProxyBinding(folder),
-      catch: () => new McpRunError(`Cannot read the private MCP proxy binding. Check ${mcpProxyBindingFile} in the Canonical Folder.`, MCP_RUN_EXIT.configuration),
+      catch: () => new ProcessLaunchError(`Cannot read the private MCP proxy binding. Check ${mcpProxyBindingFile} in the Canonical Folder.`, LAUNCH_EXIT.configuration),
     });
     if (binding !== undefined && requested !== undefined && requested !== binding.port) {
-      return yield* Effect.fail(new McpRunError(`This machine's MCP proxy is configured for port ${binding.port}. Start it without --port.`, MCP_RUN_EXIT.configuration));
+      return yield* Effect.fail(new ProcessLaunchError(`This machine's MCP proxy is configured for port ${binding.port}. Start it without --port.`, LAUNCH_EXIT.configuration));
     }
     const selected = binding ?? newMcpProxyBinding(requested ?? mcpProxyDefaultPort);
     yield* serve(folder, selected, hold);
@@ -251,9 +251,9 @@ export const runMcpProxy = (
       content: new TextEncoder().encode(JSON.stringify(selected)),
       mode: 0o600,
       noReplace: true,
-    }).pipe(Effect.mapError(() => new McpRunError(
+    }).pipe(Effect.mapError(() => new ProcessLaunchError(
       "Cannot create the private MCP proxy binding. Check the Canonical Folder or retry after the other start finishes.",
-      MCP_RUN_EXIT.configuration,
+      LAUNCH_EXIT.configuration,
     )));
     yield* Effect.sync(() => output(`MCP proxy listening at ${mcpProxyUrl(selected.port).origin}.\n`));
     return yield* Effect.never;

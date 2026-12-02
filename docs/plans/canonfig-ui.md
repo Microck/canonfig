@@ -50,6 +50,8 @@ The production entry is `ui/src/live-app.tsx`, selected through Vite's build-sel
 | `sync --no-backup` | CLI override. The GUI uses the machine’s backup setting and discloses takeovers during review. | Same CLI override and GUI review | Same CLI override and GUI review |
 | Follower enrollment `--timeout-ms` and tunnel executable/arguments | Follower-only | CLI overrides for timeout and SSH process. Enrollment and Tunnel screens provide the routine workflow with defaults. | Enroll and connect with default settings in Setup. |
 | Machine-readable preview and submission (`report-issue`) | CLI | CLI | CLI |
+| Launch a tool with secret-backed environment variables | Profile → Tools → Edit JSON, Secrets to store values, then `canonfig tool run <id>` in the terminal | Apply the Source's setting in Sync, then launch it from the terminal | Terminal launcher available when a Canonical Folder declares the tool |
+| Author a platform-specific resource target | Profile → Items → Use different paths by platform | Existing Sync plan and apply | Available after setup |
 | Launch an MCP server with `canonfig mcp run` | Harness-managed CLI process | Harness-managed CLI process | Harness-managed CLI process |
 | Supervise the shared Streamable HTTP MCP proxy | `canonfig mcp proxy` in the login session | `canonfig mcp proxy` in the login session | The same command can start before the first sync |
 | Enable the proxy for an MCP server | Profile → MCP server → Edit MCP JSON | Apply the Source's setting using Sync, or use the JSON editor in Local settings for an allowed local MCP entry | Available in Profile after Source setup |

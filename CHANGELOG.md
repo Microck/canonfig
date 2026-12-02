@@ -17,6 +17,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 - Status reports the last completed run and any open recovery on every machine. It also shows the authorized revision on a Follower Machine and watcher state on a Source Machine or before setup.
 - Status, sync, recovery, abandonment and setup report the next steps they can identify. An apply command in this output includes the plan digest it applies.
+- A resource can use different target paths on Linux, macOS, and Windows. Leaving a platform out skips the resource and keeps any output already applied there.
+- Config resources can set nested keys under a null value in YAML or JSON while keeping unrelated settings.
+
+### Shared secrets
+
+- Run a tool with `canonfig tool run` to pass shared secrets to that tool as environment variables.
 
 ## v7.10.2 - 2026-12-01
 

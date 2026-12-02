@@ -416,6 +416,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
       }
       continue;
     }
+    if (item.entry !== undefined) entries.push(item.entry);
     const tool = hydration.desired.kind === "tool" ? hydration.desired : undefined;
     // `agentInstall.paths` are authored once for every follower, so `~`
     // means this follower's home. Resolving them here gives the Agent Task,

@@ -62,6 +62,22 @@ describe("shared profile authoring", () => {
       assert.deepEqual(itemWrite(state, entry.resource, entry.resource, entry.exact).edits, []);
     }
   });
+  it("changes a portable target to a platform map and edits that map after reloading", () => {
+    const config = { kind: "config", target: "~/settings.json", format: "json", keys: { enabled: true } };
+    const state = snapshot("AGENTS.md", "", { resources: { prefs: config } });
+    const entry = authoredItems(state).find(({ resource }) => resource.id === "resources/prefs")!;
+    const detail = { Type: "config", Format: "json", "Linux target": "~/.config/prefs.json", "Windows target": "~/AppData/Roaming/prefs.json" };
+    const target = { linux: detail["Linux target"], windows: detail["Windows target"] };
+    assert.deepEqual(itemWrite(state, entry.resource, { ...entry.resource, detail }).edits, [
+      { path: ["resources", "prefs", "target"], value: target },
+    ]);
+    const revised = snapshot("AGENTS.md", "", { resources: { prefs: { ...config, target } } });
+    const saved = authoredItems(revised).find(({ resource }) => resource.id === "resources/prefs")!;
+    assert.equal(saved.exact, undefined);
+    assert.deepEqual(saved.resource.detail, detail);
+    const edited = { ...saved.resource, detail: { ...saved.resource.detail, "Windows target": "" } };
+    assert.deepEqual(itemWrite(revised, saved.resource, edited).edits, [{ path: ["resources", "prefs", "target", "windows"] }]);
+  });
   it("enables the proxy and preserves the harness selection when a structured MCP draft switches to JSON", () => {
     const state: GuiProfileSnapshot = {
       config: { mcp: { server: { transport: "stdio", command: "node", args: ["mcp.js"] } } },

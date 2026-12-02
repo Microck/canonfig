@@ -81,6 +81,23 @@ function nodeShimArgs(shim: string): string[] | undefined {
   return jsFile.test(script) && statSync(script).isFile() ? [...flags, script] : undefined;
 }
 
+const nodeShimInvocation = (invocation: Command, size: number, node: string): Command | undefined => {
+  // Generated shims are small. Avoid reading an arbitrary batch program into memory.
+  if (size > 64 * 1024) return undefined;
+  const args = nodeShimArgs(invocation.command);
+  return args ? { command: node, args: [...args, ...invocation.args] } : undefined;
+};
+
+/** Translate a discovered npm .cmd shim without letting cmd.exe interpret its arguments. */
+export function windowsNpmShimCommand(invocation: Command, node = process.execPath): Command | undefined {
+  try {
+    const stat = statSync(invocation.command);
+    return stat.isFile() ? nodeShimInvocation(invocation, stat.size, node) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Resolve installed npm launchers without passing any arguments through cmd.exe. */
 export function windowsNpmCommand(
   invocation: Command, environment: Readonly<Record<string, string | undefined>>, node = process.execPath,
@@ -103,10 +120,7 @@ export function windowsNpmCommand(
       const shim = base + ".cmd";
       const stat = statSync(shim, { throwIfNoEntry: false });
       if (!stat?.isFile()) continue;
-      // Generated shims are small. Avoid reading an arbitrary batch program into memory.
-      if (stat.size > 64 * 1024) return invocation;
-      const args = nodeShimArgs(shim);
-      return args ? { command: node, args: [...args, ...invocation.args] } : invocation;
+      return nodeShimInvocation({ ...invocation, command: shim }, stat.size, node) ?? invocation;
     } catch {
       // An unreadable shim or a missing target cannot be translated.
       return invocation;
