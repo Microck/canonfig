@@ -369,6 +369,11 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
   const invitation = join(source.home, "invitation");
   success(source.invoke(["source", "invite", "--endpoint", `https://127.0.0.1:${port}`, "--output", invitation]));
   success(follower.invoke(["follower", "enroll", "--stdin", "--name", "GUI follower"], readFileSync(invitation, "utf8")));
+  const watchRefusal = follower.invoke(["watch", "--json"]);
+  expect(watchRefusal.status).toBe(2);
+  expect(JSON.parse(watchRefusal.stderr)).toMatchObject({
+    command: "watch", category: "usage-or-configuration",
+  });
   const api = await gui(follower);
   for (const path of ["/api/imports/preview", "/api/imports"]) {
     const input = { base64: "YWJj", replace: true };

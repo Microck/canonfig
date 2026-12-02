@@ -1754,44 +1754,49 @@ const followerCommandsLayer = (
           Effect.andThen(mapFailure(schedules.remove())),
           Effect.map(payload),
         ),
-      watch: (input) => Effect.gen(function*() {
-        yield* refuseFollowerWatch;
-        // One pass is the ordinary unattended apply. A failed pass is reported
-        // and recorded, and the watcher waits for the next change; only a
-        // change of role, or a defect, stops it.
-        const pass = async (): Promise<WatchPass> => {
-          const release = input.hold();
-          try {
-            // Enrolling while the watcher runs turns this folder into a mirror: stop.
-            const refusal = await Effect.runPromise(refuseFollowerWatch.pipe(Effect.flip, Effect.option));
-            if (Option.isSome(refusal)) throw refusal.value;
-            const result = await Effect.runPromise(service.synchronize({ mode: "apply", noInput: true }).pipe(
-              Effect.match({
-                onSuccess: (): WatchPass => ({ at: new Date().toISOString(), outcome: "applied", message: "applied the Canonical Folder" }),
-                onFailure: (failure): WatchPass => ({ at: new Date().toISOString(), outcome: "failed", message: failure.message, category: failure.category }),
-              }),
-            ));
-            await Effect.runPromise(recordWatchPass(stateDirectory, result).pipe(Effect.ignore));
-            return result;
-          } finally {
-            release();
-          }
-        };
-        // Interrupting the command (SIGINT, SIGTERM) aborts the watcher and then
-        // waits for it, so a pass that is applying finishes before the runtime
-        // tears down its layers. Effect.tryPromise would not wait.
-        let stoppedBy: CliCommandFailure | undefined;
-        yield* runCancellablePromise((signal) =>
-          watchFolder(folderOf(statePath), pass, input.report, signal).catch((cause: Error) => {
-            stoppedBy = cause instanceof CliCommandFailure ? cause : new CliCommandFailure({
-              category: "internal",
-              message: `the folder watcher stopped: ${cause.message}`,
-            });
-          })
+      watch: (input) => {
+        const operation = Effect.gen(function*() {
+          // One pass is the ordinary unattended apply. A failed pass is reported
+          // and recorded, and the watcher waits for the next change; only a
+          // change of role, or a defect, stops it.
+          const pass = async (): Promise<WatchPass> => {
+            const release = input.hold();
+            try {
+              // Enrolling while the watcher runs turns this folder into a mirror: stop.
+              const refusal = await Effect.runPromise(refuseFollowerWatch.pipe(Effect.flip, Effect.option));
+              if (Option.isSome(refusal)) throw refusal.value;
+              const result = await Effect.runPromise(service.synchronize({ mode: "apply", noInput: true }).pipe(
+                Effect.match({
+                  onSuccess: (): WatchPass => ({ at: new Date().toISOString(), outcome: "applied", message: "applied the Canonical Folder" }),
+                  onFailure: (failure): WatchPass => ({ at: new Date().toISOString(), outcome: "failed", message: failure.message, category: failure.category }),
+                }),
+              ));
+              await Effect.runPromise(recordWatchPass(stateDirectory, result).pipe(Effect.ignore));
+              return result;
+            } finally {
+              release();
+            }
+          };
+          // Interrupting the command (SIGINT, SIGTERM) aborts the watcher and then
+          // waits for it, so a pass that is applying finishes before the runtime
+          // tears down its layers. Effect.tryPromise would not wait.
+          let stoppedBy: CliCommandFailure | undefined;
+          yield* runCancellablePromise((signal) =>
+            watchFolder(folderOf(statePath), pass, input.report, signal).catch((cause: Error) => {
+              stoppedBy = cause instanceof CliCommandFailure ? cause : new CliCommandFailure({
+                category: "internal",
+                message: `the folder watcher stopped: ${cause.message}`,
+              });
+            })
+          );
+          if (stoppedBy !== undefined) return yield* stoppedBy;
+          return payload({ stopped: true });
+        });
+        return refuseFollowerWatch.pipe(
+          Effect.andThen(withRunLock(watcherLease, "watch", operation)),
+          Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)),
         );
-        if (stoppedBy !== undefined) return yield* stoppedBy;
-        return payload({ stopped: true });
-      }).pipe((operation) => mapFailure(withRunLock(watcherLease, "watch", operation))),
+      },
       // Exit codes follow `source service status`: a watcher that is installed
       // but not applying changes needs a person (3), a stale definition is drift (4).
       watchStatus: () => mapFailure(watches.status()).pipe(Effect.flatMap((status) =>
