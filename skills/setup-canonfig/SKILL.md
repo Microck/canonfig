@@ -18,8 +18,9 @@ On the user's computer, run `canonfig --version`, `canonfig status --json`, and
   then ask before running `npm install --global @microck/canonfig` and
   `canonfig doctor --no-input --timeout-ms 5000`. If you can only see a
   sandbox, say so and hand off the commands instead.
-- If this machine is already a Source Machine or Follower Machine, show its
-  current state and switch to [operate-canonfig](../operate-canonfig/SKILL.md).
+- If `data.machineRole.role` in the status output is `source` or `follower`,
+  show its state and switch to [operate-canonfig](../operate-canonfig/SKILL.md).
+  Section 4 there holds the exit code table for every command below.
 - If `~/.canonfig/` already holds unenrolled local config, start from it.
 - Read known global config files and skill directories for installed harnesses
   using detected roots and the installed version's adapters. Parse configs as
@@ -44,18 +45,16 @@ and opens the preview; applying changes always requires its own approval.
 
 **1. Are you syncing harnesses on this computer, or across multiple machines?**
 
-Default recommendation: **Just this computer** (fastest way to start; no
-server, enrollment, or schedule required, and you can turn it into a Source
-Machine later).
+Default recommendation: **Just this computer** (no server, enrollment, or
+schedule required, and it can become a Source Machine later).
 
 1. Just this computer: share config across harnesses here via `~/.canonfig/`.
 2. Source Machine: own `~/.canonfig/` here and publish signed revisions to other computers.
 3. Follower Machine: receive config from an existing Source Machine.
 
-If the user picks **2**, read [references/source.md](references/source.md) and
-follow it from here. If they pick **3**, read
-[references/follower.md](references/follower.md) and follow it from here.
-Otherwise continue below for local setup.
+If the user picks **2**, follow [references/source.md](references/source.md)
+from here. If they pick **3**, follow
+[references/follower.md](references/follower.md). Otherwise continue below.
 
 **2. Which harness do you use most?**
 
@@ -98,9 +97,10 @@ Check `canonfig --help` and the
 [harness reference](https://canonfig.micr.dev/docs/reference/harnesses/) for
 the installed schema. Start a new local folder with
 `{"version":1,"harnesses":[...]}` in `canonfig.jsonc`, shared instructions in
-`AGENTS.md`, and complete skill trees in `skills/<name>/`. Translate only reviewed items. Map MCP credentials to `{ "fromSecret": "name" }`
-(for shared secrets) or `{ "fromEnv": "NAME" }`, never plaintext tokens or API
-keys, and list any missing env vars or unsupported options in the review. Sync
+`AGENTS.md`, and complete skill trees in `skills/<name>/`. Translate only
+reviewed items. Map MCP credentials to `{ "fromSecret": "name" }` (for shared
+secrets) or `{ "fromEnv": "NAME" }`, never plaintext tokens or API keys, and
+list any missing env vars or unsupported options in the review. Sync
 each tool login with the tool-login steps in
 [operate-canonfig](../operate-canonfig/SKILL.md). Avoid
 OS-specific absolute paths in shared MCPs or hooks, declare `tools` plus
@@ -110,8 +110,8 @@ before migrating it.
 - To keep all native MCP lists untouched, set `preserveMcp: true` in
   `~/.canonfig/local/local.jsonc`. To preserve individual harnesses when the
   preview shows unwanted removals, offer
-  `canonfig local mcp preserve --harness <id>`. Note that `preserveMcp` freezes
-  MCP projection until explicitly re-enabled with `canonfig local mcp project`.
+  `canonfig local mcp preserve --harness <id>`. `preserveMcp` freezes MCP
+  projection until re-enabled with `canonfig local mcp project`.
 - To keep destination-only instructions or skills alongside shared ones, use
   `local.appendLocal` (it does not merge MCP lists or resolve skill name
   conflicts). Clean runtime clutter (`__pycache__`, `.DS_Store`) and resolve
@@ -121,7 +121,9 @@ Draft privately. For a first-time setup, preview in a disposable `HOME` with
 copies of affected configs (isolating state and every harness root override).
 When existing Canonfig ownership is present, preview against the live Canonical
 Folder; if that needs draft files in `~/.canonfig/`, ask to stage only those
-files with backups first, then run `canonfig sync --plan --json`.
+files with backups first, then run `canonfig sync --plan --json`. It exits 0
+even with blockers: resolve any `drift-conflict` or `human-action` in
+`data.plan.actions[].detail.kind` before offering to apply.
 
 Always show the full category summary (including unchanged categories):
 
@@ -153,17 +155,15 @@ changes.
 
 Write the approved `~/.canonfig/` folder (and any `local/local.jsonc` settings)
 on the real machine if it was drafted in a disposable `HOME`, then run
-`canonfig sync --plan --json` on the real machine. If additions, removals, or
-targets differ from the approved preview, show the updated diff and ask again.
-Keep Takeover Snapshots enabled, then run
-`canonfig sync --apply --no-input --json`. Leave recovery evidence intact if
-the run stops or reports drift.
+`canonfig sync --plan --json` there. If additions, removals, or targets differ
+from the approved preview, show the updated diff and ask again. Keep Takeover
+Snapshots enabled, then run `canonfig sync --apply --no-input --json`. On a
+nonzero exit, leave recovery evidence intact and follow the exit code table.
 
-Re-run `canonfig sync --plan --json` to confirm zero pending changes, and
-inspect the projected output for each harness. If the user asks whether MCPs
-work, check initialization and tool listing on approved servers and report
-configuration and connectivity separately (without invoking MCP tools or hooks
-as a test).
+Re-run `canonfig sync --plan --json` to confirm `data.plan.actions` is empty,
+and inspect the projected output for each harness. If the user asks whether
+MCPs work, check initialization and tool listing on approved servers and report
+configuration and connectivity separately. Leave MCP tools and hooks uninvoked.
 
 End with:
 

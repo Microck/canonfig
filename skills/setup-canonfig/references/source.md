@@ -2,7 +2,8 @@
 
 A **Source Machine** owns `~/.canonfig/`, signs immutable **Profile Revisions**,
 and serves them to **Follower Machines**. A machine is a Source or a Follower,
-never both.
+never both: an enrolled Follower refuses to become a Source (exit 2). Exit codes are in
+[operate-canonfig](../../operate-canonfig/SKILL.md), section 4.
 
 ## 1. Preflight and bootstrap plan
 
@@ -58,16 +59,15 @@ Keep these rules while authoring:
   Follower. Avoid OS-specific absolute paths (such as `/home/...`) in shared
   entries, and link every stdio MCP binary to a `tools.<id>` entry via
   `requires`.
-- Run `canonfig source scan` (read-only) to discover `tools` entries, review
-  each proposal and its exact pinned `version` against target platforms (avoid
-  Linux-only npm packages on macOS/Windows and avoid stale pins that downgrade
-  newer local CLIs), and add `login: { "required": true, "howTo": "..." }` for
-  CLIs that still need authentication after install. Run
-  `canonfig source scan --write` only after approval.
+- Run `canonfig source scan` (read-only) and review its `tools` proposals as
+  **Discover tools** in
+  [multi-machine](../../operate-canonfig/references/multi-machine.md)
+  describes. Run `canonfig source scan --write` only after approval.
 - Strip runtime or OS artifacts (`__pycache__`, `*.pyc`, `.DS_Store`) from
   `skills/` trees before publishing.
 
-Plan and apply on the Source first so the user sees every takeover surface:
+Plan on the Source first so the user sees every takeover surface. Apply
+after they approve the plan:
 
 ```bash
 canonfig sync --plan
@@ -109,6 +109,6 @@ explicit approval.
 ## Completion check
 
 Report the Source identity, profile/revision ID, projected harnesses, Takeover
-Snapshot path, and service status (`running` / `serving`). Remind the user
+Snapshot path, and service state (`running`). Remind the user
 that `~/.canonfig/` is their single authoring folder and `canonfig source
 publish` ships reviewed edits to Followers.

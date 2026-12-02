@@ -1,11 +1,43 @@
 # Canonfig architecture
 
-Canonfig is a one-way configuration synchronizer for AI-assisted development machines. A Source Machine publishes an immutable Machine Profile. Each Follower Machine plans, applies, and verifies that profile while preserving declared local configuration and any modified skill that Canonfig previously installed.
+Canonfig is a one-way configuration synchronizer for AI-assisted development machines. A Source Machine publishes its Machine Profile as immutable Profile Revisions. Each Follower Machine plans, applies, and verifies a Profile Revision while preserving declared local configuration and any modified skill that Canonfig previously installed.
 
 The Configuration Agent is part of the product contract, but it is not the source of truth. Deterministic code owns discovery evidence, policy, execution, verification, and history. The agent resolves work only when Canonfig cannot select one safe action from declared facts.
 
 > [!IMPORTANT]
 > This document defines the accepted architecture.
+
+## How to read this system
+
+Read the system as six layers. Each layer answers one question and names the next.
+
+1. Vocabulary. The [domain glossary](../AGENTS.md#domain-glossary) defines the terms. This document uses them as defined there.
+2. Contract. [CLI contract](#cli-contract) defines what every command returns: one `canonfig.cli/v1` envelope and one of eight exit codes. `canonfig --help` lists every command.
+3. Situation. `canonfig status --json` reports the machine's role. On a Follower Machine it also reports enrollment, any open Synchronization Run and the completion receipt. `canonfig harnesses --json` and `canonfig doctor --json` add Target Harness detection and readiness probes.
+4. Plan. `canonfig sync --plan --json` returns the planned actions and changes no managed target. See [Synchronization flow](#synchronization-flow).
+5. Run. `canonfig sync --apply --json` records the plan, applies it and returns one outcome. See [Failure and recovery](#failure-and-recovery).
+6. Receipt. `completionReceipt` in `canonfig status --json` holds the evidence for Convergence. See [Scheduling](#scheduling).
+
+The table takes each glossary term to the module that owns it, the command that reads or changes it, what that command reports, and the record that outlives the process. The tables it names are in `~/.canonfig/state.sqlite`. [Deep modules](#deep-modules) describes the modules.
+
+| Glossary term | Owning module | Command | Outcome or exit code | Durable record |
+|---|---|---|---|---|
+| Source Machine, Follower Machine | Enrollment, StateRepository | `canonfig source init` or `canonfig follower enroll` sets the role. `canonfig status --json` reads it. | `data.machineRole.role`. Exit 2 when a command belongs to the other role. | `enrollment_source`, `follower_sync_configuration` |
+| Machine Profile, Canonical Folder | ProfileCatalog. The loader is `src/projection/folder.ts`. | `canonfig setup plan`, `approve` and `apply` scaffold the folder. A person or the GUI edits it. | Exit 2 when the folder does not load. | `~/.canonfig/canonfig.jsonc` and the item files beside it |
+| Profile Change Proposal, Installation Recipe | ProfileCatalog `scan` | `canonfig source scan`. `--write` adds the accepted `tools` entries. | The proposal in `data.tools`, with `data.evidence`. | `tools.<id>` in `canonfig.jsonc` |
+| Profile Revision, Profile Resource | ProfileCatalog `publish` | `canonfig source publish --reviewer <name>`. `canonfig profile list` and `canonfig profile show <revision-id>` read it. | The revision in `data`. Exit 2 when a resource fails validation. | `profile_revisions`, `revision_approvals`, `resource_blob_manifests`, `resource_blob_chunks` |
+| Follower Identity, Follower Group | Enrollment | `canonfig source invite`, `canonfig follower enroll`, `canonfig source revoke <follower-id>`, `canonfig follower unenroll`. `--group` on `source invite` sets the groups. | Exit 5 when an invitation or credential is rejected. | `enrollment_invitations`, `followers`, `follower_credentials` |
+| Observed State, Apply Policy | Synchronization, MachineState | `canonfig sync --plan` | The planned actions in `data.plan.actions`. Exit 0. | None. A plan persists no revision, journal or resource record. |
+| Synchronization Run | Synchronization, StateRepository | `canonfig sync --apply`, `canonfig restore` and `canonfig import` start one. `canonfig recover` resumes one. `canonfig abandon` closes one without rollback. | `data.outcome.outcome`: `Converged` exits 0, `HumanActionRequired` 3, `FollowerDrift` 4, `Failed` and `Interrupted` 7. | `synchronization_runs`, `run_actions`, `action_journal` |
+| Follower Drift | Synchronization | `canonfig sync --plan` lists it. `canonfig sync --apply` stops on it. | Plan actions of kind `drift-conflict`. Then outcome `FollowerDrift`, exit 4, with `data.outcome.conflicts`. | `drift_records` |
+| Human Action Required | Synchronization | `canonfig sync --plan` lists it. `canonfig sync --apply` reports it. | Plan actions of kind `human-action`. Then outcome `HumanActionRequired`, exit 3, with `reason` and `instructions` in `data.outcome.actions`. | `outcome_json` in `synchronization_runs` |
+| Applied Resource Record | StateRepository | `canonfig sync --apply` writes it after verification. | No output of its own. The drift rule reads it on the next plan. | `applied_resources` |
+| Convergence | Synchronization, StateRepository | `canonfig status --json` on a Follower Machine | `data.lifecycle.converged` and `data.completionReceipt` | `deployment_receipts` |
+| Target Harness, Projection, Takeover Snapshot | Projection in `src/projection/`. See [global-folder.md](global-folder.md). | `canonfig harnesses`, `canonfig harnesses include` and `exclude`, `canonfig sync`, `canonfig restore [<snapshot>]` | Detected, listed and excluded harnesses, pinned roots and snapshots. Exit 3 when a pinned root changed. | `harness_takeovers`, `~/.canonfig/.backups/` |
+| Local folder, Local Overlay, Key Claim, Append-local | Projection | `canonfig overlay list`, `set` and `remove`. `canonfig sync --plan --review-local` writes a private review of a first Append-local adoption. | Exit 3 when a local item has a published item's name and no Local Overlay names it. | `~/.canonfig/local/` and `local/local.jsonc`. `local.appendLocal` in `canonfig.jsonc`. |
+| Configuration Agent, Agent Task | AgentResolution | `canonfig agent policy` and `canonfig agent harness` on a Follower Machine. `canonfig sync --plan --json` lists the tasks. | `data.plan.agentTasks` and `data.agentResolutions`. A task that Canonfig does not apply ends the run with exit 3. | Policy and harness bounds in `follower_sync_configuration` |
+| Synchronization Schedule | MachineState, `src/schedule/` | `canonfig schedule set`, `status`, `run` and `remove` | `schedule run` exits with the scheduled run's outcome. | The native scheduler job, `scheduled_invocations` |
+| Fleet Update | Enrollment and the self-updater. See [ADR 0004 on Fleet Updates](adr/0004-source-driven-fleet-updates.md). | `canonfig source update --canary <follower-id>`, `canonfig source update status`, `canonfig source update stop`. Each Follower Machine checks at the start of `canonfig sync --apply`. | The rollout state in `data`. | `~/.canonfig/state.sqlite.fleet-update.json` on the Source Machine |
 
 ## Product invariants
 
@@ -56,7 +88,7 @@ The Configuration Agent is part of the product contract, but it is not the sourc
        platform adapters      and run journal   + controlled executor
 ```
 
-The CLI and native schedulers decode input, call domain services, render the typed outcome and set the process exit code. The live GUI calls the same services through authenticated browser routes. See the [CLI/GUI capability matrix](plans/canonfig-ui.md#screen-and-action-inventory).
+The CLI and native schedulers decode input, call domain services, render the typed outcome and set the process exit code. The live GUI calls the same services through authenticated browser routes. Most commands and routes enter through three command services, `SourceCommands`, `FollowerCommands` and `SetupCommands`, declared in `src/cli/` and implemented in `src/runtime/layers.ts` and `src/setup/setup.layer.ts`. `secrets`, `skills`, `installer`, `self-update`, `mcp` and `report-issue` have their own dispatchers in `src/runtime/main.ts`. See the [CLI/GUI capability matrix](plans/canonfig-ui.md#screen-and-action-inventory).
 
 ## Deep modules
 
@@ -68,28 +100,30 @@ Its public interface is intentionally small:
 
 ```ts
 interface ProfileCatalog {
-  readonly scan: (input: ScanInput) => Effect.Effect<ProfileChangeProposal, ScanError>
-  readonly publish: (input: PublishInput) => Effect.Effect<ProfileRevision, PublishError>
-  readonly getRevision: (id: ProfileRevisionId) => Effect.Effect<ProfileRevision, RevisionError>
+  readonly scan: (input: FolderScanInput) => Effect.Effect<FolderScanResult, ProfileCatalogScanError>
+  readonly publish: (input: PublishFolderInput) => Effect.Effect<ProfileRevision, ProfileCatalogPublishError>
+  readonly getRevision: (id: ProfileRevisionId) => Effect.Effect<ProfileRevision, ProfileCatalogRevisionError>
 }
 ```
 
-`scan` never edits a published revision. It produces a Profile Change Proposal with evidence for each discovery. Publication parses the authoring files, checks every resource, resolves content digests, signs the canonical Profile Revision payload, and then makes the revision visible.
+`scan` never edits a published revision. It produces a Profile Change Proposal, the `FolderScanResult`, with evidence for each discovery. Publication parses the authoring files, checks every resource, resolves content digests, signs the canonical Profile Revision payload, and then makes the revision visible.
 
 ### Synchronization
 
 `Synchronization` is the main follower interface. It hides transport, state observation, planning, ordering, application, agent escalation, verification, and recovery.
 
 ```ts
+// Planning is a pure function in src/synchronization/planner.ts.
+declare const planSynchronization: (input: SynchronizationPlannerInput) => Effect.Effect<PlannedSynchronization, SynchronizationPlanningError>
+
+// The service applies a recorded plan and recovers an interrupted one.
 interface Synchronization {
-  readonly plan: (input: PlanInput) => Effect.Effect<SynchronizationPlan, PlanError>
-  readonly run: (input: RunInput) => Effect.Effect<SynchronizationOutcome, RunError>
-  readonly recover: (input: RecoverInput) => Effect.Effect<SynchronizationOutcome, RecoveryError>
-  readonly status: () => Effect.Effect<FollowerStatus, StatusError>
+  readonly run: (input: SynchronizationRunInput) => Effect.Effect<SynchronizationOutcome, StateRepositoryError | SynchronizationExecutionInputError>
+  readonly recover: (input: SynchronizationRecoveryInput) => Effect.Effect<SynchronizationOutcome, StateRepositoryError | SynchronizationRecoveryError>
 }
 ```
 
-The caller does not fetch a profile, open SQLite, inspect the machine, or invoke the agent. Those are implementation details behind the module.
+The CLI and the GUI call `FollowerCommands.synchronize`, which plans and then runs, and `FollowerCommands.recover`, which resumes the recorded plan. `FollowerCommands.abandon` closes the recorded run, and `FollowerCommands.status` reads the recorded state. These callers do not fetch a profile, open SQLite, inspect the machine, or invoke the agent. Those are implementation details behind the module. [How the modules connect](#how-the-modules-connect) names the functions in between.
 
 ### Enrollment
 
@@ -104,7 +138,7 @@ connection freezes a DNS result after verifying that all answers are tailnet
 addresses. Source identity is the exact pinned certificate, not its DNS name;
 certificate validity and revision signatures remain independently checked.
 Canonfig never changes Serve, Funnel, network policy or login state. See
-[ADR 0004](adr/0004-tailnet-transport.md).
+[ADR 0004 on tailnet transport](adr/0004-tailnet-transport.md).
 
 The follower cache keeps one unfinished blob transfer. It records complete
 HTTPS ranges against the authenticated Source, signed revision, blob digest,
@@ -166,13 +200,29 @@ history is refused before schema or data writes. Move `~/.canonfig/state.sqlite`
 aside and set the machine up again. There is no in-place state upgrade or
 conversion of older on-disk journal shapes.
 
+### How the modules connect
+
+Each stage hands one value to the next.
+
+| Stage | Entry point | Takes | Gives |
+|---|---|---|---|
+| Author | `loadAuthoredFolder` and `loadCanonicalFolder` in `src/projection/folder.ts` | `~/.canonfig/` | The decoded folder |
+| Publish | `ProfileCatalog.publish` | The folder and a reviewer name | A signed Profile Revision and its blobs in StateRepository |
+| Serve | The Source server that Enrollment runs for `canonfig source serve` | A follower credential | The revision metadata and blob ranges that the follower's groups authorize |
+| Fetch | `fetchRevision` in `src/enrollment/follower-client.ts` | The Source endpoint, the pinned certificate and the credential | Verified metadata and cached blobs |
+| Plan | `planBuilt` in `src/projection/plan.ts`, which observes each target and calls `planSynchronization` | Desired resources, Observed State and Applied Resource Records | A `PlannedSynchronization`: actions, Agent Tasks and a digest |
+| Run | `Synchronization.run`, or `Synchronization.recover` after an interruption | The plan, its revision and the content | One `SynchronizationOutcome`, the action journal and new Applied Resource Records |
+| Report | `FollowerCommands` in `src/runtime/layers.ts`, then `runCli` in `src/cli/cli.ts` | The outcome | The `canonfig.cli/v1` envelope and the exit code |
+
+`canonfig sync` enters through `FollowerCommands.synchronize`. On an enrolled Follower Machine it runs `synchronizeFollower` in `src/synchronization/follower-orchestration.ts`: Fetch, Plan, Run. On the Source Machine or an unenrolled machine it runs `synchronizeLocal` in `src/projection/sync.ts`: Plan and Run from the local Canonical Folder, with no Fetch.
+
 ## Profile contract
 
 The Source Machine authors its Machine Profile as the Canonical Folder:
 
 ```text
 ~/.canonfig/
-  canonfig.jsonc      profile, harnesses, mcp, hooks, settings, tools, credentials, resources, groups, scheduleDefault, local
+  canonfig.jsonc      profile, harnesses, surfaces, mcp, hooks, settings, tools, credentials, resources, groups, scheduleDefault, local
   AGENTS.md
   rules/<id>.md
   skills/<name>/SKILL.md
@@ -195,7 +245,7 @@ The folder is the authoring format; the signed Profile Revision is the wire form
 | `tool` | Installed executable and configuration | `ensure` |
 | `credential` | A usable local credential reference | `require-local` |
 
-Instructions, rules, agents, commands and hook scripts travel as `file` resources and `canonfig.jsonc` entries as JSON `config` resources. These are wire encodings of folder items: they are never authored, and a follower refuses any resource that is not a Canonical Folder item. Projection plans internal `file`, `directory` and `config` resources at the targets each harness adapter computes.
+Instructions, rules, agents, commands and hook scripts travel as `file` resources and `canonfig.jsonc` entries as JSON `config` resources. These are wire encodings of folder items: they are never authored, and a follower refuses any resource that is not a Canonical Folder item. Projection plans internal `file`, `directory` and `config` resources at the targets each harness adapter computes. The only `file`, `directory` and `config` resources a person authors are the `resources.<id>` entries of `canonfig.jsonc`, with their content under `files/`. Their targets stay outside every Target Harness.
 
 A Machine Profile's `scheduleDefault` accepts only daily and weekly calendars
 in the follower's own timezone, because those are the only shapes every
@@ -224,6 +274,7 @@ Apply Policies mean:
 - `replace`: atomically replace the target after recording rollback material.
 - `merge`: update declared keys through a format-specific codec. A key Canonfig owned that the profile no longer declares is removed; keys the harness owns are preserved.
 - `replace-if-unmodified`: replace only when current content equals the Applied Resource Record or already equals desired content. An absent target is reinstalled, because absence is not a local edit; a target that exists but cannot be verified is left alone and reported. On a directory the whole tree is listed, so an entry Canonfig never wrote is a local edit.
+- `append-local`: share the target with the machine. Canonfig owns a marked Source section of a text file, or only its own entries of a directory, and keeps everything else the machine put there. The Source Machine declares it in `local.appendLocal` or on an authored `file` or `directory` resource. See [ADR 0003, section 11](adr/0003-global-canonfig-folder.md#11-machine-owned-content-append-local-local-overlays-authored-resources).
 - `ensure`: reach and verify a declared capability without removing unrelated software.
 - `require-local`: verify a local credential and return Human Action Required when it is absent.
 
@@ -389,19 +440,23 @@ Each follower selects one policy:
 | `agent-propose` | Record a proposal and stop | Ask the user before execution |
 | `agent-apply` | Execute only pre-authorized capabilities | Execute within the declared policy |
 
-`agent-propose` is the default. Scheduled runs never wait for input.
+`deterministic-only` is the default: enrollment stores it. Change it on the Follower Machine with `canonfig agent policy <policy>`, and set the harness and its bounds with `canonfig agent harness`. Scheduled runs never wait for input. Under every policy, a task that Canonfig does not apply ends the run `HumanActionRequired` with exit code 3. `canonfig sync --plan --json` lists the tasks in `data.plan.agentTasks` and each proposal or refusal in `data.agentResolutions`. `canonfig source scan --json` lists discovery tasks in `data.agentTasks`.
 
-Every Agent Task declares:
+An Agent Task is one `AgentTask` value, defined in `src/domain/synchronization.ts`. The harness receives it on standard input inside a `canonfig.agent-task/v1` document and prints one JSON proposal. [ADR 0002](adr/0002-agent-harness-model-and-custom.md) fixes that harness contract. A Configuration Agent can check itself against this list:
 
-- desired resource and verification contract
-- observed evidence and prior failed deterministic actions
-- allowed filesystem roots
-- canonical executable identities classified as direct leaf operations or
-  bounded script-file interpreters
-- allowed network origins
-- whether elevation, login, restart, or reboot is forbidden
-- wall-clock and output limits
-- expected structured completion result
+| Part | Field | Declares |
+|---|---|---|
+| Inputs | `summary`, `desiredOutcome` | The desired resource state |
+| Inputs | `observedEvidence` | Observed evidence: the observed state of the target, or the scan evidence for a discovery task |
+| Allowed actions | `allowedPaths` | Allowed filesystem roots |
+| Allowed actions | `allowedExecutables`, `executableAuthorizations` | Canonical executable identities classified as direct leaf operations or bounded script-file interpreters |
+| Allowed actions | `allowedOrigins` | Allowed network origins |
+| Allowed actions | `forbidden` | Whether elevation, login, restart, or reboot is forbidden |
+| Allowed actions | `timeLimitSeconds`, `outputLimitBytes` | Wall-clock and output limits |
+| Proof of completion | `verification` | The verification contract: a command, and optional text its output must contain |
+| Proof of completion | `responseContract` in the document | The expected structured completion result: JSON `{ summary, actions }`, where every action is a `process` with `executable`, `arguments`, `paths`, `origins` and `capabilities`. `selfReportIsProof` is `false`. |
+
+Canonfig checks every proposed action against both the task and the follower harness bounds before it runs. Under `agent-apply` it then runs `verification.command` itself. The task is complete only when that command exits 0, its output contains the expected text when one is set, and the resource's own verification passes.
 
 The task and follower harness policies must both authorize the same executable
 execution model. Executables classified as launchers (tools that run a nested
@@ -436,6 +491,8 @@ otherwise                 -> Follower Drift; preserve follower content
 
 Canonfig does not merge modified canonical skills. The user can move the changes into `~/.canonfig/local/skills/` under a different name, or discard them so the next sync replaces the skill. This keeps the automatic rule deterministic.
 
+`canonfig sync --plan` shows each conflict as a `drift-conflict` action. `canonfig sync --apply` then ends `FollowerDrift` with exit code 4, returns the conflicts in `data.outcome.conflicts` and records them in the `drift_records` table.
+
 Upstream skill replacement has a separate version 2 `.pending` journal beside
 `skills-sources.json`. It records staging ownership before any stage tree is
 created, then each skill's rename intent, installed state, and rollback result.
@@ -452,7 +509,7 @@ Preserve the journal and backups, compare trees and configuration against their
 recorded digests, and finish or restore the interrupted update before removing
 the journal and any stale lock.
 
-The Local folder (`~/.canonfig/local/`) holds machine-owned rules, skills, agents and commands as files, and MCP servers and settings in `local/local.jsonc`. Projection adds them within the categories the Source's `local.allow` names. They are never published and never replaced; a local item named like a published one is Human Action Required.
+The Local folder (`~/.canonfig/local/`) holds machine-owned rules, skills, agents and commands as files, and MCP servers and settings in `local/local.jsonc`. Projection adds them within the categories the Source's `local.allow` names. They are never published and never replaced; a local item named like a published one is Human Action Required unless a Local Overlay names it. `canonfig overlay set <category>/<name>` records a Local Overlay, and `canonfig overlay set settings/<harness>#<key>` records a Key Claim. Both live in the `overlays` list of `local/local.jsonc`.
 
 ## Synchronization flow
 
@@ -482,15 +539,14 @@ streaming it from disk, then
 streamed again into the Source state database as fixed 1 MiB chunks
 (`resource_blob_chunks`, committed with a `resource_blob_manifests` row in one
 transaction); a file that changed between the two reads fails publication.
-Memory use does not grow with file size. Blobs stored as one `resource_blobs`
-row before chunking stay readable. Followers request each authorized
+Memory use does not grow with file size. Followers request each authorized
 blob through its selected revision in verified bounded byte ranges, which the
 Source writes from the stored chunks without joining them. A response
 with a missing, conflicting, truncated, or aborted range is discarded before
 the cache entry is atomically trusted; denial is returned before any blob length
 header is written.
 
-A run outcome is one of `Converged`, `HumanActionRequired`, `FollowerDrift`, `Failed`, or `Interrupted`. A run is one transaction for filesystem and configuration changes: if a deterministic action fails, Canonfig rolls back every file, directory, and config mutation of that run in reverse order, including resources independent of the failed one, restores their prior ownership records, and reports `resource <id> could not be applied to <target>: <cause>`. Tool installs are outside that transaction and are not rolled back. A resource that needs a person does not stop the run or roll back the others: the run keeps applying resources that do not depend on it, holds those that list it as a prerequisite, ends `HumanActionRequired` with every such resource listed, and records the resources it verified. Follower Drift and failure still stop the run. External operations that cannot guarantee rollback remain visible and recoverable. Canonfig never reports convergence because some actions succeeded.
+A run outcome is one of `Converged`, `HumanActionRequired`, `FollowerDrift`, `Failed`, or `Interrupted`. In that order, the command that ran it exits 0, 3, 4, 7 and 7; see [CLI contract](#cli-contract). A run is one transaction for filesystem and configuration changes: if a deterministic action fails, Canonfig rolls back every file, directory, and config mutation of that run in reverse order, including resources independent of the failed one, restores their prior ownership records, and reports `resource <id> could not be applied to <target>: <cause>`. Tool installs are outside that transaction and are not rolled back. A resource that needs a person does not stop the run or roll back the others: the run keeps applying resources that do not depend on it, holds those that list it as a prerequisite, ends `HumanActionRequired` with every such resource listed, and records the resources it verified. Follower Drift and failure still stop the run. External operations that cannot guarantee rollback remain visible and recoverable. Canonfig never reports convergence because some actions succeeded.
 
 ## Failure and recovery
 
@@ -506,7 +562,7 @@ durable journal even after the live Applied Resource Record is deleted. Recovery
 uses that metadata to reconstruct the removal context and never re-persists a
 resource that was successfully removed.
 
-Package installation, login, and arbitrary agent commands cannot promise full rollback. Canonfig records their evidence and reruns their idempotent verification during recovery. `canonfig recover` resumes the recorded plan when its Profile Revision is still available. Otherwise it explains why a new plan is required. An `Interrupted` run remains recoverable and blocks a new synchronization run for that follower until recovery completes or an explicit terminal abandonment outcome is recorded; terminal historical runs remain available to status and diagnostic queries.
+Package installation, login, and arbitrary agent commands cannot promise full rollback. Canonfig records their evidence and reruns their idempotent verification during recovery. `canonfig recover` resumes the recorded plan when its Profile Revision is still available. Otherwise it explains why a new plan is required. An `Interrupted` run remains recoverable and blocks a new synchronization run for that follower until recovery completes or `canonfig abandon` records an explicit terminal abandonment outcome. While the run is open, `canonfig sync --apply` exits 4 and names both commands. Terminal historical runs remain available to status and diagnostic queries.
 
 Profile Revisions and content blobs are immutable. Canonfig does not perform automatic source garbage collection. A later explicit source maintenance command can remove unreachable revisions after policy is defined.
 
@@ -522,9 +578,10 @@ There is no built-in schedule. A follower accepts an optional profile default wi
 
 `canonfig status --json` renders a completion receipt from durable revision,
 deployment, action-journal, scheduler, and build evidence. Publication, apply,
-explicit client loading, scheduling, and independent verification remain
-separate states; a successful generic command check never implies that a
-client loaded the resource.
+explicit loading by a Target Harness, scheduling, and independent verification
+remain separate states: `published`, `applied`, `clientLoaded`, `scheduled` and
+`independentlyVerified` in `data.completionReceipt`. A successful generic
+command check never implies that a Target Harness loaded the resource.
 
 ## Effect program design
 
@@ -584,6 +641,7 @@ canonfig sync --plan
 canonfig sync --apply --no-backup
 canonfig restore
 canonfig recover --no-input
+canonfig abandon
 canonfig status --json
 canonfig doctor --no-input
 canonfig schedule set daily@00:00
@@ -591,7 +649,29 @@ canonfig schedule set --default
 canonfig schedule remove
 ```
 
-Commands print a concise human-readable summary by default (the message, one line per action or probe, and `exit N: <category>` on failure) and the stable `canonfig.cli/v1` JSON envelope with `--json`. Expected outcomes have distinct exit codes so schedulers and agents can distinguish drift, human action, operational failure, and invalid input. The complete command surface is `canonfig --help`.
+Commands print a concise human-readable summary by default (the message, one line per action or probe, and `exit N: <category>` on failure) and the stable `canonfig.cli/v1` JSON envelope with `--json`. Expected outcomes have distinct exit codes so schedulers and agents can distinguish drift, human action, operational failure, and invalid input. The complete command surface is `canonfig --help`. Proposed additions that let an agent read state, errors and the next step from the envelope itself are in the [agent ergonomics plan](plans/agent-ergonomics.md).
+
+With `--json`, a command prints one envelope: `schema` (`canonfig.cli/v1`), `command` (a dotted name such as `sync.apply`), `status` (`success` or `error`), `exitCode`, `message`, and `data` when there is a payload. A success goes to standard output. A failure goes to standard error, and its `data` carries the evidence, such as the plan and `outcome` of a stopped run.
+
+The exit code is the failure category. `src/cli/exit-codes.ts` defines the eight codes, `src/cli/failure-taxonomy.ts` assigns each error type to a category, and `canonfig --help` prints the list.
+
+| Code | Category | Canonfig returns it when | An agent should |
+|---|---|---|---|
+| 0 | success | The command completed. A Synchronization Run ended `Converged`. `canonfig sync --plan` also exits 0 when its plan holds `drift-conflict`, `human-action` or `agent-task` actions. | Continue. Read `data`. Check `data.plan.actions` before applying a plan. |
+| 1 | `internal` | Canonfig hit a defect: an error it does not classify, a malformed plan, or a stored record it cannot decode. | Stop and relay `message`. Do not retry. For an uncaught failure, `CANONFIG_DEBUG=1` adds `data.diagnostic`. |
+| 2 | `usage-or-configuration` | The input is wrong: an unknown option, a Canonical Folder that does not load, a profile that fails validation, a name that does not exist, or a command that belongs to the other role. | Fix the command or the file that `message` names, then run it again. The same input fails the same way. |
+| 3 | `human-action-required` | Only a person can continue: a run ended `HumanActionRequired`, the credential store is unavailable, a local item collides with a published one, or a pinned harness root changed. | Stop. Relay `message` and every `instructions` in `data.outcome.actions` to the user. Run again after they act. |
+| 4 | `conflict-or-drift` | State moved under the command: a run ended `FollowerDrift`, another run is open or holds the run lock, or a reviewed plan or digest is stale. | Plan again. Show Follower Drift to the user and never overwrite it. For an open run, run `canonfig recover` or `canonfig abandon`. For a held lock, wait and retry. |
+| 5 | `authentication-or-revocation` | An identity check failed: an expired, reused or unknown invitation, an invalid or revoked follower credential, or a certificate pin or signature that does not match. | Stop and relay. A retry cannot succeed until a person issues a new invitation or corrects the pin. |
+| 6 | `transport` | The Source Machine could not be reached or answered badly: the tunnel is down, a response was interrupted or malformed, or an artifact did not match its digest. | Retry a bounded number of times. Check `canonfig tunnel status` and `canonfig doctor` between tries. |
+| 7 | `verification-or-apply-failure` | A write, an install or a verification failed, or a run ended `Failed` or `Interrupted`. | Read `data.outcome`. Run `canonfig recover` when the outcome is `Interrupted` or `rollbackIncomplete` is true. Otherwise fix the cause that `message` or `data.outcome.reason` names, then plan again. |
+
+Some commands report a state through these codes, or use other codes:
+
+- `canonfig doctor` exits with the category of its failed probes and still returns the full report in `data`.
+- `canonfig watch status` and `canonfig source service status` exit 3 when the service is installed but not working, and 4 when its installed definition differs from the one Canonfig renders now. The report is in `data`.
+- `canonfig mcp run <name>` hands standard input and output to an MCP server. It exits 20 for a missing secret, 21 when the credential store is unavailable, 22 when the server cannot start, and otherwise with the server's own status.
+- A resident process such as `canonfig ui`, `canonfig source serve` or `canonfig watch` exits 75 when an update replaced its release, so its supervisor restarts it.
 
 ## Repository layout
 
@@ -608,10 +688,16 @@ src/
   schedule/               native scheduler adapters
   setup/                  typed setup controller, plan journal, and recipe executor
   cli/                    command parsing and output rendering
+  gui/                    browser GUI server, routes, and shared contracts
+  secrets/                shared-secret store, transfer client, and CLI
+  skills/                 upstream skill tracking and updates
+  source-service/         native Source service
+  logging/                command log
   runtime/                production layer graph and entrypoint
 tests/
   contract/               platform and resource conformance suites
   integration/            SQLite, filesystem, HTTPS, and recovery tests
+ui/                       browser GUI frontend, shared by the installed GUI and the demo
 website/                  Fumadocs application
 skills/                   Canonfig agent skills
 tools/oxlint/anti-slop/   vendored lint rules

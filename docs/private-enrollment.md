@@ -1,6 +1,6 @@
 # Private enrollment input
 
-Use `canonfig follower enroll --stdin --name <name> --profile <id> [--replace]`
+Use `canonfig follower enroll --stdin --name <name> [--replace]`
 to deliver one invitation through a private pipe. The value is not placed in
 process arguments, the process environment, or a Canonfig temporary file.
 Enrollment accepts no other delivery: an invitation passed as a command
@@ -12,12 +12,12 @@ one base64url line, then the line `CANONFIG-INVITE-EOF`, each ending in a
 newline. Pipe the file unchanged, for example
 `cat ./canonfig-invite | canonfig follower enroll --stdin ...`. The producer
 must close its output after writing. Canonfig limits input to 16 KiB
-(16384 bytes, the envelope limit in `src/enrollment/invitation-envelope.ts`),
+(16384 bytes, the envelope limit in `src/enrollment/invitation-envelope-format.ts`),
 waits at most ten seconds for EOF, and never echoes input or includes it in an
 error. Input over the limit fails with "Private enrollment input exceeds the
 16384 byte limit"; a missing EOF marker or trailing garbage fails as incomplete.
 Interactive terminals are rejected because ordinary terminal input can echo the
-invitation. A missing name, profile, or unsupported option fails before reading.
+invitation. A missing name or an unsupported option fails before reading.
 `--help` and `--version` never wait for input.
 
 `--stdin` decides only how the invitation arrives. Invitation schema validation,
@@ -69,7 +69,7 @@ earlier Canonfig version is refused at open without conversion. Move
 
 A private pipe does not authenticate its producer and does not grant approval to
 enroll or replace an identity. Supply the value only after approving the Source,
-Follower Identity, selected profile, and any separately granted secret authority.
+Follower Identity, and any separately granted secret authority.
 Keep invitation payloads out of shell history, tool arguments, and chat.
 
 Audit coverage: N05 (bounded EOF-safe invitation delivery), and prevention for

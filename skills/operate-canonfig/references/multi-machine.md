@@ -1,17 +1,21 @@
 # Multi-machine operations and platform boundaries
 
 Read this reference when operating a Source Machine, a Follower Machine,
-schedules, tunnels, or platform-specific credential stores.
+schedules, tunnels, or platform-specific credential stores. Confirm the role
+first (`data.machineRole.role` in `canonfig status --json`); a command run on
+the wrong role exits 2. Exit codes are in [SKILL.md](../SKILL.md), section 4.
 
 ## Source Machine operations
 
 - **Discover tools:** `canonfig source scan` proposes `tools` entries from
   `~/.canonfig/` without running processes. Review proposals, per-platform
   recipes (avoid Linux-only npm packages on macOS/Windows), and exact pinned
-  versions so stale pins do not downgrade newer local CLIs. Add `login`
-  instructions for CLIs that require authentication after installation, then
-  run `canonfig source scan --write` if approved.
-- **Publish:** After `canonfig sync --plan` and explicit approval, run
+  versions so stale pins do not downgrade newer local CLIs. Add
+  `login: { "required": true, "howTo": "..." }` for CLIs that still need
+  authentication after install, then run `canonfig source scan --write` if
+  approved.
+- **Publish:** After `canonfig sync --plan`, a local `canonfig sync --apply`,
+  and explicit approval of the publication, run
   `canonfig source publish --reviewer <operator>`. Publication signs an
   immutable revision and refuses credential-looking literals or a changed
   `profile.id`. To roll back Followers, restore earlier folder content and
@@ -23,7 +27,8 @@ schedules, tunnels, or platform-specific credential stores.
 - **Invite and revoke:**
   `canonfig source invite --endpoint <url> --output ./canonfig-invite --expires 15m [--group <name>]`.
   Delete the mode-`0600` envelope after delivery. Revoke one Follower with
-  `canonfig source revoke <id>`.
+  `canonfig source revoke <id>` after the user confirms the id; its next sync
+  exits 5.
 - **Shared secrets (`canonfig:secrets` group):** Pipe byte-for-byte with
   `printf '%s' "$VAL" | canonfig secrets set <name>` (not `echo`, which appends
   a newline). Values are non-empty UTF-8 without NUL, up to 16384 bytes, and
@@ -39,8 +44,8 @@ schedules, tunnels, or platform-specific credential stores.
 - **Schedules:** `canonfig schedule set daily@09:00 --timezone <IANA>`,
   `canonfig schedule set --default`, `canonfig schedule status`,
   `canonfig schedule remove`. Scheduled runs execute
-  `canonfig sync --apply --no-input --scheduled` without prompting and keep
-  failures visible (exit 3 Human Action Required, exit 4 Follower Drift).
+  `canonfig sync --apply --no-input --scheduled` without prompting; read the
+  last result from `canonfig schedule status`.
   Respect schedules disabled outside Canonfig rather than recreating them.
 - **Agent policy (Followers only):** Inspect with `canonfig agent policy` and
   `canonfig agent harness`. Keep `deterministic-only` by default; `agent-apply`
@@ -53,8 +58,9 @@ schedules, tunnels, or platform-specific credential stores.
   identity and deletes local pins and received secrets while keeping
   `~/.canonfig/local/` and Takeover Snapshots. If the Source was unreachable,
   also run `canonfig source revoke <id>` on the Source.
-- **Fleet reporting:** The Source has no fleet convergence view; verify each
-  Follower from its own `canonfig status`.
+- **Fleet reporting:** On the Source, `canonfig status --follower <id>` reports
+  only that Follower's enrollment. Verify Convergence on each Follower from its
+  own `canonfig status`.
 
 ## Platform boundaries
 
@@ -76,8 +82,8 @@ Platform gotchas to watch for:
   overrides with `setx`. When an SSH session cannot reach DPAPI or Credential
   Manager, trigger the scheduled task (`\Canonfig\canonfig-sync`) with
   `canonfig schedule run --timeout-ms 600000 --json` instead of weakening
-  storage. A timeout exits 7 without stopping the task (for example during a
-  slow NTFS ACL rollback), so inspect `canonfig status` before retrying.
+  storage. It exits 3 until a schedule is set. A timeout exits 7 and leaves the
+  task running, so inspect `canonfig status` before retrying.
 - **Pinned harness roots:** Canonfig pins the harness root resolved at first
   takeover (for example `CODEX_HOME`). A later run resolving a different root
   stops with Human Action Required (exit 3) rather than projecting into a
