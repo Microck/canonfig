@@ -6,7 +6,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ### Synchronization
 
-- A resource can use different target paths on Linux, macOS, and Windows and skip platforms with no target.
+- A resource can use different target paths on Linux, macOS, and Windows. Leaving a platform out skips the resource and keeps any output already applied there.
 - Config resources can set nested keys under a null value in YAML or JSON while keeping unrelated settings.
 
 ### Shared secrets

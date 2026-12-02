@@ -19,7 +19,7 @@ import { ConfigValue } from "../../src/domain/resource.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { sha256BytesHex, sha256Hex } from "../../src/profile/profile-codec.ts";
 import {
-  editConfigText, getConfigPath, parseConfigDocument, removeConfigPath, serializeConfigDocument,
+  configFailureDetail, ConfigOwnershipError, editConfigText, getConfigPath, parseConfigDocument, removeConfigPath, serializeConfigDocument,
   setConfigPath, type ConfigDocument,
 } from "../../src/synchronization/config-codec.ts";
 import { defaultSynchronizationExecutionLimits } from "../../src/synchronization/executor.ts";
@@ -254,6 +254,20 @@ describe("in-place config edits", () => {
     const text = "defaults: &defaults\n  timeout: 1\nserver: *defaults\n";
     expect(() => editConfigText("yaml", text, { sets: sets({ "defaults.timeout": 2 }) }))
       .toThrow(/without changing values outside the owned keys/u);
+  });
+
+  it("names the authored path when replacing an anchored null would change an unowned alias", () => {
+    const text = "users:\n  operator: &login null\nlocal: *login\n";
+    const attempt = () => editConfigText("yaml", text, { sets: sets({ "users.operator.login": "private-value" }) });
+    expect(attempt).toThrow(ConfigOwnershipError);
+    try {
+      attempt();
+    } catch (error) {
+      if (!(error instanceof ConfigOwnershipError)) throw error;
+      const diagnostic = configFailureDetail(true, error);
+      expect(diagnostic).toContain("users.operator.login");
+      expect(diagnostic).not.toContain("private-value");
+    }
   });
 
   it("replaces a null JSON parent while keeping neighboring text", () => {

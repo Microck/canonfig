@@ -846,6 +846,9 @@ export const buildProjection = (
     const isHeldHarness = heldResource([...held, ...loaded.local.excludeHarnesses], context, loaded.model);
     // A resource this machine excludes (as `restore` does) keeps its outputs and ownership too.
     const excludedResources = new Set(loaded.local.excludeResources.map((id) => surfaceResourceId(resourcesOwner, id)));
+    const resourcesWithoutTarget = new Set(loaded.model.resources
+      .filter(({ target }) => resourceTargetFor(target, context.platform) === undefined)
+      .map(({ id }) => surfaceResourceId(resourcesOwner, id)));
     // Hermes projects each skill as its own `skill.<name>` surface. An excluded one is not
     // projected, and a copy Canonfig wrote earlier is held as it is: not written, checked or retired.
     const isExcludedSkillSurface = (harness: string, surface: string) =>
@@ -854,7 +857,10 @@ export const buildProjection = (
       const surface = parseSurfaceResourceId(record.resource);
       return surface !== undefined && isExcludedSkillSurface(surface.harness, surface.surface);
     };
-    const isHeldSurface = (record: AppliedResourceRecord) => isHeldHarness(record) || excludedResources.has(record.resource) || isHeldSkill(record);
+    const isHeldSurface = (record: AppliedResourceRecord) => isHeldHarness(record)
+      || excludedResources.has(record.resource)
+      || resourcesWithoutTarget.has(record.resource)
+      || isHeldSkill(record);
     // preserveMcp keeps model.mcp (agent files still name its servers) and drops only the native
     // MCP maps: their keys are never written, and keys Canonfig owned before are given back.
     const preservedHarnesses: ReadonlySet<string> = loaded.local.preserveMcp;

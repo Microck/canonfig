@@ -184,6 +184,18 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
     expect(leaks(JSON.stringify(rotation))).toEqual([]);
     expect(leaks(everythingElse(followerHome, [kagi, firecrawl, parallel]))).toEqual([]);
 
+    const beforeOmission = readFileSync(parallel, "utf8");
+    await profile({ parallel: { ...resources.parallel, target: { windows: resources.parallel.target.windows } } });
+    await publish();
+    expect(JSON.stringify(await sync("apply"))).toContain("Converged");
+    expect(readFileSync(parallel, "utf8")).toBe(beforeOmission);
+    // A later drifted edit still blocks writes when Linux applicability returns.
+    await writeFile(parallel, beforeOmission.replace(values.parallel, "local-auth"));
+    await profile();
+    await publish();
+    expect(JSON.stringify(await sync("plan"))).toContain("drift-conflict");
+    await writeFile(parallel, beforeOmission);
+
     // A secret the Source never stored stops the sync before any write and names the fix.
     await profile({ gitquarry: { kind: "config", target: "~/.config/gitquarry/credentials.toml", format: "toml", keys: { token: { fromSecret: "gitquarry" } } } });
     await publish();
