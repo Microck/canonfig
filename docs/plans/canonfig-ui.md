@@ -42,7 +42,7 @@ The production entry is `ui/src/live-app.tsx`, selected through Vite's build-sel
 | `status --follower <id>` | Machines → Follower details for enrollment. CLI reads the record by ID. | Status and enrollment show this machine. | Available after setup |
 | Foreground `source serve` | CLI for process supervision. Settings → Source service starts the native service for routine use. | Source-only | Available after Source setup |
 | `source init` | Source Setup initializes and verifies identity. The CLI also offers standalone initialization. | Requires leaving the Follower role first. | Choose Source in Setup to initialize identity. |
-| Source service `--tailnet`, `--host`, `--port` | Settings → Source service offers loopback/Tailnet and port. Exact loopback host is a CLI override. | Source-only | Available after Source setup |
+| Source service `--tailnet`, `--host`, `--port` | Settings → Source service offers IPv4 loopback, IPv6 loopback, Tailscale, and the port. | Source-only | Available after Source setup |
 | `sync --no-backup` | CLI override. The GUI uses the machine’s backup setting and discloses takeovers during review. | Same CLI override and GUI review | Same CLI override and GUI review |
 | Follower enrollment `--timeout-ms` and tunnel executable/arguments | Follower-only | CLI overrides for timeout and SSH process. Enrollment and Tunnel screens provide the routine workflow with defaults. | Enroll and connect with default settings in Setup. |
 | Machine-readable preview and submission (`report-issue`) | CLI | CLI | CLI |
