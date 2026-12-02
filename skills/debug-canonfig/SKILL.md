@@ -20,19 +20,20 @@ strictly as **Category A** (operator, profile, or local machine error) or
 - Never delete `~/.canonfig/state.sqlite`, run journals, lock files of active
   PIDs, or Takeover Snapshots to silence an error. Use `canonfig recover` for
   interrupted runs.
-- On Windows over SSH, when OpenSSH network logon cannot access DPAPI or
-  Credential Manager, trigger unattended sync through Task Scheduler
-  (`\Canonfig\canonfig-sync`) via `canonfig schedule run --timeout-ms 600000 --json`
-  (or `schtasks /Run /TN "\Canonfig\canonfig-sync"`). Do not downgrade storage
-  or bypass credentials.
-- Never patch around a Category B Canonfig bug with brittle local shims,
-  wrapper scripts, or unsafe flag workarounds. Capture evidence and file an
+- Keep credential storage as it is. When a Windows SSH session cannot reach
+  DPAPI or Credential Manager, sync through the scheduled task (section 3,
+  Category A, step 4).
+- Leave a Category B bug unpatched: no local shims, wrapper scripts, manual
+  edits to mirrored files, or insecure flags. Capture evidence and file an
   issue on `Microck/canonfig`.
 
 ## 1. Collect evidence (Source and every Follower)
 
 Run the read-only snapshot on the Source Machine and on every affected Follower
-Machine before changing anything:
+Machine before changing anything. Every command works on either role. Record
+any nonzero exit and its stderr envelope as evidence, then continue (exit code
+table: [operate-canonfig](../operate-canonfig/SKILL.md), section 4). `sync --plan`
+exits 0 even with blockers, so read `data.plan.actions[].detail.kind`.
 
 ```bash
 canonfig --version
@@ -91,15 +92,16 @@ remediation for A and B:
 ### Category A: Operator, profile, or local machine error
 
 1. Explain the exact root cause and which files will change.
-2. Back up `~/.canonfig/local/local.jsonc` before any local edit. Wait for user
-   approval before writing files, publishing revisions, or running `sync --apply`.
+2. Wait for user approval before writing files, publishing revisions, or
+   running `sync --apply`.
 3. Apply the fix in the right place:
    - Machine-local fix: edit `local/local.jsonc` or run the native Canonfig
      subcommand (`canonfig local mcp project`, `canonfig overlay remove`,
      `canonfig recover`), then plan and apply.
    - Shared profile fix: edit `~/.canonfig/` on the Source Machine, plan and
      apply there, then publish (`canonfig source publish --reviewer operator`).
-4. Verify convergence on the Source and every affected Follower:
+4. Verify Convergence on the Source and every affected Follower. Show the
+   plan and wait for approval before each apply:
 
 ```bash
 canonfig sync --plan --json
@@ -107,39 +109,27 @@ canonfig sync --apply
 canonfig status --json
 ```
 
-On Windows over SSH where DPAPI or Credential Manager is inaccessible, run the
-scheduled task instead of direct `sync --apply`:
+On a Windows Follower over SSH where DPAPI or Credential Manager is
+inaccessible, run the scheduled task (`\Canonfig\canonfig-sync`) instead of
+direct `sync --apply`:
 
 ```bash
 canonfig schedule run --timeout-ms 600000 --json
 canonfig status --json
 ```
 
-If `schedule run` times out (exit 7), do not kill the task or delete state.
-Wait and check `canonfig status --json` and `canonfig schedule status` because
-the Task Scheduler job continues running.
+If `schedule run` times out (exit 7), the Task Scheduler job is still running.
+Leave the task and state alone. Wait, then check `canonfig status --json` and
+`canonfig schedule status`.
 
 ### Category B: Canonfig product bug or missing capability
-
-Do not paper over Category B issues with local wrapper scripts, manual patches
-to mirrored files, or insecure overrides.
 
 1. Capture minimal, redacted evidence: `canonfig --version`, OS and
    architecture, `node --version`, machine role (Source or Follower), exact
    command and exit code, relevant file/line or `canonfig doctor --no-input --json`
    excerpt, and expected vs actual behavior.
-2. Search [github.com/Microck/canonfig/issues](https://github.com/Microck/canonfig/issues)
-   for duplicates first. Use the private GitHub security advisory form for
-   security defects.
-3. File a focused GitHub issue on `Microck/canonfig` using `canonfig report-issue`
-   (after checking `canonfig report-issue automatic status --json` and getting
-   explicit user approval when automatic reporting is off):
-
-```bash
-canonfig report-issue automatic status --json
-canonfig report-issue --stdin --json
-canonfig report-issue --stdin --submit --json
-```
-
-4. Return the created issue URL and leave the affected machine in a safe,
+2. File one focused issue with `canonfig report-issue`. Follow the duplicate
+   search, approval, and submit steps in
+   [operate-canonfig](../operate-canonfig/SKILL.md), section 5.
+3. Return the created issue URL and leave the affected machine in a safe,
    reversible state until the fix ships.

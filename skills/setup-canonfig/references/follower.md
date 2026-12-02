@@ -3,7 +3,9 @@
 A **Follower Machine** mirrors its Source Machine's latest signed Profile
 Revision into `~/.canonfig/`, combines it with machine-only items in
 `~/.canonfig/local/`, and projects into installed harnesses that are not
-excluded here. A machine is a Source or a Follower, never both.
+excluded here. A machine is a Source or a Follower, never both: a Source
+Machine refuses enrollment with exit 2. Exit codes are in
+[operate-canonfig](../../operate-canonfig/SKILL.md), section 4.
 
 ## 1. Preflight and version parity
 
@@ -12,18 +14,11 @@ Source and Followers must run the same `major.minor` version (a mismatch exits
 2).
 
 Run `canonfig doctor --no-input --timeout-ms 5000 --json` and check the
-`credentials` probe:
-
-- Linux: Secret Service via `DBUS_SESSION_BUS_ADDRESS` or
-  `$XDG_RUNTIME_DIR/bus` (`dbus-run-session` creates an empty private keyring
-  and is not a fix).
-- macOS over SSH: unlock with
-  `security unlock-keychain ~/Library/Keychains/login.keychain-db` (for that
-  session only).
-- Windows: Credential Manager.
-
-If the credential store is locked or unavailable, stop and report the exact
-Human Action Required instructions rather than downgrading storage.
+`credentials` probe in `data.probes`. If the credential store is locked or
+unavailable, stop and report the exact Human Action Required instructions
+rather than downgrading storage. Per-platform fixes are under **Platform
+boundaries** in
+[multi-machine](../../operate-canonfig/references/multi-machine.md).
 
 If `~/.canonfig/` already holds authoring files (`canonfig.jsonc`, `AGENTS.md`,
 `rules/`, `skills/`, `agents/`, `commands/`, `hooks/`), enrollment refuses
@@ -67,7 +62,7 @@ Inspect `canonfig harnesses`. Exclude any harness that should stay untouched on
 this computer with `canonfig harnesses exclude <harness>`.
 
 Plan first and review the revision, mirror items, Takeover Snapshots, tools,
-and any Human Action Required items:
+and any Human Action Required items (the plan exits 0 even when it holds them):
 
 ```bash
 canonfig sync --plan
@@ -81,9 +76,9 @@ canonfig status --json
 ```
 
 Keep Takeover Snapshots enabled unless `--no-backup` is explicitly approved.
-`Converged` means files are in place and verified, not that each client loaded
-them (`clientLoaded` stays `not-verified`). Give the user the client trust
-steps:
+`Converged` means files are in place and verified, not that each harness
+loaded them (`clientLoaded` stays `not-verified`). Give the user the harness
+trust steps:
 
 - Claude Code: restart and review `/hooks` if notified, and trust project
   folders.
@@ -102,6 +97,6 @@ manual, adopt the Source's `scheduleDefault` (`canonfig schedule set
 ## Completion check
 
 Report the follower name, applied revision, projected and excluded harnesses,
-Takeover Snapshot path, Convergence status, client trust steps, and schedule
+Takeover Snapshot path, Convergence status, harness trust steps, and schedule
 status. Remind the user to make shared edits on the Source and machine-only
 additions in `~/.canonfig/local/`.

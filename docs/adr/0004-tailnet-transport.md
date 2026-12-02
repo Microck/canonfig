@@ -1,6 +1,6 @@
 # ADR 0004: Native tailnet transport without changing Source authority
 
-Status: accepted for #295 implementation.
+Status: accepted and implemented (#295). `--tailnet` exists on `canonfig source serve`, `canonfig source service install` and `canonfig ui`.
 
 ## Context
 

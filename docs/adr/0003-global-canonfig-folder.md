@@ -1,6 +1,8 @@
 # One `~/.canonfig/` folder replaces each harness's global configuration
 
-Status: proposed (2026-11-03). Replaces the Machine Profile JSONC authoring model and the repository harness projection feature. Supersedes the sentence in ADR 0001 that makes the Machine Profile JSONC file the only source of truth.
+Status: accepted and implemented. Proposed 2026-11-03. Replaces the Machine Profile JSONC authoring model and the repository harness projection feature. Supersedes the sentence in ADR 0001 that makes the Machine Profile JSONC file the only source of truth.
+
+Update (2026-12-02): the Context section and the `file:line` references in this record describe the code before the decision. `src/harness-configuration/` and `docs/harness-configuration.md` no longer exist, and the other line numbers were not kept current. The canonical model and the adapters are in `src/projection/`. [global-folder.md](../global-folder.md) describes the current implementation.
 
 ## Context
 

@@ -1,5 +1,7 @@
 # Source-driven Fleet Updates without a follower daemon
 
+Status: accepted and implemented. The commands are `canonfig source update --canary <follower-id> [--apply]`, `canonfig source update status` and `canonfig source update stop [--apply]`.
+
 The Source Machine selects its own exact stable Canonfig release for a staged Fleet Update. Every enrolled Follower Machine accepts Source-driven Fleet Updates automatically and checks at the start of `sync --apply`, including native scheduled invocations. Enrollment grants this authority; no follower-side enable step or fleet off switch exists. A canary runs first; the Source admits one follower at a time and advances only after the new executable reports a fresh Converged run. A failed health check halts the rollout. This retains one-way authority and native scheduling at the cost of schedule latency; there is no immediate push or resident follower updater.
 
 Update control is authenticated and pinned to the enrolled Source but independent of the configuration transport's major.minor gate, so an older follower can repair release skew. A Source-signed directive binds the follower, rollout sequence, exact release, digest, state format and expiry. Source signing alone cannot authorize code: each follower independently verifies the official npm registry signature, tarball integrity and Sigstore provenance for Canonfig's main-branch release workflow. Arbitrary packages, registries, URLs, commands and downgrades are not directive inputs.
