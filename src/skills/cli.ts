@@ -45,7 +45,7 @@ const defaultLocation = () => ({ root: path.join(homedir(), ".canonfig"), config
 export function parseSkillsArguments(args: readonly string[]) {
   const filtered = args.filter((arg) => arg !== "--json" && arg !== "--no-input");
   const command = filtered[0] ?? "help";
-  if (command === "help" || args.includes("--help") || args.includes("-h")) return { command: "help", location: defaultLocation(), values: new Map<string, string>(), names: [] as string[], apply: false };
+  if (command === "help" || args.includes("--help") || args.includes("-h")) return { command: "help", location: defaultLocation(), values: new Map<string, string>(), names: Array<string>(), apply: false };
   if (!["track", "list", "check", "update", "auto"].includes(command)) throw new CanonfigError("SKILL_COMMAND_UNKNOWN", `Unknown skills command: ${command}`);
   const values = new Map<string, string>(); const names: string[] = [];
   let apply = false; let dryRun = false; let once = false;

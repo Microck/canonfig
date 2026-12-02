@@ -371,7 +371,11 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
   success(follower.invoke(["follower", "enroll", "--stdin", "--name", "GUI follower"], readFileSync(invitation, "utf8")));
   const api = await gui(follower);
   for (const path of ["/api/imports/preview", "/api/imports"]) {
-    expect((await api.call(path, "POST", { base64: "YWJj", replace: true, ...(path === "/api/imports" ? { sha256: createHash("sha256").update("abc").digest("hex") } : {}) })).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
+    const input = { base64: "YWJj", replace: true };
+    const request = path === "/api/imports"
+      ? { ...input, sha256: createHash("sha256").update("abc").digest("hex") }
+      : input;
+    expect((await api.call(path, "POST", request)).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }
   for (const path of [
     "/api/sync/plan", "/api/sync/apply", "/api/sync/reviews", "/api/recovery",

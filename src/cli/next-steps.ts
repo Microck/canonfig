@@ -3,6 +3,10 @@ import { ContentDigest } from "../domain/brand.ts";
 import { CliExitCode } from "./exit-codes.ts";
 import type { CliPayload } from "./source-commands.ts";
 
+const isText = Schema.is(Schema.String);
+const isNumber = Schema.is(Schema.Number);
+const isBoolean = Schema.is(Schema.Boolean);
+
 export type PayloadRecord = { readonly [key: string]: CliPayload | undefined };
 
 export const isList = (value: CliPayload | undefined): value is ReadonlyArray<CliPayload> =>
@@ -14,7 +18,9 @@ export const objectOf = (value: CliPayload | undefined): PayloadRecord | undefin
     value === undefined
     || value === null
     || isList(value)
-    || typeof value !== "object"
+    || isText(value)
+    || isNumber(value)
+    || isBoolean(value)
   ) return undefined;
   return value;
 };
@@ -34,8 +40,8 @@ export type NextStep =
 const agent = (command: string, why: string, mutates = false): NextStep =>
   ({ actor: "agent", command: `canonfig ${command}`, why, mutates });
 
-const human = (instructions: unknown, why: unknown): ReadonlyArray<NextStep> =>
-  typeof instructions === "string" && typeof why === "string"
+const human = (instructions: CliPayload | undefined, why: CliPayload | undefined): ReadonlyArray<NextStep> =>
+  isText(instructions) && isText(why)
     ? [{ actor: "human", instructions, why }]
     : [];
 
@@ -72,7 +78,7 @@ const forStatus = (data: PayloadRecord | undefined): ReadonlyArray<NextStep> => 
   if (lastOutcome?.outcome === "Failed") return planSync("The last Synchronization Run failed.");
   const lifecycle = objectOf(data?.lifecycle);
   const convergence = objectOf(lifecycle?.converged);
-  return convergence?.reached === false && typeof convergence.revision === "string"
+  return convergence?.reached === false && isText(convergence.revision)
     ? planSync("The authorized Profile Revision has yet to reach Convergence.")
     : [];
 };

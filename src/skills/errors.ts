@@ -36,20 +36,17 @@ export type SkillErrorCode = keyof typeof skillFailureCategories;
 
 export class CanonfigError extends Error {
   readonly code: SkillErrorCode;
-  readonly details?: unknown;
-  constructor(code: SkillErrorCode, message: string, details?: unknown) {
-    super(message); this.name = "CanonfigError"; this.code = code; this.details = details;
+  constructor(code: SkillErrorCode, message: string) {
+    super(message);
+    this.name = "CanonfigError";
+    this.code = code;
   }
 }
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
-export function describeSkillFailure(error: unknown): {
-  category: CliFailureCategory;
-  code: SkillErrorCode | undefined;
-  message: string;
-} {
+// A thrown value can be any JavaScript value. Only CanonfigError has a skill code.
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
+export function describeSkillFailure(error: unknown) {
   const code = error instanceof CanonfigError ? error.code : undefined;
-  return { category: code === undefined ? "internal" : skillFailureCategories[code], code, message: errorMessage(error) };
+  const category: CliFailureCategory = code === undefined ? "internal" : skillFailureCategories[code];
+  return { category, code, message: error instanceof Error ? error.message : String(error) };
 }
