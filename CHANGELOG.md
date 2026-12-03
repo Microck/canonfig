@@ -2,7 +2,7 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
-## Unreleased
+## v7.11.0 - 2026-12-03
 
 ### Hooks
 
@@ -29,6 +29,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 ### Shared secrets
 
 - Run a tool with `canonfig tool run` to pass shared secrets to that tool as environment variables.
+
+### Security
+
+- Updated the `ws` dependency to 8.23.1, which fixes a memory exhaustion advisory (GHSA-37g9-w4hg-h9qr).
 
 ## v7.10.2 - 2026-12-01
 
