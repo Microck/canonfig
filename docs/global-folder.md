@@ -132,6 +132,19 @@ Never-touch paths (credentials, sessions, history) are never surface targets
 and never enter a snapshot. The harness ids are `TARGET_IDS` in
 `src/projection/model.ts`.
 
+### Prompt hooks
+
+Set a hook's `event` to `prompt_submit` to run a command with the prompt
+available as `prompt` in Canonfig's JSON stdin. The original harness payload
+is also available as `raw`. On success, the command can write JSON such as
+`{"additionalContext":"Use the release-notes skill if it fits this request."}`
+to add guidance to the model's context. Send an empty result to abstain.
+
+Codex and Claude Code add the guidance on `UserPromptSubmit`. OpenCode v2
+uses a separate prompt plugin and adds the guidance when building context
+for that message. Antigravity supplies the latest prompt on `PreInvocation`,
+so it can report the same prompt again during tool follow-ups.
+
 ## Detection
 
 `src/projection/detect.ts` reports a harness installed when one of its

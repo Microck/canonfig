@@ -49,6 +49,15 @@ const guard: Hook = {
   onFailure: "block",
 };
 
+const promptHook: Hook = {
+  id: "rank-skills",
+  event: "prompt_submit",
+  matcher: { capabilities: [], tools: [] },
+  run: ["node", "-e", "process.stdout.write(JSON.stringify({ additionalContext: 'Use release-notes.' }))"],
+  timeoutMs: 5_000,
+  onFailure: "ignore",
+};
+
 const servers: ReadonlyArray<readonly [string, McpServer]> = [
   ["docs", {
     transport: "streamable-http",
@@ -82,9 +91,9 @@ function model(overrides: Partial<CanonicalModel> = {}): CanonicalModel {
   };
 }
 
-function project(harness: TargetId, input: CanonicalModel): HarnessProjection {
+function project(harness: TargetId, input: CanonicalModel, projectionRuntime = runtime): HarnessProjection {
   const adapter = adapterFor(harness);
-  return adapter.project({ ...input, mcpPermissionNames: input.mcp.map(([name]) => name) }, adapter.layout(context, input), runtime);
+  return adapter.project({ ...input, mcpPermissionNames: input.mcp.map(([name]) => name) }, adapter.layout(context, input), projectionRuntime);
 }
 
 function content(projection: HarnessProjection, surface: string): SurfaceContent {
@@ -124,6 +133,18 @@ it("renders valid skill names and descriptions for long command IDs", () => {
 });
 
 describe("hook mapping", () => {
+  it("maps prompt hooks to Antigravity and a separate OpenCode v2 plugin", () => {
+    const input = model({ hooks: [promptHook, guard] });
+    expect(JSON.parse(fileText(project("antigravity", input), "hooks"))).toMatchObject({
+      "canonfig-rank-skills": { enabled: true, PreInvocation: [{ command: hookCommand(runtime, "antigravity", promptHook) }] },
+    });
+    const opencode = project("opencode", input);
+    expect(fileText(opencode, "plugin")).toContain("tool.execute.before");
+    expect(fileText(opencode, "prompt-plugin")).toContain('session.hook("prompt"');
+    expect(codes(opencode)).not.toContain("HOOK_EVENT_UNSUPPORTED");
+    expect(codes(project("kilo", input))).toContain("HOOK_EVENT_UNSUPPORTED");
+  });
+
   it("calls the runner by absolute path", () => {
     expect(hookCommand(runtime, "codex", guard)).toBe(
       `node "${RUNNER}" --hook guard-shell --target codex --event before_tool`,
@@ -303,6 +324,45 @@ describe("generated hook runtime", () => {
     await expect(readFile(path.join(folder, "hook-hit"), "utf8")).rejects.toThrow();
   });
 
+  it.each([
+    ["codex", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
+    ["claude-code", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
+    ["antigravity", { lastUserInput: "Draft release notes." }, { injectSteps: [{ systemMessage: { systemMessage: "Draft release notes." } }] }],
+  ])("returns native prompt guidance for %s", async (target, input, expected) => {
+    const { folder, runner } = await folderWithRunner();
+    const hook = {
+      ...promptHook,
+      run: [process.execPath, "-e", 'const input = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(JSON.stringify({ additionalContext: input.prompt }));'],
+    };
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([hook]));
+    const child = spawnSync(process.execPath, [runner, "--hook", hook.id, "--target", target, "--event", hook.event], {
+      input: JSON.stringify(input), encoding: "utf8", timeout: 10_000,
+    });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual(expected);
+  });
+
+  it("leaves failed and non-prompt advice out of model context while preserving message output", async () => {
+    const { folder, runner } = await folderWithRunner();
+    const hooks: Hook[] = [
+      { ...promptHook, run: ["node", "-e", `${promptHook.run[2]}; process.exitCode = 1`] },
+      { ...promptHook, id: "legacy", event: "before_tool", run: ["node", "-e", 'console.log(JSON.stringify({ additionalContext: "ignored", message: "tool note" }))'] },
+      { ...promptHook, id: "deny", run: ["node", "-e", 'console.log(JSON.stringify({ additionalContext: "ignored", decision: "deny", reason: "denied" }))'] },
+    ];
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson(hooks));
+    const outcomes = hooks.map((hook) => {
+      const child = spawnSync(process.execPath, [runner, "--hook", hook.id, "--target", "codex", "--event", hook.event], {
+        input: JSON.stringify({ prompt: "Draft release notes." }), encoding: "utf8", timeout: 10_000,
+      });
+      return { status: child.status, stdout: child.stdout.trim(), stderr: child.stderr.trim() };
+    });
+    expect(outcomes).toEqual([
+      { status: 0, stdout: "", stderr: "" },
+      { status: 0, stdout: "tool note", stderr: "" },
+      { status: 2, stdout: "", stderr: "denied" },
+    ]);
+  });
+
   it("runs the OpenCode plugin through node even when the client embeds its own runtime", async () => {
     const { root, folder, runner, hook } = await folderWithRunner();
     const plugin = path.join(root, "opencode", "plugins", "canonfig.ts");
@@ -317,5 +377,42 @@ describe("generated hook runtime", () => {
 
     expect(child.status, child.stderr).toBe(0);
     expect(JSON.parse(await readFile(path.join(folder, "hook-hit"), "utf8"))).toMatchObject({ cwd: root, target: "opencode" });
+  });
+
+  it("adds OpenCode advice for the submitted message without running the hook again", async () => {
+    const { root, folder, runner } = await folderWithRunner();
+    const worktree = path.join(root, "worktree");
+    const plugin = path.join(root, "canonfig-prompt.mjs");
+    await mkdir(worktree);
+    const rank = {
+      ...promptHook,
+      run: [process.execPath, "-e", [
+        'const fs = require("node:fs");',
+        'const input = JSON.parse(fs.readFileSync(0, "utf8"));',
+        'fs.appendFileSync("prompts", input.prompt + "\\n");',
+        'console.log(JSON.stringify({ additionalContext: "Use release-notes." }));',
+      ].join("\n")],
+    };
+    const projection = project("opencode", model({ hooks: [rank] }), { ...runtime, hookRunner: runner });
+    await writeFile(plugin, fileText(projection, "prompt-plugin"));
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([rank]));
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
+      `import plugin from ${JSON.stringify(pathToFileURL(plugin).href)};`,
+      "const hooks = new Map();",
+      `await plugin.setup({ session: { hook: (name, callback) => hooks.set(name, callback) }, location: { directory: ${JSON.stringify(worktree)} } });`,
+      'const prompt = { text: "Draft release notes." };',
+      'await hooks.get("prompt")({ sessionID: "one", messageID: "turn-one", prompt });',
+      'const context = async (id) => { const system = []; await hooks.get("context")({ messages: [{ role: "user", id }], system }); return system; };',
+      'const first = await context("turn-one");',
+      'first[0].text = "Changed by another plugin.";',
+      'console.log(JSON.stringify({ prompt, turns: [first, await context("turn-one"), await context("other-turn")] }));',
+    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 10_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({
+      prompt: { text: "Draft release notes." },
+      turns: [[{ type: "text", text: "Changed by another plugin." }], [{ type: "text", text: "Use release-notes." }], []],
+    });
+    expect(await readFile(path.join(worktree, "prompts"), "utf8")).toBe("Draft release notes.\n");
   });
 });

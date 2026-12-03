@@ -4,6 +4,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Hooks
+
+- Prompt hooks can add model guidance in Codex, Claude Code, Antigravity, and OpenCode v2 by returning `additionalContext`.
+
 ### CLI
 
 - JSON failures include a category and give the error code when available. Skills report recoverable path and filesystem failures with the appropriate exit codes.

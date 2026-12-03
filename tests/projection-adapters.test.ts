@@ -1097,6 +1097,7 @@ describe("adapter goldens", () => {
     directory agents ~/.config/opencode/agents
     directory commands ~/.config/opencode/commands
     file plugin ~/.config/opencode/plugins/canonfig.ts
+    file prompt-plugin ~/.config/opencode/plugins/canonfig-prompt.ts
     config config ~/.config/opencode/opencode.json json [mcp] settings reserved [provider] or ~/.config/opencode/opencode.jsonc
     never ~/.local/share/opencode, ~/.cache/opencode
     == file instructions
