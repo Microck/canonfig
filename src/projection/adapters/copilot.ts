@@ -25,7 +25,9 @@ import { nativeTools } from "./tools.ts";
 const COPILOT_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["session_start", "sessionStart"],
   ["session_end", "sessionEnd"],
-  ["prompt_submit", "userPromptSubmitted"],
+  // Config-file userPromptSubmitted hooks have their output dropped; userPromptTransformed
+  // can rewrite the model-facing prompt. Neither can block.
+  ["prompt_submit", "userPromptTransformed"],
   ["before_tool", "preToolUse"],
   ["after_tool", "postToolUse"],
   ["stop", "agentStop"],
@@ -69,7 +71,7 @@ export const copilotAdapter: HarnessAdapter = {
       instructions: "native", rules: "native", skills: "native", mcp: "native",
       hooks: "native", agents: "native", commands: "translated",
     },
-    notes: ["Commands become Agent Skills in the harness's skill directory."],
+    notes: ["Commands become Agent Skills in the harness's skill directory.", "Prompt hooks can add context but cannot block a prompt."],
   },
   layout(context) {
     const root = context.environment("COPILOT_HOME") ?? context.join(context.home, ".copilot");

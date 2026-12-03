@@ -26,6 +26,7 @@ const ANTIGRAVITY_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["session_start", "SessionStart"],
   ["before_tool", "PreToolUse"],
   ["after_tool", "PostToolUse"],
+  ["prompt_submit", "PreInvocation"],
   ["before_agent", "PreInvocation"],
   ["after_agent", "PostInvocation"],
   ["stop", "Stop"],

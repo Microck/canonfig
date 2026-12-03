@@ -31,7 +31,7 @@ export const ompAdapter: HarnessAdapter = {
       instructions: "native", rules: "native", skills: "native", mcp: "native",
       hooks: "shim", agents: "native", commands: "native",
     },
-    notes: ["Lifecycle hooks compile to an Oh My Pi extension."],
+    notes: ["Lifecycle hooks compile to an Oh My Pi extension. Prompt hooks can add context but cannot block a prompt."],
   },
   layout(context) {
     // packages/utils/src/dirs.ts: PI_CONFIG_DIR is a directory name under the

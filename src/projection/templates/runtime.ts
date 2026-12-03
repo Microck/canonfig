@@ -7,11 +7,12 @@ import type { AgentDocument, Hook, HookEvent } from "../model.ts";
  * harness hook configs and plugins call it by absolute path.
  */
 
-/** Amp plugin events: https://ampcode.com/docs/markdown/customize/plugins */
+/** Amp plugin events: https://ampcode.com/docs/plugin-api */
 export const AMP_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["before_tool", "tool.call"],
   ["after_tool", "tool.result"],
   ["session_start", "session.start"],
+  ["prompt_submit", "agent.start"],
   ["before_agent", "agent.start"],
   ["after_agent", "agent.end"],
 ]);
@@ -22,15 +23,22 @@ export const PI_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["after_tool", "tool_result"],
   ["session_start", "session_start"],
   ["session_end", "session_shutdown"],
+  ["prompt_submit", "before_agent_start"],
   ["before_agent", "before_agent_start"],
   ["before_compact", "session_before_compact"],
   ["stop", "agent_end"],
 ]);
 
-/** OpenCode and Kilo plugins expose tool hooks only. */
+/** Tool events of the OpenCode plugin; OpenCode prompt hooks use its separate v2 prompt plugin. */
 export const OPENCODE_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["before_tool", "tool.execute.before"],
   ["after_tool", "tool.execute.after"],
+]);
+
+/** Kilo keeps the v1 plugin API, where `chat.message` sees each submitted message. */
+export const KILO_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
+  ...OPENCODE_PLUGIN_EVENTS,
+  ["prompt_submit", "chat.message"],
 ]);
 
 export function hookRegistryJson(hooks: ReadonlyArray<Hook>): string {
@@ -41,6 +49,19 @@ export function hookRegistryJson(hooks: ReadonlyArray<Hook>): string {
  * The hook runner. It reads `hooks.json` next to itself, applies the hook's
  * canonical matcher to the harness payload, and runs the hook in the
  * harness's working directory with `CANONFIG_ROOT` set to the folder.
+ *
+ * Prompt hooks: Antigravity names the prompt `lastUserInput` and Hermes
+ * `extra.user_message`; other harnesses and Canonfig's plugins send `prompt`.
+ * Antigravity has no prompt event. Its PreInvocation runs before every model
+ * call of a turn and restarts `invocationNum` at 0 for each user prompt, so a
+ * prompt hook runs on the first call only. Antigravity's PreInvocation and
+ * Hermes's pre_llm_call ignore exit code 2, so blocks on those events are
+ * written as the stdout JSON they honor. A prompt hook's `additionalContext`
+ * is written in the shape each harness adds to the model's context; the
+ * generated plugins (`pluginTargets`) read plain JSON and translate it.
+ *
+ * Comments here stay out of the template: it ships as text in the package,
+ * which has a size budget (tools/release/validate-release.ts).
  */
 export function hookRunnerSource(registryFile: string): string {
   return `#!/usr/bin/env node
@@ -70,6 +91,8 @@ let raw;
 try { raw = rawText.trim() ? JSON.parse(rawText) : {}; } catch { raw = { raw: rawText }; }
 const toolName = String(raw.tool_name ?? raw.toolName ?? raw.tool ?? raw.name ?? raw.input?.tool ?? raw.input?.toolName ?? "");
 const toolInput = raw.tool_input ?? raw.toolInput ?? raw.input ?? raw.args ?? {};
+const prompt = event === "prompt_submit" ? raw.prompt ?? raw.lastUserInput ?? raw.extra?.user_message : undefined;
+if (event === "prompt_submit" && target === "antigravity" && raw.invocationNum > 0) process.exit(0);
 const serialized = JSON.stringify({ toolName, toolInput, raw });
 
 const capabilityPatterns = {
@@ -103,6 +126,7 @@ const normalized = {
   cwd: process.cwd(),
   toolName,
   toolInput,
+  ...(typeof prompt === "string" ? { prompt } : {}),
   raw,
 };
 const [command, ...commandArgs] = hook.run;
@@ -128,13 +152,56 @@ try { output = result.stdout?.trim() ? JSON.parse(result.stdout) : undefined; } 
 const reason = String(output?.reason ?? result.stderr?.trim() ?? result.error?.message ?? \`Canonfig hook \${hook.id} failed\`);
 const denied = result.status === 2 || output?.decision === "deny" || output?.permission === "deny" || output?.block === true;
 const failed = result.error || result.status === null || (result.status !== 0 && result.status !== 2);
+const pluginTargets = new Set(["amp", "pi", "oh-my-pi", "kilo", "opencode"]);
+const modelEvent = event === "prompt_submit" || event === "before_agent";
 if (denied || (failed && hook.onFailure === "block")) {
+  if (modelEvent && target === "antigravity") {
+    console.log(JSON.stringify({ injectSteps: [{ errorMessage: { userMessage: reason } }], terminationBehavior: "terminate" }));
+    process.exit(0);
+  }
+  if (modelEvent && target === "hermes") {
+    console.log(JSON.stringify({ decision: "block", reason }));
+    process.exit(0);
+  }
   console.error(reason);
   process.exit(2);
 }
 if (failed && hook.onFailure === "warn") console.error(reason);
-if (output?.message) console.log(String(output.message));
-else if (result.stdout && !output) process.stdout.write(result.stdout);
+
+const additionalContext = output?.additionalContext;
+const promptHook = hook.event === "prompt_submit" && event === hook.event;
+let advisory;
+if (promptHook && !failed && typeof additionalContext === "string" && additionalContext.trim()) {
+  switch (target) {
+    case "codex":
+    case "claude-code":
+    case "factory-droid":
+    case "devin":
+    case "kimi":
+    case "qwen":
+      advisory = { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext } };
+      break;
+    case "antigravity":
+      advisory = { injectSteps: [{ systemMessage: { systemMessage: additionalContext } }] };
+      break;
+    case "hermes":
+      advisory = { context: additionalContext };
+      break;
+    case "copilot-cli":
+      // userPromptTransformed replaces the model-facing content; the displayed prompt stays as typed.
+      if (typeof raw.transformedPrompt === "string") {
+        advisory = { modifiedTransformedPrompt: \`\${raw.transformedPrompt}\\n\\n\${additionalContext}\` };
+      }
+      break;
+    default:
+      if (pluginTargets.has(target)) advisory = { additionalContext };
+  }
+}
+if (advisory) console.log(JSON.stringify(advisory));
+else if (!promptHook || !pluginTargets.has(target)) {
+  if (output?.message) console.log(String(output.message));
+  else if (result.stdout && !output) process.stdout.write(result.stdout);
+}
 process.exit(0);
 `;
 }
@@ -142,9 +209,11 @@ process.exit(0);
 /**
  * Shared plugin prelude, after the plugin's own `imports`. `runCanonfig` runs
  * the hook runner at its absolute path with the system `node`, because some
- * clients embed a different runtime in `process.execPath`.
+ * clients embed a different runtime in `process.execPath`. A hook with
+ * onFailure "warn" fails without blocking: the runner exits 0 with the warning
+ * on stderr, which `runCanonfig` relays with `console.warn`.
  */
-function pluginPreamble(target: string, runner: string, imports: ReadonlyArray<string>): string {
+function pluginPreamble(target: string, runner: string, imports: ReadonlyArray<string>, payloadCwd = false): string {
   return `// Generated by Canonfig. Edit hooks in ~/.canonfig/canonfig.jsonc instead.
 import { execFile } from "node:child_process";${imports.map((line) => `\n${line}`).join("")}
 
@@ -155,7 +224,7 @@ function runCanonfig(hookId, event, payload, timeoutMs) {
       "node",
       [runner, "--hook", hookId, "--target", ${JSON.stringify(target)}, "--event", event],
       {
-        cwd: process.cwd(),
+        cwd: ${payloadCwd ? "payload.cwd" : "process.cwd()"},
         encoding: "utf8",
         timeout: Math.max(1, timeoutMs + 1000),
         maxBuffer: 16 * 1024 * 1024,
@@ -163,7 +232,8 @@ function runCanonfig(hookId, event, payload, timeoutMs) {
       },
       (error, stdout, stderr) => {
         const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-        resolve({ blocked: error !== null, reason });
+        if (error === null && stderr.trim()) console.warn(stderr.trim());
+        resolve({ blocked: error !== null, reason, stdout });
       },
     );
     child.stdin?.on("error", () => {});
@@ -175,6 +245,33 @@ function runCanonfig(hookId, event, payload, timeoutMs) {
 
 function runCall(hook: Hook): string {
   return `const result = await runCanonfig(${JSON.stringify(hook.id)}, ${JSON.stringify(hook.event)}, payload, ${hook.timeoutMs});`;
+}
+
+/**
+ * Plugin code that runs a harness's prompt hooks in order with \`payload\` and
+ * collects their \`additionalContext\` in \`advice\`. The first block runs
+ * \`onBlock\`, which must leave the handler.
+ */
+function promptHookLoop(hooks: ReadonlyArray<Hook>, onBlock: string, indent: string): string {
+  const list = JSON.stringify(hooks.map(({ id, timeoutMs }) => ({ id, timeoutMs })));
+  return [
+    "const advice = [];",
+    `for (const hook of ${list}) {`,
+    '  const result = await runCanonfig(hook.id, "prompt_submit", payload, hook.timeoutMs);',
+    `  if (result.blocked) ${onBlock}`,
+    "  let output;",
+    "  try { output = JSON.parse(result.stdout); } catch { continue; }",
+    '  if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);',
+    "}",
+  ].map((line) => indent + line).join("\n");
+}
+
+/** Splits mapped hooks into prompt hooks, which a plugin runs together, and the rest. */
+function splitPromptHooks(hooks: ReadonlyArray<NativeHook>) {
+  return {
+    prompts: hooks.filter(({ hook }) => hook.event === "prompt_submit").map(({ hook }) => hook),
+    others: hooks.filter(({ hook }) => hook.event !== "prompt_submit"),
+  };
 }
 
 /** A subagent for the Amp plugin with its native tool names. */
@@ -216,14 +313,25 @@ export function ampPluginSource(
   hooks: ReadonlyArray<NativeHook>,
   agents: ReadonlyArray<AmpAgent>,
 ): string {
-  const registrations = hooks.map(({ hook, event }) => {
+  const { prompts, others } = splitPromptHooks(hooks);
+  const registrations = others.map(({ hook, event }) => {
     const rejection = event === "tool.call"
       ? "if (result.blocked) return { action: \"reject-and-continue\", message: result.reason };"
       : "if (result.blocked) throw new Error(result.reason);";
     return `  amp.on(${JSON.stringify(event)}, async (payload) => { ${runCall(hook)} ${rejection} });`;
   });
+  // agent.start fires once per submitted prompt. A returned message is appended,
+  // hidden, to the user message; ctx.thread.cancel() keeps the turn from starting.
+  const promptRegistration = prompts.length === 0 ? [] : [
+    "  amp.on(\"agent.start\", async (event, ctx) => {",
+    "    const payload = { ...event, prompt: event.message };",
+    promptHookLoop(prompts, "{ await ctx.ui.notify(result.reason); await ctx.thread.cancel(); return; }", "    "),
+    "    if (advice.length > 0) return { message: { content: advice.join(\"\\n\\n\"), display: false } };",
+    "  });",
+  ];
   const body = [
     ...registrations,
+    ...promptRegistration,
     ...agents.flatMap(ampAgentRegistration),
   ];
   return `${pluginPreamble("amp", runner, ['import type { PluginAPI } from "@ampcode/plugin";'])}\nexport default function canonfig(amp: PluginAPI) {\n${body.join("\n")}\n}\n`;
@@ -231,21 +339,123 @@ export function ampPluginSource(
 
 /** Pi or Oh My Pi extension carrying hooks. */
 export function piPluginSource(target: "pi" | "oh-my-pi", runner: string, hooks: ReadonlyArray<NativeHook>): string {
-  const registrations = hooks.map(({ hook, event }) => {
+  const { prompts, others } = splitPromptHooks(hooks);
+  const registrations = others.map(({ hook, event }) => {
     const result = hook.event === "before_tool"
       ? "if (result.blocked) return { block: true, reason: result.reason };"
       : "if (result.blocked) throw new Error(result.reason);";
     return `  pi.on(${JSON.stringify(event)}, async (payload) => { ${runCall(hook)} ${result} });`;
-  }).join("\n");
+  });
+  // before_agent_start adds a hidden message to the run, but it reports a thrown
+  // error and starts the run anyway. Pi also has `input`, which sees every
+  // submitted prompt and can stop it, so Pi runs the hooks there and hands the
+  // advice to the run it starts. Oh My Pi fires `input` only in interactive and
+  // RPC modes, so it runs them on before_agent_start and cannot block; it revives
+  // parked subagents with an empty prompt and discards the result.
+  //
+  // A Pi prompt sent while a run is going, or still starting with its own advice,
+  // is queued and starts no run. Pi 0.77 and later set streamingBehavior; older Pi
+  // only reports it through ctx.isIdle(). Pi cannot attach hidden context to a
+  // queued message: a separate custom message drains on its own and gets its own
+  // model turn first. So a queued prompt can be blocked, but its advice is dropped.
+  const message = "{ message: { customType: \"canonfig\", content: advice.join(\"\\n\\n\"), display: false } }";
+  if (prompts.length > 0 && target === "pi") {
+    registrations.push([
+      "  let pendingAdvice = [];",
+      "  pi.on(\"input\", async (event, ctx) => {",
+      "    const queued = Boolean(event.streamingBehavior) || !ctx.isIdle();",
+      "    if (!queued) pendingAdvice = [];",
+      "    const payload = { prompt: event.text, source: event.source };",
+      promptHookLoop(prompts, "{ ctx.ui.notify(result.reason, \"error\"); return { action: \"handled\" }; }", "    "),
+      "    if (!queued) pendingAdvice = advice;",
+      "  });",
+      "  pi.on(\"before_agent_start\", async (event) => {",
+      "    const advice = pendingAdvice;",
+      "    pendingAdvice = [];",
+      `    if (advice.length > 0 && event.messageType !== "custom") return ${message};`,
+      "  });",
+    ].join("\n"));
+  } else if (prompts.length > 0) {
+    registrations.push([
+      "  pi.on(\"before_agent_start\", async (event) => {",
+      "    if (event.reason === \"revive\") return;",
+      "    const payload = { prompt: event.prompt };",
+      promptHookLoop(prompts, "throw new Error(result.reason);", "    "),
+      `    if (advice.length > 0) return ${message};`,
+      "  });",
+    ].join("\n"));
+  }
   const packageName = target === "pi" ? "@earendil-works/pi-coding-agent" : "@oh-my-pi/pi-coding-agent";
-  return `${pluginPreamble(target, runner, [`import type { ExtensionAPI } from ${JSON.stringify(packageName)};`])}\nexport default function canonfig(pi: ExtensionAPI) {\n${registrations}\n}\n`;
+  return `${pluginPreamble(target, runner, [`import type { ExtensionAPI } from ${JSON.stringify(packageName)};`])}\nexport default function canonfig(pi: ExtensionAPI) {\n${registrations.join("\n")}\n}\n`;
 }
 
-/** OpenCode or Kilo plugin carrying tool hooks. */
+/**
+ * OpenCode or Kilo plugin carrying tool hooks, and Kilo's prompt hooks. Kilo
+ * runs prompt hooks on `chat.message`, keeps the advice for that session, and
+ * adds it to the system prompt of each model call until the next message.
+ */
 export function openCodePluginSource(target: "opencode" | "kilo", runner: string, hooks: ReadonlyArray<NativeHook>): string {
-  const handler = (nativeEvent: string): string => hooks
+  const { prompts, others } = splitPromptHooks(hooks);
+  const handler = (nativeEvent: string): string => others
     .filter(({ event }) => event === nativeEvent)
     .map(({ hook }) => `      { const payload = { ...input, ...output }; ${runCall(hook)} if (result.blocked) throw new Error(result.reason); }`)
     .join("\n");
-  return `${pluginPreamble(target, runner, [])}\nexport const CanonfigPlugin = async () => ({\n  "tool.execute.before": async (input, output) => {\n${handler("tool.execute.before")}\n  },\n  "tool.execute.after": async (input, output) => {\n${handler("tool.execute.after")}\n  },\n});\n`;
+  const promptHandlers = prompts.length === 0 ? "" : [
+    '  "chat.message": async (input, output) => {',
+    "    adviceBySession.delete(input.sessionID);",
+    '    const prompt = output.parts.filter((part) => part.type === "text" && !part.synthetic).map((part) => part.text).join("\\n");',
+    "    if (!prompt.trim()) return;",
+    "    const payload = { prompt, session_id: input.sessionID, message_id: input.messageID };",
+    promptHookLoop(prompts, "throw new Error(result.reason);", "    "),
+    "    if (advice.length === 0) return;",
+    "    adviceBySession.set(input.sessionID, advice);",
+    "    if (adviceBySession.size > 128) adviceBySession.delete(adviceBySession.keys().next().value);",
+    "  },",
+    '  "experimental.chat.system.transform": async (input, output) => {',
+    "    const advice = adviceBySession.get(input.sessionID);",
+    "    if (advice) output.system.push(...advice);",
+    "  },",
+    "",
+  ].join("\n");
+  const state = prompts.length === 0 ? "" : "const adviceBySession = new Map();\n";
+  return `${pluginPreamble(target, runner, [])}
+${state}export const CanonfigPlugin = async () => ({
+  "tool.execute.before": async (input, output) => {
+${handler("tool.execute.before")}
+  },
+  "tool.execute.after": async (input, output) => {
+${handler("tool.execute.after")}
+  },
+${promptHandlers}});
+`;
+}
+
+/** OpenCode v2 has a separate plugin contract for prompt and context events. */
+export function openCodePromptPluginSource(runner: string, hooks: ReadonlyArray<Hook>): string {
+  return `${pluginPreamble("opencode", runner, [], true)}
+export default {
+  id: "canonfig.prompt-hooks",
+  async setup({ session, location }) {
+    const adviceByMessage = new Map();
+    await session.hook("prompt", async ({ sessionID, messageID, prompt }) => {
+      if (!prompt.text.trim()) return;
+      const payload = {
+        prompt: prompt.text,
+        session_id: sessionID,
+        message_id: messageID,
+        cwd: location.directory,
+      };
+${promptHookLoop(hooks, "throw new Error(result.reason);", "      ")}
+      if (advice.length === 0) return;
+      adviceByMessage.set(messageID, advice);
+      if (adviceByMessage.size > 128) adviceByMessage.delete(adviceByMessage.keys().next().value);
+    });
+    await session.hook("context", ({ messages, system }) => {
+      const user = messages.findLast((message) => message.role === "user");
+      const advice = adviceByMessage.get(user?.id);
+      if (advice) system.push(...advice.map((text) => ({ type: "text", text })));
+    });
+  },
+};
+`;
 }

@@ -27,6 +27,8 @@ const HERMES_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["session_end", "on_session_end"],
   ["before_tool", "pre_tool_call"],
   ["after_tool", "post_tool_call"],
+  // pre_llm_call runs once per turn with the user message and accepts {"context"}.
+  ["prompt_submit", "pre_llm_call"],
   ["before_agent", "pre_llm_call"],
   ["after_agent", "post_llm_call"],
   ["after_compact", "post_compaction"],

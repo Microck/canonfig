@@ -2,7 +2,7 @@ import type { ConfigValue } from "../../domain/resource.ts";
 import type { HarnessAdapter, HarnessDescriptor, RootContext, SurfaceContent } from "../harness.ts";
 import { markdownWithFrontmatter } from "../frontmatter.ts";
 import type { AgentDocument, McpServer } from "../model.ts";
-import { OPENCODE_PLUGIN_EVENTS, openCodePluginSource } from "../templates/runtime.ts";
+import { KILO_PLUGIN_EVENTS, OPENCODE_PLUGIN_EVENTS, openCodePluginSource, openCodePromptPluginSource } from "../templates/runtime.ts";
 import {
   commandMarkdown,
   type ConfigTable,
@@ -101,6 +101,9 @@ export function openCodeFamilyAdapter(family: OpenCodeFamily): HarnessAdapter {
           { id: "agents", kind: "directory", target: context.join(root, family.agents) },
           { id: "commands", kind: "directory", target: context.join(root, "commands") },
           { id: "plugin", kind: "file", target: context.join(root, family.plugins, "canonfig.ts") },
+          ...(harness === "opencode" ? [{
+            id: "prompt-plugin", kind: "file" as const, target: context.join(root, family.plugins, "canonfig-prompt.ts"),
+          }] : []),
           {
             id: "config", kind: "config", target: context.join(root, family.config),
             alternatives: [context.join(root, family.alternative)], format: "json",
@@ -138,9 +141,16 @@ export function openCodeFamilyAdapter(family: OpenCodeFamily): HarnessAdapter {
         contents.push({ kind: "directory", surface: "commands", files: documentFiles(model.commands, ".md", commandMarkdown) });
       }
 
-      const hooks = nativeHooks(harness, model.hooks, OPENCODE_PLUGIN_EVENTS, diagnostics);
+      const toolHooks = harness === "opencode" ? model.hooks.filter((hook) => hook.event !== "prompt_submit") : model.hooks;
+      const hooks = nativeHooks(harness, toolHooks, harness === "kilo" ? KILO_PLUGIN_EVENTS : OPENCODE_PLUGIN_EVENTS, diagnostics);
       if (hooks.length > 0) {
         contents.push({ kind: "file", surface: "plugin", content: openCodePluginSource(harness, runtime.hookRunner, hooks) });
+      }
+      if (harness === "opencode") {
+        const promptHooks = model.hooks.filter((hook) => hook.event === "prompt_submit");
+        if (promptHooks.length > 0) {
+          contents.push({ kind: "file", surface: "prompt-plugin", content: openCodePromptPluginSource(runtime.hookRunner, promptHooks) });
+        }
       }
 
       if (model.mcp.length > 0) {
