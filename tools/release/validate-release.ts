@@ -208,7 +208,10 @@ const validatePackageContents = (
   // 4,686,043. Tailnet transport, fleet updates, Shield and backups add about
   // 93 KB packed and 430 KB unpacked together (measured per branch in CI), so the
   // ceilings fit all four with about 55 KB packed and 180 KB unpacked headroom.
-  if (artifact.size > 1_450_000 || artifact.unpackedSize > 5_300_000) {
+  // CLI agent ergonomics and prompt hooks for every harness used that packed
+  // headroom (7.10.2 plus prompt hooks: 1,450,843 / 5,242,606), so the packed
+  // ceiling rises by 50 KB to leave room for the next features.
+  if (artifact.size > 1_500_000 || artifact.unpackedSize > 5_300_000) {
     fail(
       `package exceeds release budget: ${artifact.size} packed, ${artifact.unpackedSize} unpacked`,
     );
