@@ -428,8 +428,7 @@ describe("generated hook runtime", () => {
       `const { default: pi } = await import(${JSON.stringify(pathToFileURL(plugins.pi).href)});`,
       `const { default: amp } = await import(${JSON.stringify(pathToFileURL(plugins.amp).href)});`,
       `const { CanonfigPlugin } = await import(${JSON.stringify(pathToFileURL(plugins.kilo).href)});`,
-      "const piHandlers = new Map(); const piSent = [];",
-      "pi({ on: (name, handler) => piHandlers.set(name, handler), sendMessage: (message, options) => piSent.push({ message, options }) });",
+      "const piHandlers = new Map(); pi({ on: (name, handler) => piHandlers.set(name, handler) });",
       "const ampHandlers = new Map(); amp({ on: (name, handler) => ampHandlers.set(name, handler) });",
       "const kilo = await CanonfigPlugin();",
       "const calls = [];",
@@ -450,7 +449,7 @@ describe("generated hook runtime", () => {
       "  piBlocked: await piHandlers.get(\"input\")({ text: \"Deploy.\", source: \"interactive\" }, ctx),",
       "  amp: await ampHandlers.get(\"agent.start\")({ message: \"Write notes.\" }, ctx),",
       "  ampBlocked: await ampHandlers.get(\"agent.start\")({ message: \"Deploy.\" }, ctx) ?? null,",
-      "  piSent, calls, kiloTurn, kiloAfterSynthetic: await system(\"one\"), kiloBlocked,",
+      "  calls, kiloTurn, kiloAfterSynthetic: await system(\"one\"), kiloBlocked,",
       "}));",
     ].join("\n")], { cwd: root, encoding: "utf8", timeout: 20_000 });
     expect(child.status, child.stderr).toBe(0);
@@ -463,10 +462,6 @@ describe("generated hook runtime", () => {
       piBlocked: { action: "handled" },
       amp: { message: { content: "Advice for Write notes.", display: false } },
       ampBlocked: null,
-      piSent: [
-        { message: { customType: "canonfig", content: "Advice for Queued.", display: false }, options: { deliverAs: "followUp" } },
-        { message: { customType: "canonfig", content: "Advice for Steered.", display: false }, options: { deliverAs: "steer" } },
-      ],
       calls: ["notify Prompt blocked.", "notify Prompt blocked.", "cancel"],
       kiloTurn: [["Advice for Write notes."], ["Advice for Write notes."], []],
       kiloAfterSynthetic: [],

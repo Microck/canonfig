@@ -150,7 +150,7 @@ Each harness receives the guidance in its own format:
 | OpenCode | v2 `prompt` plugin hook | Added when building context for that message |
 | Kilo | `chat.message` plugin hook | Added to the system prompt until the next message |
 | Amp | `agent.start` plugin event | A hidden message after the user message |
-| Pi | `input` extension event | A hidden message for the run it starts |
+| Pi | `input` extension event | A hidden message for the run it starts; a prompt queued during a run gets none |
 | Oh My Pi | `before_agent_start` extension event | A hidden message for the run |
 | Copilot CLI | `userPromptTransformed` | Appended to the model-facing prompt; the displayed prompt stays as typed |
 
