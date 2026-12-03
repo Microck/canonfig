@@ -344,18 +344,22 @@ export function piPluginSource(target: "pi" | "oh-my-pi", runner: string, hooks:
   // advice to the run it starts. Oh My Pi fires \`input\` only in interactive and
   // RPC modes, so it runs them on before_agent_start and cannot block; it revives
   // parked subagents with an empty prompt and discards the result.
-  const message = "{ message: { customType: \"canonfig\", content: advice.join(\"\\n\\n\"), display: false } }";
+  const custom = "{ customType: \"canonfig\", content: advice.join(\"\\n\\n\"), display: false }";
+  const message = `{ message: ${custom} }`;
   if (prompts.length > 0 && target === "pi") {
     registrations.push([
       "  let pendingAdvice = [];",
       "  pi.on(\"input\", async (event, ctx) => {",
-      "    // A steered or queued message arrives while a run is going, possibly one still",
-      "    // starting with its own advice, so only an idle prompt replaces the advice.",
-      "    const idle = !event.streamingBehavior;",
-      "    if (idle) pendingAdvice = [];",
+      "    // A prompt sent while a run is going, or still starting with its own advice, is",
+      "    // queued and starts no run. Pi 0.77 and later say how in streamingBehavior; older",
+      "    // Pi only through ctx.isIdle(), where Enter steers. Its advice is queued the same way.",
+      "    const queued = event.streamingBehavior ?? (ctx.isIdle() ? undefined : \"steer\");",
+      "    if (!queued) pendingAdvice = [];",
       "    const payload = { prompt: event.text, source: event.source };",
       promptHookLoop(prompts, "{ ctx.ui.notify(result.reason, \"error\"); return { action: \"handled\" }; }", "    "),
-      "    if (idle) pendingAdvice = advice;",
+      "    if (advice.length === 0) return;",
+      `    if (queued) pi.sendMessage(${custom}, { deliverAs: queued });`,
+      "    else pendingAdvice = advice;",
       "  });",
       "  pi.on(\"before_agent_start\", async (event) => {",
       "    const advice = pendingAdvice;",
