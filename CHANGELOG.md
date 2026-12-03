@@ -6,7 +6,9 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ### Hooks
 
-- Prompt hooks can add model guidance in Codex, Claude Code, Antigravity, and OpenCode v2 by returning `additionalContext`.
+- Prompt hooks can add model guidance by returning `additionalContext` in Codex, Claude Code, Factory Droid, Devin, Kimi, Qwen, Hermes, Antigravity, OpenCode v2, Kilo, Amp, Pi, Oh My Pi, and Copilot CLI.
+- A blocking prompt or `before_agent` hook now stops the turn in Antigravity and Hermes, which ignore exit code 2 on those events.
+- Plugin-based harnesses now show the warning from a failed hook whose `onFailure` is `warn`.
 
 ### CLI
 

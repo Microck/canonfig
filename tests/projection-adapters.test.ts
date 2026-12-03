@@ -558,7 +558,9 @@ describe("adapter goldens", () => {
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              resolve({ blocked: error !== null, reason });
+              // A hook with onFailure "warn" fails without blocking: the runner exits 0 with the warning on stderr.
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
             },
           );
           child.stdin?.on("error", () => {});
@@ -694,7 +696,9 @@ describe("adapter goldens", () => {
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              resolve({ blocked: error !== null, reason });
+              // A hook with onFailure "warn" fails without blocking: the runner exits 0 with the warning on stderr.
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
             },
           );
           child.stdin?.on("error", () => {});
@@ -794,7 +798,9 @@ describe("adapter goldens", () => {
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              resolve({ blocked: error !== null, reason });
+              // A hook with onFailure "warn" fails without blocking: the runner exits 0 with the warning on stderr.
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
             },
           );
           child.stdin?.on("error", () => {});
@@ -1168,7 +1174,9 @@ describe("adapter goldens", () => {
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              resolve({ blocked: error !== null, reason });
+              // A hook with onFailure "warn" fails without blocking: the runner exits 0 with the warning on stderr.
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
             },
           );
           child.stdin?.on("error", () => {});
@@ -1636,7 +1644,9 @@ describe("adapter goldens", () => {
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              resolve({ blocked: error !== null, reason });
+              // A hook with onFailure "warn" fails without blocking: the runner exits 0 with the warning on stderr.
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
             },
           );
           child.stdin?.on("error", () => {});

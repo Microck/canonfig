@@ -140,10 +140,24 @@ is also available as `raw`. On success, the command can write JSON such as
 `{"additionalContext":"Use the release-notes skill if it fits this request."}`
 to add guidance to the model's context. Send an empty result to abstain.
 
-Codex and Claude Code add the guidance on `UserPromptSubmit`. OpenCode v2
-uses a separate prompt plugin and adds the guidance when building context
-for that message. Antigravity supplies the latest prompt on `PreInvocation`,
-so it can report the same prompt again during tool follow-ups.
+Each harness receives the guidance in its own format:
+
+| Harness | Event | How the guidance reaches the model |
+| --- | --- | --- |
+| Codex, Claude Code, Factory Droid, Devin, Kimi, Qwen | `UserPromptSubmit` | `hookSpecificOutput.additionalContext` |
+| Antigravity | First `PreInvocation` of each turn | An injected system message |
+| Hermes | `pre_llm_call` | `{"context": ...}`, appended to the user message |
+| OpenCode | v2 `prompt` plugin hook | Added when building context for that message |
+| Kilo | `chat.message` plugin hook | Added to the system prompt until the next message |
+| Amp | `agent.start` plugin event | A hidden message after the user message |
+| Pi | `input` extension event | A hidden message for the run it starts |
+| Oh My Pi | `before_agent_start` extension event | A hidden message for the run |
+| Copilot CLI | `userPromptTransformed` | Appended to the model-facing prompt; the displayed prompt stays as typed |
+
+A prompt hook that exits with code 2 or returns `{"decision":"deny"}` blocks
+the prompt, except in Oh My Pi, which reports the error and continues, and
+Copilot CLI, whose prompt events cannot block. Cursor and Grok Build can block
+a prompt but have no way to add model context.
 
 ## Detection
 
