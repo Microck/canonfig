@@ -441,6 +441,7 @@ describe("generated hook runtime", () => {
       "const kiloBlocked = await kilo[\"chat.message\"]({ sessionID: \"two\", messageID: \"m3\" }, text(\"Deploy.\")).then(() => \"allowed\", (error) => error.message);",
       "console.log(JSON.stringify({",
       "  piInput: await piHandlers.get(\"input\")({ text: \"Write notes.\", source: \"interactive\" }, ctx) ?? null,",
+      "  piQueued: await piHandlers.get(\"input\")({ text: \"Queued.\", source: \"rpc\", streamingBehavior: \"followUp\" }, ctx) ?? null,",
       "  pi: await piHandlers.get(\"before_agent_start\")({ messageType: \"user\", prompt: \"Write notes.\" }),",
       "  piNextRun: await piHandlers.get(\"before_agent_start\")({ messageType: \"user\", prompt: \"Other.\" }) ?? null,",
       "  piBlocked: await piHandlers.get(\"input\")({ text: \"Deploy.\", source: \"interactive\" }, ctx),",
@@ -452,6 +453,7 @@ describe("generated hook runtime", () => {
     expect(child.status, child.stderr).toBe(0);
     expect(JSON.parse(child.stdout)).toEqual({
       piInput: null,
+      piQueued: null,
       pi: { message: { customType: "canonfig", content: "Advice for Write notes.", display: false } },
       piNextRun: null,
       piBlocked: { action: "handled" },
