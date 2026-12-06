@@ -536,11 +536,18 @@ function PublishForm() {
   const live = ws.profileLive !== undefined;
   const validate = useEffectEvent(() => ws.profileLive?.validate());
 
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open && ws.capabilities.profileWrite && !live) {
+      setCheck(0);
+      setTried(false);
+    }
+  }
+
   useEffect(() => {
     if (!open || !ws.capabilities.profileWrite) return;
     if (live) { void validate(); return; }
-    setCheck(0);
-    setTried(false);
     const t = window.setInterval(() => setCheck((c) => (c >= 100 ? 100 : c + 8)), 90);
     return () => window.clearInterval(t);
   }, [open, ws.capabilities.profileWrite, live]);

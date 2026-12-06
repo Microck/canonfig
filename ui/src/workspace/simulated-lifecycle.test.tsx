@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import type { Setup } from "@/onboarding/onboarding";
 import type { Workspace } from "./workspace-types";
 GlobalRegistrator.register({ url: "http://localhost/follower/sync" });
@@ -14,7 +14,11 @@ const { SharedStateProvider, seedSharedValue, sharedKey, useSharedReader, useSha
 const { createRoot } = await import("react-dom/client");
 after(async () => { await GlobalRegistrator.unregister(); });
 let ws: Workspace;
-function Probe() { ws = useWorkspace(); return null; }
+function Probe() {
+  const current = useWorkspace();
+  useLayoutEffect(() => { ws = current; }, [current]);
+  return null;
+}
 async function fixture(role: "source" | "follower", setup: Setup | null = null) {
   const container = document.createElement("div"); document.body.append(container);
   const root = createRoot(container);

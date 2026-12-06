@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, it } from "node:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { Schema } from "effect";
 import { GuiRequestError, type WorkspaceBackend } from "../../gui-client";
@@ -14,7 +14,11 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 after(async () => { await GlobalRegistrator.unregister(); });
 const session = { role: "follower" as const, machineName: "test", folderPath: "/tmp/test", version: "7.1.0" };
 let version: AdministrationSlice["version"];
-function Probe({ backend }: { backend: WorkspaceBackend }) { version = useLiveAdministration(backend, session, ["/api/self-update"], () => assert.fail("Unexpected installation")).version; return null; }
+function Probe({ backend }: { backend: WorkspaceBackend }) {
+  const next = useLiveAdministration(backend, session, ["/api/self-update"], () => assert.fail("Unexpected installation")).version;
+  useLayoutEffect(() => { version = next; }, [next]);
+  return null;
+}
 async function fixture() {
   let enabled = true;
   let pollingFailed = false;

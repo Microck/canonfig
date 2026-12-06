@@ -11,7 +11,7 @@
 //      ticks itself off from real state, not from clicking a checkbox.
 //   3. TipHost: one spotlight the first time a complex page opens (PAGE_TIPS),
 //      re-openable from that page's "?" button.
-import { useEffect, useRef, useState, type Ref } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ArrowRight, Check, FoldedMap, Star, X } from "@/components/icons";
 import { toast } from "sonner";
@@ -423,24 +423,25 @@ function narrowSteps(steps: WorkspaceTourStep[]): WorkspaceTourStep[] {
 export function TourHost() {
   const ws = useWorkspace();
   const live = useRef(ws);
-  live.current = ws;
+  useLayoutEffect(() => { live.current = ws; }, [ws]);
   // `tour` only ever holds an id from this role's list: the picker, the offer and ?tour=1 ("quick").
   const [chapter] = useState(() => {
-    const definition = tourChapters(ws, () => live.current).find((chapter) => chapter.id === ws.tour)!;
-    const steps: TourStep[] = narrowSteps(definition.steps).map(({ route, sidebar, ...step }) => ({
-      ...step,
-      ...(sidebar === undefined ? {} : { target: [navTourTarget(sidebar)] }),
-      ...(route === undefined ? {} : { before: () => live.current.navigate(workspaceHref(ws.role, route.view, route)) }),
-    }));
-    return { id: definition.id, steps };
+    const definition = tourChapters(ws).find((candidate) => candidate.id === ws.tour)!;
+    return { id: definition.id, role: ws.role, steps: narrowSteps(definition.steps) };
   });
+  const steps: TourStep[] = useMemo(() => chapter.steps.map(({ route, sidebar, action, ...step }) => ({
+    ...step,
+    ...(sidebar === undefined ? {} : { target: [navTourTarget(sidebar)] }),
+    ...(route === undefined ? {} : { before: () => live.current.navigate(workspaceHref(chapter.role, route.view, route)) }),
+    ...(action === undefined ? {} : { action: { label: action.label, run: () => action.run(live.current) } }),
+  })), [chapter]);
   const close = (finished: boolean) => {
     ws.closeTour(finished);
     // A Source fresh out of onboarding came to review the proposed tools; the short tour passed
     // through Overview, so put them back where they were headed (unless the last stop moved them).
     if (chapter.id === "quick" && ws.proposed.length > 0 && live.current.view === "overview") ws.setView("profile");
   };
-  return ws.guidanceBlocked ? null : <Tour steps={chapter.steps} onClose={close} onFocusFallback={focusPageHeading} />;
+  return ws.guidanceBlocked ? null : <Tour steps={steps} onClose={close} onFocusFallback={focusPageHeading} />;
 }
 
 /**

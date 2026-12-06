@@ -5,7 +5,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { after, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { Schema } from "effect";
 import { request, type WorkspaceBackend } from "../gui-client";
 import { GuiOperation, GuiSession, GuiSetupPlanInput, GuiStatus } from "../../../src/gui/contract";
@@ -24,8 +24,9 @@ const journal = { schema: "canonfig.setup/v3", scope: "full", discoveryPaths: []
 const inspection = { endpoint: "https://127.0.0.1:17342", sourceFingerprint: "source", tlsFingerprint: "tls", expiresAt: "2099-01-01T00:00:00Z", groups: [] };
 let current: EnrollmentController;
 function Probe({ backend, evidenceView }: { backend: WorkspaceBackend; evidenceView?: "journal" }) {
-  current = useEnrollmentController(backend, session);
-  return evidenceView ? <SetupApproval controller={current} confirm /> : <div>{current.joined ? "Joined" : "Not joined"}</div>;
+  const controller = useEnrollmentController(backend, session);
+  useLayoutEffect(() => { current = controller; }, [controller]);
+  return evidenceView ? <SetupApproval controller={controller} confirm /> : <div>{controller.joined ? "Joined" : "Not joined"}</div>;
 }
 async function fixture(handler: (path: string, method: string, out: ServerResponse, body: string) => void, wizard = false, evidenceView?: "journal", machineSession = session) {
   const server = createServer((req, out) => {

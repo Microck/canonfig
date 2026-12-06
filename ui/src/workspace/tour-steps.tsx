@@ -20,7 +20,9 @@ import type { View, Workspace } from "./store";
 
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
 
-export type WorkspaceTourStep = Omit<TourStep, "before"> & (
+export type WorkspaceTourStep = Omit<TourStep, "before" | "action"> & {
+  action?: { label: string; run: (current?: Workspace) => void };
+} & (
   // A sidebar spotlight stays on the current page and uses the sidebar's target.
   | { sidebar: View; route?: never; target?: never; selector?: never }
   | { sidebar?: never; route?: { view: View; profileTab?: ProfileTab; machinesMode?: MachinesMode } }
@@ -46,7 +48,7 @@ export interface TourChapter {
  * The picker's entries for this role, short tour first. Each chapter's last stop offers the
  * next chapter, so the chapters can be read straight through or one at a time.
  */
-export function tourChapters(ws: Workspace, live: () => Workspace): TourChapter[] {
+export function tourChapters(ws: Workspace, live: () => Workspace = () => ws): TourChapter[] {
   const quick: TourChapter = {
     id: "quick",
     title: "Quick tour",
@@ -60,13 +62,13 @@ export function tourChapters(ws: Workspace, live: () => Workspace): TourChapter[
     const next = chapters[i + 1];
     if (!next) return chapter;
     const last = chapter.steps[chapter.steps.length - 1];
-    return { ...chapter, steps: [...chapter.steps.slice(0, -1), { ...last, action: { label: "Next chapter", run: () => live().startTour(next.id) } }] };
+    return { ...chapter, steps: [...chapter.steps.slice(0, -1), { ...last, action: { label: "Next chapter", run: (current = live()) => current.startTour(next.id) } }] };
   });
   return [quick, ...linked];
 }
 
 function tourSteps(ws: Workspace, live: () => Workspace): WorkspaceTourStep[] {
-  const firstTask = () => getStartedItems(live()).find((i) => !i.done);
+  const firstTask = (current: Workspace) => getStartedItems(current).find((i) => !i.done);
   const handOver: WorkspaceTourStep = {
     target: ["get-started"],
     title: "Your next steps",
@@ -78,8 +80,8 @@ function tourSteps(ws: Workspace, live: () => Workspace): WorkspaceTourStep[] {
     ),
     route: { view: "overview" },
     action: {
-      label: firstTask()?.label ?? "Done",
-      run: () => firstTask()?.run(),
+      label: firstTask(ws)?.label ?? "Done",
+      run: (current = live()) => firstTask(current)?.run(),
     },
   };
 

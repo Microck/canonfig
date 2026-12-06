@@ -847,6 +847,9 @@ function InviteForm() {
   }));
   const creating = useRef<number | undefined>(undefined);
   const returnFocus = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (state.phase === "closed") window.clearTimeout(creating.current);
+  }, [state.phase]);
   useEffect(() => () => window.clearTimeout(creating.current), []);
   const { name, endpoint, expiry, groups, outDir, inviteId, tried } = state.draft;
   const edit = (patch: Partial<InviteDraft>) => dispatch({ type: "edit", patch });
@@ -862,7 +865,6 @@ function InviteForm() {
   // a live server request cannot, so every live close control stays locked until it settles.
   if (ws.inviteOpen && state.phase === "closed") { reset(); return null; }
   if (!ws.inviteOpen && state.phase !== "closed") {
-    window.clearTimeout(creating.current);
     dispatch({ type: "close" });
     return null;
   }

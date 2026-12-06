@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { APP_VERSION, DEMO } from "../shared/metadata";
 import { LATEST_PATCH, agentPolicy, doctor, installers, selfUpdateSeed } from "../shared/data";
@@ -67,7 +67,7 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
   const [checkedInstaller, setCheckedInstaller] = useState<string | null>(null);
   const [version, setVersion] = useSharedState(updateLifecycleKeys[ws.role]);
   const latestVersion = useRef(version);
-  latestVersion.current = version;
+  useLayoutEffect(() => { latestVersion.current = version; }, [version]);
   const sendVersion = (event: UpdateEvent) => {
     const next = transitionUpdate(latestVersion.current, event);
     latestVersion.current = next; setVersion(next);
@@ -112,7 +112,7 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
     "Configuration Agent": agent, Harnesses: harnessCheck,
   };
   const checks = doctor.map((check) => ({ ...check, ...overrides[check.check] })).filter((check) => ws.role !== "source" || installed || check.check !== "Linger");
-  latestChecks.current = checks;
+  useLayoutEffect(() => { latestChecks.current = checks; }, [checks]);
   const gate = updateGate({ role: ws.role, serviceInstalled: installed, serviceBusy: serviceAction !== null, setupApplying: journal.phase === "applying",
     publishing: ws.publishing, syncRunning: ws.phase === "running", syncInterrupted: ws.interrupted, skillBusy: skillBusy !== null });
   const changeService = (action: "install" | "remove" | "restart") => {

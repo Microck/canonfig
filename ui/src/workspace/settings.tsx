@@ -217,110 +217,367 @@ export function AgentPolicyView() {
   return <AgentPolicyForm saved={agent.data} />;
 }
 
+type SavedHarness = NonNullable<SavedPolicy["harness"]>;
+type HarnessKind = SavedHarness["kind"];
+type CapabilityValue = SavedHarness["capabilities"][number];
+
+interface AgentPolicyDraft {
+  mode: SavedPolicy["mode"] | null;
+  harness: HarnessKind | null;
+  model: string;
+  executable: string;
+  argsText: string;
+  paths: string[];
+  newPath: string;
+  maximumInputBytes: string;
+  originsText: string;
+  executablesText: string;
+  bindingsText: string;
+  capabilities: readonly CapabilityValue[];
+}
+
+function initialAgentPolicyDraft(saved: SavedPolicy | null): AgentPolicyDraft {
+  const initialHarness = saved?.harness ?? null;
+  return {
+    mode: saved?.mode ?? null,
+    harness: initialHarness?.kind ?? null,
+    model: initialHarness && initialHarness.kind !== "custom" ? initialHarness.model : "",
+    executable: initialHarness?.executable ?? "",
+    argsText: joinArguments(initialHarness?.kind === "custom" ? initialHarness.args : []),
+    paths: initialHarness?.paths ?? [],
+    newPath: "",
+    maximumInputBytes: String(initialHarness?.maximumInputBytes ?? 0),
+    originsText: (initialHarness?.origins ?? []).join("\n"),
+    executablesText: (initialHarness?.executables ?? []).join("\n"),
+    bindingsText: (initialHarness?.secretBindings ?? []).map(({ name, secret }) => `${name}=${secret}`).join("\n"),
+    capabilities: initialHarness?.capabilities ?? [],
+  };
+}
+
+function evaluateAgentPolicyDraft(
+  draft: AgentPolicyDraft,
+  baseline: AgentPolicyDraft,
+  initialHarness: SavedHarness | null,
+  tried: boolean,
+) {
+  const origins = boundLines(draft.originsText);
+  const executables = [...new Set(boundLines(draft.executablesText))];
+  let bindings: SavedHarness["secretBindings"] = [];
+  let bindingError: string | null = null;
+  try { bindings = boundLines(draft.bindingsText).map(parseAgentSecretBinding); }
+  catch { bindingError = "Use ENV_NAME=secret-name, one binding per line."; }
+  const originError = origins.map(agentHarnessOriginProblem).find((problem) => problem !== undefined);
+  const custom = draft.harness === "custom";
+  const off = draft.harness === null;
+  const args = splitArguments(draft.argsText);
+  const baselineArgs = initialHarness?.kind === "custom" ? initialHarness.args : [];
+  const dirty =
+    draft.mode !== baseline.mode
+    || draft.harness !== baseline.harness
+    || draft.model.trim() !== baseline.model
+    || draft.executable.trim() !== baseline.executable
+    || (custom && JSON.stringify(args) !== JSON.stringify(baselineArgs))
+    || draft.maximumInputBytes !== baseline.maximumInputBytes
+    || draft.paths.length !== baseline.paths.length
+    || draft.paths.some((path, index) => path !== baseline.paths[index]);
+  const boundsDirty =
+    draft.originsText !== baseline.originsText
+    || draft.executablesText !== baseline.executablesText
+    || draft.bindingsText !== baseline.bindingsText
+    || JSON.stringify(draft.capabilities) !== JSON.stringify(baseline.capabilities);
+  const bytes = Number(draft.maximumInputBytes);
+  const maxInvalid = !Number.isInteger(bytes) || bytes < 1 || bytes > MAX_EVIDENCE_BYTES;
+  const typedPath = draft.newPath.trim();
+  const pathPending = typedPath !== "";
+  const modelTyped = draft.model.trim();
+  const modelInvalid = !custom && modelTyped !== "" && !isAgentModelToken(modelTyped);
+  // A custom agent has no name Canonfig could look up on PATH, so it needs one.
+  const executableInvalid = custom && draft.executable.trim() === "";
+  const argsInvalid = custom && args === null;
+  const showErrors = tried && !off;
+  return {
+    origins, executables, bindings, originError, bindingError, custom, off, args, bytes, typedPath, pathPending,
+    hasChanges: dirty || boundsDirty || pathPending,
+    modelTyped, maxInvalid, modelInvalid, executableInvalid, argsInvalid,
+    maxError: showErrors && maxInvalid ? `Enter a whole number from 1 to ${MAX_EVIDENCE_BYTES.toLocaleString("en-US")} bytes.` : null,
+    modelError: showErrors && modelInvalid ? "Enter one model name with no spaces, like opus." : null,
+    executableError: showErrors && executableInvalid ? "Enter the command or full path of your agent." : null,
+    argsError: showErrors && argsInvalid ? "Enter a JSON array of strings, such as [\"run\", \"--plan\"]." : null,
+    pathError: showErrors && pathPending ? "Add this path or clear the field before saving." : null,
+  };
+}
+
+type EvaluatedAgentPolicy = ReturnType<typeof evaluateAgentPolicyDraft>;
+
+function buildNextSavedPolicy(
+  draft: AgentPolicyDraft,
+  evaluated: EvaluatedAgentPolicy,
+  initialHarness: SavedHarness | null,
+): SavedPolicy {
+  const harness = draft.harness;
+  return {
+    mode: draft.mode!,
+    harness: harness === null ? null : {
+      executable: draft.executable.trim(),
+      paths: draft.paths,
+      maximumInputBytes: evaluated.bytes,
+      origins: evaluated.origins,
+      executables: evaluated.executables,
+      secretBindings: evaluated.bindings,
+      capabilities: draft.capabilities,
+      executableAuthorizations: evaluated.executables.map((entry) =>
+        initialHarness?.executableAuthorizations.find(({ executable: savedExecutable }) => savedExecutable === entry)
+        ?? { executable: entry, behavior: "leaf" }
+      ),
+      environmentNames: initialHarness?.environmentNames ?? [],
+      argumentsDisclosed: initialHarness?.argumentsDisclosed ?? true,
+      ...(harness === "custom" ? { kind: "custom", args: evaluated.args ?? [] } : { kind: harness, model: evaluated.modelTyped }),
+    },
+  };
+}
+
+function AgentHarnessBoundsSection({
+  harness,
+  draft,
+  evaluated,
+  tried,
+  initialHarness,
+  harnessLabels,
+  busy,
+  onPatch,
+  onAddPath,
+}: {
+  harness: HarnessKind;
+  draft: AgentPolicyDraft;
+  evaluated: EvaluatedAgentPolicy;
+  tried: boolean;
+  initialHarness: SavedHarness | null;
+  harnessLabels: Record<string, string>;
+  busy: boolean;
+  onPatch: (patch: Partial<AgentPolicyDraft>) => void;
+  onAddPath: () => void;
+}) {
+  return (
+    <div className="mt-8 grid gap-4" inert={busy}>
+      <SectionLabel>Harness bounds</SectionLabel>
+      <div className={cn(settingsGroup, "max-sm:[&>div]:flex-col max-sm:[&>div]:items-start max-sm:[&>div]:gap-2")}>
+        <SettingRow title="Agent harness" htmlFor="ap-harness">
+          <Select value={harness} onValueChange={(value) => { if (value === "codex" || value === "claude" || value === "custom") onPatch({ harness: value }); }}>
+            <SelectTrigger id="ap-harness" className="w-40" data-tour="agent-harness">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {Object.entries(harnessLabels).map(([name, label]) => (
+                <SelectItem key={name} value={name}>{label}</SelectItem>
+              ))}
+              <SelectItem value="custom">Custom command</SelectItem>
+            </SelectContent>
+          </Select>
+        </SettingRow>
+        {evaluated.custom ? (
+          <>
+            <SettingRow title="Command" htmlFor="ap-exec" description="Your agent's executable, by name or full path." error={evaluated.executableError}>
+              <Input
+                id="ap-exec"
+                value={draft.executable}
+                onChange={(e) => onPatch({ executable: e.target.value })}
+                aria-invalid={!!evaluated.executableError}
+                aria-describedby={evaluated.executableError ? "ap-exec-note" : undefined}
+                placeholder="/usr/local/bin/my-agent"
+                autoComplete="off"
+                spellCheck={false}
+                className="h-[28px] w-64 font-mono text-sm"
+              />
+            </SettingRow>
+            <SettingRow
+              title="Arguments (JSON)"
+              htmlFor="ap-args"
+              description={
+                <>
+                  {initialHarness?.kind === "custom" && !initialHarness.argumentsDisclosed && " Stored arguments are hidden. Leave [] to keep them, or enter replacement arguments."}
+                  Enter a JSON array of arguments, passed without a shell. Include your agent's own plan or read-only flag.
+                  <Hint label="How a custom agent talks to Canonfig">
+                    Canonfig writes the task as JSON to the command's standard input and reads a proposal as JSON from its standard output.{"\n"}Anything else is refused, and every proposed action is still checked against the bounds on this page.
+                  </Hint>
+                </>
+              }
+              error={evaluated.argsError}
+            >
+              <Input
+                id="ap-args"
+                value={draft.argsText}
+                onChange={(e) => onPatch({ argsText: e.target.value })}
+                aria-invalid={!!evaluated.argsError}
+                aria-describedby={evaluated.argsError ? "ap-args-note" : undefined}
+                placeholder={'["run", "--plan", "--json"]'}
+                autoComplete="off"
+                spellCheck={false}
+                className="h-[28px] w-64 font-mono text-sm"
+              />
+            </SettingRow>
+          </>
+        ) : (
+          <>
+            <SettingRow title="Model" htmlFor="ap-model" description="Blank uses the agent's default." error={evaluated.modelError}>
+              <Input
+                id="ap-model"
+                value={draft.model}
+                onChange={(e) => onPatch({ model: e.target.value })}
+                aria-invalid={!!evaluated.modelError}
+                aria-describedby={evaluated.modelError ? "ap-model-note" : undefined}
+                placeholder={MODEL_EXAMPLE[harness]}
+                autoComplete="off"
+                spellCheck={false}
+                className="h-[28px] w-40 font-mono text-sm"
+              />
+            </SettingRow>
+            <SettingRow title="Executable" htmlFor="ap-exec" description={<>Blank runs <Mono>{harness}</Mono> from your PATH.</>}>
+              <Input
+                id="ap-exec"
+                value={draft.executable}
+                onChange={(e) => onPatch({ executable: e.target.value })}
+                placeholder={harness}
+                autoComplete="off"
+                spellCheck={false}
+                className="h-[28px] w-40 font-mono text-sm"
+              />
+            </SettingRow>
+          </>
+        )}
+        <SettingRow title="Max evidence per task" htmlFor="ap-max" error={evaluated.maxError}>
+          <Input
+            id="ap-max"
+            value={draft.maximumInputBytes}
+            onChange={(e) => onPatch({ maximumInputBytes: e.target.value.replace(/\D/g, "") })}
+            aria-invalid={!!evaluated.maxError}
+            aria-describedby={evaluated.maxError ? "ap-max-note" : undefined}
+            inputMode="numeric"
+            autoComplete="off"
+            className="h-[28px] w-20 font-mono text-sm tabular-nums"
+          />
+          <span className="text-sm text-muted-foreground">bytes</span>
+        </SettingRow>
+      </div>
+      <Field label="Writable paths" htmlFor="ap-path" hint="Everything else is read-only." error={evaluated.pathError}>
+        <div data-tour="agent-paths" className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-1">
+          {draft.paths.map((p) => (
+            <div key={p} title={p} className="flex h-8 items-center gap-2 rounded-md border border-border pr-1 pl-2.5">
+              <Mono className="min-w-0 truncate text-foreground">{p}</Mono>
+              <Button variant="ghost" size="icon-xs" className="ml-auto size-6 shrink-0 text-faint" data-remove="writable-paths" aria-label={`Remove ${p}`} onClick={(e) => removeKeepingFocus(e.currentTarget, () => onPatch({ paths: draft.paths.filter((x) => x !== p) }), "ap-path")}>
+                <X />
+              </Button>
+            </div>
+          ))}
+          <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); onAddPath(); }}>
+            <Input
+              id="ap-path"
+              value={draft.newPath}
+              onChange={(e) => onPatch({ newPath: e.target.value })}
+              aria-invalid={!!evaluated.pathError}
+              aria-describedby={evaluated.pathError ? "ap-path-note" : undefined}
+              placeholder="~/.cursor"
+              autoComplete="off"
+              spellCheck={false}
+              className="h-[28px] font-mono text-sm"
+            />
+            <Button type="submit" variant="outline" size="sm" disabled={!draft.newPath.trim()}>Add path</Button>
+          </form>
+        </div>
+      </Field>
+      <Field label="Allowed network origins" htmlFor="ap-origins" hint="One exact HTTPS origin per line, e.g. https://api.example.com." error={tried ? evaluated.originError : undefined}>
+        <Textarea id="ap-origins" value={draft.originsText} onChange={(event) => onPatch({ originsText: event.target.value })} autoComplete="off" spellCheck={false} aria-invalid={tried && !!evaluated.originError} className="font-mono text-sm" rows={3} />
+      </Field>
+      <AgentAdvancedBoundsSection draft={draft} initialHarness={initialHarness} tried={tried} bindingError={evaluated.bindingError} onPatch={onPatch} />
+    </div>
+  );
+}
+
+function AgentAdvancedBoundsSection({
+  draft,
+  initialHarness,
+  tried,
+  bindingError,
+  onPatch,
+}: {
+  draft: AgentPolicyDraft;
+  initialHarness: SavedHarness | null;
+  tried: boolean;
+  bindingError: string | null;
+  onPatch: (patch: Partial<AgentPolicyDraft>) => void;
+}) {
+  return (
+    <details className="mt-2">
+      <summary className="h-7 cursor-pointer text-base leading-7 font-medium text-muted-foreground">Advanced authorization bounds</summary>
+      <div className="mt-4 grid gap-4">
+        <Field label="Allowed executables" htmlFor="ap-executables" hint="One leaf executable per line.">
+          <Textarea id="ap-executables" value={draft.executablesText} onChange={(event) => onPatch({ executablesText: event.target.value })} autoComplete="off" spellCheck={false} className="font-mono text-sm" rows={3} />
+        </Field>
+        {initialHarness?.executableAuthorizations.some(({ behavior }) => behavior === "script-interpreter") && <p className="text-sm text-muted-foreground">Saved execution models: {initialHarness.executableAuthorizations.map(({ executable, behavior }) => `${executable} (${behavior})`).join(", ")}.</p>}
+        <Field label="Secret bindings" htmlFor="ap-bindings" hint="One ENV_NAME=secret-name per line." error={tried ? bindingError : undefined}>
+          <Textarea id="ap-bindings" value={draft.bindingsText} onChange={(event) => onPatch({ bindingsText: event.target.value })} autoComplete="off" spellCheck={false} aria-invalid={tried && !!bindingError} className="font-mono text-sm" rows={3} />
+        </Field>
+        {!!initialHarness?.environmentNames?.length && <div className={settingsGroup}>
+          <SettingRow title="Environment names">
+            <span className="text-sm">{initialHarness.environmentNames.join(", ")}</span>
+          </SettingRow>
+        </div>}
+        <SectionLabel className="mt-2">Capabilities</SectionLabel>
+        <div className={settingsGroup}>
+          {CAPABILITIES.map(({ value, label, consequence }) => <Label key={value} className="flex cursor-pointer items-start gap-3 px-4 py-3 font-normal">
+            <Checkbox checked={draft.capabilities.includes(value)} onCheckedChange={(checked) => onPatch({ capabilities: checked === true ? [...draft.capabilities, value] : draft.capabilities.filter((entry) => entry !== value) })} />
+            <span><span className="font-medium">{label}</span><span className="mt-1 block text-sm text-muted-foreground">{consequence}</span></span>
+          </Label>)}
+        </div>
+      </div>
+    </details>
+  );
+}
+
 function AgentPolicyForm({ saved }: { saved: SavedPolicy | null }) {
   const agent = useWorkspace().admin.agent;
   // No policy is selected until the CLI reports one or the person chooses one.
   const initial = saved ?? { mode: null, harness: null };
   const initialHarness = initial.harness;
-  const [mode, setMode] = useState<SavedPolicy["mode"] | null>(initial.mode);
-  const [harness, setHarness] = useState(initialHarness?.kind ?? null);
-  const [model, setModel] = useState(initialHarness && initialHarness.kind !== "custom" ? initialHarness.model : "");
-  const [executable, setExecutable] = useState(initialHarness?.executable ?? "");
+  const baseline = initialAgentPolicyDraft(saved);
   // Per-mode field drafts intentionally survive switching the selected harness.
-  const [argsText, setArgsText] = useState(joinArguments(initialHarness?.kind === "custom" ? initialHarness.args : []));
-  const [paths, setPaths] = useState<string[]>(initialHarness?.paths ?? []);
-  const [newPath, setNewPath] = useState("");
-  // A digits-only string while editing; Save stores it as a number.
-  const [maximumInputBytes, setMaximumInputBytes] = useState(String(initialHarness?.maximumInputBytes ?? 0));
-  const [originsText, setOriginsText] = useState((initialHarness?.origins ?? []).join("\n"));
-  const [executablesText, setExecutablesText] = useState((initialHarness?.executables ?? []).join("\n"));
-  const [bindingsText, setBindingsText] = useState((initialHarness?.secretBindings ?? []).map(({ name, secret }) => `${name}=${secret}`).join("\n"));
-  const [capabilities, setCapabilities] = useState(initialHarness?.capabilities ?? []);
+  const [draft, setDraft] = useState<AgentPolicyDraft>(() => baseline);
   const [review, setReview] = useState<SavedPolicy | null>(null);
-  const origins = boundLines(originsText);
-  const executables = [...new Set(boundLines(executablesText))];
-  let bindings: NonNullable<typeof initialHarness>["secretBindings"] = [];
-  let bindingError: string | null = null;
-  try { bindings = boundLines(bindingsText).map(parseAgentSecretBinding); }
-  catch { bindingError = "Use ENV_NAME=secret-name, one binding per line."; }
-  const originError = origins.map(agentHarnessOriginProblem).find((problem) => problem !== undefined);
-  const custom = harness === "custom";
-  const args = splitArguments(argsText);
-  const dirty =
-    mode !== initial.mode ||
-    harness !== (initialHarness?.kind ?? null) ||
-    model.trim() !== (initialHarness && initialHarness.kind !== "custom" ? initialHarness.model : "") ||
-    executable.trim() !== (initialHarness?.executable ?? "") ||
-    (custom && JSON.stringify(args) !== JSON.stringify(initialHarness?.kind === "custom" ? initialHarness.args : [])) ||
-    maximumInputBytes !== String(initialHarness?.maximumInputBytes ?? 0) ||
-    paths.length !== (initialHarness?.paths.length ?? 0) ||
-    paths.some((path, i) => path !== initialHarness?.paths[i]);
-  const boundsDirty = originsText !== (initialHarness?.origins ?? []).join("\n")
-    || executablesText !== (initialHarness?.executables ?? []).join("\n")
-    || bindingsText !== (initialHarness?.secretBindings ?? []).map(({ name, secret }) => `${name}=${secret}`).join("\n")
-    || JSON.stringify(capabilities) !== JSON.stringify(initialHarness?.capabilities ?? []);
   // Errors show only after a Save attempt, then follow the fields as they change.
   const [tried, setTried] = useState(false);
-  const off = harness === null;
-  const bytes = Number(maximumInputBytes);
-  const maxInvalid = !Number.isInteger(bytes) || bytes < 1 || bytes > MAX_EVIDENCE_BYTES;
-  const typedPath = newPath.trim();
-  const pathPending = typedPath !== "";
-  const hasChanges = dirty || boundsDirty || pathPending;
-  const maxError = tried && !off && maxInvalid ? `Enter a whole number from 1 to ${MAX_EVIDENCE_BYTES.toLocaleString("en-US")} bytes.` : null;
-  const modelTyped = model.trim();
-  const modelInvalid = !custom && modelTyped !== "" && !isAgentModelToken(modelTyped);
-  const modelError = tried && !off && modelInvalid ? "Enter one model name with no spaces, like opus." : null;
-  // A custom agent has no name Canonfig could look up on PATH, so it needs one.
-  const executableInvalid = custom && executable.trim() === "";
-  const executableError = tried && !off && executableInvalid ? "Enter the command or full path of your agent." : null;
-  const argsInvalid = custom && args === null;
-  const argsError = tried && !off && argsInvalid ? "Enter a JSON array of strings, such as [\"run\", \"--plan\"]." : null;
-  const pathError = !off && pathPending && tried ? "Add this path or clear the field before saving." : null;
+  const patchDraft = (patch: Partial<AgentPolicyDraft>) => setDraft((prev) => ({ ...prev, ...patch }));
+  const evaluated = evaluateAgentPolicyDraft(draft, baseline, initialHarness, tried);
   // A typed but unadded path is part of the draft too, as it is for Save.
-  const { dialog: leaveDialog } = useLeaveGuard(hasChanges, "the agent policy");
-  const discard = () => {
-    setMode(initial.mode);
-    setHarness(initialHarness?.kind ?? null);
-    setModel(initialHarness && initialHarness.kind !== "custom" ? initialHarness.model : "");
-    setExecutable(initialHarness?.executable ?? "");
-    setArgsText(joinArguments(initialHarness?.kind === "custom" ? initialHarness.args : []));
-    setPaths(initialHarness?.paths ?? []);
-    setMaximumInputBytes(String(initialHarness?.maximumInputBytes ?? 0));
-    setNewPath("");
-    setTried(false);
-    setOriginsText((initialHarness?.origins ?? []).join("\n"));
-    setExecutablesText((initialHarness?.executables ?? []).join("\n"));
-    setBindingsText((initialHarness?.secretBindings ?? []).map(({ name, secret }) => `${name}=${secret}`).join("\n"));
-    setCapabilities(initialHarness?.capabilities ?? []);
-  };
+  const { dialog: leaveDialog } = useLeaveGuard(evaluated.hasChanges, "the agent policy");
+  const discard = () => { setDraft(baseline); setTried(false); };
   const save = async (confirmed?: SavedPolicy) => {
     if (confirmed) {
       setReview(null);
       if (await agent.save(confirmed)) {
         setTried(false);
         if (confirmed.harness) {
-          setOriginsText(confirmed.harness.origins.join("\n"));
-          setExecutablesText(confirmed.harness.executables.join("\n"));
-          setBindingsText(confirmed.harness.secretBindings.map(({ name, secret }) => `${name}=${secret}`).join("\n"));
-          setMaximumInputBytes(String(confirmed.harness.maximumInputBytes));
+          patchDraft({
+            originsText: confirmed.harness.origins.join("\n"),
+            executablesText: confirmed.harness.executables.join("\n"),
+            bindingsText: confirmed.harness.secretBindings.map(({ name, secret }) => `${name}=${secret}`).join("\n"),
+            maximumInputBytes: String(confirmed.harness.maximumInputBytes),
+          });
         }
       }
       return;
     }
-    if (mode === null) return;
-    if (off) {
-      if (await agent.save({ ...initial, mode })) {
-        discard();
-        setMode(mode);
+    if (draft.mode === null) return;
+    if (evaluated.off) {
+      if (await agent.save({ ...initial, mode: draft.mode })) {
+        setDraft({ ...baseline, mode: draft.mode });
+        setTried(false);
       }
       return;
     }
     setTried(true);
     const checks: Array<[boolean, string]> = [
-      [modelInvalid, "ap-model"], [executableInvalid, "ap-exec"], [argsInvalid, "ap-args"],
-      [maxInvalid, "ap-max"], [pathPending, "ap-path"],
-      [!!originError, "ap-origins"], [!!bindingError, "ap-bindings"],
+      [evaluated.modelInvalid, "ap-model"], [evaluated.executableInvalid, "ap-exec"], [evaluated.argsInvalid, "ap-args"],
+      [evaluated.maxInvalid, "ap-max"], [evaluated.pathPending, "ap-path"],
+      [!!evaluated.originError, "ap-origins"], [!!evaluated.bindingError, "ap-bindings"],
     ];
     const firstInvalid = checks.find(([bad]) => bad);
     if (firstInvalid) {
@@ -330,42 +587,43 @@ function AgentPolicyForm({ saved }: { saved: SavedPolicy | null }) {
       field?.focus();
       return;
     }
-    const next: SavedPolicy = { mode, harness: harness === null ? null : {
-      executable: executable.trim(), paths, maximumInputBytes: bytes, origins, executables, secretBindings: bindings, capabilities,
-      executableAuthorizations: executables.map((entry) => initialHarness?.executableAuthorizations.find(({ executable: savedExecutable }) => savedExecutable === entry) ?? { executable: entry, behavior: "leaf" }),
-      environmentNames: initialHarness?.environmentNames ?? [], argumentsDisclosed: initialHarness?.argumentsDisclosed ?? true,
-      ...(harness === "custom" ? { kind: "custom", args: args ?? [] } : { kind: harness, model: modelTyped }),
-    } };
-    setReview(next);
+    setReview(buildNextSavedPolicy(draft, evaluated, initialHarness));
   };
   const addPath = () => {
-    if (!pathPending) return;
-    if (!paths.includes(typedPath)) setPaths([...paths, typedPath]);
-    setNewPath("");
+    if (!evaluated.pathPending) return;
+    patchDraft({
+      paths: draft.paths.includes(evaluated.typedPath) ? draft.paths : [...draft.paths, evaluated.typedPath],
+      newPath: "",
+    });
   };
+  const harnessErrorTitle = agent.saveState.kind === "HarnessFailed"
+    ? agent.savedMessage
+    : agent.saveState.kind === "HarnessFirstFailed"
+    ? "Harness not saved"
+    : "Harness unavailable";
   return (
     <>
       <PageHeader
         crumbs={["Settings", "Agent policy"]}
         actions={
           <>
-            <Button size="sm" variant="outline" disabled={agent.busy || hasChanges} onClick={agent.reload}>Reload settings</Button>
-            {hasChanges && <Button size="sm" variant="ghost" disabled={agent.busy} onClick={discard}>Discard</Button>}
-            <Button size="sm" variant="primary" disabled={(!hasChanges && (off || agent.harnessConfigured)) || mode === null || agent.busy} onClick={() => void save()}>{agent.busy ? "Saving…" : "Review settings"}</Button>
+            <Button size="sm" variant="outline" disabled={agent.busy || evaluated.hasChanges} onClick={agent.reload}>Reload settings</Button>
+            {evaluated.hasChanges && <Button size="sm" variant="ghost" disabled={agent.busy} onClick={discard}>Discard</Button>}
+            <Button size="sm" variant="primary" disabled={(!evaluated.hasChanges && (evaluated.off || agent.harnessConfigured)) || draft.mode === null || agent.busy} onClick={() => void save()}>{agent.busy ? "Saving…" : "Review settings"}</Button>
           </>
         }
       />
       <Body reloading={agent.loading || agent.harnessLoading}>
         <Column>
           {agent.error && <ErrorNotice title={agent.saveState.kind === "PolicyLastFailed" ? agent.savedMessage : undefined} error={agent.error} />}
-          {agent.harnessError && <ErrorNotice title={agent.saveState.kind === "HarnessFailed" ? agent.savedMessage : agent.saveState.kind === "HarnessFirstFailed" ? "Harness not saved" : "Harness unavailable"} error={agent.harnessError} />}
+          {agent.harnessError && <ErrorNotice title={harnessErrorTitle} error={agent.harnessError} />}
           {agent.savedMessage && !agent.error && !agent.harnessError && <p role="status" className="mb-4 text-sm">{agent.savedMessage}</p>}
-          <RadioGroup value={mode ?? ""} onValueChange={(value) => { if (value === "deterministic-only" || value === "agent-propose" || value === "agent-apply") setMode(value); }} disabled={agent.busy} aria-label="Agent policy" variant="settings" data-tour="agent-mode">
+          <RadioGroup value={draft.mode ?? ""} onValueChange={(value) => { if (value === "deterministic-only" || value === "agent-propose" || value === "agent-apply") patchDraft({ mode: value }); }} disabled={agent.busy} aria-label="Agent policy" variant="settings" data-tour="agent-mode">
             {MODES.map((m) => (
               <Label
                 key={m.value}
                 htmlFor={`mode-${m.value}`}
-                className={cn("flex cursor-pointer items-start gap-3 px-[16px] py-[12px] font-normal hover:bg-raised/40", mode === m.value && "bg-raised/60")}
+                className={cn("flex cursor-pointer items-start gap-3 px-[16px] py-[12px] font-normal hover:bg-raised/40", draft.mode === m.value && "bg-raised/60")}
               >
                 <RadioGroupItem id={`mode-${m.value}`} value={m.value} className="mt-0.5" />
                 <span className="grid gap-0.5">
@@ -377,170 +635,19 @@ function AgentPolicyForm({ saved }: { saved: SavedPolicy | null }) {
           </RadioGroup>
 
           {!agent.harnessConfigured && !agent.harnessError && <p className="mt-4 text-sm text-muted-foreground">Harness not saved yet.</p>}
-          {harness !== null && <div className="mt-8 grid gap-4" inert={agent.busy}>
-            <SectionLabel>Harness bounds</SectionLabel>
-            <div className={cn(settingsGroup, "max-sm:[&>div]:flex-col max-sm:[&>div]:items-start max-sm:[&>div]:gap-2")}>
-              <SettingRow title="Agent harness" htmlFor="ap-harness">
-                <Select value={harness} onValueChange={(value) => { if (value === "codex" || value === "claude" || value === "custom") setHarness(value); }}>
-                  <SelectTrigger id="ap-harness" className="w-40" data-tour="agent-harness">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {Object.entries(agent.harnessLabels).map(([name, label]) => (
-                      <SelectItem key={name} value={name}>
-                        {label}
-                      </SelectItem>
-                    ))}
-                    <SelectItem value="custom">Custom command</SelectItem>
-                  </SelectContent>
-                </Select>
-              </SettingRow>
-              {custom ? (
-                <>
-                  <SettingRow title="Command" htmlFor="ap-exec" description="Your agent's executable, by name or full path." error={executableError}>
-                    <Input
-                      id="ap-exec"
-                      value={executable}
-                      onChange={(e) => setExecutable(e.target.value)}
-                      aria-invalid={!!executableError}
-                      aria-describedby={executableError ? "ap-exec-note" : undefined}
-                      placeholder="/usr/local/bin/my-agent"
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="h-[28px] w-64 font-mono text-sm"
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    title="Arguments (JSON)"
-                    htmlFor="ap-args"
-                    description={
-                      <>
-                        {initialHarness?.kind === "custom" && !initialHarness.argumentsDisclosed && " Stored arguments are hidden. Leave [] to keep them, or enter replacement arguments."}
-                        Enter a JSON array of arguments, passed without a shell. Include your agent's own plan or read-only flag.
-                        <Hint label="How a custom agent talks to Canonfig">
-                          Canonfig writes the task as JSON to the command's standard input and reads a proposal as JSON from its standard output.{"\n"}Anything else is refused, and every proposed action is still checked against the bounds on this page.
-                        </Hint>
-                      </>
-                    }
-                    error={argsError}
-                  >
-                    <Input
-                      id="ap-args"
-                      value={argsText}
-                      onChange={(e) => setArgsText(e.target.value)}
-                      aria-invalid={!!argsError}
-                      aria-describedby={argsError ? "ap-args-note" : undefined}
-                      placeholder={'["run", "--plan", "--json"]'}
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="h-[28px] w-64 font-mono text-sm"
-                    />
-                  </SettingRow>
-                </>
-              ) : (
-                <>
-                  <SettingRow title="Model" htmlFor="ap-model" description="Blank uses the agent's default." error={modelError}>
-                    <Input
-                      id="ap-model"
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      aria-invalid={!!modelError}
-                      aria-describedby={modelError ? "ap-model-note" : undefined}
-                      placeholder={MODEL_EXAMPLE[harness]}
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="h-[28px] w-40 font-mono text-sm"
-                    />
-                  </SettingRow>
-                  <SettingRow title="Executable" htmlFor="ap-exec" description={<>Blank runs <Mono>{harness}</Mono> from your PATH.</>}>
-                    <Input
-                      id="ap-exec"
-                      value={executable}
-                      onChange={(e) => setExecutable(e.target.value)}
-                      placeholder={harness}
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="h-[28px] w-40 font-mono text-sm"
-                    />
-                  </SettingRow>
-                </>
-              )}
-              <SettingRow title="Max evidence per task" htmlFor="ap-max" error={maxError}>
-                <Input
-                  id="ap-max"
-                  value={maximumInputBytes}
-                  onChange={(e) => setMaximumInputBytes(e.target.value.replace(/\D/g, ""))}
-                  aria-invalid={!!maxError}
-                  aria-describedby={maxError ? "ap-max-note" : undefined}
-                  inputMode="numeric"
-                  autoComplete="off"
-                  className="h-[28px] w-20 font-mono text-sm tabular-nums"
-                />
-                <span className="text-sm text-muted-foreground">bytes</span>
-              </SettingRow>
-            </div>
-            <Field label="Writable paths" htmlFor="ap-path" hint="Everything else is read-only." error={pathError}>
-              <div data-tour="agent-paths" className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-1">
-                {paths.map((p) => (
-                  <div key={p} title={p} className="flex h-8 items-center gap-2 rounded-md border border-border pr-1 pl-2.5">
-                    <Mono className="min-w-0 truncate text-foreground">{p}</Mono>
-                    <Button variant="ghost" size="icon-xs" className="ml-auto size-6 shrink-0 text-faint" data-remove="writable-paths" aria-label={`Remove ${p}`} onClick={(e) => removeKeepingFocus(e.currentTarget, () => setPaths(paths.filter((x) => x !== p)), "ap-path")}>
-                      <X />
-                    </Button>
-                  </div>
-                ))}
-                <form
-                  className="flex gap-1.5"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    addPath();
-                  }}
-                >
-                  <Input
-                    id="ap-path"
-                    value={newPath}
-                    onChange={(e) => setNewPath(e.target.value)}
-                    aria-invalid={!!pathError}
-                    aria-describedby={pathError ? "ap-path-note" : undefined}
-                    placeholder="~/.cursor"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="h-[28px] font-mono text-sm"
-                  />
-                  <Button type="submit" variant="outline" size="sm" disabled={!newPath.trim()}>
-                    Add path
-                  </Button>
-                </form>
-              </div>
-            </Field>
-            <Field label="Allowed network origins" htmlFor="ap-origins" hint="One exact HTTPS origin per line, e.g. https://api.example.com." error={tried ? originError : undefined}>
-              <Textarea id="ap-origins" value={originsText} onChange={(event) => setOriginsText(event.target.value)} autoComplete="off" spellCheck={false} aria-invalid={tried && !!originError} className="font-mono text-sm" rows={3} />
-            </Field>
-            <details className="mt-2">
-              <summary className="h-7 cursor-pointer text-base leading-7 font-medium text-muted-foreground">Advanced authorization bounds</summary>
-              <div className="mt-4 grid gap-4">
-                <Field label="Allowed executables" htmlFor="ap-executables" hint="One leaf executable per line.">
-                  <Textarea id="ap-executables" value={executablesText} onChange={(event) => setExecutablesText(event.target.value)} autoComplete="off" spellCheck={false} className="font-mono text-sm" rows={3} />
-                </Field>
-                {initialHarness?.executableAuthorizations.some(({ behavior }) => behavior === "script-interpreter") && <p className="text-sm text-muted-foreground">Saved execution models: {initialHarness.executableAuthorizations.map(({ executable, behavior }) => `${executable} (${behavior})`).join(", ")}.</p>}
-                <Field label="Secret bindings" htmlFor="ap-bindings" hint="One ENV_NAME=secret-name per line." error={tried ? bindingError : undefined}>
-                  <Textarea id="ap-bindings" value={bindingsText} onChange={(event) => setBindingsText(event.target.value)} autoComplete="off" spellCheck={false} aria-invalid={tried && !!bindingError} className="font-mono text-sm" rows={3} />
-                </Field>
-                {!!initialHarness?.environmentNames?.length && <div className={settingsGroup}>
-                  <SettingRow title="Environment names">
-                    <span className="text-sm">{initialHarness.environmentNames.join(", ")}</span>
-                  </SettingRow>
-                </div>}
-                <SectionLabel className="mt-2">Capabilities</SectionLabel>
-                <div className={settingsGroup}>
-                  {CAPABILITIES.map(({ value, label, consequence }) => <Label key={value} className="flex cursor-pointer items-start gap-3 px-4 py-3 font-normal">
-                    <Checkbox checked={capabilities.includes(value)} onCheckedChange={(checked) => setCapabilities(checked === true ? [...capabilities, value] : capabilities.filter((entry) => entry !== value))} />
-                    <span><span className="font-medium">{label}</span><span className="mt-1 block text-sm text-muted-foreground">{consequence}</span></span>
-                  </Label>)}
-                </div>
-              </div>
-            </details>
-          </div>}
+          {draft.harness !== null && (
+            <AgentHarnessBoundsSection
+              harness={draft.harness}
+              draft={draft}
+              evaluated={evaluated}
+              tried={tried}
+              initialHarness={initialHarness}
+              harnessLabels={agent.harnessLabels}
+              busy={agent.busy}
+              onPatch={patchDraft}
+              onAddPath={addPath}
+            />
+          )}
         </Column>
       </Body>
       <ConfirmDialog open={review !== null} onOpenChange={(open) => { if (!open) setReview(null); }} title="Save agent settings?" confirm="Save settings" confirmVariant="primary" onConfirm={() => { if (review) void save(review); }}

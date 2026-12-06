@@ -36,10 +36,14 @@ type SessionState =
 export default function LiveApp({ backend = httpBackend }: { backend?: WorkspaceBackend }) {
   const route = useAppRoute();
   const [state, setState] = useState<SessionState>({ kind: "loading" });
+  const [prevBackend, setPrevBackend] = useState(backend);
+  if (prevBackend !== backend) {
+    setPrevBackend(backend);
+    setState({ kind: "loading" });
+  }
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
-    setState({ kind: "loading" });
     void backend.session(controller.signal).then((session) => {
       if (controller.signal.aborted) return;
       if (window.location.pathname === "/") navigate(overviewPath(session.role), { replace: true });
@@ -62,7 +66,7 @@ export default function LiveApp({ backend = httpBackend }: { backend?: Workspace
   } else if (state.kind === "loading") {
     content = <main className="grid min-h-svh place-content-center bg-canvas text-muted-foreground" role="status">Reading this machine…</main>;
   } else if (state.kind === "error") {
-    content = <main className="mx-auto max-w-[880px] space-y-4 p-6"><ErrorNotice error={state.error} title="Workspace could not load" /><Button onClick={() => setRevision((value) => value + 1)}>Reload</Button></main>;
+    content = <main className="mx-auto max-w-[880px] space-y-4 p-6"><ErrorNotice error={state.error} title="Workspace could not load" /><Button onClick={() => { setState({ kind: "loading" }); setRevision((value) => value + 1); }}>Reload</Button></main>;
   } else if (state.session.role === "unconfigured" && route.kind === "setup") {
     content = <ScreenContext value={{ pageLoading: false, navigate }}>
       <EnrollmentOnboarding backend={backend} session={state.session} />

@@ -130,9 +130,11 @@ export function Sidebar({ className, onNavigate, onOpenTours }: { className?: st
     menuNavigated.current = true;
     ws.setView(view);
   };
-  useEffect(() => {
+  const [prevInSettings, setPrevInSettings] = useState(inSettings);
+  if (inSettings !== prevInSettings) {
+    setPrevInSettings(inSettings);
     if (inSettings) setOpen(true);
-  }, [inSettings]);
+  }
 
   const attention = ws.followers.filter((f) => f.state !== undefined && f.state !== "converged").length;
   const serviceInstalled = ws.serviceInstalled;

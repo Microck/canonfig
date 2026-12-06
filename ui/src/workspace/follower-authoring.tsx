@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Schema } from "effect";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -153,6 +153,7 @@ export function LocalAuthoringEditor({ live, item, onClose }: { live: FollowerLi
   const baseline = flow.baseline;
   // Event handlers and async completions consult the same synchronous transition owner, including before React renders.
   const current = useRef(flow);
+  useLayoutEffect(() => { current.current = flow; }, [flow]);
   const send = (event: DraftEvent) => {
     const next = transition(current.current, event);
     current.current = next;
@@ -160,7 +161,9 @@ export function LocalAuthoringEditor({ live, item, onClose }: { live: FollowerLi
   };
   const revision = live.local?.items.find((entry) => entry.path === (!item || item.category === "mcp" || item.category === "settings" ? "local.jsonc" : item.path))?.digest ?? null;
   // A refreshed disk revision resets an editable generation, never an in-flight submission.
-  if ((flow.tag === "editing" || flow.tag === "failed") && revision !== baseline.revision) send({ type: "refresh", baseline: localBaseline(live, item) });
+  if ((flow.tag === "editing" || flow.tag === "failed") && revision !== baseline.revision) {
+    setFlow(transition(flow, { type: "refresh", baseline: localBaseline(live, item) }));
+  }
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const submitting = flow.tag === "submitting";

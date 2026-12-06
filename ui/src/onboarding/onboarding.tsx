@@ -823,7 +823,10 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
   // Setup lists the installed harnesses until the person edits the list, as `setup plan` does without --harness.
   // Any harness can be listed, installed or not, as `--harness` allows.
   const [listedDraft, setListed] = useState<HarnessId[] | null>(null);
-  const listed = listedDraft ?? (live ? harnesses.filter((h) => h.listed) : INSTALLED).map((h) => h.id);
+  const listed = useMemo(
+    () => listedDraft ?? harnesses.filter((h) => (live ? h.listed : h.installed)).map((h) => h.id),
+    [listedDraft, live, harnesses],
+  );
   // A target keeps its chosen offer id while its harness is unlisted, so re-listing the harness restores the choice.
   const [choices, setChoices] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [scan, setScan] = useState(true);
@@ -1284,14 +1287,14 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live, embedded }: Wi
               </div>
               <Facts
                 items={[
-                  ["File", <Mono className="text-foreground">{invite === "(pasted)" ? "Pasted" : invite}</Mono>],
-                  ["Source address", <Mono className="text-foreground">{live?.inspection?.endpoint ?? data.endpoint}</Mono>],
+                  ["File", <Mono key="file" className="text-foreground">{invite === "(pasted)" ? "Pasted" : invite}</Mono>],
+                  ["Source address", <Mono key="endpoint" className="text-foreground">{live?.inspection?.endpoint ?? data.endpoint}</Mono>],
                   ["Expires", live?.inspection?.expiresAt ?? "In 52 minutes, or once used"],
                   [
-                    <Term term="Follower Group">Groups</Term>,
-                    live ? live.inspection?.groups.join(", ") || "Base profile only" : <>
+                    <Term key="groups" term="Follower Group">Groups</Term>,
+                    live ? live.inspection?.groups.join(", ") || "Base profile only" : <span key="groups-value">
                       Allowed to receive shared passwords and tokens through <Mono>canonfig:secrets</Mono>
-                    </>,
+                    </span>,
                   ],
                 ]}
               />
@@ -1307,7 +1310,7 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live, embedded }: Wi
           </p>
           {live?.inspection && <>
             <p className="text-sm text-muted-foreground">These fingerprints identify the Source and its secure connection. Compare both with the values shown on the Source through a separate trusted connection, such as an existing SSH session. If either differs, stop and request a new invitation.</p>
-            <Facts items={[["Source fingerprint", <Mono className="break-all">{live.inspection.sourceFingerprint}</Mono>], ["TLS fingerprint", <Mono className="break-all">{live.inspection.tlsFingerprint}</Mono>]]} />
+            <Facts items={[["Source fingerprint", <Mono key="source-fp" className="break-all">{live.inspection.sourceFingerprint}</Mono>], ["TLS fingerprint", <Mono key="tls-fp" className="break-all">{live.inspection.tlsFingerprint}</Mono>]]} />
             <label className={CHECK_ROW}><Checkbox checked={sourceTrusted} onCheckedChange={(checked) => setSourceTrusted(checked === true)} />I compared both fingerprints with the Source and they match.</label>
             {shown("sourceTrusted") && <FieldError>{shown("sourceTrusted")}</FieldError>}
           </>}

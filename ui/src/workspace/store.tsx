@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Workspace } from "./workspace-types";
 export type * from "./workspace-types";
 
@@ -32,12 +32,17 @@ const SharedContext = createContext<SharedStore | null>(null);
 
 /** Browser-owned drafts and presentation preferences, never a live machine mutation. */
 export function SharedStateProvider({ initial, children }: { initial?: () => readonly SharedEntry[]; children: ReactNode }) {
-  const [values, setValues] = useState(() => new Map(initial?.()));
+  const [initialValues] = useState<SharedValues>(() => new Map(initial?.()));
+  const [values, setValues] = useState<SharedValues>(initialValues);
+  const latest = useRef<SharedValues>(initialValues);
+  useLayoutEffect(() => { latest.current = values; }, [values]);
   const update = useCallback(<T,>(key: SharedKey<T>, fn: (prev: T) => T) => {
-    setValues((prev) => new Map(prev).set(key, fn(sharedValue(prev, key))));
+    setValues((prev) => {
+      const next = new Map(prev).set(key, fn(sharedValue(prev, key)));
+      latest.current = next;
+      return next;
+    });
   }, []);
-  const latest = useRef(values);
-  latest.current = values;
   const read = useCallback(<T,>(key: SharedKey<T>) => sharedValue(latest.current, key), []);
   const shared = useMemo(() => ({ values, update, read }), [values, update, read]);
   return <SharedContext value={shared}>{children}</SharedContext>;
