@@ -78,10 +78,10 @@ it("refreshes newly shared secrets before a GUI apply succeeds and preserves ref
     const cookie = exchange.headers.get("set-cookie")?.split(";")[0];
     if (!cookie) throw new Error("No GUI session cookie");
     const headers = { Cookie: cookie, Origin: origin, "Content-Type": "application/json", "x-canonfig-request": "browser" };
-    async function secretRequest(method: "GET" | "PUT" | "DELETE", body?: unknown) {
-      const response = await fetch(`${origin}/api/secrets`, {
-        method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      });
+    async function secretRequest(method: "GET" | "PUT" | "DELETE", body?: Schema.Json) {
+      const init: RequestInit = { method, headers };
+      if (body !== undefined) init.body = JSON.stringify(body);
+      const response = await fetch(`${origin}/api/secrets`, init);
       const payload: unknown = await response.json();
       expect(JSON.stringify(payload)).not.toContain("gui-private-value");
       return { status: response.status, payload };

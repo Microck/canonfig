@@ -221,7 +221,7 @@ const validateRevision = (
         JSON.parse(revision.canonicalBytes),
       );
       verifyProfileMetadata(revision, profile);
-      const expectedResources = profile.resources.map(({ verify: _, ...resource }) =>
+      const expectedResources = profile.resources.map(({ verify: _verify, ...resource }) =>
         resource
       );
       if (

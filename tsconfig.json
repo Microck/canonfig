@@ -20,14 +20,17 @@
     "src/domain/**/*.ts",
     "src/gui/**/*.ts",
     "src/enrollment/**/*.ts",
+    "src/logging/**/*.ts",
     "src/machine/**/*.ts",
     "src/profile/**/*.ts",
     "src/projection/**/*.ts",
     "src/runtime/**/*.ts",
     "src/schedule/**/*.ts",
-    "src/state/**/*.ts",
+    "src/secrets/**/*.ts",
     "src/setup/**/*.ts",
     "src/skills/**/*.ts",
+    "src/source-service/**/*.ts",
+    "src/state/**/*.ts",
     "src/synchronization/**/*.ts"
   ],
   "exclude": ["src/index.ts"]

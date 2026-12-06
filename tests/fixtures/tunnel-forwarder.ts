@@ -2,6 +2,7 @@ import { chmod, readFile, writeFile } from "node:fs/promises";
 import { createServer as createNetServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { Option, Schema } from "effect";
 
 const fakeSshPidName = "ssh.pid";
 const fakeSshShutdownName = "ssh.shutdown";
@@ -11,8 +12,8 @@ export const freePort = (): Promise<number> =>
     const server = createNetServer();
     server.once("error", rejectPort);
     server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = address !== null && typeof address !== "string" ? address.port : 0;
+      const decoded = Schema.decodeUnknownOption(Schema.Struct({ port: Schema.Int }))(server.address());
+      const port = Option.isSome(decoded) ? decoded.value.port : 0;
       server.close(() => resolvePort(port));
     });
   });

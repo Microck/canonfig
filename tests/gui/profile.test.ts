@@ -34,12 +34,17 @@ async function server(env: NodeJS.ProcessEnv) {
   const exchange = await fetch(url, { redirect: "manual" });
   const cookie = exchange.headers.get("set-cookie")?.split(";")[0];
   if (!cookie) throw new Error("No session cookie");
-  async function request(path: string, method = "GET", body?: unknown) {
-    const response = await fetch(`${origin}${path}`, { method, headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", "x-canonfig-request": "browser" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  async function request(path: string, method = "GET", body?: Schema.Json) {
+    const init: RequestInit = {
+      method,
+      headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", "x-canonfig-request": "browser" },
+    };
+    if (body !== undefined) init.body = JSON.stringify(body);
+    const response = await fetch(`${origin}${path}`, init);
     const value: unknown = await response.json(); return { status: response.status, value };
   }
   const snapshot = async () => Schema.decodeUnknownSync(GuiProfileSnapshot)((await request("/api/profile/items")).value);
-  async function operation(path: string, body: unknown) {
+  async function operation(path: string, body: Schema.Json) {
     const started = await request(path, "POST", body);
     expect(started.status).toBe(202);
     const ticket = Schema.decodeUnknownSync(GuiOperationTicket)(started.value);
@@ -451,4 +456,4 @@ if (args.includes("fetch")) {
     ] as const) expect((await gui.request(path, method, body)).value).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }, 60_000);
 });
-function formatResult(value: unknown) { return JSON.stringify(value); }
+function formatResult(value: Schema.Json) { return JSON.stringify(value); }
