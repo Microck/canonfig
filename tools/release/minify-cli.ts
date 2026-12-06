@@ -35,6 +35,7 @@ await build({
 await build({
   entryPoints: [
     "dist/cli/cli.js",
+    "dist/cli/parse.js",
     "dist/cli/human-summary.js",
     "dist/machine/installed-scheduler-command.js",
     ...globSync("dist/runtime/self-update/**/*.js"),
