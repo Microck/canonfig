@@ -13,10 +13,17 @@ export interface SkillSource { source: string; ref: string; subdir: string }
 export const MAX_FILES = 10_000;
 export const MAX_BYTES = 64 * 1024 * 1024;
 
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    if (value.charCodeAt(index) <= 0x1f) return true;
+  }
+  return false;
+}
+
 export function safePath(value: string): string {
   if (!value || value.includes("\\") || /^[a-z]:/iu.test(value) || value.startsWith("/")
     || value.split("/").some((part) => !part || part === "." || part === ".." || part === ".git"
-      || /[:<>"|?*\x00-\x1f]/u.test(part) || /[. ]$/u.test(part)
+      || /[:<>"|?*]/u.test(part) || hasControlCharacter(part) || /[. ]$/u.test(part)
       || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part))) {
     throw new CanonfigError("SKILL_PATH_INVALID", `Unsafe skill-relative path: ${value}`);
   }

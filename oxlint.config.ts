@@ -46,8 +46,7 @@ export default defineConfig({
       files: ["tests/**", "**/*.test.{ts,tsx}", "vitest.config.ts"],
       jsPlugins: [{ name: "landmines-testing", specifier: "@interfere/landmines/testing" }],
       rules: {
-        // Existing skill-update tests still use Vitest doubles. Keep those findings visible.
-        "landmines-testing/no-test-doubles": "warn",
+        "landmines-testing/no-test-doubles": "error",
         "landmines-testing/no-unsignaled-poll": "error",
         "landmines-testing/strict-msw": "error",
       },

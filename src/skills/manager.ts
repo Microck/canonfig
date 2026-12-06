@@ -1,8 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { Schema } from "effect";
-import { CanonfigError } from "./errors.ts";
+import { Option, Schema } from "effect";
+import { CanonfigError, errnoCode } from "./errors.ts";
 import { assertNoSymlinkPathComponents, atomicWrite, ensureDirectoryNoFollow } from "./filesystem.ts";
 import { fetchSkill, fingerprint, inventory, normalizeSource, readLocalSkill, safePath, validateSource, type SkillFile, type SkillSource } from "./upstream.ts";
 
@@ -12,20 +12,28 @@ export interface SkillLocation { root: string; config: string }
 export interface SkillUpdateExpectation { name: string; path: string; previousCommit: string; nextCommit: string; previousDigest: string; nextDigest: string }
 export interface SkillCheck extends SkillUpdateExpectation { status: "unchanged" | "update-available" | "local-edits"; added: string[]; changed: string[]; removed: string[] }
 
-function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new CanonfigError("SKILL_CONFIG_INVALID", "Expected a configuration object");
-  return value as Record<string, unknown>;
-}
-export function parseConfig(input: unknown): SkillConfig {
-  const value = object(input);
-  if (value.version !== 1 || !Array.isArray(value.skills) || Object.keys(value).some((key) => key !== "version" && key !== "skills")) throw new CanonfigError("SKILL_CONFIG_INVALID", "Expected version 1 and skills array");
+const TrackedSkillSchema = Schema.Struct({
+  name: Schema.String,
+  path: Schema.String,
+  source: Schema.String,
+  ref: Schema.String,
+  subdir: Schema.String,
+  commit: Schema.String,
+  digest: Schema.String,
+});
+const SkillConfigSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  skills: Schema.Array(TrackedSkillSchema),
+});
+
+export function parseConfig(input: SkillConfig | Schema.Json): SkillConfig {
+  const decoded = Schema.decodeUnknownOption(SkillConfigSchema)(input, { onExcessProperty: "error" });
+  if (Option.isNone(decoded)) {
+    throw new CanonfigError("SKILL_CONFIG_INVALID", "Expected version 1 and skills array with exact fields name, path, source, ref, subdir, commit and digest");
+  }
   const names = new Set<string>();
   const paths: string[] = [];
-  const skills = value.skills.map((item): TrackedSkill => {
-    const entry = object(item);
-    const fields = ["name", "path", "source", "ref", "subdir", "commit", "digest"];
-    if (fields.some((key) => typeof entry[key] !== "string") || Object.keys(entry).some((key) => !fields.includes(key))) throw new CanonfigError("SKILL_CONFIG_INVALID", "Skill source fields must be exactly name, path, source, ref, subdir, commit and digest");
-    const skill = entry as unknown as TrackedSkill;
+  const skills = decoded.value.skills.map((skill): TrackedSkill => {
     if (!/^[a-z0-9][a-z0-9._-]*$/iu.test(skill.name) || names.has(skill.name.toLowerCase())) throw new CanonfigError("SKILL_NAME_CONFLICT", "Skill names must be unique simple identifiers");
     names.add(skill.name.toLowerCase());
     const relative = safePath(skill.path).normalize("NFC").toLowerCase();
@@ -49,7 +57,7 @@ async function readConfig(location: SkillLocation): Promise<SkillConfig> {
     if (stat.size > 1024 * 1024) throw new CanonfigError("SKILL_CONFIG_INVALID", "Skill configuration exceeds 1 MiB");
     return parseConfig(JSON.parse(await fs.readFile(file, "utf8")));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, skills: [] };
+    if (errnoCode(error) === "ENOENT") return { version: 1, skills: [] };
     if (error instanceof CanonfigError) throw error;
     throw new CanonfigError("SKILL_CONFIG_INVALID", "Could not parse skill source configuration; it was not reset or overwritten");
   }
@@ -65,7 +73,7 @@ async function writeConfig(location: SkillLocation, config: SkillConfig, write =
   await write(configPath(location), JSON.stringify(validated, null, 2) + "\n", 0o600, location.root);
 }
 async function exists(file: string): Promise<boolean> {
-  try { await fs.lstat(file); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  try { await fs.lstat(file); return true; } catch (error) { if (errnoCode(error) === "ENOENT") return false; throw error; }
 }
 async function withLock<T>(location: SkillLocation, action: () => Promise<T>): Promise<T> {
   const lock = `${configPath(location)}.lock`;
@@ -74,7 +82,7 @@ async function withLock<T>(location: SkillLocation, action: () => Promise<T>): P
   let handle;
   try { handle = await fs.open(lock, "wx", 0o600); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new CanonfigError("SKILL_LOCK_CONFLICT", "Another update or interrupted operation holds the skill lock. Inspect the lock and recovery journal before removing a stale lock");
+    if (errnoCode(error) === "EEXIST") throw new CanonfigError("SKILL_LOCK_CONFLICT", "Another update or interrupted operation holds the skill lock. Inspect the lock and recovery journal before removing a stale lock");
     throw error;
   }
   try {
@@ -165,13 +173,7 @@ const SkillSwap = Schema.TaggedUnion({
 type SkillSwap = typeof SkillSwap.Type;
 const transactionFields = {
   version: Schema.Literal(2),
-  previousConfig: Schema.Struct({
-    version: Schema.Literal(1),
-    skills: Schema.Array(Schema.Struct({
-      name: Schema.String, path: Schema.String, source: Schema.String,
-      ref: Schema.String, subdir: Schema.String, commit: Schema.String, digest: Schema.String,
-    })),
-  }),
+  previousConfig: SkillConfigSchema,
   swaps: Schema.Array(SkillSwap),
 };
 const SkillTransaction = Schema.TaggedUnion({
@@ -224,167 +226,237 @@ const transactionTransitions = {
   RollingBack: ["Finished"],
   Finished: [],
 } satisfies Readonly<Record<SkillTransaction["_tag"], ReadonlyArray<SkillTransaction["_tag"]>>>;
+function assertExpectedPreview(prepared: readonly Prepared[], expected: readonly SkillUpdateExpectation[]): void {
+  const reviewed = new Map(expected.map((check) => [check.name, check]));
+  const matches = prepared.length === expected.length && prepared.every(({ check }) => {
+    const approved = reviewed.get(check.name);
+    return approved !== undefined && check.path === approved.path
+      && check.previousCommit === approved.previousCommit && check.nextCommit === approved.nextCommit
+      && check.previousDigest === approved.previousDigest && check.nextDigest === approved.nextDigest;
+  });
+  if (!matches) throw new CanonfigError("SKILL_CONFIG_EDITED", "The preview is out of date. Check for updates again.");
+}
+
+async function createInitialSwaps(location: SkillLocation, changed: readonly Prepared[]): Promise<SkillSwap[]> {
+  const swaps: SkillSwap[] = [];
+  for (const item of changed) {
+    const destination = path.join(location.root, item.skill.path);
+    await assertNoSymlinkPathComponents(location.root, destination);
+    const suffix = randomUUID();
+    swaps.push({
+      _tag: "Staging", path: item.skill.path,
+      staged: path.relative(location.root, `${destination}.canonfig-stage-${suffix}`),
+      backup: path.relative(location.root, `${destination}.canonfig-backup-${suffix}`),
+      previousDigest: item.skill.digest, expectedDigest: item.digest,
+    });
+  }
+  return swaps;
+}
+
+interface TransactionJournal {
+  readonly current: () => SkillTransaction;
+  readonly swapAt: (index: number) => SkillSwap;
+  readonly transition: (event: SkillTransition) => Promise<void>;
+}
+
+function createTransactionJournal(
+  location: SkillLocation,
+  journalPath: string,
+  initial: SkillTransaction,
+  operations: SkillUpdateOperations,
+): TransactionJournal {
+  let transaction = initial;
+  const swapAt = (index: number): SkillSwap => {
+    const swap = transaction.swaps[index];
+    if (swap === undefined) throw new CanonfigError("SKILL_TRANSITION_INVALID", `Unknown skill swap ${index}`);
+    return swap;
+  };
+  // This is the only writer of transaction and per-skill lifecycle state.
+  // Intent phases precede renames so a crash never claims a rename did not run.
+  const transition = async (event: SkillTransition): Promise<void> => {
+    if (event._tag === "Transaction") {
+      if (!transactionTransitions[transaction._tag].some((phase) => phase === event.phase)
+        || event.phase === "Swapping" && transaction.swaps.some((swap) => swap._tag !== "Staged")
+        || event.phase === "PublishingConfig" && transaction.swaps.some((swap) => swap._tag !== "Installed")
+        || event.phase === "Finished" && transaction._tag === "RollingBack" && transaction.swaps.some((swap) => swap._tag !== "Restored")) {
+        throw new CanonfigError("SKILL_TRANSITION_INVALID", `Cannot transition skill transaction from ${transaction._tag} to ${event.phase}`);
+      }
+      if (event.phase === "Finished") {
+        const next: SkillTransaction = { ...transaction, _tag: "Finished" };
+        await operations.writeAtomic(journalPath, JSON.stringify(next, null, 2) + "\n", 0o600, location.root);
+        transaction = next;
+        return;
+      }
+      transaction = { ...transaction, _tag: event.phase };
+    } else if (event._tag === "Swap" || event._tag === "Recovery") {
+      const previous = transaction.swaps[event.index];
+      const phase = event._tag === "Recovery" ? "RecoveryRequired" : event.phase;
+      if (previous === undefined || !swapTransitionAllowed(transaction._tag, previous._tag, phase)) {
+        throw new CanonfigError("SKILL_TRANSITION_INVALID", `Cannot transition skill swap to ${phase} in ${transaction._tag}`);
+      }
+      const { _tag: _ignored, ...fields } = previous;
+      const next: SkillSwap = event._tag === "Recovery"
+        ? { ...fields, _tag: "RecoveryRequired", cause: event.cause }
+        : { ...fields, _tag: event.phase };
+      transaction = { ...transaction, swaps: transaction.swaps.map((swap, index) => index === event.index ? next : swap) };
+    }
+    await operations.writeAtomic(journalPath, JSON.stringify(transaction, null, 2) + "\n", 0o600, location.root);
+  };
+  return { current: () => transaction, swapAt, transition };
+}
+
+async function stageSkillUpdates(
+  location: SkillLocation,
+  changed: readonly Prepared[],
+  journal: TransactionJournal,
+  operations: SkillUpdateOperations,
+): Promise<void> {
+  for (const [index, item] of changed.entries()) {
+    const swap = journal.swapAt(index);
+    const destination = path.join(location.root, swap.path);
+    const staged = path.join(location.root, swap.staged);
+    const originalDirectoryMode = (await fs.stat(destination)).mode & 0o777;
+    await fs.mkdir(staged, { mode: 0o700 });
+    for (const file of item.files) {
+      const target = path.join(staged, safePath(file.path));
+      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+      const previous = path.join(destination, file.path);
+      const previousStat = await fs.lstat(previous).catch((cause: unknown) => {
+        if (errnoCode(cause) === "ENOENT") return undefined;
+        throw cause;
+      });
+      const permissions = previousStat?.isFile() ? (previousStat.mode & 0o666) : 0o600;
+      const mode = permissions | (file.executable ? ((permissions & 0o444) >> 2) : 0);
+      await operations.writeFile(target, file.bytes, { flag: "wx", mode });
+      if (process.platform !== "win32") await fs.chmod(target, mode);
+    }
+    if (process.platform !== "win32") await fs.chmod(staged, originalDirectoryMode);
+    const stagedRelative = path.relative(location.root, staged).split(path.sep).join("/");
+    if (fingerprint(await readLocalSkill(location.root, stagedRelative)) !== item.digest) {
+      throw new CanonfigError("SKILL_VERIFY_FAILED", "Staged skill did not match fetched content");
+    }
+    await journal.transition({ _tag: "Swap", index, phase: "Staged" });
+  }
+}
+
+async function swapStagedSkills(
+  location: SkillLocation,
+  journal: TransactionJournal,
+  operations: SkillUpdateOperations,
+): Promise<void> {
+  for (const [index, swap] of journal.current().swaps.entries()) {
+    const destination = path.join(location.root, swap.path);
+    const backup = path.join(location.root, swap.backup);
+    await assertNoSymlinkPathComponents(location.root, destination);
+    if (fingerprint(await readLocalSkill(location.root, swap.path)) !== swap.previousDigest) {
+      throw new CanonfigError("SKILL_LOCAL_EDITED", "Skill changed while update was staged; refusing replacement");
+    }
+    await journal.transition({ _tag: "Swap", index, phase: "MovingOld" });
+    try { await operations.rename(destination, backup); }
+    catch (error) { await journal.transition({ _tag: "Swap", index, phase: "Staged" }); throw error; }
+    await journal.transition({ _tag: "Swap", index, phase: "OldMoved" });
+    if (fingerprint(await readLocalSkill(location.root, swap.backup.split(path.sep).join("/"))) !== swap.previousDigest) {
+      throw new CanonfigError("SKILL_LOCAL_EDITED", "Skill changed during replacement; restoring its backup");
+    }
+    await journal.transition({ _tag: "Swap", index, phase: "Installing" });
+    try { await operations.rename(path.join(location.root, swap.staged), destination); }
+    catch (error) { await journal.transition({ _tag: "Swap", index, phase: "OldMoved" }); throw error; }
+    await journal.transition({ _tag: "Swap", index, phase: "Installed" });
+  }
+}
+
+async function rollbackSkillSwaps(
+  location: SkillLocation,
+  journal: TransactionJournal,
+  operations: SkillUpdateOperations,
+): Promise<void> {
+  await journal.transition({ _tag: "Transaction", phase: "RollingBack" });
+  for (let index = journal.current().swaps.length - 1; index >= 0; index--) {
+    const swap = journal.swapAt(index);
+    const destination = path.join(location.root, swap.path);
+    try {
+      if (swap._tag === "Installed") {
+        if (fingerprint(await readLocalSkill(location.root, swap.path)) !== swap.expectedDigest) {
+          throw new Error("New local edits require manual recovery");
+        }
+        await journal.transition({ _tag: "Swap", index, phase: "RemovingNew" });
+        await operations.remove(destination, { recursive: true });
+        await journal.transition({ _tag: "Swap", index, phase: "OldMoved" });
+      }
+      const current = journal.swapAt(index);
+      if (current._tag === "OldMoved") {
+        await journal.transition({ _tag: "Swap", index, phase: "Restoring" });
+        await operations.rename(path.join(location.root, swap.backup), destination);
+      } else if (current._tag !== "Staging" && current._tag !== "Staged") {
+        throw new Error(`Interrupted ${current._tag} needs manual recovery`);
+      }
+      await journal.transition({ _tag: "Swap", index, phase: "Restored" });
+    } catch (cause) {
+      await journal.transition({ _tag: "Recovery", index, cause: cause instanceof Error ? cause.message : String(cause) });
+    }
+  }
+  if (journal.current().swaps.some((swap) => swap._tag === "RecoveryRequired")) {
+    throw new CanonfigError("SKILL_RECOVERY_REQUIRED", `Update stopped and rollback needs manual recovery. Backups are preserved; inspect ${location.config}.pending`);
+  }
+  await journal.transition({ _tag: "Transaction", phase: "Finished" });
+}
+
+async function cleanupFinishedSwaps(
+  location: SkillLocation,
+  journalPath: string,
+  transaction: SkillTransaction,
+  operations: SkillUpdateOperations,
+): Promise<void> {
+  if (transaction._tag !== "Finished") return;
+  for (const swap of transaction.swaps) {
+    try { await operations.remove(path.join(location.root, swap.staged), { recursive: true, force: true }); }
+    catch { /* Best-effort cleanup must not mask the transaction result. */ }
+    if (swap._tag === "Installed") {
+      try { await operations.remove(path.join(location.root, swap.backup), { recursive: true, force: true }); }
+      catch { /* Retain the backup without preventing journal cleanup. */ }
+    }
+  }
+  if (await exists(journalPath)) await fs.unlink(journalPath);
+}
+
 export async function updateSkills(location: SkillLocation, names: readonly string[], operations: SkillUpdateOperations = skillUpdateOperations, validateSelection?: (config: SkillConfig) => void, expected?: readonly SkillUpdateExpectation[]): Promise<SkillCheck[]> {
   return withLock(location, async () => {
     const original = await readConfig(location);
     validateSelection?.(original);
     const prepared = await prepare(location, original, names);
-    if (expected !== undefined) {
-      const reviewed = new Map(expected.map((check) => [check.name, check]));
-      if (prepared.length !== expected.length || prepared.some(({ check }) => {
-        const approved = reviewed.get(check.name);
-        return !approved || check.path !== approved.path || check.previousCommit !== approved.previousCommit
-          || check.nextCommit !== approved.nextCommit || check.previousDigest !== approved.previousDigest
-          || check.nextDigest !== approved.nextDigest;
-      })) throw new CanonfigError("SKILL_CONFIG_EDITED", "The preview is out of date. Check for updates again.");
-    }
+    if (expected !== undefined) assertExpectedPreview(prepared, expected);
     if (prepared.some((item) => item.check.status === "local-edits")) throw new CanonfigError("SKILL_LOCAL_EDITED", "Local edits detected. No skill was updated; check the preview and reconcile changes before applying");
     const changed = prepared.filter((item) => item.check.status === "update-available");
     if (!changed.length) return prepared.map((item) => item.check);
-    const swaps: SkillSwap[] = [];
-    for (const item of changed) {
-      const destination = path.join(location.root, item.skill.path);
-      await assertNoSymlinkPathComponents(location.root, destination);
-      const suffix = randomUUID();
-      swaps.push({
-        _tag: "Staging", path: item.skill.path,
-        staged: path.relative(location.root, `${destination}.canonfig-stage-${suffix}`),
-        backup: path.relative(location.root, `${destination}.canonfig-backup-${suffix}`),
-        previousDigest: item.skill.digest, expectedDigest: item.digest,
-      });
-    }
-    const journal = `${configPath(location)}.pending`;
-    let transaction = Schema.decodeUnknownSync(SkillTransaction)({ _tag: "Preparing", version: 2, previousConfig: original, swaps });
-    const swapAt = (index: number): SkillSwap => {
-      const swap = transaction.swaps[index];
-      if (swap === undefined) throw new CanonfigError("SKILL_TRANSITION_INVALID", `Unknown skill swap ${index}`);
-      return swap;
-    };
-    // This is the only writer of transaction and per-skill lifecycle state.
-    // Intent phases precede renames so a crash never claims a rename did not run.
-    const transition = async (event: SkillTransition): Promise<void> => {
-      if (event._tag === "Transaction") {
-        if (!transactionTransitions[transaction._tag].some((phase) => phase === event.phase)
-          || event.phase === "Swapping" && transaction.swaps.some((swap) => swap._tag !== "Staged")
-          || event.phase === "PublishingConfig" && transaction.swaps.some((swap) => swap._tag !== "Installed")
-          || event.phase === "Finished" && transaction._tag === "RollingBack" && transaction.swaps.some((swap) => swap._tag !== "Restored")) {
-          throw new CanonfigError("SKILL_TRANSITION_INVALID", `Cannot transition skill transaction from ${transaction._tag} to ${event.phase}`);
-        }
-        if (event.phase === "Finished") {
-          const next: SkillTransaction = { ...transaction, _tag: "Finished" };
-          await operations.writeAtomic(journal, JSON.stringify(next, null, 2) + "\n", 0o600, location.root);
-          transaction = next;
-          return;
-        }
-        transaction = { ...transaction, _tag: event.phase };
-      } else if (event._tag === "Swap" || event._tag === "Recovery") {
-        const previous = transaction.swaps[event.index];
-        const phase = event._tag === "Recovery" ? "RecoveryRequired" : event.phase;
-        if (previous === undefined
-          || !swapTransitionAllowed(transaction._tag, previous._tag, phase)) {
-          throw new CanonfigError("SKILL_TRANSITION_INVALID", `Cannot transition skill swap to ${phase} in ${transaction._tag}`);
-        }
-        const { _tag: _, ...fields } = previous;
-        const next: SkillSwap = event._tag === "Recovery"
-          ? { ...fields, _tag: "RecoveryRequired", cause: event.cause }
-          : { ...fields, _tag: event.phase };
-        transaction = { ...transaction, swaps: transaction.swaps.map((swap, index) => index === event.index ? next : swap) };
-      }
-      await operations.writeAtomic(journal, JSON.stringify(transaction, null, 2) + "\n", 0o600, location.root);
-    };
-    await transition({ _tag: "Record" });
+    const swaps = await createInitialSwaps(location, changed);
+    const journalPath = `${configPath(location)}.pending`;
+    const initial = Schema.decodeUnknownSync(SkillTransaction)({ _tag: "Preparing", version: 2, previousConfig: original, swaps });
+    const journal = createTransactionJournal(location, journalPath, initial, operations);
+    await journal.transition({ _tag: "Record" });
     try {
-      for (const [index, item] of changed.entries()) {
-        const swap = swapAt(index);
-        const destination = path.join(location.root, swap.path);
-        const staged = path.join(location.root, swap.staged);
-        const originalDirectoryMode = (await fs.stat(destination)).mode & 0o777;
-        await fs.mkdir(staged, { mode: 0o700 });
-        for (const file of item.files) {
-          const target = path.join(staged, safePath(file.path));
-          await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-          const previous = path.join(destination, file.path);
-          const previousStat = await fs.lstat(previous).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
-          const permissions = previousStat?.isFile() ? (previousStat.mode & 0o666) : 0o600;
-          const mode = permissions | (file.executable ? ((permissions & 0o444) >> 2) : 0);
-          await operations.writeFile(target, file.bytes, { flag: "wx", mode });
-          if (process.platform !== "win32") await fs.chmod(target, mode);
-        }
-        if (process.platform !== "win32") await fs.chmod(staged, originalDirectoryMode);
-        if (fingerprint(await readLocalSkill(location.root, path.relative(location.root, staged).split(path.sep).join("/"))) !== item.digest) throw new CanonfigError("SKILL_VERIFY_FAILED", "Staged skill did not match fetched content");
-        await transition({ _tag: "Swap", index, phase: "Staged" });
-      }
+      await stageSkillUpdates(location, changed, journal, operations);
       if (JSON.stringify(await readConfig(location)) !== JSON.stringify(original)) throw new CanonfigError("SKILL_CONFIG_EDITED", "Source configuration changed while updates were prepared");
-      await transition({ _tag: "Transaction", phase: "Swapping" });
-      for (const [index, swap] of transaction.swaps.entries()) {
-        const destination = path.join(location.root, swap.path);
-        const backup = path.join(location.root, swap.backup);
-        await assertNoSymlinkPathComponents(location.root, destination);
-        if (fingerprint(await readLocalSkill(location.root, swap.path)) !== swap.previousDigest) throw new CanonfigError("SKILL_LOCAL_EDITED", "Skill changed while update was staged; refusing replacement");
-        await transition({ _tag: "Swap", index, phase: "MovingOld" });
-        try { await operations.rename(destination, backup); }
-        catch (error) { await transition({ _tag: "Swap", index, phase: "Staged" }); throw error; }
-        await transition({ _tag: "Swap", index, phase: "OldMoved" });
-        if (fingerprint(await readLocalSkill(location.root, swap.backup.split(path.sep).join("/"))) !== swap.previousDigest) throw new CanonfigError("SKILL_LOCAL_EDITED", "Skill changed during replacement; restoring its backup");
-        await transition({ _tag: "Swap", index, phase: "Installing" });
-        try { await operations.rename(path.join(location.root, swap.staged), destination); }
-        catch (error) { await transition({ _tag: "Swap", index, phase: "OldMoved" }); throw error; }
-        await transition({ _tag: "Swap", index, phase: "Installed" });
-      }
+      await journal.transition({ _tag: "Transaction", phase: "Swapping" });
+      await swapStagedSkills(location, journal, operations);
       const next: SkillConfig = { version: 1, skills: original.skills.map((skill) => {
         const updated = changed.find((item) => item.skill.name === skill.name);
         return updated ? { ...skill, commit: updated.check.nextCommit, digest: updated.digest } : skill;
       }) };
       if (JSON.stringify(await readConfig(location)) !== JSON.stringify(original)) throw new CanonfigError("SKILL_CONFIG_EDITED", "Source configuration changed during update; restoring installed skills");
-      await transition({ _tag: "Transaction", phase: "PublishingConfig" });
+      await journal.transition({ _tag: "Transaction", phase: "PublishingConfig" });
       await writeConfig(location, next, operations.writeAtomic);
-      await transition({ _tag: "Transaction", phase: "ConfigCommitted" });
-      await transition({ _tag: "Transaction", phase: "Finished" });
+      await journal.transition({ _tag: "Transaction", phase: "ConfigCommitted" });
+      await journal.transition({ _tag: "Transaction", phase: "Finished" });
     } catch (error) {
       // Never roll back installed bytes once the source configuration committed.
-      if (transaction._tag === "ConfigCommitted" || transaction._tag === "Finished") {
+      const phase = journal.current()._tag;
+      if (phase === "ConfigCommitted" || phase === "Finished") {
         throw new CanonfigError("SKILL_RECOVERY_REQUIRED", `Skill configuration committed but recovery bookkeeping failed. Preserve installed skills and inspect ${location.config}.pending`);
       }
-      await transition({ _tag: "Transaction", phase: "RollingBack" });
-      for (let index = transaction.swaps.length - 1; index >= 0; index--) {
-        const swap = swapAt(index);
-        const destination = path.join(location.root, swap.path);
-        try {
-          if (swap._tag === "Installed") {
-            if (fingerprint(await readLocalSkill(location.root, swap.path)) !== swap.expectedDigest) throw new Error("New local edits require manual recovery");
-            await transition({ _tag: "Swap", index, phase: "RemovingNew" });
-            await operations.remove(destination, { recursive: true });
-            await transition({ _tag: "Swap", index, phase: "OldMoved" });
-          }
-          const current = swapAt(index);
-          if (current._tag === "OldMoved") {
-            await transition({ _tag: "Swap", index, phase: "Restoring" });
-            await operations.rename(path.join(location.root, swap.backup), destination);
-          } else if (current._tag !== "Staging" && current._tag !== "Staged") {
-            throw new Error(`Interrupted ${current._tag} needs manual recovery`);
-          }
-          await transition({ _tag: "Swap", index, phase: "Restored" });
-        } catch (cause) {
-          await transition({ _tag: "Recovery", index, cause: cause instanceof Error ? cause.message : String(cause) });
-        }
-      }
-      if (transaction.swaps.some((swap) => swap._tag === "RecoveryRequired")) {
-        throw new CanonfigError("SKILL_RECOVERY_REQUIRED", `Update stopped and rollback needs manual recovery. Backups are preserved; inspect ${location.config}.pending`);
-      }
-      await transition({ _tag: "Transaction", phase: "Finished" });
+      await rollbackSkillSwaps(location, journal, operations);
       throw error;
     } finally {
-      if (transaction._tag === "Finished") {
-        for (const swap of transaction.swaps) {
-          try { await operations.remove(path.join(location.root, swap.staged), { recursive: true, force: true }); }
-          catch { /* Best-effort cleanup must not mask the transaction result. */ }
-          if (swap._tag === "Installed") {
-            try { await operations.remove(path.join(location.root, swap.backup), { recursive: true, force: true }); }
-            catch { /* Retain the backup without preventing journal cleanup. */ }
-          }
-        }
-        if (await exists(journal)) await fs.unlink(journal);
-      }
+      await cleanupFinishedSwaps(location, journalPath, journal.current(), operations);
     }
     return prepared.map((item) => item.check);
   });

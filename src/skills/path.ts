@@ -1,6 +1,6 @@
 import path from "node:path";
 import fs from "node:fs/promises";
-import { CanonfigError } from "./errors.ts";
+import { CanonfigError, errnoCode } from "./errors.ts";
 export function toPosix(value: string): string { return value.replaceAll("\\", "/").split(path.sep).join("/"); }
 export function assertSafeRelativePath(value: string): string {
   const normalized = path.posix.normalize(toPosix(value));
@@ -42,7 +42,7 @@ export async function assertRealPathInside(root: string, candidate: string): Pro
       assertAbsoluteInside(rootReal, resolved, candidate);
       return;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (errnoCode(error) !== "ENOENT") throw error;
       const parent = path.dirname(current);
       if (parent === current) throw error;
       current = parent;

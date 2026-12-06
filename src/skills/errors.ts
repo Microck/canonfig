@@ -43,10 +43,12 @@ export class CanonfigError extends Error {
   }
 }
 
-// A thrown value can be any JavaScript value. Only CanonfigError has a skill code.
-// oxlint-disable-next-line anti-slop/no-unknown-parameters
-export function describeSkillFailure(error: unknown) {
-  const code = error instanceof CanonfigError ? error.code : undefined;
+export function errnoCode(cause: unknown): string | undefined {
+  return cause instanceof Error && "code" in cause ? String(cause.code) : undefined;
+}
+
+export function describeSkillFailure(cause: unknown) {
+  const code = cause instanceof CanonfigError ? cause.code : undefined;
   const category: CliFailureCategory = code === undefined ? "internal" : skillFailureCategories[code];
-  return { category, code, message: error instanceof Error ? error.message : String(error) };
+  return { category, code, message: cause instanceof Error ? cause.message : String(cause) };
 }

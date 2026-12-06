@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
+import { Schema } from "effect";
 import { expect, it } from "vitest";
 
 const projectRoot = resolve(import.meta.dirname, "..");
@@ -31,7 +32,8 @@ it("initializes a source from a clean packed install", () => {
       cwd: projectRoot,
     });
     expect(packed.status, packed.stderr).toBe(0);
-    const tarball = resolve(root, (JSON.parse(packed.stdout) as Array<{ filename: string }>)[0]!.filename);
+    const [packedArtifact] = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ filename: Schema.String })))(JSON.parse(packed.stdout));
+    const tarball = resolve(root, packedArtifact!.filename);
     // The install stub is the root project of this install and carries
     // canonfig's effect closure overrides; npm would ignore the overrides
     // inside the tarball dependency itself.

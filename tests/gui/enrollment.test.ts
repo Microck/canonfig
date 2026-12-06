@@ -46,14 +46,20 @@ async function gui(env: NodeJS.ProcessEnv) {
   if (!cookie) throw new Error("Session cookie missing");
   return {
     ...server,
-    async request(path: string, body?: unknown) {
-      const response = await fetch(`${origin}${path}`, { method: body === undefined ? "GET" : "POST", headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", "x-canonfig-request": "browser" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    async request(path: string, body?: Schema.Json) {
+      const init: RequestInit = {
+        method: body === undefined ? "GET" : "POST",
+        headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", "x-canonfig-request": "browser" },
+      };
+      if (body !== undefined) init.body = JSON.stringify(body);
+      const response = await fetch(`${origin}${path}`, init);
       return { status: response.status, body: await response.json() };
     },
   };
 }
+const TcpPort = Schema.Struct({ port: Schema.Int });
 interface GuiTestServer {
-  request(path: string, body?: unknown): Promise<{ status: number; body: unknown }>;
+  request(path: string, body?: Schema.Json): Promise<{ status: number; body: unknown }>;
 }
 async function finish(server: GuiTestServer, ticket: { id: string }, pollStatus?: () => Promise<void>) {
   for (let attempt = 0; attempt < 500; attempt++) {
@@ -250,9 +256,7 @@ describe("real enrollment and setup endpoints", () => {
     const listener = createServer();
     listener.listen(0, "127.0.0.1");
     await once(listener, "listening");
-    const address = listener.address();
-    if (address === null || typeof address === "string") throw new Error("No TCP port");
-    const port = address.port;
+    const { port } = Schema.decodeUnknownSync(TcpPort)(listener.address());
     listener.close();
     await once(listener, "close");
     const serving = await start(source.env, ["source", "serve", "--port", String(port)]);
@@ -304,10 +308,9 @@ describe("real enrollment and setup endpoints", () => {
     expect(source.invoke(["source", "publish", "--reviewer", "test"]).status).toBe(0);
     const listener = createServer().listen(0, "127.0.0.1");
     await once(listener, "listening");
-    const address = listener.address();
-    if (!address || typeof address === "string") throw new Error("No disposable Source port");
+    const { port } = Schema.decodeUnknownSync(TcpPort)(listener.address());
     listener.close(); await once(listener, "close");
-    const serving = await start(source.env, ["source", "serve", "--port", String(address.port)]);
+    const serving = await start(source.env, ["source", "serve", "--port", String(port)]);
     const sourceGui = await gui(source.env);
     const invitation = await sourceGui.request("/api/invitations", { endpoint: serving.url, groups: [], expiresInMilliseconds: 3_600_000 });
     const target = fixture();
@@ -336,7 +339,7 @@ net.createServer((client) => {
     const before = (await api.request("/api/enrollment")).body;
     const keyPath = join(target.home, "source.pub");
     writeFileSync(keyPath, `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`);
-    const input = { envelope: invitation.body.envelope, sshHost: "disposable.invalid", sshUser: "test", sshPort: 2222, sshHostKeyPath: keyPath, localHost: "::1", localPort: address.port, timeoutMilliseconds: 11000, trustConfirmed: true };
+    const input = { envelope: invitation.body.envelope, sshHost: "disposable.invalid", sshUser: "test", sshPort: 2222, sshHostKeyPath: keyPath, localHost: "::1", localPort: port, timeoutMilliseconds: 11000, trustConfirmed: true };
     for (const invalid of [{ localHost: "0.0.0.0" }, { timeoutMilliseconds: 300001 }, { timeoutMilliseconds: 999 }, { trustConfirmed: false }]) {
       expect((await api.request("/api/enrollment/tunnel", { ...input, ...invalid })).body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
     }
@@ -359,7 +362,7 @@ net.createServer((client) => {
       const configured = await api.request("/api/enrollment/tunnel", input);
       expect(configured.status).toBe(202);
       const completed = await finish(api, configured.body);
-      expect(completed, JSON.stringify(completed)).toMatchObject({ state: "succeeded", result: { lifecycle: "running", endpoint: `https://[::1]:${address.port}` } });
+      expect(completed, JSON.stringify(completed)).toMatchObject({ state: "succeeded", result: { lifecycle: "running", endpoint: `https://[::1]:${port}` } });
       expect(JSON.parse(readFileSync(journalPath, "utf8")).state.config).toMatchObject({ localHost: "::1", timeoutMilliseconds: 11000 });
       expect((await api.request("/api/enrollment")).body).toEqual(before);
       await endFake();
@@ -390,10 +393,9 @@ net.createServer((client) => {
       expect(machine.invoke(["source", "publish", "--reviewer", "test"]).status).toBe(0);
       const listener = createServer();
       listener.listen(0, "127.0.0.1"); await once(listener, "listening");
-      const address = listener.address();
-      if (!address || typeof address === "string") throw new Error("No TCP port");
+      const { port } = Schema.decodeUnknownSync(TcpPort)(listener.address());
       listener.close(); await once(listener, "close");
-      const serving = await start(machine.env, ["source", "serve", "--port", String(address.port)]);
+      const serving = await start(machine.env, ["source", "serve", "--port", String(port)]);
       const api = await gui(machine.env);
       const invitation = await api.request("/api/invitations", { endpoint: serving.url, groups: [], expiresInMilliseconds: 3_600_000 });
       expect(invitation.status).toBe(200);

@@ -42,38 +42,54 @@ must be publicly accessible; credential helpers and interactive login are disabl
 // update skills on the Source and publish.
 const defaultLocation = () => ({ root: path.join(homedir(), ".canonfig"), config: "skills-sources.json" });
 
+const valueOptions = new Set(["--root", "--config", "--name", "--path", "--source", "--ref", "--subdir", "--interval"]);
+const trackOnlyOptions = ["--path", "--source", "--ref", "--subdir"] as const;
+
+function parseSkillsOptions(tokens: readonly string[]) {
+  const values = new Map<string, string>();
+  const names: string[] = [];
+  let apply = false;
+  let dryRun = false;
+  let once = false;
+  for (let index = 0; index < tokens.length; index++) {
+    const arg = tokens[index]!;
+    if (arg === "--once") { once = true; continue; }
+    if (arg === "--apply") { apply = true; continue; }
+    if (arg === "--dry-run") { dryRun = true; continue; }
+    if (!valueOptions.has(arg)) throw new CanonfigError("SKILL_OPTION_UNKNOWN", `Unknown skills option: ${arg}`);
+    const value = tokens[++index];
+    if (!value || value.startsWith("--")) throw new CanonfigError("SKILL_OPTION_REQUIRED", `${arg} requires a value`);
+    if (arg === "--name") { names.push(value); continue; }
+    if (values.has(arg)) throw new CanonfigError("SKILL_OPTION_INVALID", `${arg} must not be repeated`);
+    values.set(arg, value);
+  }
+  return { values, names, apply, dryRun, once };
+}
+
+function parseIntervalSeconds(raw: string | undefined): number {
+  const interval = raw ?? "86400";
+  const seconds = Number(interval);
+  if (!/^\d+$/u.test(interval) || !Number.isSafeInteger(seconds) || seconds < 60 || seconds > 604800) {
+    throw new CanonfigError("SKILL_OPTION_INVALID", "--interval must be whole seconds between 60 and 604800");
+  }
+  return seconds;
+}
+
 export function parseSkillsArguments(args: readonly string[]) {
   const filtered = args.filter((arg) => arg !== "--json" && arg !== "--no-input");
   const command = filtered[0] ?? "help";
   if (command === "help" || args.includes("--help") || args.includes("-h")) return { command: "help", location: defaultLocation(), values: new Map<string, string>(), names: Array<string>(), apply: false };
   if (!["track", "list", "check", "update", "auto"].includes(command)) throw new CanonfigError("SKILL_COMMAND_UNKNOWN", `Unknown skills command: ${command}`);
-  const values = new Map<string, string>(); const names: string[] = [];
-  let apply = false; let dryRun = false; let once = false;
-  for (let index = 1; index < filtered.length; index++) {
-    const arg = filtered[index]!;
-    if (arg === "--once") { once = true; continue; }
-    if (arg === "--apply") { apply = true; continue; }
-    if (arg === "--dry-run") { dryRun = true; continue; }
-    if (!["--root", "--config", "--name", "--path", "--source", "--ref", "--subdir", "--interval"].includes(arg)) throw new CanonfigError("SKILL_OPTION_UNKNOWN", `Unknown skills option: ${arg}`);
-    const value = filtered[++index];
-    if (!value || value.startsWith("--")) throw new CanonfigError("SKILL_OPTION_REQUIRED", `${arg} requires a value`);
-    if (arg === "--name") names.push(value);
-    else {
-      if (values.has(arg)) throw new CanonfigError("SKILL_OPTION_INVALID", `${arg} must not be repeated`);
-      values.set(arg, value);
-    }
-  }
-  if ((apply || dryRun) && !(["update", "auto"].includes(command))) throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "--apply and --dry-run are only valid with update or auto");
+  const { values, names, apply, dryRun, once } = parseSkillsOptions(filtered.slice(1));
+  if ((apply || dryRun) && command !== "update" && command !== "auto") throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "--apply and --dry-run are only valid with update or auto");
   if (apply && dryRun) throw new CanonfigError("SKILL_OPTION_INVALID", "Choose either --apply or --dry-run");
-  if (command !== "track" && ["--path", "--source", "--ref", "--subdir"].some((key) => values.has(key))) throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "Source registration options are only valid with track; edit the source configuration to change tracked refs");
-  const fallback = defaultLocation();
-  const location = { root: path.resolve(values.get("--root") ?? fallback.root), config: values.get("--config") ?? fallback.config };
+  if (command !== "track" && trackOnlyOptions.some((key) => values.has(key))) throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "Source registration options are only valid with track; edit the source configuration to change tracked refs");
   if (command === "track" && (names.length !== 1 || !values.get("--source") || !values.get("--ref") || !values.get("--path"))) throw new CanonfigError("SKILL_TRACK_REQUIRED", "track requires exactly one --name, --path, --source and --ref");
   if (command === "list" && names.length) throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "list does not accept --name");
   if ((once || values.has("--interval")) && command !== "auto") throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "--once and --interval require auto");
-  const interval = values.get("--interval") ?? "86400";
-  if (!/^\d+$/u.test(interval) || !Number.isSafeInteger(Number(interval)) || Number(interval) < 60 || Number(interval) > 604800) throw new CanonfigError("SKILL_OPTION_INVALID", "--interval must be whole seconds between 60 and 604800");
-  return { command, location, values, names, apply, once, intervalSeconds: Number(interval) };
+  const fallback = defaultLocation();
+  const location = { root: path.resolve(values.get("--root") ?? fallback.root), config: values.get("--config") ?? fallback.config };
+  return { command, location, values, names, apply, once, intervalSeconds: parseIntervalSeconds(values.get("--interval")) };
 }
 
 export async function runSkillsCli(args: readonly string[], io: CliIo, signal?: AbortSignal, lease?: ManagedCommandLease): Promise<void> {

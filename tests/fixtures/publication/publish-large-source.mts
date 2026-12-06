@@ -17,7 +17,7 @@ import type { ProfileRevisionSigner } from "../../../src/profile/publication.ts"
 import { stateRepositoryLayer } from "../../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../../src/state/state-repository.service.ts";
 
-const [database, root, output] = process.argv.slice(2) as [string, string, string];
+const [database, root, output] = Schema.decodeUnknownSync(Schema.Tuple([Schema.String, Schema.String, Schema.String]))(process.argv.slice(2));
 const keys = generateKeyPairSync("ed25519");
 const signer: ProfileRevisionSigner = {
   keyId: "test-source-key",
@@ -55,7 +55,7 @@ const run = (name: string) =>
 /** Peak RSS a run adds over the RSS before it, sampled while it runs. */
 const measure = async (name: string) => {
   // Run with --expose-gc so the baseline excludes collectable garbage.
-  if (typeof globalThis.gc === "function") globalThis.gc();
+  globalThis.gc?.();
   // getrusage maxRSS is a process-lifetime high-water mark, so the peak is
   // sampled from the current RSS instead.
   const baseline = process.memoryUsage.rss();

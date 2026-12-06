@@ -100,7 +100,7 @@ export async function createGuiSelfUpdateFixture(options: {
   // installs its packed bytes; the updater executes both required CLI smokes.
   const releases = options.releases ?? [candidate];
   const tarballs = new Map<string, Buffer>();
-  const versions: Record<string, unknown> = { [previous]: manifest(previous) };
+  const versions = new Map<string, ReturnType<typeof manifest> & { dist?: { tarball: string; integrity: string } }>([[previous, manifest(previous)]]);
   for (const version of releases) {
     const release = join(home, `release-${version}`);
     mkdirSync(join(release, "dist", "runtime"), { recursive: true });
@@ -129,19 +129,18 @@ export async function createGuiSelfUpdateFixture(options: {
       response.writeHead(404); response.end(); return;
     }
     response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-    response.end(JSON.stringify({ name: "@microck/canonfig", "dist-tags": { latest: releases.at(-1) ?? previous }, versions }));
+    response.end(JSON.stringify({ name: "@microck/canonfig", "dist-tags": { latest: releases.at(-1) ?? previous }, versions: Object.fromEntries(versions) }));
   });
   registry.listen(0, "127.0.0.1");
   await once(registry, "listening");
-  const address = registry.address();
-  if (address === null || typeof address === "string") throw new Error("Missing local registry address");
-  registryOrigin = `http://127.0.0.1:${address.port}`;
+  const { port } = Schema.decodeUnknownSync(Schema.Struct({ port: Schema.Int }))(registry.address());
+  registryOrigin = `http://127.0.0.1:${port}`;
   for (const version of releases) {
     const tarball = tarballs.get(`/${version}.tgz`)!;
-    versions[version] = { ...manifest(version), dist: {
+    versions.set(version, { ...manifest(version), dist: {
       tarball: `${registryOrigin}/${version}.tgz`,
       integrity: `sha512-${createHash("sha512").update(tarball).digest("base64")}`,
-    } };
+    } });
   }
 
   // Only this test npm entrypoint redirects the updater's fixed registry flags.
