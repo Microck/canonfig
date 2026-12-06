@@ -1,5 +1,5 @@
 import { toast } from "sonner";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Schema } from "effect";
 import { HARNESS_NAMES, LOCAL_CATEGORIES, APPEND_LOCAL_CATEGORIES, SURFACE_CATEGORIES, type HarnessId, type SurfaceCategory } from "@/shared/metadata";
 import { GuiProfileSnapshot, GuiProfileSaved, GuiProfileValidation, GuiRevisions, GuiRevisionInspection, GuiScanReview, GuiSkills, GuiTrackedSkill, GuiSkillChecks, profileEndpoints, type GuiProfileConfigWrite, type GuiSkillCheck } from "../../../../src/gui/contract/profile";
@@ -54,7 +54,9 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
   const active = useRef<AbortController | null>(null);
   const [actionState, setActionState] = useState({ loading: false, error: null as GuiRequestError | null });
   type SkillTicket = { id: string; kind: "check" | "update" };
+  const [activeSkillTicket, setActiveSkillTicket] = useState<SkillTicket | null>(null);
   const skillTicket = useRef<SkillTicket | null>(null);
+  const updateSkillTicket = (next: SkillTicket | null) => { skillTicket.current = next; setActiveSkillTicket(next); };
   const [skillResult, setSkillResult] = useState<NonNullable<ProfileSlice["profileLive"]>["skillResult"]>(null);
   useEffect(() => () => active.current?.abort(), []);
   async function run(action: (signal: AbortSignal) => Promise<unknown>, refresh = true, resumeSkill = false) {
@@ -82,8 +84,12 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
   const publishEvent = (event: PublicationEvent) => { const next = publicationTransition(publicationRef.current, event); publicationRef.current = next; setPublication(next); };
   const publishing = publication.kind === "Publishing";
   const observation = JSON.stringify({ items: items.data?.items.map(({ path, digest }) => [path, digest]), config: items.data?.config });
-  const observed = useRef(observation);
-  if (observed.current !== observation) { observed.current = observation; publishEvent({ kind: "Invalidate" }); }
+  const [observed, setObserved] = useState(observation);
+  if (observed !== observation) {
+    setObserved(observation);
+    setPublication((prev) => publicationTransition(prev, { kind: "Invalidate" }));
+  }
+  useLayoutEffect(() => { publicationRef.current = publication; }, [publication]);
   const validation = "validation" in publication ? publication.validation : null;
   const [archive, setArchive] = useState<GuiArchiveDownload | null>(null);
   const [skillChecks, setSkillChecks] = useState<Record<string, GuiSkillCheck>>({});
@@ -140,7 +146,7 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
       completed = await backend.operation(ticket.id, signal);
     }
     // Keep the ticket on a lost poll. Only a terminal response permits another write.
-    skillTicket.current = null;
+    updateSkillTicket(null);
     setSkillBusy(null);
     if (completed.state === "failed") throw new GuiRequestError(completed.failure);
     const checks = Schema.decodeUnknownSync(GuiSkillChecks)(completed.result);
@@ -156,14 +162,15 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
       setSkillBusy(names.length === 1 ? `${kind}:skills/${names[0]}` : `${kind}:batch`);
       try {
         const ticket = await backend.request(profileEndpoints[kind], GuiOperationTicket, signal, { method: "POST", body });
-        skillTicket.current = { id: ticket.id, kind };
-        await observeSkills(skillTicket.current, signal);
+        const nextTicket: SkillTicket = { id: ticket.id, kind };
+        updateSkillTicket(nextTicket);
+        await observeSkills(nextTicket, signal);
       } finally { if (!skillTicket.current) setSkillBusy(null); }
     }, kind === "update");
   }
   const profileLive: NonNullable<ProfileSlice["profileLive"]> = {
-    snapshot: items.data, busy: actionState.loading || skillTicket.current !== null, error: actionState.error, validation, publication, archive, skillChecks, skillBusy, skillResult,
-    skillObservationLost: skillTicket.current !== null && !actionState.loading,
+    snapshot: items.data, busy: actionState.loading || activeSkillTicket !== null, error: actionState.error, validation, publication, archive, skillChecks, skillBusy, skillResult,
+    skillObservationLost: activeSkillTicket !== null && !actionState.loading,
     resumeSkillObservation: () => { const ticket = skillTicket.current; if (ticket) void run((signal) => observeSkills(ticket, signal), ticket.kind === "update", true); },
     discovery, revisionDetail,
     reload: () => { publishEvent({ kind: "Invalidate" }); refresh(); }, saveItem, saveConfig,

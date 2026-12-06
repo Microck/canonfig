@@ -107,15 +107,13 @@ function FixtureWorkspace({ rows }: { rows: Follower[] }) {
 
 // Populate each real provider before mounting its views. No app module or saved state is patched.
 function FixtureViews({ rows }: { rows: Follower[] }) {
-  const ws = useWorkspace();
-  const [ready, setReady] = useState(false);
+  const { followers, setFollowers, setResources, setInvitations } = useWorkspace();
   useLayoutEffect(() => {
-    ws.setFollowers!(rows);
-    ws.setResources([]);
-    ws.setInvitations!([]);
-    setReady(true);
-  }, [rows]);
-  if (!ready) return null;
+    setFollowers!(rows);
+    setResources([]);
+    setInvitations!([]);
+  }, [rows, setFollowers, setResources, setInvitations]);
+  if (followers !== rows) return null;
   return <>
     <h3>Overview: Not up to date, and why</h3>
     <div style={{ display: "flex", flexDirection: "column" }}><SourceOverview /></div>

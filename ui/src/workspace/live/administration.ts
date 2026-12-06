@@ -21,7 +21,8 @@ function requestError(cause: unknown): GuiRequestError {
 function useAdministrationResource<T>(load: ((signal: AbortSignal) => Promise<T>) | null, enabled = false) {
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(false);
-  const attempted = useRef(false);
+  const [attempted, setAttempted] = useState(false);
+  const attemptedRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<GuiRequestError | null>(null);
   const controller = useRef<AbortController | null>(null);
@@ -45,18 +46,19 @@ function useAdministrationResource<T>(load: ((signal: AbortSignal) => Promise<T>
   }, []);
   const reload = useCallback(() => {
     if (load) void run(async (signal) => {
-      attempted.current = true;
+      attemptedRef.current = true;
+      setAttempted(true);
       const value = await load(signal);
       if (!signal.aborted) setData(value);
     }, true);
   }, [load, run]);
   useEffect(() => {
-    if (enabled && !attempted.current) reload();
+    if (enabled && !attemptedRef.current) reload();
   }, [enabled, reload]);
   useEffect(() => () => {
-    controller.current?.abort(); controller.current = null; attempted.current = false;
+    controller.current?.abort(); controller.current = null; attemptedRef.current = false;
   }, []);
-  return { data, setData, loading: enabled && (!attempted.current || loading), busy, error, setError, run, reload };
+  return { data, setData, loading: enabled && (!attempted || loading), busy, error, setError, run, reload };
 }
 
 type PolicyEvent =

@@ -63,10 +63,11 @@ function LiveWorkspace({ backend, session, route, cache, paths, onInstalled, chi
   onInstalled: (result: InstalledUpdate) => void;
 }) {
   const admin = useLiveAdministration(backend, session, paths, onInstalled);
+  const reloadService = admin.service.reload;
   const reload = useCallback(() => {
     cache.invalidate(paths);
-    if (paths.includes("/api/source-service")) admin.service.reload();
-  }, [cache, paths, admin.service.reload]);
+    if (paths.includes("/api/source-service")) reloadService();
+  }, [cache, paths, reloadService]);
   const invalidate = useCallback(() => cache.invalidate(), [cache]);
   const overview = useLiveOverview(backend, session, route, reload);
   const profile = useLiveProfile(backend, session, invalidate, reload);

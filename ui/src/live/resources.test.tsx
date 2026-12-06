@@ -192,8 +192,8 @@ for (const role of ["source", "follower"] as const) {
         await act(async () => { save.click(); });
         await settle("Policy and harness saved.");
         const agentWrites = mutations.filter(({ path }) => path.startsWith("/api/agent/"));
-        assert.deepEqual(agentWrites.map(({ path }) => path), ["/api/agent/policy", "/api/agent/harness"]);
-        assert.equal(agentWrites[0]!.body, "agent-propose");
+        assert.deepEqual(agentWrites.map(({ path }) => path), ["/api/agent/harness", "/api/agent/policy"]);
+        assert.equal(agentWrites[1]!.body, "agent-propose");
       }
     } finally {
       await act(async () => { root.unmount(); });

@@ -119,24 +119,44 @@ export function configEdits(path: readonly (string | number)[], before: Schema.J
   }
   return [{ path, ...(after === undefined ? {} : { value: after }) }];
 }
+function fieldSkippedForCategory(resource: Resource, key: string): boolean {
+  if (resource.category === "mcp") {
+    const isStdio = (resource.detail.Transport ?? "stdio") === "stdio";
+    return isStdio ? key === "url" : key === "command" || key === "args";
+  }
+  if (resource.category === "resources") {
+    const isConfig = resource.detail.Type === "config";
+    return key === "target" || (isConfig ? key === "source" || key === "policy" : key === "format");
+  }
+  return false;
+}
+
+function parseFieldText(key: string, text: string): Schema.Json {
+  if (key === "matcher") return { capabilities: text.split(",").map((value) => value.trim()).filter(Boolean) };
+  if (listFields[key]) return text.split(",").map((value) => value.trim()).filter(Boolean);
+  if (key === "args" || key === "run") return text.trim().split(/\s+/);
+  if (key === "writable") return text === "true";
+  return text;
+}
+
+function parseResourceKeys(resource: Resource): Record<string, Schema.Json> {
+  return Object.fromEntries(Object.entries(resource.keys ?? {}).map(([key, text]) => {
+    try { return [key, Schema.decodeUnknownSync(Schema.Json)(JSON.parse(text))]; }
+    catch { return [key, text]; }
+  }));
+}
+
 export function fieldValue(resource: Resource): Record<string, Schema.Json> {
   const values: Record<string, Schema.Json> = {};
   for (const [key, label] of Object.entries(fields[resource.category] ?? {})) {
-    if (resource.category === "mcp") {
-      const isStdio = (resource.detail.Transport ?? "stdio") === "stdio";
-      if (isStdio ? key === "url" : key === "command" || key === "args") continue;
-    }
-    if (resource.category === "resources") {
-      const isConfig = resource.detail.Type === "config";
-      if (key === "target" || (isConfig ? key === "source" || key === "policy" : key === "format")) continue;
-    }
+    if (fieldSkippedForCategory(resource, key) || key === "keys") continue;
     const text = resource.detail[label];
-    if (text === undefined || text === "" || key === "keys") continue;
-    values[key] = key === "matcher" ? { capabilities: text.split(",").map((value) => value.trim()).filter(Boolean) } : listFields[key] ? text.split(",").map((value) => value.trim()).filter(Boolean) : key === "args" || key === "run" ? text.trim().split(/\s+/) : key === "writable" ? text === "true" : text;
+    if (text === undefined || text === "") continue;
+    values[key] = parseFieldText(key, text);
   }
   if (resource.category === "skills") values.name = resource.id.slice(7);
   if (resource.category === "hooks") values.id = resource.id.slice(6);
-  const keys = Object.fromEntries(Object.entries(resource.keys ?? {}).map(([key, text]) => { try { return [key, Schema.decodeUnknownSync(Schema.Json)(JSON.parse(text))]; } catch { return [key, text]; } }));
+  const keys = parseResourceKeys(resource);
   if (resource.category === "settings") return keys;
   if (resource.category === "resources") {
     const target = authoredTarget(resource.detail);
@@ -145,63 +165,194 @@ export function fieldValue(resource: Resource): Record<string, Schema.Json> {
   }
   return values;
 }
-export function itemWrite(snapshot: GuiProfileSnapshot, before: Resource | undefined, next: Resource, exact?: ExactDraft, remove = false): typeof GuiProfileConfigWrite.Type {
-  const original = before && authoredItems(snapshot).find((entry) => entry.resource.id === before.id);
-  const config = original?.configPath !== undefined || !original?.itemPath && ["mcp", "hooks", "settings", "tools", "credentials", "resources"].includes(next.category);
-  const edits: typeof GuiProfileConfigWrite.Type.edits[number][] = [];
-  const changes: typeof GuiProfileConfigWrite.Type.changes[number][] = [];
-  if (config) {
-    const name = next.id.slice(next.category.length + 1);
-    const path = original?.configPath ?? (next.category === "hooks" ? ["hooks", Array.isArray(snapshot.config.hooks) ? snapshot.config.hooks.length : 0] : [next.category, name]);
-    let value = remove ? undefined : exact?.json !== undefined ? Schema.decodeUnknownSync(Schema.Json)(JSON.parse(exact.json)) : fieldValue(next);
-    if (!remove && exact?.json === undefined && before && value !== null && typeof value === "object" && !Array.isArray(value)) {
-      const prior = object(original?.value);
-      const updated = object(value);
-      for (const [key, label] of Object.entries(fields[next.category] ?? {})) {
-        if (key !== "id" && key !== "keys" && key !== "target" && Object.hasOwn(prior, key) && before.detail[label] === next.detail[label]) updated[key] = prior[key]!;
-      }
-      value = updated;
-    }
-    if (original && before?.id !== next.id && next.category !== "hooks") { edits.push({ path }); edits.push({ path: [next.category, name], value }); }
-    else edits.push(...configEdits(path, original?.value, value));
-    if (exact && !remove) {
-      const originalFiles = original?.exact?.files ?? [];
-      for (const filePath of new Set([...originalFiles.map((file) => file.path), ...exact.files.map((file) => file.path)])) {
-        const file = exact.files.find((file) => file.path === filePath);
-        changes.push({ path: filePath, expectedDigest: snapshot.items.find((item) => item.path === filePath)?.digest ?? null, files: file ? [{ path: filePath, base64: file.encoding === "text" ? encodeText(file.content) : file.content, executable: file.executable }] : [] });
-      }
-    }
-  } else {
-    const path = next.category === "instructions" ? "AGENTS.md" : next.category === "skills" ? next.id : original?.exact ? original.itemPath! : `${next.id}.md`;
-    const previous = snapshot.items.find((item) => item.path === original?.itemPath);
-    let files = exact?.files;
-    if (!files) {
-      const oldText = previous?.files[0] ? decodeText(previous.files[0].base64) : "";
-      const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/.exec(oldText);
-      const document = parseDocument(match?.[1] ?? "{}");
-      const values = fieldValue(next);
-      for (const [key, label] of Object.entries(fields[next.category] ?? {})) {
-        if (before && next.detail[label] === before.detail[label] && key !== "name") continue;
-        if (values[key] === undefined) document.delete(key); else document.set(key, values[key]);
-      }
-      const content = before && before.id === next.id && JSON.stringify(before.detail) === JSON.stringify(next.detail) ? oldText : next.category === "instructions" ? next.detail.Body ?? "" : `${Object.keys(values).length || match ? `---\n${document.toString()}---\n` : ""}${next.detail.Body ?? ""}`;
-      files = [{ path: next.category === "skills" ? `${path}/SKILL.md` : path, content, encoding: "text", executable: previous?.files[0]?.executable ?? false }];
-    }
-    if (exact && next.category !== "skills") {
-      for (const filePath of new Set([...(previous?.files.map((file) => file.path) ?? []), ...files.map((file) => file.path)])) {
-        const file = remove ? undefined : files.find((file) => file.path === filePath);
-        changes.push({ path: filePath, expectedDigest: snapshot.items.find((item) => item.path === filePath)?.digest ?? null, files: file ? [{ path: filePath, base64: file.encoding === "text" ? encodeText(file.content) : file.content, executable: file.executable }] : [] });
-      }
-    } else {
-      if (previous && previous.path !== path) changes.push({ path: previous.path, expectedDigest: previous.digest, files: [] });
-      changes.push({ path, expectedDigest: previous?.path === path ? previous.digest : null, files: remove ? [] : files.map((file) => ({ path: previous && previous.path !== path ? file.path.replace(previous.path, path) : file.path, base64: file.encoding === "text" ? encodeText(file.content) : file.content, executable: file.executable })) });
+
+type ConfigEdit = typeof GuiProfileConfigWrite.Type.edits[number];
+type FileChange = typeof GuiProfileConfigWrite.Type.changes[number];
+type SnapshotItem = GuiProfileSnapshot["items"][number];
+
+const CONFIG_CATEGORIES: ReadonlySet<ItemCategory> = new Set([
+  "mcp", "hooks", "settings", "tools", "credentials", "resources",
+]);
+
+function encodeDraftFile(file: DraftFile, path = file.path) {
+  return {
+    path,
+    base64: file.encoding === "text" ? encodeText(file.content) : file.content,
+    executable: file.executable,
+  };
+}
+
+function exactFileChanges(
+  snapshot: GuiProfileSnapshot,
+  existingPaths: readonly string[],
+  nextFiles: readonly DraftFile[],
+  remove: boolean,
+): FileChange[] {
+  const changes: FileChange[] = [];
+  for (const filePath of new Set([...existingPaths, ...nextFiles.map((file) => file.path)])) {
+    const file = remove ? undefined : nextFiles.find((candidate) => candidate.path === filePath);
+    changes.push({
+      path: filePath,
+      expectedDigest: snapshot.items.find((item) => item.path === filePath)?.digest ?? null,
+      files: file ? [encodeDraftFile(file, filePath)] : [],
+    });
+  }
+  return changes;
+}
+
+function preserveUnchangedConfigFields(
+  category: ItemCategory,
+  before: Resource,
+  next: Resource,
+  originalValue: Schema.Json | undefined,
+  nextValue: Schema.Json,
+): Schema.Json {
+  if (nextValue === null || typeof nextValue !== "object" || Array.isArray(nextValue)) return nextValue;
+  const prior = object(originalValue);
+  const updated = object(nextValue);
+  for (const [key, label] of Object.entries(fields[category] ?? {})) {
+    if (key !== "id" && key !== "keys" && key !== "target" && Object.hasOwn(prior, key) && before.detail[label] === next.detail[label]) {
+      updated[key] = prior[key]!;
     }
   }
+  return updated;
+}
+
+function writeConfigItem(
+  snapshot: GuiProfileSnapshot,
+  original: AuthoredItem | undefined,
+  before: Resource | undefined,
+  next: Resource,
+  exact: ExactDraft | undefined,
+  remove: boolean,
+): { edits: ConfigEdit[]; changes: FileChange[] } {
+  const edits: ConfigEdit[] = [];
+  const name = next.id.slice(next.category.length + 1);
+  const path = original?.configPath
+    ?? (next.category === "hooks" ? ["hooks", Array.isArray(snapshot.config.hooks) ? snapshot.config.hooks.length : 0] : [next.category, name]);
+  let value: Schema.Json | undefined = remove
+    ? undefined
+    : exact?.json !== undefined
+    ? Schema.decodeUnknownSync(Schema.Json)(JSON.parse(exact.json))
+    : fieldValue(next);
+  if (!remove && exact?.json === undefined && before && value !== undefined) {
+    value = preserveUnchangedConfigFields(next.category, before, next, original?.value, value);
+  }
+  if (original && before?.id !== next.id && next.category !== "hooks") {
+    edits.push({ path });
+    edits.push({ path: [next.category, name], value });
+  } else {
+    edits.push(...configEdits(path, original?.value, value));
+  }
+  const changes = exact && !remove
+    ? exactFileChanges(snapshot, (original?.exact?.files ?? []).map((file) => file.path), exact.files, false)
+    : [];
+  return { edits, changes };
+}
+
+function itemFilePath(original: AuthoredItem | undefined, next: Resource): string {
+  if (next.category === "instructions") return "AGENTS.md";
+  if (next.category === "skills") return next.id;
+  if (original?.exact) return original.itemPath!;
+  return `${next.id}.md`;
+}
+
+function renderMarkdownItemFiles(
+  previous: SnapshotItem | undefined,
+  before: Resource | undefined,
+  next: Resource,
+  path: string,
+): DraftFile[] {
+  const oldText = previous?.files[0] ? decodeText(previous.files[0].base64) : "";
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/.exec(oldText);
+  const document = parseDocument(match?.[1] ?? "{}");
+  const values = fieldValue(next);
+  for (const [key, label] of Object.entries(fields[next.category] ?? {})) {
+    if (before && next.detail[label] === before.detail[label] && key !== "name") continue;
+    if (values[key] === undefined) document.delete(key);
+    else document.set(key, values[key]);
+  }
+  const unchanged = before && before.id === next.id && JSON.stringify(before.detail) === JSON.stringify(next.detail);
+  const content = unchanged
+    ? oldText
+    : next.category === "instructions"
+    ? next.detail.Body ?? ""
+    : `${Object.keys(values).length || match ? `---\n${document.toString()}---\n` : ""}${next.detail.Body ?? ""}`;
+  return [{
+    path: next.category === "skills" ? `${path}/SKILL.md` : path,
+    content,
+    encoding: "text",
+    executable: previous?.files[0]?.executable ?? false,
+  }];
+}
+
+function writeFileItem(
+  snapshot: GuiProfileSnapshot,
+  original: AuthoredItem | undefined,
+  before: Resource | undefined,
+  next: Resource,
+  exact: ExactDraft | undefined,
+  remove: boolean,
+): FileChange[] {
+  const path = itemFilePath(original, next);
+  const previous = snapshot.items.find((item) => item.path === original?.itemPath);
+  const files = exact?.files ?? renderMarkdownItemFiles(previous, before, next, path);
+  if (exact && next.category !== "skills") {
+    return exactFileChanges(snapshot, previous?.files.map((file) => file.path) ?? [], files, remove);
+  }
+  const changes: FileChange[] = [];
+  const renamed = previous !== undefined && previous.path !== path;
+  if (renamed) changes.push({ path: previous.path, expectedDigest: previous.digest, files: [] });
+  changes.push({
+    path,
+    expectedDigest: previous?.path === path ? previous.digest : null,
+    files: remove
+      ? []
+      : files.map((file) => encodeDraftFile(file, renamed ? file.path.replace(previous.path, path) : file.path)),
+  });
+  return changes;
+}
+
+function groupMembershipEdits(
+  snapshot: GuiProfileSnapshot,
+  before: Resource | undefined,
+  next: Resource,
+  remove: boolean,
+): ConfigEdit[] {
+  const edits: ConfigEdit[] = [];
   for (const [group, members] of Object.entries(object(snapshot.config.groups))) {
     const current = strings(members);
-    const nextMembers = current.flatMap((id) => id === before?.id || id === next.id ? !remove && next.groups.includes(group) ? [next.id] : [] : [id]);
+    const nextMembers = current.flatMap((id) =>
+      id === before?.id || id === next.id ? (!remove && next.groups.includes(group) ? [next.id] : []) : [id]
+    );
     if (!remove && next.groups.includes(group) && !nextMembers.includes(next.id)) nextMembers.push(next.id);
     if (JSON.stringify(current) !== JSON.stringify(nextMembers)) edits.push({ path: ["groups", group], value: nextMembers });
   }
-  return { expectedDigest: snapshot.items.find((item) => item.path === "canonfig.jsonc")?.digest ?? null, edits, changes };
+  return edits;
+}
+
+export function itemWrite(
+  snapshot: GuiProfileSnapshot,
+  before: Resource | undefined,
+  next: Resource,
+  exact?: ExactDraft,
+  remove = false,
+): typeof GuiProfileConfigWrite.Type {
+  const original = before ? authoredItems(snapshot).find((entry) => entry.resource.id === before.id) : undefined;
+  const isConfig = original?.configPath !== undefined || (!original?.itemPath && CONFIG_CATEGORIES.has(next.category));
+  const edits: ConfigEdit[] = [];
+  const changes: FileChange[] = [];
+  if (isConfig) {
+    const result = writeConfigItem(snapshot, original, before, next, exact, remove);
+    edits.push(...result.edits);
+    changes.push(...result.changes);
+  } else {
+    changes.push(...writeFileItem(snapshot, original, before, next, exact, remove));
+  }
+  edits.push(...groupMembershipEdits(snapshot, before, next, remove));
+  return {
+    expectedDigest: snapshot.items.find((item) => item.path === "canonfig.jsonc")?.digest ?? null,
+    edits,
+    changes,
+  };
 }

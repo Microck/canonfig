@@ -502,13 +502,13 @@ export function SetupJournal({ backend, session, frame }: { backend: WorkspaceBa
           <summary className="min-h-6 cursor-pointer text-muted-foreground">Technical details</summary>
           <div className="mt-3 space-y-3">
             <Facts items={[
-              ["Plan identifier", <Mono className="break-all">{current.planDigest}</Mono>],
+              ["Plan identifier", <Mono key="plan-digest" className="break-all">{current.planDigest}</Mono>],
               ["Stage", current.stage],
               ...(current.role ? [["Role", current.role] as [ReactNode, ReactNode]] : []),
               ...(current.scope ? [["Scope", current.scope] as [ReactNode, ReactNode]] : []),
               ...(current.mode ? [["Mode", current.mode] as [ReactNode, ReactNode]] : []),
               ...(current.intent ? [["Intent", current.intent] as [ReactNode, ReactNode]] : []),
-              ...(current.discoveryPaths.length ? [["Discovery paths", <SetupFields value={current.discoveryPaths} />] as [ReactNode, ReactNode]] : []),
+              ...(current.discoveryPaths.length ? [["Discovery paths", <SetupFields key="discovery-paths" value={current.discoveryPaths} />] as [ReactNode, ReactNode]] : []),
             ]} />
             {current.approvals.length > 0 && <section aria-label="Approvals" className="space-y-2">
               <h3 className="font-medium">Approvals for this plan</h3>

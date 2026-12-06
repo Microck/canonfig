@@ -1584,9 +1584,14 @@ function DiscoverDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
   const [picked, setPicked] = useState<string[]>(ws.scannedTools.filter((tool) => tool.id === "node" || tool.id === "prettier").map((tool) => tool.id));
   const returnFocus = useRef<HTMLElement | null>(null);
 
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open && ws.capabilities.simulatedTelemetry) setProgress(0);
+  }
+
   useEffect(() => {
     if (!open || !ws.capabilities.simulatedTelemetry) return;
-    setProgress(0);
     const t = window.setInterval(() => setProgress((p) => (p >= 100 ? 100 : p + 10)), 110);
     return () => window.clearInterval(t);
   }, [open, ws.capabilities.simulatedTelemetry]);
