@@ -148,6 +148,63 @@ const summarizeDoctor = (data: PayloadRecord, outline: Outline): boolean => {
 const lifecycleOrder = ["discovered", "enrolled", "selected", "reachable", "converged"];
 const receiptOrder = ["published", "applied", "independentlyVerified", "clientLoaded", "scheduled"];
 
+const summarizeStatusLifecycle = (
+  lifecycle: PayloadRecord | undefined,
+  roleName: string,
+  outline: Outline,
+): void => {
+  if (lifecycle === undefined) return;
+  const enrolled = objectOf(lifecycle.enrolled)?.reached === true;
+  if (roleName === "source" && !enrolled) {
+    outline.lines.push(
+      "follower lifecycle: not applicable on the Source Machine",
+      "  (run 'canonfig status --follower <id>' for one follower's enrollment; each follower reports its own convergence)",
+    );
+    return;
+  }
+  outline.lines.push("lifecycle:");
+  const keys = [
+    ...lifecycleOrder.filter((key) => key in lifecycle),
+    ...Object.keys(lifecycle).filter((key) => !lifecycleOrder.includes(key)),
+  ];
+  for (const key of keys) {
+    const stage = objectOf(lifecycle[key]);
+    if (stage === undefined) continue;
+    outline.lines.push(`  [${stage.reached === true ? "x" : " "}] ${column(key, 11)} ${textOf(stage.detail) ?? ""}`.trimEnd());
+    outlineRest(outline, stage, ["reached", "detail"], "      ");
+  }
+};
+
+const summarizeCompletionReceipt = (receipt: PayloadRecord | undefined, outline: Outline): void => {
+  if (receipt === undefined) return;
+  const revision = textOf(receipt.revision);
+  outline.lines.push(`completion receipt${revision === undefined ? "" : ` for ${revision}`}:`);
+  for (const key of receiptOrder) {
+    const entry = objectOf(receipt[key]);
+    if (entry === undefined) continue;
+    outline.lines.push(`  ${column(key, 21)} ${column(textOf(entry.status), 13)} ${textOf(entry.detail) ?? ""}`.trimEnd());
+    outlineRest(outline, entry, ["status", "detail"], "      ");
+  }
+  const secondRun = textOf(receipt.secondRunNoOp);
+  if (secondRun !== undefined) outline.lines.push(`  second run no-op: ${secondRun}`);
+  const build = objectOf(receipt.build);
+  if (build !== undefined) {
+    outline.lines.push(
+      `  build: ${textOf(build.packageVersion) ?? "unknown"} (${textOf(build.identity) ?? "unknown"}, state format ${textOf(build.stateFormat) ?? "unknown"})`,
+    );
+  }
+  const qualifications = receipt.mcpQualifications;
+  if (isList(qualifications) && qualifications.length > 0) {
+    outlineValue(outline, "  ", "MCP qualifications: ", qualifications, 2);
+  }
+  outlineRest(
+    outline,
+    receipt,
+    [...receiptOrder, "revision", "secondRunNoOp", "build", "mcpQualifications"],
+    "  ",
+  );
+};
+
 const summarizeStatus = (data: PayloadRecord, outline: Outline): boolean => {
   const role = objectOf(data.machineRole);
   if (role === undefined && objectOf(data.lifecycle) === undefined) return false;
@@ -166,67 +223,18 @@ const summarizeStatus = (data: PayloadRecord, outline: Outline): boolean => {
     if (sourceFingerprint !== undefined) outline.lines.push(`source signing fingerprint: ${sourceFingerprint}`);
     if (tlsFingerprint !== undefined) outline.lines.push(`source TLS fingerprint: ${tlsFingerprint}`);
   }
-  const lifecycle = objectOf(data.lifecycle);
-  const enrolled = objectOf(lifecycle?.enrolled)?.reached === true;
-  if (lifecycle !== undefined && roleName === "source" && !enrolled) {
-    outline.lines.push(
-      "follower lifecycle: not applicable on the Source Machine",
-      "  (run 'canonfig status --follower <id>' for one follower's enrollment; each follower reports its own convergence)",
-    );
-  } else if (lifecycle !== undefined) {
-    outline.lines.push("lifecycle:");
-    const keys = [
-      ...lifecycleOrder.filter((key) => key in lifecycle),
-      ...Object.keys(lifecycle).filter((key) => !lifecycleOrder.includes(key)),
-    ];
-    for (const key of keys) {
-      const stage = objectOf(lifecycle[key]);
-      if (stage === undefined) continue;
-      outline.lines.push(`  [${stage.reached === true ? "x" : " "}] ${column(key, 11)} ${textOf(stage.detail) ?? ""}`.trimEnd());
-      outlineRest(outline, stage, ["reached", "detail"], "      ");
-    }
-  }
-  const receipt = objectOf(data.completionReceipt);
-  if (receipt !== undefined) {
-    const revision = textOf(receipt.revision);
-    outline.lines.push(`completion receipt${revision === undefined ? "" : ` for ${revision}`}:`);
-    for (const key of receiptOrder) {
-      const entry = objectOf(receipt[key]);
-      if (entry === undefined) continue;
-      outline.lines.push(`  ${column(key, 21)} ${column(textOf(entry.status), 13)} ${textOf(entry.detail) ?? ""}`.trimEnd());
-      outlineRest(outline, entry, ["status", "detail"], "      ");
-    }
-    const secondRun = textOf(receipt.secondRunNoOp);
-    if (secondRun !== undefined) outline.lines.push(`  second run no-op: ${secondRun}`);
-    const build = objectOf(receipt.build);
-    if (build !== undefined) {
-      outline.lines.push(
-        `  build: ${textOf(build.packageVersion) ?? "unknown"} (${textOf(build.identity) ?? "unknown"}, state format ${textOf(build.stateFormat) ?? "unknown"})`,
-      );
-    }
-    const qualifications = receipt.mcpQualifications;
-    if (isList(qualifications) && qualifications.length > 0) {
-      outlineValue(outline, "  ", "MCP qualifications: ", qualifications, 2);
-    }
-    outlineRest(
-      outline,
-      receipt,
-      [...receiptOrder, "revision", "secondRunNoOp", "build", "mcpQualifications"],
-      "  ",
-    );
-  }
+  summarizeStatusLifecycle(objectOf(data.lifecycle), roleName, outline);
+  summarizeCompletionReceipt(objectOf(data.completionReceipt), outline);
   const tunnel = objectOf(data.tunnel);
   if (tunnel !== undefined) {
-    outline.lines.push(`tunnel: ${textOf(tunnel.lifecycle) ?? "unknown"}${textOf(tunnel.detail) === undefined ? "" : ` (${textOf(tunnel.detail)})`}`);
+    const detail = textOf(tunnel.detail);
+    outline.lines.push(`tunnel: ${textOf(tunnel.lifecycle) ?? "unknown"}${detail === undefined ? "" : ` (${detail})`}`);
     outlineRest(outline, tunnel, ["lifecycle", "detail"], "  ");
   }
   outlineRest(
     outline,
     data,
-    [
-      "machineRole", "follower", "lifecycle", "completionReceipt", "tunnel",
-      "sourceIdentity",
-    ],
+    ["machineRole", "follower", "lifecycle", "completionReceipt", "tunnel", "sourceIdentity"],
   );
   return true;
 };
@@ -263,19 +271,7 @@ const actionNotices = (detail: PayloadRecord | undefined): ReadonlyArray<string>
   return [...(retains.length > 0 ? [`retains: ${retains.join(", ")}`] : []), ...notices, ...blocking];
 };
 
-const summarizeSync = (data: PayloadRecord, outline: Outline): boolean => {
-  if (!("mode" in data) && !("plan" in data) && !("outcome" in data)) return false;
-  const revision = textOf(data.revision);
-  if (revision !== undefined) outline.lines.push(`revision: ${revision}`);
-  const downloaded = textOf(data.downloadedBlobs);
-  const reused = textOf(data.reusedBlobs);
-  if (downloaded !== undefined || reused !== undefined) {
-    outline.lines.push(`content: ${downloaded ?? "0"} blob(s) downloaded, ${reused ?? "0"} reused`);
-  }
-  const origin = objectOf(data.origin);
-  if (origin !== undefined) {
-    outline.lines.push(`folder: ${textOf(origin.folder) ?? ""} (digest ${textOf(origin.digest) ?? ""})`);
-  }
+const summarizeSyncHarnesses = (data: PayloadRecord, outline: Outline): void => {
   const harnesses = recordsOf(data.harnesses);
   if (harnesses.length > 0) {
     outline.lines.push("harnesses:");
@@ -293,55 +289,37 @@ const summarizeSync = (data: PayloadRecord, outline: Outline): boolean => {
   }
   const snapshot = textOf(data.snapshot);
   if (snapshot !== undefined) outline.lines.push(`takeover snapshot: ${snapshot}`);
-  const plan = objectOf(data.plan);
-  const actions = recordsOf(plan?.actions);
-  if (plan !== undefined) {
-    if (actions.length === 0) {
-      outline.lines.push("actions: none; the follower already matches this revision");
-    } else {
-      outline.lines.push(`actions (${actions.length}):`);
-      for (const action of actions.slice(0, maximumListItems)) {
-        const detail = objectOf(action.detail);
-        outline.lines.push(
-          `  ${column(textOf(action.kind), 16)} ${column(textOf(action.resource), 24)} ${actionTarget(detail)}`.trimEnd(),
-        );
-        // An adoption notice ends with the review command, so it is never shortened.
-        for (const notice of actionNotices(detail)) {
-          if (objectOf(detail?.textTransition)?.kind === "adopt-local") outline.lines.push(`      ${notice}`);
-          else pushText(outline, "      ", "", notice);
-        }
-      }
-      if (actions.length > maximumListItems) {
-        outline.elided = true;
-        outline.lines.push(`  … and ${actions.length - maximumListItems} more`);
+};
+
+const summarizeSyncPlan = (plan: PayloadRecord | undefined, outline: Outline): void => {
+  if (plan === undefined) return;
+  const actions = recordsOf(plan.actions);
+  if (actions.length === 0) {
+    outline.lines.push("actions: none; the follower already matches this revision");
+  } else {
+    outline.lines.push(`actions (${actions.length}):`);
+    for (const action of actions.slice(0, maximumListItems)) {
+      const detail = objectOf(action.detail);
+      outline.lines.push(
+        `  ${column(textOf(action.kind), 16)} ${column(textOf(action.resource), 24)} ${actionTarget(detail)}`.trimEnd(),
+      );
+      // An adoption notice ends with the review command, so it is never shortened.
+      for (const notice of actionNotices(detail)) {
+        if (objectOf(detail?.textTransition)?.kind === "adopt-local") outline.lines.push(`      ${notice}`);
+        else pushText(outline, "      ", "", notice);
       }
     }
-    const tasks = plan.agentTasks;
-    if (isList(tasks) && tasks.length > 0) outlineValue(outline, "", "agent tasks: ", tasks, 1);
-    outlineRest(
-      outline,
-      plan,
-      ["actions", "agentTasks", "digest", "follower", "requiredBlobs", "revision"],
-      "  ",
-    );
+    if (actions.length > maximumListItems) {
+      outline.elided = true;
+      outline.lines.push(`  … and ${actions.length - maximumListItems} more`);
+    }
   }
-  const outcome = objectOf(data.outcome);
-  if (outcome !== undefined) {
-    const reason = textOf(outcome.reason);
-    outline.lines.push(`outcome: ${textOf(outcome.outcome) ?? "unknown"}${reason === undefined ? "" : ` — ${reason}`}`);
-    const run = textOf(outcome.run);
-    if (run !== undefined) outline.lines.push(`run: ${run}`);
-    outlineRest(outline, outcome, ["outcome", "reason", "run"], "  ");
-  }
-  const resolutions = data.agentResolutions;
-  if (isList(resolutions) && resolutions.length > 0) {
-    outlineValue(outline, "", "agent resolutions: ", resolutions, 1);
-  }
-  outlineRest(
-    outline,
-    data,
-    ["mode", "noBackup", "revision", "downloadedBlobs", "reusedBlobs", "plan", "outcome", "agentResolutions", "warnings", "clientSteps", "adoptionReviews", "origin", "harnesses", "notInstalled", "takeovers", "snapshot"],
-  );
+  const tasks = plan.agentTasks;
+  if (isList(tasks) && tasks.length > 0) outlineValue(outline, "", "agent tasks: ", tasks, 1);
+  outlineRest(outline, plan, ["actions", "agentTasks", "digest", "follower", "requiredBlobs", "revision"], "  ");
+};
+
+const summarizeSyncFollowUps = (data: PayloadRecord, outline: Outline): void => {
   const adoptionReviews = recordsOf(data.adoptionReviews);
   if (adoptionReviews.length > 0) {
     outline.lines.push("private adoption reviews (may contain secrets; inspect locally, never share or upload):");
@@ -366,6 +344,41 @@ const summarizeSync = (data: PayloadRecord, outline: Outline): boolean => {
       outline.lines.push(`  - ${textOf(step.client) ?? "client"} ${textOf(step.target) ?? ""}: ${textOf(step.step) ?? ""}`);
     }
   }
+};
+
+const summarizeSync = (data: PayloadRecord, outline: Outline): boolean => {
+  if (!("mode" in data) && !("plan" in data) && !("outcome" in data)) return false;
+  const revision = textOf(data.revision);
+  if (revision !== undefined) outline.lines.push(`revision: ${revision}`);
+  const downloaded = textOf(data.downloadedBlobs);
+  const reused = textOf(data.reusedBlobs);
+  if (downloaded !== undefined || reused !== undefined) {
+    outline.lines.push(`content: ${downloaded ?? "0"} blob(s) downloaded, ${reused ?? "0"} reused`);
+  }
+  const origin = objectOf(data.origin);
+  if (origin !== undefined) {
+    outline.lines.push(`folder: ${textOf(origin.folder) ?? ""} (digest ${textOf(origin.digest) ?? ""})`);
+  }
+  summarizeSyncHarnesses(data, outline);
+  summarizeSyncPlan(objectOf(data.plan), outline);
+  const outcome = objectOf(data.outcome);
+  if (outcome !== undefined) {
+    const reason = textOf(outcome.reason);
+    outline.lines.push(`outcome: ${textOf(outcome.outcome) ?? "unknown"}${reason === undefined ? "" : ` — ${reason}`}`);
+    const run = textOf(outcome.run);
+    if (run !== undefined) outline.lines.push(`run: ${run}`);
+    outlineRest(outline, outcome, ["outcome", "reason", "run"], "  ");
+  }
+  const resolutions = data.agentResolutions;
+  if (isList(resolutions) && resolutions.length > 0) {
+    outlineValue(outline, "", "agent resolutions: ", resolutions, 1);
+  }
+  outlineRest(
+    outline,
+    data,
+    ["mode", "noBackup", "revision", "downloadedBlobs", "reusedBlobs", "plan", "outcome", "agentResolutions", "warnings", "clientSteps", "adoptionReviews", "origin", "harnesses", "notInstalled", "takeovers", "snapshot"],
+  );
+  summarizeSyncFollowUps(data, outline);
   return true;
 };
 
@@ -482,6 +495,48 @@ const summarizeScan = (data: PayloadRecord, outline: Outline): boolean => {
 
 // ── setup ─────────────────────────────────────────────────────────────────
 
+const summarizeSetupItems = (
+  items: ReadonlyArray<PayloadRecord>,
+  itemRecords: ReadonlyArray<PayloadRecord>,
+  outline: Outline,
+): void => {
+  const records = new Map(itemRecords.map((record) => [textOf(record.id), record]));
+  const statuses = new Map([...records].map(([id, record]) => [id, textOf(record.status)]));
+  outline.lines.push(`items (${items.length}):`);
+  for (const item of items) {
+    const id = textOf(item.id);
+    const status = textOf(item.status) ?? statuses.get(id) ?? "pending";
+    outline.lines.push(
+      `  ${column(status, 10)} ${id ?? "item"}${item.optional === true ? " (optional)" : ""}`,
+    );
+    const record = records.get(id);
+    const evidence = textOf(item.evidence) ?? (textOf(record?.status) === status ? textOf(record?.evidence) : undefined);
+    if ((status === "failed" || status === "skipped") && evidence !== undefined) {
+      outline.lines.push(`    ${clip(evidence.replace(/\s+/gu, " ").trim(), outline)}`);
+    }
+  }
+};
+
+const formatSetupImportExclusions = (
+  review: PayloadRecord | undefined,
+  folder: string | undefined,
+): ReadonlyArray<string> => [
+  ...recordsOf(review?.skipped).map((skip) => `import skipped: ${textOf(skip.path)}: ${textOf(skip.reason)}`),
+  ...recordsOf(review?.collisions).map((collision) => {
+    const ids = recordsOf(collision.candidates).map((candidate) => textOf(candidate.id)).join(", ");
+    if (collision.kind === "projected-skill") {
+      const folderItems = isList(collision.folderItems) ? collision.folderItems.map(textOf) : [];
+      if (folderItems.length > 0) {
+        return `import collision: ${ids} and ${folderItems.join(", ")} project to ${textOf(collision.target)}; rename the Canonical Folder item or skip this import`;
+      }
+      return `import collision: ${ids} project to ${textOf(collision.target)}; choose one with --import <id>`;
+    }
+    return collision.kind === "folder"
+      ? `import collision: ${textOf(collision.target)} already exists in ${folder} with different content (${ids}); edit or remove it there to import`
+      : `import collision: ${textOf(collision.target)} differs between ${ids}; choose one with --import <id>`;
+  }),
+];
+
 const summarizeSetup = (data: PayloadRecord, outline: Outline): boolean => {
   if (!isList(data.items) || !("role" in data || "stage" in data)) return false;
   const role = textOf(data.role);
@@ -503,45 +558,14 @@ const summarizeSetup = (data: PayloadRecord, outline: Outline): boolean => {
   if (planDigest !== undefined) outline.lines.push(`plan digest: ${planDigest}`);
   const stages = recordsOf(data.stages).map((stage) => textOf(stage.stage)).filter((stage) => stage !== undefined);
   if (stages.length > 0) outline.lines.push(`completed stages: ${stages.join(", ")}`);
-  const approvals = recordsOf(data.approvals);
-  const approved = data.approved === true || approvals.length > 0;
-  for (const approval of approvals) {
+  for (const approval of recordsOf(data.approvals)) {
     outline.lines.push(`approved by ${textOf(approval.approver) ?? "?"} at ${textOf(approval.approvedAt) ?? "?"}`);
   }
-  const records = new Map(recordsOf(data.records).map((record) => [textOf(record.id), record]));
-  const statuses = new Map([...records].map(([id, record]) => [id, textOf(record.status)]));
   const items = recordsOf(data.items);
-  outline.lines.push(`items (${items.length}):`);
-  for (const item of items) {
-    const id = textOf(item.id);
-    const status = textOf(item.status) ?? statuses.get(id) ?? "pending";
-    outline.lines.push(
-      `  ${column(status, 10)} ${id ?? "item"}${item.optional === true ? " (optional)" : ""}`,
-    );
-    const record = records.get(id);
-    const evidence = textOf(item.evidence) ?? (textOf(record?.status) === status ? textOf(record?.evidence) : undefined);
-    if ((status === "failed" || status === "skipped") && evidence !== undefined) {
-      outline.lines.push(`    ${clip(evidence.replace(/\s+/gu, " ").trim(), outline)}`);
-    }
-  }
+  summarizeSetupItems(items, recordsOf(data.records), outline);
   const review = objectOf(data.imports);
   const folder = textOf(objectOf(items.find((item) => item.kind === "folder-scaffold")?.detail)?.folder);
-  const importExclusions = [
-    ...recordsOf(review?.skipped).map((skip) => `import skipped: ${textOf(skip.path)}: ${textOf(skip.reason)}`),
-    ...recordsOf(review?.collisions).map((collision) => {
-      const ids = recordsOf(collision.candidates).map((candidate) => textOf(candidate.id)).join(", ");
-      if (collision.kind === "projected-skill") {
-        const folderItems = isList(collision.folderItems) ? collision.folderItems.map(textOf) : [];
-        if (folderItems.length > 0) {
-          return `import collision: ${ids} and ${folderItems.join(", ")} project to ${textOf(collision.target)}; rename the Canonical Folder item or skip this import`;
-        }
-        return `import collision: ${ids} project to ${textOf(collision.target)}; choose one with --import <id>`;
-      }
-      return collision.kind === "folder"
-        ? `import collision: ${textOf(collision.target)} already exists in ${folder} with different content (${ids}); edit or remove it there to import`
-        : `import collision: ${textOf(collision.target)} differs between ${ids}; choose one with --import <id>`;
-    }),
-  ];
+  const importExclusions = formatSetupImportExclusions(review, folder);
   const exclusions = [...(isList(data.exclusions) ? data.exclusions : []), ...importExclusions];
   outlineValue(outline, "", "exclusions: ", exclusions, 1);
   const decisions = isList(data.decisions) ? data.decisions.map((decision) =>
