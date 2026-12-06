@@ -1,7 +1,7 @@
-import { posix, win32 } from "node:path";
+import { basename, win32 } from "node:path";
 
 export const portableBasename = (value: string): string =>
-  win32.basename(posix.basename(value));
+  value.includes("\\") ? win32.basename(value) : basename(value);
 
 const elevationExecutables = new Set(["sudo", "doas", "pkexec", "runas"]);
 const loginExecutables = new Set(["login", "logon", "su"]);
