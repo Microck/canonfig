@@ -871,6 +871,74 @@ const onlyWholeOwnedEntriesMissing = (
   return [...owned.keys()].every((path) => presentPaths.has(path) || !presentEntries.has(topLevelEntry(path)));
 };
 
+const humanAction = (
+  reason: string,
+  instructions: string,
+): ReadonlyArray<ResourceActionDraft> => [{
+  kind: "human-action",
+  detail: { kind: "human-action", reason, instructions },
+}];
+
+const hasFileKindDrift = (context: ResourcePlanningContext): boolean =>
+  context.desired.kind === "file"
+  && context.applied !== undefined
+  && context.observed.state === "present"
+  && (
+    context.applied.ownership !== "Symlink"
+      ? context.observed.symlinkTo !== undefined || context.observed.objectKind !== "regular"
+      : context.observed.symlinkTo === undefined || context.observed.objectKind !== "symlink"
+  );
+
+const buildSkillDriftInput = (
+  context: ResourcePlanningContext,
+  desiredDigest: ContentDigest,
+  currentDigest: ContentDigest | undefined,
+  hasObservedTree: boolean,
+): SkillDriftInput => {
+  const compareFilePermissions = context.desired.kind === "file"
+    && context.desired.symlinkTo === undefined;
+  const compareMode = compareFilePermissions || hasObservedTree;
+  const applied = context.applied;
+  const observed = context.observed;
+  const lastAppliedHasExecutable = applied?.ownership === "WholeFile"
+    || applied?.ownership === "SourceSection";
+  const lastAppliedHasMode = lastAppliedHasExecutable
+    || applied?.ownership === "DirectoryEntries";
+  return {
+    desiredDigest,
+    observedDigest: currentDigest,
+    lastAppliedDigest: applied === undefined
+      ? undefined
+      : Schema.decodeUnknownSync(ContentDigestSchema)(applied.digest),
+    desiredExecutable: compareFilePermissions ? context.desired.executable : undefined,
+    observedExecutable: compareFilePermissions && observed.state === "present"
+      ? observed.executable
+      : undefined,
+    lastAppliedExecutable: compareFilePermissions && lastAppliedHasExecutable
+      ? applied.executable
+      : undefined,
+    desiredMode: compareMode ? desiredResourceMode(context.desired) : undefined,
+    observedMode: compareFilePermissions && observed.state === "present"
+      ? observed.mode
+      : hasObservedTree && observed.state === "directory"
+      ? observed.mode
+      : undefined,
+    lastAppliedMode: compareMode && lastAppliedHasMode ? applied.mode : undefined,
+  };
+};
+
+const unmodifiedDriftConflict = (
+  context: ResourcePlanningContext,
+  desiredDigest: ContentDigest,
+  observedDigestValue: ContentDigest,
+): ReadonlyArray<ResourceActionDraft> => [driftConflict(
+  context,
+  desiredDigest,
+  observedDigestValue,
+  context.desired.kind === "file" ? context.desired.executable : undefined,
+  context.observed.state === "present" ? context.observed.executable : undefined,
+)];
+
 const planReplaceIfUnmodified = (
   context: ResourcePlanningContext,
 ): ReadonlyArray<ResourceActionDraft> => {
@@ -887,16 +955,10 @@ const planReplaceIfUnmodified = (
   // A target that exists but cannot be verified is different: something is
   // present and Canonfig cannot tell what, so it still refuses to overwrite it.
   if (context.observed.state === "unverifiable") {
-    return [{
-      kind: "human-action",
-      detail: {
-        kind: "human-action",
-        reason:
-          `Previously applied ${context.resource.kind} ${context.resource.id} cannot be verified`,
-        instructions:
-          `Inspect ${context.resource.target} and either restore it or explicitly review and remove the local change, then run synchronization again. Canonfig will not rewrite a target it cannot read under replace-if-unmodified.`,
-      },
-    }];
+    return humanAction(
+      `Previously applied ${context.resource.kind} ${context.resource.id} cannot be verified`,
+      `Inspect ${context.resource.target} and either restore it or explicitly review and remove the local change, then run synchronization again. Canonfig will not rewrite a target it cannot read under replace-if-unmodified.`,
+    );
   }
   // A tree already at the desired state needs no write, regardless of which
   // directories the previous revision declared. Otherwise compare to that
@@ -904,9 +966,8 @@ const planReplaceIfUnmodified = (
   const tree = context.desired.kind === "skill" || context.desired.kind === "directory"
     ? context.desired
     : undefined;
-  if (tree !== undefined
-    && context.observed.state === "directory"
-    && observedMatchesDesired(tree, context.observed)) return [noOp()];
+  const hasObservedTree = tree !== undefined && context.observed.state === "directory";
+  if (hasObservedTree && observedMatchesDesired(tree, context.observed)) return [noOp()];
   // The absence rule above holds for whole items in an owned directory too.
   // Each top-level entry of a directory resource is one item (one skill in a
   // harness skills directory). When some of those items are gone entirely and
@@ -920,91 +981,30 @@ const planReplaceIfUnmodified = (
     && context.applied?.ownership === "DirectoryEntries"
     && context.observed.mode === context.applied.mode
     && onlyWholeOwnedEntriesMissing(context.observed, context.applied.ownedFiles)) return planReplace(context);
-  const currentDigest = tree !== undefined && context.observed.state === "directory"
+  const currentDigest = hasObservedTree
     ? observedDirectoryDigest(context.observed, context.applied?.ownership === "DirectoryEntries"
       ? context.applied.ownedFiles : desiredDirectoryEntries(tree))
     : observedDigest(context);
-  if (
-    context.desired.kind === "file"
-    && context.applied !== undefined
-    && context.observed.state === "present"
-    && (
-      context.applied.ownership !== "Symlink"
-        ? context.observed.symlinkTo !== undefined
-          || context.observed.objectKind !== "regular"
-        : context.observed.symlinkTo === undefined
-          || context.observed.objectKind !== "symlink"
-    )
-  ) {
-    return [driftConflict(
-      context,
-      desiredDigest,
-      currentDigest ?? sha256Hex("canonfig:unverifiable-observed-state"),
-      context.desired.executable,
-      context.observed.executable,
-    )];
+  const fallbackDigest = currentDigest ?? sha256Hex("canonfig:unverifiable-observed-state");
+  if (hasFileKindDrift(context)) {
+    return unmodifiedDriftConflict(context, desiredDigest, fallbackDigest);
   }
-  const observedStateMatchesDesired = observedMatchesDesired(context.desired, context.observed);
-  const compareFilePermissions = context.desired.kind === "file"
-    && context.desired.symlinkTo === undefined;
-  const compareSkillRootPermissions = tree !== undefined
-    && context.observed.state === "directory";
-  const drift = detectSkillDrift({
-    desiredDigest,
-    observedDigest: currentDigest,
-    lastAppliedDigest: context.applied === undefined
-      ? undefined
-      : Schema.decodeUnknownSync(ContentDigestSchema)(context.applied.digest),
-    desiredExecutable: compareFilePermissions
-      ? context.desired.executable
-      : undefined,
-    observedExecutable: compareFilePermissions && context.observed.state === "present"
-      ? context.observed.executable
-      : undefined,
-    lastAppliedExecutable: compareFilePermissions
-        && (context.applied?.ownership === "WholeFile" || context.applied?.ownership === "SourceSection")
-      ? context.applied.executable : undefined,
-    desiredMode: compareFilePermissions || compareSkillRootPermissions
-      ? desiredResourceMode(context.desired)
-      : undefined,
-    observedMode: compareFilePermissions && context.observed.state === "present"
-      ? context.observed.mode
-      : compareSkillRootPermissions && context.observed.state === "directory"
-      ? context.observed.mode
-      : undefined,
-    lastAppliedMode: (compareFilePermissions || compareSkillRootPermissions)
-        && (context.applied?.ownership === "WholeFile" || context.applied?.ownership === "SourceSection"
-          || context.applied?.ownership === "DirectoryEntries")
-      ? context.applied.mode : undefined,
-  });
+  const drift = detectSkillDrift(
+    buildSkillDriftInput(context, desiredDigest, currentDigest, hasObservedTree),
+  );
   switch (drift) {
     case "unchanged":
     case "converged":
-      return observedStateMatchesDesired
+      return observedMatchesDesired(context.desired, context.observed)
         ? [noOp()]
-        : [driftConflict(
-          context,
-          desiredDigest,
-          currentDigest ?? sha256Hex("canonfig:unverifiable-observed-state"),
-          context.desired.kind === "file" ? context.desired.executable : undefined,
-          context.observed.state === "present"
-            ? context.observed.executable
-            : undefined,
-        )];
+        : unmodifiedDriftConflict(context, desiredDigest, fallbackDigest);
     case "remote-only":
       return planReplace(context);
     case "local-only":
     case "conflicting":
-      if (currentDigest === undefined) {
-        return planReplace(context);
-      }
-      return [driftConflict(
-        context,
-        desiredDigest,
-        currentDigest,
-        context.desired.kind === "file" ? context.desired.executable : undefined,
-        context.observed.state === "present" ? context.observed.executable : undefined,
-      )];
+      return currentDigest === undefined
+        ? planReplace(context)
+        : unmodifiedDriftConflict(context, desiredDigest, currentDigest);
   }
 };
 
@@ -1065,6 +1065,111 @@ export const selectToolRecipe = (
       )
     )[0];
 
+type DesiredToolResource = Extract<DesiredResource, { readonly kind: "tool" }>;
+type BinaryObservedState = Extract<ResourcePlanningContext["observed"], { readonly state: "present" }>;
+
+const checkBinaryRecipeObservation = (
+  platform: ResourcePlanningContext["platform"],
+  desired: DesiredToolResource,
+  recipe: ToolRecipe | undefined,
+  present: ResourcePlanningContext["observed"] | undefined,
+  binaryObservation: BinaryObservedState | undefined,
+): ReadonlyArray<ResourceActionDraft> | undefined => {
+  if (present === undefined && recipe === undefined && desired.recipes.some((candidate) => candidate.method === "binary")) {
+    return humanAction(
+      `No binary recipe matches ${platform}/${process.arch}`,
+      "Declare a binary recipe for this platform and architecture with an exact version, HTTPS source, and integrity.",
+    );
+  }
+  if (recipe?.method !== "binary") return undefined;
+  const problem = binaryRecipeProblem(recipe);
+  if (problem !== undefined) {
+    return humanAction(
+      problem,
+      "Declare an exact native binary recipe with platform, architecture, HTTPS source, and sha256 or sha512 integrity.",
+    );
+  }
+  if (binaryObservation !== undefined
+    && (binaryObservation.objectKind !== "regular" || binaryObservation.installedVersion !== recipe.version)) {
+    return humanAction(
+      "The binary destination does not match the reviewed artifact",
+      "Move the existing executable aside explicitly, then synchronize. Canonfig will not overwrite an unmanaged executable.",
+    );
+  }
+  return undefined;
+};
+
+const checkAutomaticRecipeBlockers = (
+  toolId: string,
+  method: AutomaticRecipeMethod,
+  recipe: ToolRecipe,
+): ReadonlyArray<ResourceActionDraft> | undefined => {
+  if (
+    recipe.method === "cargo"
+    && (recipe.buildPolicy?.mode ?? "scripts-disabled") === "scripts-disabled"
+  ) {
+    return humanAction(
+      `Installing ${toolId} with Cargo requires Human Action Required`,
+      `Cargo may execute build.rs and procedural macros for ${recipe.package}, but Cargo has no disable-scripts mode. Review and apply this recipe with a separately bounded builder policy, then rerun synchronization.`,
+    );
+  }
+  const sourceDetails = recipeSourceDetails(recipe.source);
+  // A recipe the executor is guaranteed to refuse is not a usable recipe, so it
+  // becomes a human action here rather than failing the run and rolling back
+  // every action before it. bun has no guaranteed offline mode, so it cannot
+  // install a reviewed local tarball however good its integrity value is.
+  if (recipe.method === "bun" && sourceDetails.source?.startsWith("https://") === true) {
+    return humanAction(
+      `Installing ${toolId} with bun requires Human Action Required`,
+      `bun cannot guarantee an offline installation of the reviewed tarball for ${recipe.package}@${recipe.version ?? "the declared version"}, so Canonfig will not run it. Install the package manually, or declare an npm or pnpm recipe, then run synchronization again.`,
+    );
+  }
+  if (
+    (recipe.method === "npm" || recipe.method === "pnpm" || recipe.method === "bun")
+    && sourceDetails.source?.startsWith("https://") === true
+    && sourceDetails.integrity === undefined
+  ) {
+    return humanAction(
+      `Installing ${toolId} requires a reviewed npm artifact integrity`,
+      `The reviewed ${recipe.method} tarball for ${recipe.package}@${recipe.version ?? "the declared version"} has no supported sha256 or sha512 SRI value. Add a lockfile integrity value, or install the package manually and rerun synchronization.`,
+    );
+  }
+  if (recipe.buildPolicy?.mode === "required") {
+    return humanAction(
+      `Installing ${toolId} requires reviewed build hooks`,
+      `The ${recipe.method} recipe has a reviewed build policy, but Canonfig's current process executor cannot confine lifecycle descendants. Run the bounded build plan manually within its declared executable, path, origin, and capability bounds, then rerun synchronization.`,
+    );
+  }
+  return undefined;
+};
+
+const buildInstallToolDetail = (
+  toolId: string,
+  method: AutomaticRecipeMethod,
+  recipe: ToolRecipe,
+  replaces: string | undefined,
+  provenance: InstallerRecipeProvenance | undefined,
+): InstallToolActionDetail => {
+  const detail: InstallToolActionDetail = {
+    kind: "install-tool",
+    toolId,
+    method,
+    package: recipe.package,
+  };
+  if (recipe.version !== undefined) detail.version = recipe.version;
+  if (replaces !== undefined) detail.replaces = replaces;
+  if (recipe.indexPolicy !== undefined) detail.indexPolicy = recipe.indexPolicy;
+  if (recipe.source !== undefined) detail.source = recipe.source;
+  if (recipe.buildPolicy !== undefined) detail.buildPolicy = recipe.buildPolicy;
+  if (recipe.method === "binary") {
+    detail.platform = recipe.platform;
+    if (recipe.architecture !== undefined) detail.architecture = recipe.architecture;
+    if (recipe.entrypoint !== undefined) detail.entrypoint = recipe.entrypoint;
+  }
+  if (provenance !== undefined) detail.provenance = provenance;
+  return detail;
+};
+
 const planEnsure = (context: ResourcePlanningContext): ReadonlyArray<ResourceActionDraft> => {
   if (context.desired.kind !== "tool") {
     throw new InvalidObservedStateError({
@@ -1091,21 +1196,17 @@ const planEnsure = (context: ResourcePlanningContext): ReadonlyArray<ResourceAct
     return [];
   }
   const recipe = selectToolRecipe(context.desired, context.platform);
-  const observed = context.observed;
-  const binaryObservation = observed.state === "present" ? observed : undefined;
-  const toolObservation = observed.state === "tool" ? observed : undefined;
+  const binaryObservation = context.observed.state === "present" ? context.observed : undefined;
+  const toolObservation = context.observed.state === "tool" ? context.observed : undefined;
   const present = recipe?.method === "binary" ? binaryObservation : toolObservation;
-  if (present === undefined && recipe === undefined && context.desired.recipes.some((candidate) => candidate.method === "binary")) {
-    return [{ kind: "human-action", detail: { kind: "human-action", reason: `No binary recipe matches ${context.platform}/${process.arch}`, instructions: "Declare a binary recipe for this platform and architecture with an exact version, HTTPS source, and integrity." } }];
-  }
-  if (recipe?.method === "binary") {
-    const problem = binaryRecipeProblem(recipe);
-    if (problem !== undefined) return [{ kind: "human-action", detail: { kind: "human-action", reason: problem, instructions: "Declare an exact native binary recipe with platform, architecture, HTTPS source, and sha256 or sha512 integrity." } }];
-    if (binaryObservation !== undefined
-      && (binaryObservation.objectKind !== "regular" || binaryObservation.installedVersion !== recipe.version)) {
-      return [{ kind: "human-action", detail: { kind: "human-action", reason: "The binary destination does not match the reviewed artifact", instructions: "Move the existing executable aside explicitly, then synchronize. Canonfig will not overwrite an unmanaged executable." } }];
-    }
-  }
+  const binaryBlocker = checkBinaryRecipeObservation(
+    context.platform,
+    context.desired,
+    recipe,
+    present,
+    binaryObservation,
+  );
+  if (binaryBlocker !== undefined) return binaryBlocker;
   // The installed version, when the recipe's installer reports one that does
   // not satisfy the pin. A present executable alone left a tool at its old
   // version after the profile pinned a new one. Under the default `at-least`
@@ -1134,20 +1235,13 @@ const planEnsure = (context: ResourcePlanningContext): ReadonlyArray<ResourceAct
     return [unresolvedAgentTask(context, `Find an installation recipe for ${context.desired.toolId}`)];
   }
   const provenance = qualifiedRecipeProvenance(context, recipe);
-  if (context.desired.qualification !== undefined && provenance === undefined) {
-    return [{
-      kind: "human-action",
-      detail: {
-        kind: "human-action",
-        reason: `Qualified recipe metadata for ${context.desired.toolId} is incomplete`,
-        instructions:
-          `Declare upstream, exact version, architecture ${process.arch}, artifact digest, exact entrypoint, dependency policy, and execution context before qualifying this MCP integration.`,
-      },
-    }];
+  if (qualification !== undefined && provenance === undefined) {
+    return humanAction(
+      `Qualified recipe metadata for ${context.desired.toolId} is incomplete`,
+      `Declare upstream, exact version, architecture ${process.arch}, artifact digest, exact entrypoint, dependency policy, and execution context before qualifying this MCP integration.`,
+    );
   }
-  if (context.desired.qualification?.exclusion !== undefined) {
-    return [noOp(provenance)];
-  }
+  if (qualification?.exclusion !== undefined) return [noOp(provenance)];
   if (present !== undefined && replaces === undefined) {
     if (provenance === undefined) return [noOp()];
     if (context.applied?.ownership === "QualifiedTool" && context.applied.installerRecipe.fingerprint === provenance.fingerprint) {
@@ -1157,116 +1251,26 @@ const planEnsure = (context: ResourcePlanningContext): ReadonlyArray<ResourceAct
     // pinned recipe is installed. Continue to the deterministic install.
   }
   if (isMissingAutomaticRecipeVersion(recipe)) {
-    return [{
-      kind: "human-action",
-      detail: {
-        kind: "human-action",
-        reason: `Installing ${context.desired.toolId} requires a deterministic ${recipe.method} version`,
-        instructions:
-          `The reviewed ${recipe.method} recipe for ${recipe.package} has no exact version. Add a deterministic version to the profile, or install the tool manually, then rerun synchronization.`,
-      },
-    }];
+    return humanAction(
+      `Installing ${context.desired.toolId} requires a deterministic ${recipe.method} version`,
+      `The reviewed ${recipe.method} recipe for ${recipe.package} has no exact version. Add a deterministic version to the profile, or install the tool manually, then rerun synchronization.`,
+    );
   }
   if (recipe.method === "source") {
-    return [{
-      kind: "human-action",
-      detail: {
-        kind: "human-action",
-        reason: `Installing ${context.desired.toolId} from source requires Human Action Required`,
-        instructions:
-          `Canonfig preserves the reviewed source recipe at revision ${recipe.version ?? "unknown"}, but it cannot automatically check out or build source code. Apply the bounded source build manually, then rerun synchronization.`,
-      },
-    }];
+    return humanAction(
+      `Installing ${context.desired.toolId} from source requires Human Action Required`,
+      `Canonfig preserves the reviewed source recipe at revision ${recipe.version ?? "unknown"}, but it cannot automatically check out or build source code. Apply the bounded source build manually, then rerun synchronization.`,
+    );
   }
-  if (
-    recipe.method === "cargo"
-    && (recipe.buildPolicy?.mode ?? "scripts-disabled") === "scripts-disabled"
-  ) {
-    return [{
-      kind: "human-action",
-      detail: {
-        kind: "human-action",
-        reason: `Installing ${context.desired.toolId} with Cargo requires Human Action Required`,
-        instructions:
-          `Cargo may execute build.rs and procedural macros for ${recipe.package}, but Cargo has no disable-scripts mode. Review and apply this recipe with a separately bounded builder policy, then rerun synchronization.`,
-      },
-    }];
-  }
-  const sourceDetails = recipeSourceDetails(recipe.source);
-  // A recipe the executor is guaranteed to refuse is not a usable recipe, so it
-  // becomes a human action here rather than failing the run and rolling back
-  // every action before it. bun has no guaranteed offline mode, so it cannot
-  // install a reviewed local tarball however good its integrity value is.
-  if (
-    recipe.method === "bun"
-    && sourceDetails.source?.startsWith("https://") === true
-  ) {
-    return [{
-      kind: "human-action",
-      detail: {
-        kind: "human-action",
-        reason: `Installing ${context.desired.toolId} with bun requires Human Action Required`,
-        instructions:
-          `bun cannot guarantee an offline installation of the reviewed tarball for ${recipe.package}@${recipe.version ?? "the declared version"}, so Canonfig will not run it. Install the package manually, or declare an npm or pnpm recipe, then run synchronization again.`,
-      },
-    }];
-  }
-  if (
-    (recipe.method === "npm" || recipe.method === "pnpm" || recipe.method === "bun")
-    && sourceDetails.source?.startsWith("https://") === true
-    && sourceDetails.integrity === undefined
-  ) {
-    return [{
-      kind: "human-action",
-      detail: {
-        kind: "human-action",
-        reason: `Installing ${context.desired.toolId} requires a reviewed npm artifact integrity`,
-        instructions:
-          `The reviewed ${recipe.method} tarball for ${recipe.package}@${recipe.version ?? "the declared version"} has no supported sha256 or sha512 SRI value. Add a lockfile integrity value, or install the package manually and rerun synchronization.`,
-      },
-    }];
-  }
-  const detail: InstallToolActionDetail = {
-    kind: "install-tool",
-    toolId: context.desired.toolId,
-    method: recipe.method,
-    package: recipe.package,
-  };
-  if (recipe.version !== undefined) detail.version = recipe.version;
-  if (replaces !== undefined) detail.replaces = replaces;
-  if (recipe.indexPolicy !== undefined) detail.indexPolicy = recipe.indexPolicy;
-  if (recipe.source !== undefined) detail.source = recipe.source;
-  if (recipe.buildPolicy !== undefined) detail.buildPolicy = recipe.buildPolicy;
-  if (recipe.method === "binary") {
-    detail.platform = recipe.platform;
-    if (recipe.architecture !== undefined) detail.architecture = recipe.architecture;
-    if (recipe.entrypoint !== undefined) detail.entrypoint = recipe.entrypoint;
-  }
-  if (provenance !== undefined) detail.provenance = provenance;
-  if (detail.buildPolicy?.mode === "required") {
-    return [{
-      kind: "human-action",
-      detail: {
-        kind: "human-action",
-        reason: `Installing ${context.desired.toolId} requires reviewed build hooks`,
-        instructions:
-          `The ${recipe.method} recipe has a reviewed build policy, but Canonfig's current process executor cannot confine lifecycle descendants. Run the bounded build plan manually within its declared executable, path, origin, and capability bounds, then rerun synchronization.`,
-      },
-    }];
-  }
-  const actions: Array<ResourceActionDraft> = [{
-    kind: "install-tool",
-    detail,
-  }];
+  const blocker = checkAutomaticRecipeBlockers(context.desired.toolId, recipe.method, recipe);
+  if (blocker !== undefined) return blocker;
+  const detail = buildInstallToolDetail(context.desired.toolId, recipe.method, recipe, replaces, provenance);
+  const actions: Array<ResourceActionDraft> = [{ kind: "install-tool", detail }];
   if (context.desired.loginRequired) {
-    actions.push({
-      kind: "human-action",
-      detail: {
-        kind: "human-action",
-        reason: `${context.desired.toolId} requires a local login`,
-        instructions: context.desired.loginInstructions ?? `Log in to ${context.desired.toolId}, then rerun synchronization.`,
-      },
-    });
+    actions.push(...humanAction(
+      `${context.desired.toolId} requires a local login`,
+      context.desired.loginInstructions ?? `Log in to ${context.desired.toolId}, then rerun synchronization.`,
+    ));
   }
   return actions;
 };
