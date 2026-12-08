@@ -78,7 +78,7 @@ jobs:
       - name: Run acceptance scenario
         run: npm run test:acceptance
         env:
-          CANONFIG_ACCEPTANCE_PREBUILT_LOCAL_MODES: "1"
+          CANONFIG_ACCEPTANCE_PREBUILT_LOCAL_MODES: ${{ (runner.os == 'Linux' || runner.os == 'macOS') && '1' || '0' }}
 
       # One real scheduled fire per platform: the installed native job is
       # triggered through the scheduler's own run-now mechanism and must
