@@ -279,6 +279,31 @@ const canonfigUiPlugin = {
       },
     },
 
+    "no-chained-type-assertions": {
+      meta: {
+        type: "problem",
+        docs: { description: "Disallow chained double type assertions (as unknown as T / as any as T) that bypass real types." },
+        messages: {
+          chainedCast: "Avoid chained type assertions ('as unknown as ...' / 'as any as ...'); use real providers or typed fixtures instead.",
+        },
+      },
+      create(context) {
+        return {
+          TSAsExpression(node) {
+            if (node.expression?.type !== "TSAsExpression") return;
+            const innerType = node.expression.typeAnnotation?.type;
+            if (innerType !== "TSUnknownKeyword" && innerType !== "TSAnyKeyword") return;
+            // Allow the HappyDOM window global augmentation shim in DOM test setup.
+            const outerRef = node.typeAnnotation?.type === "TSTypeReference" && node.typeAnnotation.typeName?.type === "Identifier"
+              ? node.typeAnnotation.typeName.name
+              : null;
+            if (outerRef === "HappyDOMWindow") return;
+            context.report({ node, messageId: "chainedCast" });
+          },
+        };
+      },
+    },
+
     "no-dither-css-var-escape": {
       meta: {
         type: "problem",

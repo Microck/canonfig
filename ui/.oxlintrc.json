@@ -29,6 +29,7 @@
     "canonfig-ui/no-raw-snap-easing": "error",
     "canonfig-ui/no-non-composited-motion-prop": "error",
     "canonfig-ui/no-ascii-ellipsis-in-copy": "error",
+    "canonfig-ui/no-chained-type-assertions": "error",
     "canonfig-ui/no-dither-css-var-escape": "error"
   },
   "overrides": [

@@ -83,8 +83,20 @@ describe("repository mechanical invariants", () => {
       const section = h2Sections[index];
       if (section === undefined) continue;
       const nextStart = h2Sections[index + 1]?.start ?? lines.length;
-      const body = lines.slice(section.start + 1, nextStart).join("\n").trim();
+      const sectionLines = lines.slice(section.start + 1, nextStart);
+      const body = sectionLines.join("\n").trim();
       expect(body.length, `Section ${section.heading} must not be empty`).toBeGreaterThan(0);
+
+      let seenTopicHeading = false;
+      for (const sectionLine of sectionLines) {
+        if (sectionLine.startsWith("### ")) seenTopicHeading = true;
+        if (sectionLine.startsWith("- ")) {
+          expect(
+            seenTopicHeading,
+            `Section ${section.heading} has a bullet before any '### <Topic>' heading: ${sectionLine}`,
+          ).toBe(true);
+        }
+      }
 
       if (section.heading === "## Unreleased") {
         expect(index).toBe(0);
@@ -150,6 +162,7 @@ describe("repository mechanical invariants", () => {
     ["no-raw-snap-easing", "sample.tsx", "export const ease = [0.175, 0.885, 0.32, 1.1];\n"],
     ["no-non-composited-motion-prop", "sample.tsx", 'export const Box = () => <div animate={{ width: 120 }} />;\n'],
     ["no-ascii-ellipsis-in-copy", "sample.tsx", 'export const Btn = () => <button>Updating...</button>;\n'],
+    ["no-chained-type-assertions", "sample.tsx", "export const fake = ({} as unknown as { ok: boolean });\n"],
     ["no-dither-css-var-escape", "sample.tsx", 'export const swatch = "var(--dither-color-gold)";\n'],
   ] as const)("enforces canonfig-ui/%s via ui/.oxlintrc.json", (ruleName, filename, source) => {
     const result = runUiOxlint(filename, source);
