@@ -1270,23 +1270,25 @@ describe("adapter goldens", () => {
                   let finish;
                   const ready = new Promise((resolve) => { finish = resolve; });
                   if (sessionID) sessionAdviceBySession.set(sessionID, ready);
-                  try {
-                    const payload = { ...item, session_id: sessionID, cwd: location.directory };
-                    const advice = [];
-                    for (const hook of [{"id":"greet","timeoutMs":2000}]) {
-                      const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
-                      if (result.blocked) { console.warn(result.reason); continue; }
-                      let output;
-                      try { output = JSON.parse(result.stdout); } catch { continue; }
-                      if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                  void (async () => {
+                    try {
+                      const payload = { ...item, session_id: sessionID, cwd: location.directory };
+                      const advice = [];
+                      for (const hook of [{"id":"greet","timeoutMs":2000}]) {
+                        const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
+                        if (result.blocked) { console.warn(result.reason); continue; }
+                        let output;
+                        try { output = JSON.parse(result.stdout); } catch { continue; }
+                        if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                      }
+                      finish(advice);
+                      if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+                    } catch (error) {
+                      finish([]);
+                      if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+                      console.warn(error instanceof Error ? error.message : String(error));
                     }
-                    finish(advice);
-                    if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
-                  } catch (error) {
-                    finish([]);
-                    if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
-                    throw error;
-                  }
+                  })().catch(() => {});
                 }
               } else if (item?.type === "session.deleted") {
                 if (sessionID) sessionAdviceBySession.delete(sessionID);

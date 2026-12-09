@@ -467,20 +467,27 @@ function openCodeEventBranches(
   const idleType = variant === "v1" ? "session.idle" : "session.execution.succeeded";
   const branches: Array<string> = [];
 
+  const dispatch = (lines: ReadonlyArray<string>, pad: string): Array<string> => variant === "v1"
+    ? [...lines]
+    : [`${pad}void (async () => {`, ...lines.flatMap((line) => line.split("\n")).map((line) => `  ${line}`), `${pad}})().catch(() => {});`];
+  const onStartError = variant === "v1" ? "throw error;" : "console.warn(error instanceof Error ? error.message : String(error));";
+
   const sessionStartBlock = (): Array<string> => [
     `${deep}let finish;`,
     `${deep}const ready = new Promise((resolve) => { finish = resolve; });`,
     `${deep}if (sessionID) sessionAdviceBySession.set(sessionID, ready);`,
-    `${deep}try {`,
-    `${deep}  const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
-    contextHookLoop("session_start", grouped.sessionStart, onContextBlock, `${deep}  `),
-    `${deep}  finish(advice);`,
-    `${deep}  if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);`,
-    `${deep}} catch (error) {`,
-    `${deep}  finish([]);`,
-    `${deep}  if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);`,
-    `${deep}  throw error;`,
-    `${deep}}`,
+    ...dispatch([
+      `${deep}try {`,
+      `${deep}  const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+      contextHookLoop("session_start", grouped.sessionStart, onContextBlock, `${deep}  `),
+      `${deep}  finish(advice);`,
+      `${deep}  if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);`,
+      `${deep}} catch (error) {`,
+      `${deep}  finish([]);`,
+      `${deep}  if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);`,
+      `${deep}  ${onStartError}`,
+      `${deep}}`,
+    ], deep),
   ];
 
   if (grouped.sessionStart.length > 0 || grouped.trackChildren) {
@@ -489,8 +496,10 @@ function openCodeEventBranches(
       body.push(`${inner}if (parentID) {`);
       body.push(`${deep}if (sessionID) childSessions.add(sessionID);`);
       if (grouped.subagentStart.length > 0) {
-        body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID, parent_session_id: parentID${cwdField} };`);
-        body.push(...runHooksLines(grouped.subagentStart, onBlock, deep));
+        body.push(...dispatch([
+          `${deep}const payload = { ...${eventVar}, session_id: sessionID, parent_session_id: parentID${cwdField} };`,
+          ...runHooksLines(grouped.subagentStart, onBlock, deep),
+        ], deep));
       }
       if (grouped.sessionStart.length > 0) {
         body.push(`${inner}} else {`);
@@ -514,18 +523,20 @@ function openCodeEventBranches(
     if (grouped.trackChildren) body.push(`${inner}const isChild = sessionID ? childSessions.delete(sessionID) : false;`);
     if (grouped.sessionEnd.length > 0) {
       body.push(`${inner}if (!isChild) {`);
-      body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
-      body.push(...runHooksLines(grouped.sessionEnd, onBlock, deep));
+      body.push(...dispatch([
+        `${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+        ...runHooksLines(grouped.sessionEnd, onBlock, deep),
+      ], deep));
       body.push(`${inner}}`);
     }
     branches.push(`if (${eventVar}?.type === "session.deleted") {\n${body.join("\n")}\n${indent}}`);
   }
 
   if (grouped.afterCompact.length > 0) {
-    const body = [
+    const body = dispatch([
       `${inner}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
       ...runHooksLines(grouped.afterCompact, onBlock, inner),
-    ];
+    ], inner);
     branches.push(`if (${eventVar}?.type === ${JSON.stringify(compactType)}) {\n${body.join("\n")}\n${indent}}`);
   }
 
@@ -534,18 +545,24 @@ function openCodeEventBranches(
     body.push(`${inner}const isChild = sessionID ? childSessions.has(sessionID) : false;`);
     if (grouped.subagentStop.length > 0) {
       body.push(`${inner}if (isChild) {`);
-      body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
-      body.push(...runHooksLines(grouped.subagentStop, onBlock, deep));
+      body.push(...dispatch([
+        `${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+        ...runHooksLines(grouped.subagentStop, onBlock, deep),
+      ], deep));
       if (grouped.idle.length > 0) {
         body.push(`${inner}} else {`);
-        body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
-        body.push(...runHooksLines(grouped.idle, onBlock, deep));
+        body.push(...dispatch([
+          `${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+          ...runHooksLines(grouped.idle, onBlock, deep),
+        ], deep));
       }
       body.push(`${inner}}`);
     } else {
       body.push(`${inner}if (!isChild) {`);
-      body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
-      body.push(...runHooksLines(grouped.idle, onBlock, deep));
+      body.push(...dispatch([
+        `${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+        ...runHooksLines(grouped.idle, onBlock, deep),
+      ], deep));
       body.push(`${inner}}`);
     }
     branches.push(`if (${eventVar}?.type === ${JSON.stringify(idleType)}) {\n${body.join("\n")}\n${indent}}`);

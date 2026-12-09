@@ -755,28 +755,30 @@ describe("generated hook runtime", () => {
       "session_end@root-1",
     ]);
     const v2Events = (await readFile(path.join(worktree, "events.log"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
-    expect(v2Events.map((entry: { event: string; session: string | null }) => `${entry.event}@${entry.session}`)).toEqual([
-      "session_start@v2-root",
-      "subagent_start@v2-sub",
-      "after_compact@v2-root",
-      "subagent_stop@v2-sub",
+    const v2Labels = v2Events.map((entry: { event: string; session: string | null }) => `${entry.event}@${entry.session}`);
+    expect([...v2Labels].toSorted()).toEqual([
       "after_agent@v2-root",
-      "stop@v2-root",
-      "prompt_submit@v2-root",
-      "before_agent@v2-root",
-      "before_tool@v2-root",
+      "after_compact@v2-root",
       "after_tool@v2-root",
+      "before_agent@v2-root",
       "before_compact@v2-root",
+      "before_tool@v2-root",
+      "prompt_submit@v2-root",
+      "session_start@v2-root",
+      "stop@v2-root",
+      "subagent_start@v2-sub",
+      "subagent_stop@v2-sub",
     ]);
+    expect(v2Labels.indexOf("after_agent@v2-root")).toBeLessThan(v2Labels.indexOf("stop@v2-root"));
   });
 
-  it("awaits in-flight session_start advice and retains lifecycle state past 128 sessions", async () => {
+  it("awaits in-flight session_start advice across concurrent sessions and retains lifecycle state past 128 sessions", async () => {
     const { root, folder, runner } = await folderWithRunner();
     const slowWake: Hook = {
       ...promptHook,
       id: "slow-wake",
       event: "session_start",
-      run: [process.execPath, "-e", 'setTimeout(() => console.log(JSON.stringify({ additionalContext: "Delayed wake." })), 120);'],
+      run: [process.execPath, "-e", 'const fs = require("node:fs"); const input = JSON.parse(fs.readFileSync(0, "utf8")); const id = input.raw.session_id; const done = () => { fs.appendFileSync("wake-done.log", id + "\\n"); console.log(JSON.stringify({ additionalContext: "Wake " + id })); }; if (id === "v2-b") { done(); } else { const gate = "release-" + id; const deadline = Date.now() + 5000; const wait = () => { if (fs.existsSync(gate) || Date.now() >= deadline) done(); else setTimeout(wait, 15); }; wait(); }'],
     };
     const recordEvent = (event: HookEvent): Hook => ({
       ...promptHook,
@@ -797,31 +799,40 @@ describe("generated hook runtime", () => {
       `const { CanonfigPlugin } = await import(${JSON.stringify(pathToFileURL(v1Plugin).href)});`,
       `const { default: v2 } = await import(${JSON.stringify(pathToFileURL(v2Plugin).href)});`,
       "const v1 = await CanonfigPlugin();",
+      "const fs = await import(\"node:fs\");",
       // Fire session.created WITHOUT awaiting it, then immediately request system prompt.
       "const v1Create = v1.event({ event: { type: \"session.created\", properties: { info: { id: \"r0\" } } } });",
-      "const v1Sys = { system: [] }; await v1[\"experimental.chat.system.transform\"]({ sessionID: \"r0\" }, v1Sys);",
-      "await v1Create;",
+      "const v1Sys = { system: [] }; const v1Wait = v1[\"experimental.chat.system.transform\"]({ sessionID: \"r0\" }, v1Sys);",
+      "fs.writeFileSync(\"release-r0\", \"ok\");",
+      "await v1Wait; await v1Create;",
       // Create 135 child sessions without deleting them; child c0 must stay routed as a child.
       "for (let i = 0; i < 135; i++) await v1.event({ event: { type: \"session.created\", properties: { info: { id: `c${i}`, parentID: \"r0\" } } } });",
       "await v1.event({ event: { type: \"session.idle\", properties: { sessionID: \"c0\" } } });",
       "await v1.event({ event: { type: \"session.deleted\", properties: { info: { id: \"c0\", parentID: \"r0\" } } } });",
-      // OpenCode v2: yield session.created and call context hook immediately before slow-wake completes.
+      // OpenCode v2: yield two session.created events (v2-a gated until release-v2-a, v2-b immediate);
+      // v2-b must register readiness and resolve context while v2-a's hook is still running.
       "const sessHooks = new Map();",
       "let yielded; const started = new Promise((resolve) => { yielded = resolve; });",
       "const cleanup = await v2.setup({",
       "  session: { hook: (name, fn) => sessHooks.set(name, fn) },",
-      "  event: { subscribe: () => ({ async *[Symbol.asyncIterator]() { yield { type: \"session.created\", sessionID: \"v2-r0\" }; yielded(); } }) },",
+      "  event: { subscribe: () => ({ async *[Symbol.asyncIterator]() { yield { type: \"session.created\", sessionID: \"v2-a\" }; yield { type: \"session.created\", sessionID: \"v2-b\" }; yielded(); } }) },",
       `  location: { directory: ${JSON.stringify(root)} },`,
       "});",
-      "await new Promise((resolve) => setTimeout(resolve, 15));",
-      "const v2Sys = []; await sessHooks.get(\"context\")({ sessionID: \"v2-r0\", messages: [], system: v2Sys });",
-      "await started; cleanup();",
-      "console.log(JSON.stringify({ v1Sys: v1Sys.system, v2Sys }));",
+      "await started;",
+      "const v2SysB = []; await sessHooks.get(\"context\")({ sessionID: \"v2-b\", messages: [], system: v2SysB });",
+      "const aDoneWhenBResolved = fs.existsSync(\"wake-done.log\") && fs.readFileSync(\"wake-done.log\", \"utf8\").includes(\"v2-a\");",
+      "const v2SysA = []; const v2WaitA = sessHooks.get(\"context\")({ sessionID: \"v2-a\", messages: [], system: v2SysA });",
+      "fs.writeFileSync(\"release-v2-a\", \"ok\");",
+      "await v2WaitA;",
+      "cleanup();",
+      "console.log(JSON.stringify({ v1Sys: v1Sys.system, v2SysB, aDoneWhenBResolved, v2SysA }));",
     ].join("\n")], { cwd: root, encoding: "utf8", timeout: 20_000 });
     expect(child.status, child.stderr).toBe(0);
     expect(JSON.parse(child.stdout)).toEqual({
-      v1Sys: ["Delayed wake."],
-      v2Sys: [{ type: "text", text: "Delayed wake." }],
+      v1Sys: ["Wake r0"],
+      v2SysB: [{ type: "text", text: "Wake v2-b" }],
+      aDoneWhenBResolved: false,
+      v2SysA: [{ type: "text", text: "Wake v2-a" }],
     });
     expect(await readFile(path.join(root, "lifecycle.log"), "utf8")).toBe("subagent_stop@c0\n");
   });
