@@ -1202,7 +1202,7 @@ describe("adapter goldens", () => {
                 const advice = [];
                 for (const hook of [{"id":"greet","timeoutMs":2000}]) {
                   const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
-                  if (result.blocked) throw new Error(result.reason);
+                  if (result.blocked) { console.warn(result.reason); continue; }
                   let output;
                   try { output = JSON.parse(result.stdout); } catch { continue; }
                   if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
@@ -1212,7 +1212,7 @@ describe("adapter goldens", () => {
               } catch (error) {
                 finish([]);
                 if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
-                throw error;
+                console.warn(error instanceof Error ? error.message : String(error));
               }
             }
           } else if (event?.type === "session.deleted") {
@@ -1790,7 +1790,7 @@ describe("adapter goldens", () => {
                 const advice = [];
                 for (const hook of [{"id":"greet","timeoutMs":2000}]) {
                   const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
-                  if (result.blocked) throw new Error(result.reason);
+                  if (result.blocked) { console.warn(result.reason); continue; }
                   let output;
                   try { output = JSON.parse(result.stdout); } catch { continue; }
                   if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
@@ -1800,7 +1800,7 @@ describe("adapter goldens", () => {
               } catch (error) {
                 finish([]);
                 if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
-                throw error;
+                console.warn(error instanceof Error ? error.message : String(error));
               }
             }
           } else if (event?.type === "session.deleted") {

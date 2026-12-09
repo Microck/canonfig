@@ -459,8 +459,8 @@ function openCodeEventBranches(
   const indent = variant === "v1" ? "    " : "        ";
   const inner = `${indent}  `;
   const deep = `${indent}    `;
-  const onBlock = variant === "v1" ? "throw new Error(result.reason);" : "console.warn(result.reason);";
-  const onContextBlock = variant === "v1" ? "throw new Error(result.reason);" : "{ console.warn(result.reason); continue; }";
+  const onBlock = "console.warn(result.reason);";
+  const onContextBlock = "{ console.warn(result.reason); continue; }";
   const eventVar = variant === "v1" ? "event" : "item";
   const cwdField = variant === "v2" ? ", cwd: location.directory" : "";
   const compactType = variant === "v1" ? "session.compacted" : "session.compaction.ended";
@@ -470,7 +470,7 @@ function openCodeEventBranches(
   const dispatch = (lines: ReadonlyArray<string>, pad: string): Array<string> => variant === "v1"
     ? [...lines]
     : [`${pad}enqueueSession(sessionID, async () => {`, ...lines.flatMap((line) => line.split("\n")).map((line) => `  ${line}`), `${pad}});`,];
-  const onStartError = variant === "v1" ? "throw error;" : "console.warn(error instanceof Error ? error.message : String(error));";
+  const onStartError = "console.warn(error instanceof Error ? error.message : String(error));";
 
   const sessionStartBlock = (): Array<string> => [
     `${deep}let finish;`,
