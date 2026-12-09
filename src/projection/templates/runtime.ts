@@ -15,9 +15,10 @@ export const AMP_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["prompt_submit", "agent.start"],
   ["before_agent", "agent.start"],
   ["after_agent", "agent.end"],
+  ["stop", "agent.end"],
 ]);
 
-/** Pi and Oh My Pi extension events. */
+/** Pi extension events: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md */
 export const PI_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["before_tool", "tool_call"],
   ["after_tool", "tool_result"],
@@ -25,21 +26,37 @@ export const PI_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["session_end", "session_shutdown"],
   ["prompt_submit", "before_agent_start"],
   ["before_agent", "before_agent_start"],
+  ["after_agent", "agent_end"],
   ["before_compact", "session_before_compact"],
+  ["after_compact", "session_compact"],
   ["stop", "agent_end"],
 ]);
 
-/** Tool events of the OpenCode plugin; OpenCode prompt hooks use its separate v2 prompt plugin. */
-export const OPENCODE_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
-  ["before_tool", "tool.execute.before"],
-  ["after_tool", "tool.execute.after"],
+/** Oh My Pi extension events, extending Pi with native stop and subagent spawn hooks. */
+export const OMP_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
+  ...PI_PLUGIN_EVENTS,
+  ["stop", "session_stop"],
+  ["subagent_start", "before_subagent_spawn"],
 ]);
 
-/** Kilo keeps the v1 plugin API, where `chat.message` sees each submitted message. */
-export const KILO_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
-  ...OPENCODE_PLUGIN_EVENTS,
+/** OpenCode v1 and Kilo plugin hooks and event-bus mappings. */
+export const OPENCODE_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
+  ["session_start", "session.created"],
+  ["session_end", "session.deleted"],
   ["prompt_submit", "chat.message"],
+  ["before_agent", "chat.params"],
+  ["after_agent", "session.idle"],
+  ["before_tool", "tool.execute.before"],
+  ["after_tool", "tool.execute.after"],
+  ["before_compact", "experimental.session.compacting"],
+  ["after_compact", "session.compacted"],
+  ["stop", "session.idle"],
+  ["subagent_start", "subagent.created"],
+  ["subagent_stop", "subagent.idle"],
 ]);
+
+/** Kilo keeps the OpenCode v1 plugin API. */
+export const KILO_PLUGIN_EVENTS = OPENCODE_PLUGIN_EVENTS;
 
 export function hookRegistryJson(hooks: ReadonlyArray<Hook>): string {
   return `${JSON.stringify({ version: 1, hooks }, null, 2)}\n`;
@@ -170,8 +187,9 @@ if (failed && hook.onFailure === "warn") console.error(reason);
 
 const additionalContext = output?.additionalContext;
 const promptHook = hook.event === "prompt_submit" && event === hook.event;
+const sessionStartHook = hook.event === "session_start" && event === hook.event;
 let advisory;
-if (promptHook && !failed && typeof additionalContext === "string" && additionalContext.trim()) {
+if ((promptHook || sessionStartHook) && !failed && typeof additionalContext === "string" && additionalContext.trim()) {
   switch (target) {
     case "codex":
     case "claude-code":
@@ -179,17 +197,23 @@ if (promptHook && !failed && typeof additionalContext === "string" && additional
     case "devin":
     case "kimi":
     case "qwen":
-      advisory = { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext } };
+      advisory = {
+        hookSpecificOutput: {
+          hookEventName: sessionStartHook ? "SessionStart" : "UserPromptSubmit",
+          additionalContext,
+        },
+      };
       break;
     case "antigravity":
       advisory = { injectSteps: [{ systemMessage: { systemMessage: additionalContext } }] };
       break;
     case "hermes":
-      advisory = { context: additionalContext };
+      if (promptHook) advisory = { context: additionalContext };
       break;
     case "copilot-cli":
+      if (sessionStartHook) advisory = { additionalContext };
       // userPromptTransformed replaces the model-facing content; the displayed prompt stays as typed.
-      if (typeof raw.transformedPrompt === "string") {
+      else if (typeof raw.transformedPrompt === "string") {
         advisory = { modifiedTransformedPrompt: \`\${raw.transformedPrompt}\\n\\n\${additionalContext}\` };
       }
       break;
@@ -198,7 +222,7 @@ if (promptHook && !failed && typeof additionalContext === "string" && additional
   }
 }
 if (advisory) console.log(JSON.stringify(advisory));
-else if (!promptHook || !pluginTargets.has(target)) {
+else if ((!promptHook && !sessionStartHook) || !pluginTargets.has(target)) {
   if (output?.message) console.log(String(output.message));
   else if (result.stdout && !output) process.stdout.write(result.stdout);
 }
@@ -248,22 +272,31 @@ function runCall(hook: Hook): string {
 }
 
 /**
- * Plugin code that runs a harness's prompt hooks in order with \`payload\` and
- * collects their \`additionalContext\` in \`advice\`. The first block runs
- * \`onBlock\`, which must leave the handler.
+ * Plugin code that runs context-producing hooks (`prompt_submit` or `session_start`)
+ * in order with `payload` and collects their `additionalContext` in `advice`.
+ * The first block runs `onBlock`, which must leave or log in the handler.
  */
-function promptHookLoop(hooks: ReadonlyArray<Hook>, onBlock: string, indent: string): string {
+function contextHookLoop(
+  event: "prompt_submit" | "session_start",
+  hooks: ReadonlyArray<Hook>,
+  onBlock: string,
+  indent: string,
+): string {
   const list = JSON.stringify(hooks.map(({ id, timeoutMs }) => ({ id, timeoutMs })));
   return [
     "const advice = [];",
     `for (const hook of ${list}) {`,
-    '  const result = await runCanonfig(hook.id, "prompt_submit", payload, hook.timeoutMs);',
+    `  const result = await runCanonfig(hook.id, ${JSON.stringify(event)}, payload, hook.timeoutMs);`,
     `  if (result.blocked) ${onBlock}`,
     "  let output;",
     "  try { output = JSON.parse(result.stdout); } catch { continue; }",
     '  if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);',
     "}",
   ].map((line) => indent + line).join("\n");
+}
+
+function runHooksLines(hooks: ReadonlyArray<Hook>, onBlock: string, indent: string): Array<string> {
+  return hooks.map((hook) => `${indent}{ ${runCall(hook)} if (result.blocked) ${onBlock} }`);
 }
 
 /** Splits mapped hooks into prompt hooks, which a plugin runs together, and the rest. */
@@ -317,7 +350,9 @@ export function ampPluginSource(
   const registrations = others.map(({ hook, event }) => {
     const rejection = event === "tool.call"
       ? "if (result.blocked) return { action: \"reject-and-continue\", message: result.reason };"
-      : "if (result.blocked) throw new Error(result.reason);";
+      : hook.event === "stop"
+        ? "if (result.blocked) return { action: \"continue\", userMessage: result.reason };"
+        : "if (result.blocked) throw new Error(result.reason);";
     return `  amp.on(${JSON.stringify(event)}, async (payload) => { ${runCall(hook)} ${rejection} });`;
   });
   // agent.start fires once per submitted prompt. A returned message is appended,
@@ -325,7 +360,7 @@ export function ampPluginSource(
   const promptRegistration = prompts.length === 0 ? [] : [
     "  amp.on(\"agent.start\", async (event, ctx) => {",
     "    const payload = { ...event, prompt: event.message };",
-    promptHookLoop(prompts, "{ await ctx.ui.notify(result.reason); await ctx.thread.cancel(); return; }", "    "),
+    contextHookLoop("prompt_submit", prompts, "{ await ctx.ui.notify(result.reason); await ctx.thread.cancel(); return; }", "    "),
     "    if (advice.length > 0) return { message: { content: advice.join(\"\\n\\n\"), display: false } };",
     "  });",
   ];
@@ -341,9 +376,13 @@ export function ampPluginSource(
 export function piPluginSource(target: "pi" | "oh-my-pi", runner: string, hooks: ReadonlyArray<NativeHook>): string {
   const { prompts, others } = splitPromptHooks(hooks);
   const registrations = others.map(({ hook, event }) => {
-    const result = hook.event === "before_tool"
+    const result = hook.event === "before_tool" || hook.event === "subagent_start"
       ? "if (result.blocked) return { block: true, reason: result.reason };"
-      : "if (result.blocked) throw new Error(result.reason);";
+      : hook.event === "before_compact"
+        ? "if (result.blocked) return { cancel: true };"
+        : hook.event === "stop" && event === "session_stop"
+          ? "if (result.blocked) return { decision: \"block\", reason: result.reason };"
+          : "if (result.blocked) throw new Error(result.reason);";
     return `  pi.on(${JSON.stringify(event)}, async (payload) => { ${runCall(hook)} ${result} });`;
   });
   // before_agent_start adds a hidden message to the run, but it reports a thrown
@@ -366,7 +405,7 @@ export function piPluginSource(target: "pi" | "oh-my-pi", runner: string, hooks:
       "    const queued = Boolean(event.streamingBehavior) || !ctx.isIdle();",
       "    if (!queued) pendingAdvice = [];",
       "    const payload = { prompt: event.text, source: event.source };",
-      promptHookLoop(prompts, "{ ctx.ui.notify(result.reason, \"error\"); return { action: \"handled\" }; }", "    "),
+      contextHookLoop("prompt_submit", prompts, "{ ctx.ui.notify(result.reason, \"error\"); return { action: \"handled\" }; }", "    "),
       "    if (!queued) pendingAdvice = advice;",
       "  });",
       "  pi.on(\"before_agent_start\", async (event) => {",
@@ -380,7 +419,7 @@ export function piPluginSource(target: "pi" | "oh-my-pi", runner: string, hooks:
       "  pi.on(\"before_agent_start\", async (event) => {",
       "    if (event.reason === \"revive\") return;",
       "    const payload = { prompt: event.prompt };",
-      promptHookLoop(prompts, "throw new Error(result.reason);", "    "),
+      contextHookLoop("prompt_submit", prompts, "throw new Error(result.reason);", "    "),
       `    if (advice.length > 0) return ${message};`,
       "  });",
     ].join("\n"));
@@ -389,73 +428,297 @@ export function piPluginSource(target: "pi" | "oh-my-pi", runner: string, hooks:
   return `${pluginPreamble(target, runner, [`import type { ExtensionAPI } from ${JSON.stringify(packageName)};`])}\nexport default function canonfig(pi: ExtensionAPI) {\n${registrations.join("\n")}\n}\n`;
 }
 
-/**
- * OpenCode or Kilo plugin carrying tool hooks, and Kilo's prompt hooks. Kilo
- * runs prompt hooks on `chat.message`, keeps the advice for that session, and
- * adds it to the system prompt of each model call until the next message.
- */
-export function openCodePluginSource(target: "opencode" | "kilo", runner: string, hooks: ReadonlyArray<NativeHook>): string {
-  const { prompts, others } = splitPromptHooks(hooks);
-  const handler = (nativeEvent: string): string => others
-    .filter(({ event }) => event === nativeEvent)
-    .map(({ hook }) => `      { const payload = { ...input, ...output }; ${runCall(hook)} if (result.blocked) throw new Error(result.reason); }`)
-    .join("\n");
-  const promptHandlers = prompts.length === 0 ? "" : [
-    '  "chat.message": async (input, output) => {',
-    "    adviceBySession.delete(input.sessionID);",
-    '    const prompt = output.parts.filter((part) => part.type === "text" && !part.synthetic).map((part) => part.text).join("\\n");',
-    "    if (!prompt.trim()) return;",
-    "    const payload = { prompt, session_id: input.sessionID, message_id: input.messageID };",
-    promptHookLoop(prompts, "throw new Error(result.reason);", "    "),
-    "    if (advice.length === 0) return;",
-    "    adviceBySession.set(input.sessionID, advice);",
-    "    if (adviceBySession.size > 128) adviceBySession.delete(adviceBySession.keys().next().value);",
-    "  },",
-    '  "experimental.chat.system.transform": async (input, output) => {',
-    "    const advice = adviceBySession.get(input.sessionID);",
-    "    if (advice) output.system.push(...advice);",
-    "  },",
-    "",
-  ].join("\n");
-  const state = prompts.length === 0 ? "" : "const adviceBySession = new Map();\n";
-  return `${pluginPreamble(target, runner, [])}
-${state}export const CanonfigPlugin = async () => ({
-  "tool.execute.before": async (input, output) => {
-${handler("tool.execute.before")}
-  },
-  "tool.execute.after": async (input, output) => {
-${handler("tool.execute.after")}
-  },
-${promptHandlers}});
-`;
+function groupOpenCodeHooks(hooks: ReadonlyArray<Hook>) {
+  const by = (event: HookEvent): Array<Hook> => hooks.filter((hook) => hook.event === event);
+  const sessionStart = by("session_start");
+  const sessionEnd = by("session_end");
+  const prompts = by("prompt_submit");
+  const beforeAgent = by("before_agent");
+  const afterAgent = by("after_agent");
+  const beforeTool = by("before_tool");
+  const afterTool = by("after_tool");
+  const beforeCompact = by("before_compact");
+  const afterCompact = by("after_compact");
+  const stop = by("stop");
+  const subagentStart = by("subagent_start");
+  const subagentStop = by("subagent_stop");
+  const idle = [...afterAgent, ...stop];
+  const trackChildren = subagentStart.length > 0 || subagentStop.length > 0 || sessionEnd.length > 0 || idle.length > 0;
+  const hasEvents = sessionStart.length > 0 || sessionEnd.length > 0 || afterCompact.length > 0
+    || idle.length > 0 || subagentStart.length > 0 || subagentStop.length > 0;
+  return {
+    sessionStart, sessionEnd, prompts, beforeAgent, beforeTool, afterTool,
+    beforeCompact, afterCompact, idle, subagentStart, subagentStop, trackChildren, hasEvents,
+  };
 }
 
-/** OpenCode v2 has a separate plugin contract for prompt and context events. */
+function openCodeEventBranches(
+  grouped: ReturnType<typeof groupOpenCodeHooks>,
+  variant: "v1" | "v2",
+): Array<string> {
+  const indent = variant === "v1" ? "    " : "        ";
+  const inner = `${indent}  `;
+  const deep = `${indent}    `;
+  const onBlock = variant === "v1" ? "throw new Error(result.reason);" : "console.warn(result.reason);";
+  const onContextBlock = variant === "v1" ? "throw new Error(result.reason);" : "{ console.warn(result.reason); continue; }";
+  const eventVar = variant === "v1" ? "event" : "item";
+  const cwdField = variant === "v2" ? ", cwd: location.directory" : "";
+  const compactType = variant === "v1" ? "session.compacted" : "session.compaction.ended";
+  const idleType = variant === "v1" ? "session.idle" : "session.execution.succeeded";
+  const branches: Array<string> = [];
+
+  if (grouped.sessionStart.length > 0 || grouped.trackChildren) {
+    const body: Array<string> = [];
+    if (grouped.trackChildren) {
+      body.push(`${inner}if (parentID) {`);
+      body.push(`${deep}if (sessionID) {`);
+      body.push(`${deep}  childSessions.add(sessionID);`);
+      body.push(`${deep}  if (childSessions.size > 128) childSessions.delete(childSessions.values().next().value);`);
+      body.push(`${deep}}`);
+      if (grouped.subagentStart.length > 0) {
+        body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID, parent_session_id: parentID${cwdField} };`);
+        body.push(...runHooksLines(grouped.subagentStart, onBlock, deep));
+      }
+      if (grouped.sessionStart.length > 0) {
+        body.push(`${inner}} else {`);
+        body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
+        body.push(contextHookLoop("session_start", grouped.sessionStart, onContextBlock, deep));
+        body.push(`${deep}if (sessionID && advice.length > 0) {`);
+        body.push(`${deep}  sessionAdviceBySession.set(sessionID, advice);`);
+        body.push(`${deep}  if (sessionAdviceBySession.size > 128) sessionAdviceBySession.delete(sessionAdviceBySession.keys().next().value);`);
+        body.push(`${deep}}`);
+      }
+      body.push(`${inner}}`);
+    } else {
+      body.push(`${inner}if (!parentID) {`);
+      body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
+      body.push(contextHookLoop("session_start", grouped.sessionStart, onContextBlock, deep));
+      body.push(`${deep}if (sessionID && advice.length > 0) {`);
+      body.push(`${deep}  sessionAdviceBySession.set(sessionID, advice);`);
+      body.push(`${deep}  if (sessionAdviceBySession.size > 128) sessionAdviceBySession.delete(sessionAdviceBySession.keys().next().value);`);
+      body.push(`${deep}}`);
+      body.push(`${inner}}`);
+    }
+    branches.push(`if (${eventVar}?.type === "session.created") {\n${body.join("\n")}\n${indent}}`);
+  }
+
+  const needsDeleteCleanup = grouped.sessionEnd.length > 0 || grouped.sessionStart.length > 0
+    || grouped.trackChildren || (variant === "v1" && grouped.prompts.length > 0);
+  if (needsDeleteCleanup) {
+    const body: Array<string> = [];
+    if (variant === "v1" && grouped.prompts.length > 0) body.push(`${inner}if (sessionID) adviceBySession.delete(sessionID);`);
+    if (grouped.sessionStart.length > 0) body.push(`${inner}if (sessionID) sessionAdviceBySession.delete(sessionID);`);
+    if (grouped.trackChildren) body.push(`${inner}const isChild = sessionID ? childSessions.delete(sessionID) : false;`);
+    if (grouped.sessionEnd.length > 0) {
+      body.push(`${inner}if (!isChild) {`);
+      body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
+      body.push(...runHooksLines(grouped.sessionEnd, onBlock, deep));
+      body.push(`${inner}}`);
+    }
+    branches.push(`if (${eventVar}?.type === "session.deleted") {\n${body.join("\n")}\n${indent}}`);
+  }
+
+  if (grouped.afterCompact.length > 0) {
+    const body = [
+      `${inner}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+      ...runHooksLines(grouped.afterCompact, onBlock, inner),
+    ];
+    branches.push(`if (${eventVar}?.type === ${JSON.stringify(compactType)}) {\n${body.join("\n")}\n${indent}}`);
+  }
+
+  if (grouped.idle.length > 0 || grouped.subagentStop.length > 0) {
+    const body: Array<string> = [];
+    body.push(`${inner}const isChild = sessionID ? childSessions.has(sessionID) : false;`);
+    if (grouped.subagentStop.length > 0) {
+      body.push(`${inner}if (isChild) {`);
+      body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
+      body.push(...runHooksLines(grouped.subagentStop, onBlock, deep));
+      if (grouped.idle.length > 0) {
+        body.push(`${inner}} else {`);
+        body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
+        body.push(...runHooksLines(grouped.idle, onBlock, deep));
+      }
+      body.push(`${inner}}`);
+    } else {
+      body.push(`${inner}if (!isChild) {`);
+      body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
+      body.push(...runHooksLines(grouped.idle, onBlock, deep));
+      body.push(`${inner}}`);
+    }
+    branches.push(`if (${eventVar}?.type === ${JSON.stringify(idleType)}) {\n${body.join("\n")}\n${indent}}`);
+  }
+
+  return branches.length === 0 ? [] : [`${indent}${branches.join(" else ")}`];
+}
+
+/**
+ * OpenCode v1 or Kilo plugin carrying tool, prompt, compaction, and session
+ * lifecycle hooks. Prompt and session-start advice are kept per session and
+ * appended to the system prompt through `experimental.chat.system.transform`.
+ */
+export function openCodePluginSource(target: "opencode" | "kilo", runner: string, hooks: ReadonlyArray<NativeHook>): string {
+  const grouped = groupOpenCodeHooks(hooks.map(({ hook }) => hook));
+  const stateLines: Array<string> = [];
+  if (grouped.prompts.length > 0) stateLines.push("const adviceBySession = new Map();");
+  if (grouped.sessionStart.length > 0) stateLines.push("const sessionAdviceBySession = new Map();");
+  if (grouped.trackChildren) stateLines.push("const childSessions = new Set();");
+
+  const directHandler = (nativeEvent: string, entries: ReadonlyArray<Hook>): Array<string> => entries.length === 0 ? [] : [
+    `  ${JSON.stringify(nativeEvent)}: async (input, output) => {`,
+    ...entries.map((hook) => `    { const payload = { ...input, ...output }; ${runCall(hook)} if (result.blocked) throw new Error(result.reason); }`),
+    "  },",
+  ];
+
+  const handlers: Array<string> = [
+    ...directHandler("tool.execute.before", grouped.beforeTool),
+    ...directHandler("tool.execute.after", grouped.afterTool),
+    ...directHandler("chat.params", grouped.beforeAgent),
+    ...directHandler("experimental.session.compacting", grouped.beforeCompact),
+  ];
+
+  if (grouped.prompts.length > 0) {
+    handlers.push(
+      '  "chat.message": async (input, output) => {',
+      "    adviceBySession.delete(input.sessionID);",
+      '    const prompt = output.parts.filter((part) => part.type === "text" && !part.synthetic).map((part) => part.text).join("\\n");',
+      "    if (!prompt.trim()) return;",
+      "    const payload = { prompt, session_id: input.sessionID, message_id: input.messageID };",
+      contextHookLoop("prompt_submit", grouped.prompts, "throw new Error(result.reason);", "    "),
+      "    if (advice.length === 0) return;",
+      "    adviceBySession.set(input.sessionID, advice);",
+      "    if (adviceBySession.size > 128) adviceBySession.delete(adviceBySession.keys().next().value);",
+      "  },",
+    );
+  }
+
+  if (grouped.prompts.length > 0 || grouped.sessionStart.length > 0) {
+    handlers.push('  "experimental.chat.system.transform": async (input, output) => {');
+    if (grouped.sessionStart.length > 0) {
+      handlers.push(
+        "    const sessionAdvice = sessionAdviceBySession.get(input.sessionID);",
+        "    if (sessionAdvice) output.system.push(...sessionAdvice);",
+      );
+    }
+    if (grouped.prompts.length > 0) {
+      handlers.push(
+        "    const advice = adviceBySession.get(input.sessionID);",
+        "    if (advice) output.system.push(...advice);",
+      );
+    }
+    handlers.push("  },");
+  }
+
+  if (grouped.hasEvents) {
+    handlers.push(
+      "  event: async ({ event }) => {",
+      "    const sessionID = event?.properties?.sessionID ?? event?.properties?.info?.id;",
+      "    const parentID = event?.properties?.info?.parentID;",
+      ...openCodeEventBranches(grouped, "v1"),
+      "  },",
+    );
+  }
+
+  const state = stateLines.length === 0 ? "" : `${stateLines.join("\n")}\n`;
+  return `${pluginPreamble(target, runner, [])}\n${state}export const CanonfigPlugin = async () => ({\n${handlers.join("\n")}\n});\n`;
+}
+
+/** OpenCode v2 plugin carrying all hooks through the server plugin contract. */
 export function openCodePromptPluginSource(runner: string, hooks: ReadonlyArray<Hook>): string {
-  return `${pluginPreamble("opencode", runner, [], true)}
-export default {
-  id: "canonfig.prompt-hooks",
-  async setup({ session, location }) {
-    const adviceByMessage = new Map();
-    await session.hook("prompt", async ({ sessionID, messageID, prompt }) => {
-      if (!prompt.text.trim()) return;
-      const payload = {
-        prompt: prompt.text,
-        session_id: sessionID,
-        message_id: messageID,
-        cwd: location.directory,
-      };
-${promptHookLoop(hooks, "throw new Error(result.reason);", "      ")}
-      if (advice.length === 0) return;
-      adviceByMessage.set(messageID, advice);
-      if (adviceByMessage.size > 128) adviceByMessage.delete(adviceByMessage.keys().next().value);
-    });
-    await session.hook("context", ({ messages, system }) => {
-      const user = messages.findLast((message) => message.role === "user");
-      const advice = adviceByMessage.get(user?.id);
-      if (advice) system.push(...advice.map((text) => ({ type: "text", text })));
-    });
-  },
-};
-`;
+  const grouped = groupOpenCodeHooks(hooks);
+  const setupLines: Array<string> = [];
+
+  if (grouped.prompts.length > 0) setupLines.push("    const adviceByMessage = new Map();");
+  if (grouped.sessionStart.length > 0) setupLines.push("    const sessionAdviceBySession = new Map();");
+  if (grouped.trackChildren) setupLines.push("    const childSessions = new Set();");
+
+  if (grouped.beforeTool.length > 0) {
+    setupLines.push(
+      '    await tool.hook("execute.before", async (item) => {',
+      "      const payload = { ...item, tool_name: item.tool, tool_input: item.input, session_id: item.sessionID, cwd: location.directory };",
+      ...runHooksLines(grouped.beforeTool, "throw new Error(result.reason);", "      "),
+      "    });",
+    );
+  }
+  if (grouped.afterTool.length > 0) {
+    setupLines.push(
+      '    await tool.hook("execute.after", async (item) => {',
+      "      const payload = { ...item, tool_name: item.tool, tool_input: item.input, session_id: item.sessionID, cwd: location.directory };",
+      ...runHooksLines(grouped.afterTool, "throw new Error(result.reason);", "      "),
+      "    });",
+    );
+  }
+  if (grouped.prompts.length > 0) {
+    setupLines.push(
+      '    await session.hook("prompt", async ({ sessionID, messageID, prompt }) => {',
+      "      if (!prompt.text.trim()) return;",
+      "      const payload = {",
+      "        prompt: prompt.text,",
+      "        session_id: sessionID,",
+      "        message_id: messageID,",
+      "        cwd: location.directory,",
+      "      };",
+      contextHookLoop("prompt_submit", grouped.prompts, "throw new Error(result.reason);", "      "),
+      "      if (advice.length === 0) return;",
+      "      adviceByMessage.set(messageID, advice);",
+      "      if (adviceByMessage.size > 128) adviceByMessage.delete(adviceByMessage.keys().next().value);",
+      "    });",
+    );
+  }
+  if (grouped.prompts.length > 0 || grouped.sessionStart.length > 0 || grouped.beforeAgent.length > 0) {
+    setupLines.push('    await session.hook("context", async (item) => {');
+    if (grouped.sessionStart.length > 0) {
+      setupLines.push(
+        "      const sessionAdvice = sessionAdviceBySession.get(item.sessionID);",
+        '      if (sessionAdvice) item.system.push(...sessionAdvice.map((text) => ({ type: "text", text })));',
+      );
+    }
+    if (grouped.prompts.length > 0) {
+      setupLines.push(
+        '      const user = item.messages.findLast((message) => message.role === "user");',
+        "      const advice = adviceByMessage.get(user?.id);",
+        '      if (advice) item.system.push(...advice.map((text) => ({ type: "text", text })));',
+      );
+    }
+    if (grouped.beforeAgent.length > 0) {
+      setupLines.push(
+        "      const payload = { ...item, session_id: item.sessionID, cwd: location.directory };",
+        ...runHooksLines(grouped.beforeAgent, "throw new Error(result.reason);", "      "),
+      );
+    }
+    setupLines.push("    });");
+  }
+  if (grouped.beforeCompact.length > 0) {
+    setupLines.push(
+      '    await session.hook("compaction", async (item) => {',
+      "      const payload = { ...item, session_id: item.sessionID, cwd: location.directory };",
+      ...runHooksLines(grouped.beforeCompact, "throw new Error(result.reason);", "      "),
+      "    });",
+    );
+  }
+  if (grouped.hasEvents) {
+    const types: Array<string> = [];
+    if (grouped.sessionStart.length > 0 || grouped.trackChildren) types.push("session.created");
+    if (grouped.sessionEnd.length > 0 || grouped.sessionStart.length > 0 || grouped.trackChildren) types.push("session.deleted");
+    if (grouped.afterCompact.length > 0) types.push("session.compaction.ended");
+    if (grouped.idle.length > 0 || grouped.subagentStop.length > 0) types.push("session.execution.succeeded");
+    setupLines.push(
+      "    const controller = new AbortController();",
+      "    void (async () => {",
+      `      for await (const item of event.subscribe({ types: ${JSON.stringify(types)}, signal: controller.signal })) {`,
+      "        const sessionID = item?.sessionID;",
+      "        const parentID = item?.parentID;",
+      ...openCodeEventBranches(grouped, "v2"),
+      "      }",
+      "    })().catch(() => {});",
+      "    return () => controller.abort();",
+    );
+  }
+
+  const params: Array<string> = [];
+  if (grouped.prompts.length > 0 || grouped.sessionStart.length > 0 || grouped.beforeAgent.length > 0 || grouped.beforeCompact.length > 0) params.push("session");
+  if (grouped.beforeTool.length > 0 || grouped.afterTool.length > 0) params.push("tool");
+  if (grouped.hasEvents) params.push("event");
+  params.push("location");
+
+  return `${pluginPreamble("opencode", runner, [], true)}\nexport default {\n  id: "canonfig.prompt-hooks",\n  async setup({ ${params.join(", ")} }) {\n${setupLines.join("\n")}\n  },\n};\n`;
 }

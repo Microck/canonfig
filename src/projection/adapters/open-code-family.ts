@@ -141,15 +141,15 @@ export function openCodeFamilyAdapter(family: OpenCodeFamily): HarnessAdapter {
         contents.push({ kind: "directory", surface: "commands", files: documentFiles(model.commands, ".md", commandMarkdown) });
       }
 
-      const toolHooks = harness === "opencode" ? model.hooks.filter((hook) => hook.event !== "prompt_submit") : model.hooks;
-      const hooks = nativeHooks(harness, toolHooks, harness === "kilo" ? KILO_PLUGIN_EVENTS : OPENCODE_PLUGIN_EVENTS, diagnostics);
+      const hooks = nativeHooks(harness, model.hooks, harness === "kilo" ? KILO_PLUGIN_EVENTS : OPENCODE_PLUGIN_EVENTS, diagnostics);
       if (hooks.length > 0) {
         contents.push({ kind: "file", surface: "plugin", content: openCodePluginSource(harness, runtime.hookRunner, hooks) });
-      }
-      if (harness === "opencode") {
-        const promptHooks = model.hooks.filter((hook) => hook.event === "prompt_submit");
-        if (promptHooks.length > 0) {
-          contents.push({ kind: "file", surface: "prompt-plugin", content: openCodePromptPluginSource(runtime.hookRunner, promptHooks) });
+        if (harness === "opencode") {
+          contents.push({
+            kind: "file",
+            surface: "prompt-plugin",
+            content: openCodePromptPluginSource(runtime.hookRunner, hooks.map(({ hook }) => hook)),
+          });
         }
       }
 

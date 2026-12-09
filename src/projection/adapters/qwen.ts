@@ -24,13 +24,14 @@ const QWEN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["before_tool", "PreToolUse"],
   ["after_tool", "PostToolUse"],
   ["before_compact", "PreCompact"],
+  ["after_compact", "PostCompact"],
   ["stop", "Stop"],
   ["subagent_start", "SubagentStart"],
   ["subagent_stop", "SubagentStop"],
 ]);
 
 /** Qwen events that accept a matcher. */
-const QWEN_MATCHER_EVENTS = new Set(["SessionStart", "SessionEnd", "PreToolUse", "PostToolUse", "PreCompact", "SubagentStart", "SubagentStop"]);
+const QWEN_MATCHER_EVENTS = new Set(["SessionStart", "SessionEnd", "PreToolUse", "PostToolUse", "PreCompact", "PostCompact", "SubagentStart", "SubagentStop"]);
 
 /**
  * `mcpServers` entries (docs/users/configuration/settings.md): streamable HTTP

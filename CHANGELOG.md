@@ -2,6 +2,14 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Hooks
+
+- OpenCode (v1 and v2 plugins) and Kilo now project all 12 canonical hook events, including session, compaction, stop, agent, and subagent lifecycle hooks, and inject `session_start` `additionalContext` into the system prompt.
+- Codex now maps `before_agent` and `after_agent` to `PreModelRequest` and `PostModelRequest`, Qwen maps `after_compact` to `PostCompact`, Kimi maps `before_agent` to `TurnStarted`, Cursor maps `after_agent` to `afterAgentResponse`, Hermes maps `stop` to `post_llm_call`, Amp maps `stop` to `agent.end`, Pi maps `after_agent` and `after_compact` to `agent_end` and `session_compact`, and Oh My Pi maps `after_agent`, `after_compact`, `stop`, and `subagent_start` to `agent_end`, `session_compact`, `session_stop`, and `before_subagent_spawn`.
+- `session_start` hooks can now return `additionalContext` natively across Codex, Claude Code, Factory Droid, Devin, Kimi, Qwen, Antigravity, Copilot CLI, OpenCode, and Kilo.
+
 ## v7.11.0 - 2026-12-03
 
 ### Hooks
