@@ -354,7 +354,7 @@ const pathExists = (path: string) =>
 const configTemplate = (harnesses: ReadonlyArray<TargetId>, profile: ScaffoldProfile | undefined) =>
   [
     "// Canonfig projects this folder into every harness listed here. Edit the list,",
-    "// then run `canonfig sync --plan` to review. Schema: docs/adr/0003-global-canonfig-folder.md.",
+    "// then run `canonfig sync --plan` to review. Schema: https://canonfig.micr.dev/docs/reference/canonfig-folder/.",
     JSON.stringify(profile === undefined ? { version: 1, harnesses } : { version: 1, profile, harnesses }, undefined, 2),
     "",
   ].join("\n");

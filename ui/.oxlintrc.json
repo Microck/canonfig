@@ -1,7 +1,10 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["react", "typescript", "oxc"],
-  "jsPlugins": ["@shadcn/lint"],
+  "jsPlugins": [
+    "@shadcn/lint",
+    { "name": "canonfig-ui", "specifier": "../tools/oxlint/canonfig-ui/index.ts" }
+  ],
   "settings": {
     "shadcn": {
       "note": "See ui/DESIGN.md. Theme tokens live in src/index.css and button variants in src/components/ui/button.tsx."
@@ -18,7 +21,16 @@
     "shadcn/no-unknown-classes": ["error", {
       "allow": ["toaster", "cf-map", "cf-map-tile-run", "cf-broken-link", "nodrag", "nopan", "react-flow__edge-interaction"]
     }],
-    "shadcn/require-static-classes": "error"
+    "shadcn/require-static-classes": "error",
+    "canonfig-ui/no-toast-position": "error",
+    "canonfig-ui/no-toast-exclamation": "error",
+    "canonfig-ui/no-em-dash": "error",
+    "canonfig-ui/no-third-party-icons": "error",
+    "canonfig-ui/no-raw-snap-easing": "error",
+    "canonfig-ui/no-non-composited-motion-prop": "error",
+    "canonfig-ui/no-ascii-ellipsis-in-copy": "error",
+    "canonfig-ui/no-chained-type-assertions": "error",
+    "canonfig-ui/no-dither-css-var-escape": "error"
   },
   "overrides": [
     {
