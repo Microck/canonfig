@@ -14,6 +14,7 @@ export default defineConfig({
     ".roo/**",
     ".windsurf/**",
     "tools/oxlint/anti-slop/**",
+    "tools/oxlint/canonfig-ui/**",
     "website/.next/**",
     "website/.source/**",
   ],

@@ -11,7 +11,7 @@ export type AgentPolicy =
 /**
  * `codex` and `claude` are built-in adapters: Canonfig supplies their read-only
  * flags and reads their output envelopes. `custom` runs any executable with the
- * user's own arguments under the stdin/stdout contract in docs/adr/0002.
+ * user's own arguments under the JSON stdin/stdout contract in harness-adapters.ts.
  */
 export type SupportedHarness = "codex" | "claude" | "custom";
 
