@@ -1260,6 +1260,16 @@ describe("adapter goldens", () => {
             const sessionAdvice = await sessionAdviceBySession.get(item.sessionID);
             if (sessionAdvice?.length) item.system.push(...sessionAdvice.map((text) => ({ type: "text", text })));
           });
+          const sessionQueue = new Map();
+          const enqueueSession = (id, fn) => {
+            const prev = id ? sessionQueue.get(id) ?? Promise.resolve() : Promise.resolve();
+            const next = prev.then(fn, fn);
+            if (id) {
+              sessionQueue.set(id, next);
+              void next.finally(() => { if (sessionQueue.get(id) === next) sessionQueue.delete(id); });
+            }
+            void next.catch(() => {});
+          };
           const controller = new AbortController();
           void (async () => {
             for await (const item of event.subscribe({ types: ["session.created","session.deleted"], signal: controller.signal })) {
@@ -1270,7 +1280,7 @@ describe("adapter goldens", () => {
                   let finish;
                   const ready = new Promise((resolve) => { finish = resolve; });
                   if (sessionID) sessionAdviceBySession.set(sessionID, ready);
-                  void (async () => {
+                  enqueueSession(sessionID, async () => {
                     try {
                       const payload = { ...item, session_id: sessionID, cwd: location.directory };
                       const advice = [];
@@ -1288,7 +1298,7 @@ describe("adapter goldens", () => {
                       if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
                       console.warn(error instanceof Error ? error.message : String(error));
                     }
-                  })().catch(() => {});
+                  });
                 }
               } else if (item?.type === "session.deleted") {
                 if (sessionID) sessionAdviceBySession.delete(sessionID);

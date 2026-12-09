@@ -469,7 +469,7 @@ function openCodeEventBranches(
 
   const dispatch = (lines: ReadonlyArray<string>, pad: string): Array<string> => variant === "v1"
     ? [...lines]
-    : [`${pad}void (async () => {`, ...lines.flatMap((line) => line.split("\n")).map((line) => `  ${line}`), `${pad}})().catch(() => {});`];
+    : [`${pad}enqueueSession(sessionID, async () => {`, ...lines.flatMap((line) => line.split("\n")).map((line) => `  ${line}`), `${pad}});`,];
   const onStartError = variant === "v1" ? "throw error;" : "console.warn(error instanceof Error ? error.message : String(error));";
 
   const sessionStartBlock = (): Array<string> => [
@@ -722,6 +722,16 @@ export function openCodePromptPluginSource(runner: string, hooks: ReadonlyArray<
     if (grouped.afterCompact.length > 0) types.push("session.compaction.ended");
     if (grouped.idle.length > 0 || grouped.subagentStop.length > 0) types.push("session.execution.succeeded");
     setupLines.push(
+      "    const sessionQueue = new Map();",
+      "    const enqueueSession = (id, fn) => {",
+      "      const prev = id ? sessionQueue.get(id) ?? Promise.resolve() : Promise.resolve();",
+      "      const next = prev.then(fn, fn);",
+      "      if (id) {",
+      "        sessionQueue.set(id, next);",
+      "        void next.finally(() => { if (sessionQueue.get(id) === next) sessionQueue.delete(id); });",
+      "      }",
+      "      void next.catch(() => {});",
+      "    };",
       "    const controller = new AbortController();",
       "    void (async () => {",
       `      for await (const item of event.subscribe({ types: ${JSON.stringify(types)}, signal: controller.signal })) {`,

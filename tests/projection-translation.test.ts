@@ -786,14 +786,20 @@ describe("generated hook runtime", () => {
       event,
       run: [process.execPath, "-e", 'const input = JSON.parse(require("node:fs").readFileSync(0, "utf8")); require("node:fs").appendFileSync("lifecycle.log", input.event + "@" + input.raw.session_id + "\\n");'],
     });
-    const hooks: Array<Hook> = [slowWake, recordEvent("stop"), recordEvent("subagent_stop"), recordEvent("session_end")];
-    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson(hooks));
+    const gatedSubStart: Hook = {
+      ...promptHook,
+      id: "gated-sub-start",
+      event: "subagent_start",
+      run: [process.execPath, "-e", 'const fs = require("node:fs"); const input = JSON.parse(fs.readFileSync(0, "utf8")); const id = input.raw.session_id; const done = () => { fs.appendFileSync("lifecycle.log", "subagent_start@" + id + "\\n"); }; if (id !== "v2-sub") { done(); } else { const deadline = Date.now() + 5000; const wait = () => { if (fs.existsSync("release-sub") || Date.now() >= deadline) done(); else setTimeout(wait, 15); }; wait(); }'],
+    };
+    const v1Hooks: Array<Hook> = [slowWake, recordEvent("stop"), recordEvent("subagent_stop"), recordEvent("session_end")];
+    const v2Hooks: Array<Hook> = [...v1Hooks, gatedSubStart];
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson(v2Hooks));
     const local = { ...runtime, hookRunner: runner };
-    const ocProjection = project("opencode", model({ hooks }), local);
     const v1Plugin = path.join(root, "v1-race.mjs");
     const v2Plugin = path.join(root, "v2-race.mjs");
-    await writeFile(v1Plugin, fileText(ocProjection, "plugin"));
-    await writeFile(v2Plugin, fileText(ocProjection, "prompt-plugin"));
+    await writeFile(v1Plugin, fileText(project("opencode", model({ hooks: v1Hooks }), local), "plugin"));
+    await writeFile(v2Plugin, fileText(project("opencode", model({ hooks: v2Hooks }), local), "prompt-plugin"));
 
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
       `const { CanonfigPlugin } = await import(${JSON.stringify(pathToFileURL(v1Plugin).href)});`,
@@ -807,33 +813,37 @@ describe("generated hook runtime", () => {
       "await v1Wait; await v1Create;",
       // Create 135 child sessions without deleting them; child c0 must stay routed as a child.
       "for (let i = 0; i < 135; i++) await v1.event({ event: { type: \"session.created\", properties: { info: { id: `c${i}`, parentID: \"r0\" } } } });",
+      "fs.writeFileSync(\"lifecycle.log\", \"\");",
       "await v1.event({ event: { type: \"session.idle\", properties: { sessionID: \"c0\" } } });",
       "await v1.event({ event: { type: \"session.deleted\", properties: { info: { id: \"c0\", parentID: \"r0\" } } } });",
-      // OpenCode v2: yield two session.created events (v2-a gated until release-v2-a, v2-b immediate);
-      // v2-b must register readiness and resolve context while v2-a's hook is still running.
+      // OpenCode v2: yield v2-a (gated), v2-sub start + immediate completion (gated start), and v2-b (immediate).
+      // v2-b must resolve while v2-a is still pending, and v2-sub stop must wait until v2-sub start finishes.
       "const sessHooks = new Map();",
       "let yielded; const started = new Promise((resolve) => { yielded = resolve; });",
       "const cleanup = await v2.setup({",
       "  session: { hook: (name, fn) => sessHooks.set(name, fn) },",
-      "  event: { subscribe: () => ({ async *[Symbol.asyncIterator]() { yield { type: \"session.created\", sessionID: \"v2-a\" }; yield { type: \"session.created\", sessionID: \"v2-b\" }; yielded(); } }) },",
+      "  event: { subscribe: () => ({ async *[Symbol.asyncIterator]() { yield { type: \"session.created\", sessionID: \"v2-a\" }; yield { type: \"session.created\", sessionID: \"v2-sub\", parentID: \"v2-a\" }; yield { type: \"session.execution.succeeded\", sessionID: \"v2-sub\" }; yield { type: \"session.created\", sessionID: \"v2-b\" }; yielded(); } }) },",
       `  location: { directory: ${JSON.stringify(root)} },`,
       "});",
       "await started;",
       "const v2SysB = []; await sessHooks.get(\"context\")({ sessionID: \"v2-b\", messages: [], system: v2SysB });",
       "const aDoneWhenBResolved = fs.existsSync(\"wake-done.log\") && fs.readFileSync(\"wake-done.log\", \"utf8\").includes(\"v2-a\");",
+      "const subStoppedEarly = fs.readFileSync(\"lifecycle.log\", \"utf8\").includes(\"subagent_stop@v2-sub\");",
       "const v2SysA = []; const v2WaitA = sessHooks.get(\"context\")({ sessionID: \"v2-a\", messages: [], system: v2SysA });",
       "fs.writeFileSync(\"release-v2-a\", \"ok\");",
+      "fs.writeFileSync(\"release-sub\", \"ok\");",
       "await v2WaitA;",
       "cleanup();",
-      "console.log(JSON.stringify({ v1Sys: v1Sys.system, v2SysB, aDoneWhenBResolved, v2SysA }));",
-    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 20_000 });
+      "console.log(JSON.stringify({ v1Sys: v1Sys.system, v2SysB, aDoneWhenBResolved, subStoppedEarly, v2SysA }));",
+    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 25_000 });
     expect(child.status, child.stderr).toBe(0);
     expect(JSON.parse(child.stdout)).toEqual({
       v1Sys: ["Wake r0"],
       v2SysB: [{ type: "text", text: "Wake v2-b" }],
       aDoneWhenBResolved: false,
+      subStoppedEarly: false,
       v2SysA: [{ type: "text", text: "Wake v2-a" }],
     });
-    expect(await readFile(path.join(root, "lifecycle.log"), "utf8")).toBe("subagent_stop@c0\n");
+    expect(await readFile(path.join(root, "lifecycle.log"), "utf8")).toBe("subagent_stop@c0\nsubagent_start@v2-sub\nsubagent_stop@v2-sub\n");
   });
 });
