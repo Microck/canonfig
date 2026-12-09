@@ -24,6 +24,7 @@ const KIMI_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["session_start", "SessionStart"],
   ["session_end", "SessionEnd"],
   ["prompt_submit", "UserPromptSubmit"],
+  ["before_agent", "TurnStarted"],
   ["before_tool", "PreToolUse"],
   ["after_tool", "PostToolUse"],
   ["before_compact", "PreCompact"],

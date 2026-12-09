@@ -156,10 +156,10 @@ under your home (default `.omp`), and a named profile in `OMP_PROFILE` or
 
 ### `opencode`
 
-- **Owns:** `AGENTS.md`, `skills/`, `agents/`, `commands/`, `plugins/canonfig.ts` (tool hooks).
+- **Owns:** `AGENTS.md`, `skills/`, `agents/`, `commands/`, `plugins/canonfig.ts` (v1 plugin hooks), `plugins/canonfig-prompt.ts` (v2 plugin hooks).
 - **Keys:** `opencode.json` (or `opencode.jsonc`): `mcp`, declared settings.
 - **Never touches:** `~/.local/share/opencode/` (it holds `auth.json`), `~/.cache/opencode/`, and the `provider` key.
-- **Not projected:** lifecycle hooks other than tool events.
+- **Not projected:** nothing.
 
 ### `grok-build`
 
@@ -194,10 +194,10 @@ only `AGENTS.md` and files under `config/` and `antigravity-cli/`.
 
 ### `kilo`
 
-- **Owns:** `AGENTS.md`, `agent/`, `commands/`, `plugin/canonfig.ts` (tool hooks); skills in `~/.agents/skills/`.
+- **Owns:** `AGENTS.md`, `agent/`, `commands/`, `plugin/canonfig.ts` (hooks); skills in `~/.agents/skills/`.
 - **Keys:** `kilo.jsonc` (or `kilo.json`): `mcp`, declared settings.
 - **Never touches:** `~/.local/share/kilo/` (it holds `auth.json`), `~/.local/state/kilo/daemon.json`, `~/.cache/kilo/`, and the `provider` key.
-- **Not projected:** lifecycle hooks other than tool events.
+- **Not projected:** nothing.
 
 ### `hermes`
 

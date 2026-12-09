@@ -1,5 +1,5 @@
 import type { HarnessAdapter, SurfaceContent } from "../harness.ts";
-import { PI_PLUGIN_EVENTS, piPluginSource } from "../templates/runtime.ts";
+import { OMP_PLUGIN_EVENTS, piPluginSource } from "../templates/runtime.ts";
 import {
   agentMarkdown,
   commandMarkdown,
@@ -91,7 +91,7 @@ export const ompAdapter: HarnessAdapter = {
       contents.push({ kind: "directory", surface: "commands", files: documentFiles(model.commands, ".md", commandMarkdown) });
     }
 
-    const hooks = nativeHooks("oh-my-pi", model.hooks, PI_PLUGIN_EVENTS, diagnostics);
+    const hooks = nativeHooks("oh-my-pi", model.hooks, OMP_PLUGIN_EVENTS, diagnostics);
     if (hooks.length > 0) contents.push({ kind: "file", surface: "extension", content: piPluginSource("oh-my-pi", runtime.hookRunner, hooks) });
 
     if (model.mcp.length > 0) {

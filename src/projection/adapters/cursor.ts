@@ -23,6 +23,7 @@ const CURSOR_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["session_start", "sessionStart"],
   ["session_end", "sessionEnd"],
   ["prompt_submit", "beforeSubmitPrompt"],
+  ["after_agent", "afterAgentResponse"],
   ["before_tool", "preToolUse"],
   ["after_tool", "postToolUse"],
   ["before_compact", "preCompact"],

@@ -32,6 +32,7 @@ const HERMES_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["before_agent", "pre_llm_call"],
   ["after_agent", "post_llm_call"],
   ["after_compact", "post_compaction"],
+  ["stop", "post_llm_call"],
   ["subagent_start", "subagent_start"],
   ["subagent_stop", "subagent_stop"],
 ]);
