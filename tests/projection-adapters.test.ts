@@ -1186,26 +1186,33 @@ describe("adapter goldens", () => {
           { const payload = { ...input, ...output }; const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) throw new Error(result.reason); }
         },
         "experimental.chat.system.transform": async (input, output) => {
-          const sessionAdvice = sessionAdviceBySession.get(input.sessionID);
-          if (sessionAdvice) output.system.push(...sessionAdvice);
+          const sessionAdvice = await sessionAdviceBySession.get(input.sessionID);
+          if (sessionAdvice?.length) output.system.push(...sessionAdvice);
         },
         event: async ({ event }) => {
           const sessionID = event?.properties?.sessionID ?? event?.properties?.info?.id;
           const parentID = event?.properties?.info?.parentID;
           if (event?.type === "session.created") {
             if (!parentID) {
-              const payload = { ...event, session_id: sessionID };
-              const advice = [];
-              for (const hook of [{"id":"greet","timeoutMs":2000}]) {
-                const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
-                if (result.blocked) throw new Error(result.reason);
-                let output;
-                try { output = JSON.parse(result.stdout); } catch { continue; }
-                if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
-              }
-              if (sessionID && advice.length > 0) {
-                sessionAdviceBySession.set(sessionID, advice);
-                if (sessionAdviceBySession.size > 128) sessionAdviceBySession.delete(sessionAdviceBySession.keys().next().value);
+              let finish;
+              const ready = new Promise((resolve) => { finish = resolve; });
+              if (sessionID) sessionAdviceBySession.set(sessionID, ready);
+              try {
+                const payload = { ...event, session_id: sessionID };
+                const advice = [];
+                for (const hook of [{"id":"greet","timeoutMs":2000}]) {
+                  const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
+                  if (result.blocked) throw new Error(result.reason);
+                  let output;
+                  try { output = JSON.parse(result.stdout); } catch { continue; }
+                  if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                }
+                finish(advice);
+                if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+              } catch (error) {
+                finish([]);
+                if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+                throw error;
               }
             }
           } else if (event?.type === "session.deleted") {
@@ -1250,8 +1257,8 @@ describe("adapter goldens", () => {
             { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) throw new Error(result.reason); }
           });
           await session.hook("context", async (item) => {
-            const sessionAdvice = sessionAdviceBySession.get(item.sessionID);
-            if (sessionAdvice) item.system.push(...sessionAdvice.map((text) => ({ type: "text", text })));
+            const sessionAdvice = await sessionAdviceBySession.get(item.sessionID);
+            if (sessionAdvice?.length) item.system.push(...sessionAdvice.map((text) => ({ type: "text", text })));
           });
           const controller = new AbortController();
           void (async () => {
@@ -1260,18 +1267,25 @@ describe("adapter goldens", () => {
               const parentID = item?.parentID;
               if (item?.type === "session.created") {
                 if (!parentID) {
-                  const payload = { ...item, session_id: sessionID, cwd: location.directory };
-                  const advice = [];
-                  for (const hook of [{"id":"greet","timeoutMs":2000}]) {
-                    const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
-                    if (result.blocked) { console.warn(result.reason); continue; }
-                    let output;
-                    try { output = JSON.parse(result.stdout); } catch { continue; }
-                    if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
-                  }
-                  if (sessionID && advice.length > 0) {
-                    sessionAdviceBySession.set(sessionID, advice);
-                    if (sessionAdviceBySession.size > 128) sessionAdviceBySession.delete(sessionAdviceBySession.keys().next().value);
+                  let finish;
+                  const ready = new Promise((resolve) => { finish = resolve; });
+                  if (sessionID) sessionAdviceBySession.set(sessionID, ready);
+                  try {
+                    const payload = { ...item, session_id: sessionID, cwd: location.directory };
+                    const advice = [];
+                    for (const hook of [{"id":"greet","timeoutMs":2000}]) {
+                      const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
+                      if (result.blocked) { console.warn(result.reason); continue; }
+                      let output;
+                      try { output = JSON.parse(result.stdout); } catch { continue; }
+                      if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                    }
+                    finish(advice);
+                    if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+                  } catch (error) {
+                    finish([]);
+                    if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+                    throw error;
                   }
                 }
               } else if (item?.type === "session.deleted") {
@@ -1748,26 +1762,33 @@ describe("adapter goldens", () => {
           { const payload = { ...input, ...output }; const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) throw new Error(result.reason); }
         },
         "experimental.chat.system.transform": async (input, output) => {
-          const sessionAdvice = sessionAdviceBySession.get(input.sessionID);
-          if (sessionAdvice) output.system.push(...sessionAdvice);
+          const sessionAdvice = await sessionAdviceBySession.get(input.sessionID);
+          if (sessionAdvice?.length) output.system.push(...sessionAdvice);
         },
         event: async ({ event }) => {
           const sessionID = event?.properties?.sessionID ?? event?.properties?.info?.id;
           const parentID = event?.properties?.info?.parentID;
           if (event?.type === "session.created") {
             if (!parentID) {
-              const payload = { ...event, session_id: sessionID };
-              const advice = [];
-              for (const hook of [{"id":"greet","timeoutMs":2000}]) {
-                const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
-                if (result.blocked) throw new Error(result.reason);
-                let output;
-                try { output = JSON.parse(result.stdout); } catch { continue; }
-                if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
-              }
-              if (sessionID && advice.length > 0) {
-                sessionAdviceBySession.set(sessionID, advice);
-                if (sessionAdviceBySession.size > 128) sessionAdviceBySession.delete(sessionAdviceBySession.keys().next().value);
+              let finish;
+              const ready = new Promise((resolve) => { finish = resolve; });
+              if (sessionID) sessionAdviceBySession.set(sessionID, ready);
+              try {
+                const payload = { ...event, session_id: sessionID };
+                const advice = [];
+                for (const hook of [{"id":"greet","timeoutMs":2000}]) {
+                  const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
+                  if (result.blocked) throw new Error(result.reason);
+                  let output;
+                  try { output = JSON.parse(result.stdout); } catch { continue; }
+                  if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                }
+                finish(advice);
+                if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+              } catch (error) {
+                finish([]);
+                if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+                throw error;
               }
             }
           } else if (event?.type === "session.deleted") {

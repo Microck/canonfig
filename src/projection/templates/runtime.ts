@@ -467,36 +467,39 @@ function openCodeEventBranches(
   const idleType = variant === "v1" ? "session.idle" : "session.execution.succeeded";
   const branches: Array<string> = [];
 
+  const sessionStartBlock = (): Array<string> => [
+    `${deep}let finish;`,
+    `${deep}const ready = new Promise((resolve) => { finish = resolve; });`,
+    `${deep}if (sessionID) sessionAdviceBySession.set(sessionID, ready);`,
+    `${deep}try {`,
+    `${deep}  const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+    contextHookLoop("session_start", grouped.sessionStart, onContextBlock, `${deep}  `),
+    `${deep}  finish(advice);`,
+    `${deep}  if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);`,
+    `${deep}} catch (error) {`,
+    `${deep}  finish([]);`,
+    `${deep}  if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);`,
+    `${deep}  throw error;`,
+    `${deep}}`,
+  ];
+
   if (grouped.sessionStart.length > 0 || grouped.trackChildren) {
     const body: Array<string> = [];
     if (grouped.trackChildren) {
       body.push(`${inner}if (parentID) {`);
-      body.push(`${deep}if (sessionID) {`);
-      body.push(`${deep}  childSessions.add(sessionID);`);
-      body.push(`${deep}  if (childSessions.size > 128) childSessions.delete(childSessions.values().next().value);`);
-      body.push(`${deep}}`);
+      body.push(`${deep}if (sessionID) childSessions.add(sessionID);`);
       if (grouped.subagentStart.length > 0) {
         body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID, parent_session_id: parentID${cwdField} };`);
         body.push(...runHooksLines(grouped.subagentStart, onBlock, deep));
       }
       if (grouped.sessionStart.length > 0) {
         body.push(`${inner}} else {`);
-        body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
-        body.push(contextHookLoop("session_start", grouped.sessionStart, onContextBlock, deep));
-        body.push(`${deep}if (sessionID && advice.length > 0) {`);
-        body.push(`${deep}  sessionAdviceBySession.set(sessionID, advice);`);
-        body.push(`${deep}  if (sessionAdviceBySession.size > 128) sessionAdviceBySession.delete(sessionAdviceBySession.keys().next().value);`);
-        body.push(`${deep}}`);
+        body.push(...sessionStartBlock());
       }
       body.push(`${inner}}`);
     } else {
       body.push(`${inner}if (!parentID) {`);
-      body.push(`${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`);
-      body.push(contextHookLoop("session_start", grouped.sessionStart, onContextBlock, deep));
-      body.push(`${deep}if (sessionID && advice.length > 0) {`);
-      body.push(`${deep}  sessionAdviceBySession.set(sessionID, advice);`);
-      body.push(`${deep}  if (sessionAdviceBySession.size > 128) sessionAdviceBySession.delete(sessionAdviceBySession.keys().next().value);`);
-      body.push(`${deep}}`);
+      body.push(...sessionStartBlock());
       body.push(`${inner}}`);
     }
     branches.push(`if (${eventVar}?.type === "session.created") {\n${body.join("\n")}\n${indent}}`);
@@ -595,8 +598,8 @@ export function openCodePluginSource(target: "opencode" | "kilo", runner: string
     handlers.push('  "experimental.chat.system.transform": async (input, output) => {');
     if (grouped.sessionStart.length > 0) {
       handlers.push(
-        "    const sessionAdvice = sessionAdviceBySession.get(input.sessionID);",
-        "    if (sessionAdvice) output.system.push(...sessionAdvice);",
+        "    const sessionAdvice = await sessionAdviceBySession.get(input.sessionID);",
+        "    if (sessionAdvice?.length) output.system.push(...sessionAdvice);",
       );
     }
     if (grouped.prompts.length > 0) {
@@ -668,8 +671,8 @@ export function openCodePromptPluginSource(runner: string, hooks: ReadonlyArray<
     setupLines.push('    await session.hook("context", async (item) => {');
     if (grouped.sessionStart.length > 0) {
       setupLines.push(
-        "      const sessionAdvice = sessionAdviceBySession.get(item.sessionID);",
-        '      if (sessionAdvice) item.system.push(...sessionAdvice.map((text) => ({ type: "text", text })));',
+        "      const sessionAdvice = await sessionAdviceBySession.get(item.sessionID);",
+        '      if (sessionAdvice?.length) item.system.push(...sessionAdvice.map((text) => ({ type: "text", text })));',
       );
     }
     if (grouped.prompts.length > 0) {

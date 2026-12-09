@@ -769,4 +769,60 @@ describe("generated hook runtime", () => {
       "before_compact@v2-root",
     ]);
   });
+
+  it("awaits in-flight session_start advice and retains lifecycle state past 128 sessions", async () => {
+    const { root, folder, runner } = await folderWithRunner();
+    const slowWake: Hook = {
+      ...promptHook,
+      id: "slow-wake",
+      event: "session_start",
+      run: [process.execPath, "-e", 'setTimeout(() => console.log(JSON.stringify({ additionalContext: "Delayed wake." })), 120);'],
+    };
+    const recordEvent = (event: HookEvent): Hook => ({
+      ...promptHook,
+      id: `rec-${event}`,
+      event,
+      run: [process.execPath, "-e", 'const input = JSON.parse(require("node:fs").readFileSync(0, "utf8")); require("node:fs").appendFileSync("lifecycle.log", input.event + "@" + input.raw.session_id + "\\n");'],
+    });
+    const hooks: Array<Hook> = [slowWake, recordEvent("stop"), recordEvent("subagent_stop"), recordEvent("session_end")];
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson(hooks));
+    const local = { ...runtime, hookRunner: runner };
+    const ocProjection = project("opencode", model({ hooks }), local);
+    const v1Plugin = path.join(root, "v1-race.mjs");
+    const v2Plugin = path.join(root, "v2-race.mjs");
+    await writeFile(v1Plugin, fileText(ocProjection, "plugin"));
+    await writeFile(v2Plugin, fileText(ocProjection, "prompt-plugin"));
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
+      `const { CanonfigPlugin } = await import(${JSON.stringify(pathToFileURL(v1Plugin).href)});`,
+      `const { default: v2 } = await import(${JSON.stringify(pathToFileURL(v2Plugin).href)});`,
+      "const v1 = await CanonfigPlugin();",
+      // Fire session.created WITHOUT awaiting it, then immediately request system prompt.
+      "const v1Create = v1.event({ event: { type: \"session.created\", properties: { info: { id: \"r0\" } } } });",
+      "const v1Sys = { system: [] }; await v1[\"experimental.chat.system.transform\"]({ sessionID: \"r0\" }, v1Sys);",
+      "await v1Create;",
+      // Create 135 child sessions without deleting them; child c0 must stay routed as a child.
+      "for (let i = 0; i < 135; i++) await v1.event({ event: { type: \"session.created\", properties: { info: { id: `c${i}`, parentID: \"r0\" } } } });",
+      "await v1.event({ event: { type: \"session.idle\", properties: { sessionID: \"c0\" } } });",
+      "await v1.event({ event: { type: \"session.deleted\", properties: { info: { id: \"c0\", parentID: \"r0\" } } } });",
+      // OpenCode v2: yield session.created and call context hook immediately before slow-wake completes.
+      "const sessHooks = new Map();",
+      "let yielded; const started = new Promise((resolve) => { yielded = resolve; });",
+      "const cleanup = await v2.setup({",
+      "  session: { hook: (name, fn) => sessHooks.set(name, fn) },",
+      "  event: { subscribe: () => ({ async *[Symbol.asyncIterator]() { yield { type: \"session.created\", sessionID: \"v2-r0\" }; yielded(); } }) },",
+      `  location: { directory: ${JSON.stringify(root)} },`,
+      "});",
+      "await new Promise((resolve) => setTimeout(resolve, 15));",
+      "const v2Sys = []; await sessHooks.get(\"context\")({ sessionID: \"v2-r0\", messages: [], system: v2Sys });",
+      "await started; cleanup();",
+      "console.log(JSON.stringify({ v1Sys: v1Sys.system, v2Sys }));",
+    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 20_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({
+      v1Sys: ["Delayed wake."],
+      v2Sys: [{ type: "text", text: "Delayed wake." }],
+    });
+    expect(await readFile(path.join(root, "lifecycle.log"), "utf8")).toBe("subagent_stop@c0\n");
+  });
 });
