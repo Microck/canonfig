@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
 const uiRoot = join(repoRoot, "ui");
-const uiOxlintBin = join(uiRoot, "node_modules", ".bin", process.platform === "win32" ? "oxlint.cmd" : "oxlint");
+const uiOxlintEntry = join(uiRoot, "node_modules", "oxlint", "bin", "oxlint");
 const uiOxlintConfig = join(uiRoot, ".oxlintrc.json");
 
 const tempDirs: Array<string> = [];
@@ -38,7 +38,7 @@ const runUiOxlint = (filename: string, source: string): LintRunResult => {
   tempDirs.push(dir);
   const filePath = join(dir, filename);
   writeFileSync(filePath, source, "utf8");
-  const result = spawnSync(uiOxlintBin, ["--config", uiOxlintConfig, filePath], {
+  const result = spawnSync(process.execPath, [uiOxlintEntry, "--config", uiOxlintConfig, filePath], {
     cwd: uiRoot,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -162,6 +162,8 @@ describe("repository mechanical invariants", () => {
     ["no-raw-snap-easing", "sample.tsx", "export const ease = [0.175, 0.885, 0.32, 1.1];\n"],
     ["no-non-composited-motion-prop", "sample.tsx", 'export const Box = () => <div animate={{ width: 120 }} />;\n'],
     ["no-ascii-ellipsis-in-copy", "sample.tsx", 'export const Btn = () => <button>Updating...</button>;\n'],
+    ["no-ascii-ellipsis-in-copy", "sample-expr.tsx", 'export const Btn = ({ busy }: { busy: boolean }) => <button>{busy ? "Updating..." : "Update"}</button>;\n'],
+    ["no-ascii-ellipsis-in-copy", "sample-attr.tsx", 'export const Field = () => <input placeholder="Search..." />;\n'],
     ["no-chained-type-assertions", "sample.tsx", "export const fake = ({} as unknown as { ok: boolean });\n"],
     ["no-dither-css-var-escape", "sample.tsx", 'export const swatch = "var(--dither-color-gold)";\n'],
   ] as const)("enforces canonfig-ui/%s via ui/.oxlintrc.json", (ruleName, filename, source) => {

@@ -266,9 +266,38 @@ const canonfigUiPlugin = {
             context.report({ node, messageId: "asciiEllipsis" });
           }
         };
+        const COPY_JSX_ATTRS = new Set(["placeholder", "title", "label", "aria-label", "description", "subtitle", "empty", "busyLabel", "confirmLabel"]);
+        const checkExpr = (expr) => {
+          if (!expr) return;
+          const str = staticStringValue(expr);
+          if (str !== null) {
+            checkCopy(expr, str);
+            return;
+          }
+          if (expr.type === "ConditionalExpression") {
+            checkExpr(expr.consequent);
+            checkExpr(expr.alternate);
+          } else if (expr.type === "LogicalExpression") {
+            checkExpr(expr.right);
+          }
+        };
         return {
           JSXText(node) {
             checkCopy(node, node.value);
+          },
+          JSXExpressionContainer(node) {
+            if (node.parent?.type === "JSXElement" || node.parent?.type === "JSXFragment") {
+              checkExpr(node.expression);
+            }
+          },
+          JSXAttribute(node) {
+            const attrName = node.name?.type === "JSXIdentifier" ? node.name.name : null;
+            if (attrName === null || !COPY_JSX_ATTRS.has(attrName) || !node.value) return;
+            if (node.value.type === "Literal") {
+              checkCopy(node.value, node.value.value);
+            } else if (node.value.type === "JSXExpressionContainer") {
+              checkExpr(node.value.expression);
+            }
           },
           CallExpression(node) {
             if (!isToastCall(node)) return;
