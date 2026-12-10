@@ -4,6 +4,11 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Credentials and Platform Runtime
+
+- Credentials now live in autonomous owner-only files outside `~/.canonfig/` (`0700`/`0600` on Linux and macOS, owner-only inheriting NTFS ACLs via `icacls.exe` on Windows), removing OS keychain daemon dependencies, `CANONFIG_LOCAL_CREDENTIAL_ROOT`, and `canonfig secrets bootstrap`.
+- Removed native `koffi` FFI and adversarial filesystem lease/anchor machinery in favor of standard atomic writes and path containment checks.
+
 ### Hooks
 
 - OpenCode (v1 and v2 plugins) and Kilo now project all 12 canonical hook events, including session, compaction, stop, agent, and subagent lifecycle hooks, and inject `session_start` `additionalContext` into the system prompt.

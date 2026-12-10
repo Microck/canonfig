@@ -95,7 +95,7 @@ const fixture = (harnesses: ReadonlyArray<TargetId>, extra: Readonly<Record<stri
 const machineLayer = (value: Fixture) =>
   linuxMachineStateLayer({
     environment: Object.entries(value.environment).map(([name, entry]) => ({ name, value: entry })),
-    credentialPolicy: { kind: "local-file", path: join(value.home, "credentials") },
+    credentialDirectory: join(value.home, "credentials"),
   });
 
 const layer = (value: Fixture, machine: Layer.Layer<MachineState> = machineLayer(value)) =>

@@ -54,7 +54,7 @@ const fixture = (transition: TextWriteTransition, before?: Uint8Array) => {
   };
   const layer = linuxMachineStateLayer({
     environment: [{ name: "HOME", value: root }, { name: "XDG_CACHE_HOME", value: join(root, ".cache") }],
-    credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+    credentialDirectory: join(root, "credentials"),
   });
   return { target, context, layer };
 };

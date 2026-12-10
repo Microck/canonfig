@@ -13,7 +13,6 @@ import { configFailureDetail, configKeysDigest, parseConfigDocument, renderConfi
 import { defaultSynchronizationExecutionLimits } from "./executor.ts";
 import { toolInstallMethods } from "./installer-bindings.ts";
 import { installedToolVersion } from "./installed-tool-version.ts";
-import { authoredResourceAnchor } from "./resource-executors.ts";
 import { relativePathAncestors, selectToolRecipe } from "./resource-plans.ts";
 import type { DesiredResource } from "./synchronization.types.ts";
 import { binaryDestination, binaryFormatProblem, binaryRecipeProblem } from "./binary-artifact.ts";
@@ -44,15 +43,14 @@ const observeFile = (
   desired: Extract<DesiredResource, { readonly kind: "file" }>,
   /** Read the marked composition: the policy is append-local now or was when last applied. */
   composed: boolean,
-  resourceId: ResourceId | undefined,
+  _resourceId: ResourceId | undefined,
 ): Effect.Effect<ObservedResourceState, never, MachineState> =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
-    const anchor = yield* authoredResourceAnchor(resourceId);
     const path = yield* machine.normalizePath({ path: target });
-    const observedKind = yield* machine.inspectPath(path, anchor);
+    const observedKind = yield* machine.inspectPath(path);
     if (observedKind.kind === "symlink") {
-      return yield* machine.readSymlink(path, anchor).pipe(
+      return yield* machine.readSymlink(path).pipe(
         Effect.map((symlinkTo): ObservedResourceState => ({
           state: "present",
           digest: desired.symlinkTo === symlinkTo
@@ -81,9 +79,9 @@ const observeFile = (
       } as const;
     }
     if (composed) {
-      const bytes = yield* machine.readFile({ path, anchor, maximumBytes: defaultSynchronizationExecutionLimits.maximumFileBytes });
+      const bytes = yield* machine.readFile({ path, maximumBytes: defaultSynchronizationExecutionLimits.maximumFileBytes });
       const composition = yield* Effect.try(() => parseTextComposition(bytes));
-      const permissions = yield* machine.permissions(path, anchor);
+      const permissions = yield* machine.permissions(path);
       const observation = {
         state: "present",
         digest: sha256BytesHex(bytes),
@@ -95,9 +93,9 @@ const observeFile = (
         ? { ...observation, textComposition: { kind: "managed" as const, sourceDigest: sha256Hex(composition.source), hasLocal: composition.local.length > 0 } }
         : { ...observation, textComposition: { kind: "unmanaged" as const } };
     }
-    return yield* machine.digestFile({ path, anchor }).pipe(
+    return yield* machine.digestFile({ path}).pipe(
       Effect.flatMap((digest) =>
-        machine.permissions(path, anchor).pipe(
+        machine.permissions(path).pipe(
           Effect.map((permissions): ObservedResourceState => ({
             state: "present",
             digest: digest.value,
@@ -136,9 +134,8 @@ const observeConfig = (
 ): Effect.Effect<ObservedResourceState, never, MachineState> =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
-    const anchor = yield* authoredResourceAnchor(decoded.resource.id);
     const path = yield* machine.normalizePath({ path: decoded.resource.target });
-    const observedKind = yield* machine.inspectPath(path, anchor);
+    const observedKind = yield* machine.inspectPath(path);
     if (observedKind.kind !== "regular") {
       return {
         state: "present",
@@ -149,12 +146,11 @@ const observeConfig = (
     }
     const bytes = yield* machine.readFile({
       path,
-      anchor,
       maximumBytes: 8 * 1024 * 1024,
     });
     // A file holding resolved secrets must stay owner-only, so its mode is
     // part of what matches; other config files are not mode-checked.
-    const mode = desired.holdsSecrets === true ? (yield* machine.permissions(path, anchor)).mode : undefined;
+    const mode = desired.holdsSecrets === true ? (yield* machine.permissions(path)).mode : undefined;
     // An unparseable follower file blocks only the resources that merge into
     // it. Parsing used to throw inside this generator, which escaped as a
     // defect and aborted the whole synchronization with a raw stack trace.
@@ -241,9 +237,8 @@ export const observeFollowerResource = (
     case "skill":
       return Effect.gen(function*() {
         const machine = yield* MachineState;
-        const anchor = yield* authoredResourceAnchor(decoded.resource.id);
         const root = yield* machine.normalizePath({ path: decoded.resource.target });
-        const rootKind = yield* machine.inspectPath(root, anchor).pipe(
+        const rootKind = yield* machine.inspectPath(root).pipe(
           Effect.catchTag("MachineFilesystemError", (error) =>
             isNotFoundFilesystemError(error)
               ? Effect.succeed(undefined)
@@ -259,7 +254,7 @@ export const observeFollowerResource = (
             objectKind: rootKind.kind,
           } as const;
         }
-        const rootPermissions = yield* machine.permissions(root, anchor);
+        const rootPermissions = yield* machine.permissions(root);
         // Under `replace` the managed subtree is the desired subtree exactly,
         // so every entry has to be observed, including ones Canonfig never
         // wrote. Observation otherwise inspects only owned and desired paths,
@@ -281,17 +276,17 @@ export const observeFollowerResource = (
           ? [...new Set(managedPaths.map((path) => path.split("/", 1)[0]!))].sort()
           : [];
         const listed = listsEverything
-          ? yield* machine.listDirectory(root, anchor)
+          ? yield* machine.listDirectory(root)
           : yield* Effect.forEach(claimed, (name) =>
             Effect.gen(function*() {
               const entry = yield* machine.normalizePath({ path: name, base: root });
-              const kind = yield* machine.inspectPath(entry, anchor).pipe(
+              const kind = yield* machine.inspectPath(entry).pipe(
                 Effect.catchTag("MachineFilesystemError", (error) =>
                   isNotFoundFilesystemError(error) ? Effect.succeed(undefined) : Effect.fail(error)
                 ),
               );
               if (kind?.kind !== "directory") return [];
-              return (yield* machine.listDirectory(entry, anchor)).map((child) => ({ ...child, path: `${name}/${child.path}` }));
+              return (yield* machine.listDirectory(entry)).map((child) => ({ ...child, path: `${name}/${child.path}` }));
             })).pipe(Effect.map((lists) => lists.flat()));
         const surface = decoded.resource.id === undefined ? undefined : parseSurfaceResourceId(decoded.resource.id);
         const ancestors = [...relativePathAncestors(managedPaths)]
@@ -315,7 +310,7 @@ export const observeFollowerResource = (
               return { path: relativePath, state: "absent" } as const;
             }
             const path = yield* machine.normalizePath({ path: relativePath, base: root });
-            const kind = yield* machine.inspectPath(path, anchor).pipe(
+            const kind = yield* machine.inspectPath(path).pipe(
               Effect.catchTag("MachineFilesystemError", (error) =>
                 isNotFoundFilesystemError(error)
                   ? Effect.succeed(undefined)
@@ -328,7 +323,7 @@ export const observeFollowerResource = (
             }
             if (kind.kind !== "directory") blockedAncestors.add(relativePath);
             if (kind.kind === "directory") {
-              const permissions = yield* machine.permissions(path, anchor);
+              const permissions = yield* machine.permissions(path);
               return {
                 path: relativePath,
                 digest: sha256Hex("canonfig:directory"),
@@ -338,7 +333,7 @@ export const observeFollowerResource = (
               };
             }
             if (kind.kind === "symlink") {
-              const symlinkTo = yield* machine.readSymlink(path, anchor);
+              const symlinkTo = yield* machine.readSymlink(path);
               return {
                 path: relativePath,
                 digest: sha256Hex(symlinkTo),
@@ -355,9 +350,9 @@ export const observeFollowerResource = (
                 objectKind: kind.kind,
               } as const;
             }
-            return yield* machine.digestFile({ path, anchor }).pipe(
+            return yield* machine.digestFile({ path}).pipe(
               Effect.flatMap((digest) =>
-                machine.permissions(path, anchor).pipe(
+                machine.permissions(path).pipe(
                   Effect.map((permissions) => ({
                     path: relativePath,
                     digest: digest.value,

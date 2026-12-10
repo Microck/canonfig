@@ -55,7 +55,7 @@ describe("source service definitions", () => {
       executable: "/home/100% source/.nvm/node",
       environment: [
         { name: "HOME", value: "/home/100% source" },
-        { name: "CANONFIG_LOCAL_CREDENTIAL_ROOT", value: "/srv/$keys" },
+        { name: "XDG_DATA_HOME", value: "/srv/$keys" },
       ],
       arguments: [...serveArguments.slice(0, -1), "$PORT"],
     })));
@@ -68,7 +68,7 @@ describe("source service definitions", () => {
     const lines = rendered.definition.split("\n");
     // `%` is a specifier everywhere; `$` expands only in ExecStart arguments.
     expect(lines).toContain("Environment=\"HOME=/home/100%% source\"");
-    expect(lines).toContain("Environment=\"CANONFIG_LOCAL_CREDENTIAL_ROOT=/srv/$keys\"");
+    expect(lines).toContain("Environment=\"XDG_DATA_HOME=/srv/$keys\"");
     expect(lines).toContain(
       "ExecStart=\"/home/100%% source/.nvm/node\" \"/opt/canonfig/dist/runtime/main.js\" "
         + "\"source\" \"serve\" \"--host\" \"127.0.0.1\" \"--port\" \"$$PORT\"",
@@ -139,10 +139,10 @@ describe("source service definitions", () => {
       platform: "windows",
       home: "C:\\Users\\source",
       principal: "HOST\\source",
-      environment: [{ name: "CANONFIG_LOCAL_CREDENTIAL_ROOT", value: "C:\\keys" }],
+      environment: [{ name: "CANONFIG_TAILSCALE_SOCKET", value: "C:\\keys" }],
     }))));
 
-    expect(error.message).toContain("CANONFIG_LOCAL_CREDENTIAL_ROOT");
+    expect(error.message).toContain("CANONFIG_TAILSCALE_SOCKET");
   });
 });
 

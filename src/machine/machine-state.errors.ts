@@ -142,18 +142,7 @@ export class UnconfirmedPublicationError extends TaggedError<UnconfirmedPublicat
   },
 ) {}
 
-/** A mutation ran, but its anchored directory changed before it could be confirmed. */
-export class AnchoredMutationUnconfirmedError extends TaggedError<AnchoredMutationUnconfirmedError>()(
-  "AnchoredMutationUnconfirmedError",
-  {
-    path: Schema.String,
-    operation: Schema.String,
-    message: Schema.String,
-  },
-) {}
-
 export type MachineStateError =
-  | AnchoredMutationUnconfirmedError
   | InvalidMachinePathError
   | MachineFilesystemError
   | UnconfirmedPublicationError
@@ -167,10 +156,8 @@ export type MachineStateError =
   | InvalidSchedulerJobError;
 
 /**
- * The operator-facing cause and next step of a failed native credential-store
- * operation. Credential stores fail for local reasons (no session bus, a
- * locked keyring or Keychain, a missing client tool), so callers that report
- * the failure keep this text instead of blaming the Source Machine.
+ * The operator-facing cause and next step of a failed local credential-store
+ * operation, so callers keep the local diagnostic instead of blaming the Source Machine.
  */
 export const credentialFailureDetail = (error: MachineStateError): string => {
   switch (error._tag) {
@@ -178,12 +165,6 @@ export const credentialFailureDetail = (error: MachineStateError): string => {
       return `${error.action}: ${error.recovery}`;
     case "CredentialStorageError":
       return error.message;
-    case "ProcessTimeoutError":
-      return `the credential store command ${error.executable} did not answer within ${error.timeoutMilliseconds} ms; a locked keyring or Keychain may be waiting for an unlock prompt that this session cannot show`;
-    case "ProcessStartError":
-      return `the credential store command ${error.executable} could not start: ${error.message}`;
-    case "ExecutableNotFoundError":
-      return `the credential store command could not be found: ${error.message}`;
     default:
       return error.message;
   }

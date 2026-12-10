@@ -17,7 +17,7 @@ const children = new Set<ChildProcess>();
 const fixture = () => {
   const home = mkdtempSync(join(tmpdir(), "canonfig-gui-enrollment-"));
   homes.push(home);
-  const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".state"), CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"), CANONFIG_LOG: "off" };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".state"), XDG_DATA_HOME: join(home, "credentials"), CANONFIG_LOG: "off" };
   return { home, env, invoke: (args: string[]) => spawnSync(process.execPath, ["--import", "tsx", entry, "--json", ...args], { env, encoding: "utf8", timeout: 30_000 }) };
 };
 

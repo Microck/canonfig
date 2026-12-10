@@ -291,7 +291,7 @@ export const secrets = [
 export const doctor = [
   { check: "Node.js runtime", result: "ok", detail: "v24.11.0" },
   { check: "State database", result: "ok", detail: "~/.canonfig/state.sqlite healthy" },
-  { check: "Credential storage", result: "ok", detail: "Secret Service unlocked" },
+  { check: "Credential storage", result: "ok", detail: "Private credential files ready" },
   { check: "Native scheduler", result: "ok", detail: "systemd user manager" },
   { check: "Source service", result: "ok", detail: "Listening on 127.0.0.1:17342" },
   { check: "Linger", result: "warn", detail: "Off: service stops when you log out" },

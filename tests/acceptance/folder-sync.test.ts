@@ -91,7 +91,6 @@ const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine
     XDG_CONFIG_HOME: join(home, ".config"),
     XDG_DATA_HOME: join(home, ".local", "share"),
     XDG_CACHE_HOME: join(home, ".cache"),
-    CANONFIG_LOCAL_CREDENTIAL_ROOT: join(root, "credentials"),
     CANONFIG_LOG: "off",
     NODE_NO_WARNINGS: "1",
   };
@@ -263,7 +262,7 @@ describe("folder sync across a Source and its followers", () => {
     const pending = JSON.parse(String(local.prepare("SELECT configuration_json FROM follower_sync_configuration").get()?.configuration_json));
     local.close();
     expect(pending.lifecycle).toEqual({ _tag: "Finalizing" });
-    const store = String(follower.environment.CANONFIG_LOCAL_CREDENTIAL_ROOT);
+    const store = join(String(follower.environment.XDG_DATA_HOME), "canonfig", "credentials");
     const credentialFiles = readdirSync(store);
     expect(credentialFiles).toHaveLength(1);
     const server = servers[0];
@@ -326,7 +325,7 @@ describe("folder sync across a Source and its followers", () => {
       credentialReference: Schema.decodeUnknownSync(CredentialReference)(pending.credentialReference),
     }).pipe(Effect.provide(linuxMachineStateLayer({
       environment: [{ name: "HOME", value: follower.home }],
-      credentialPolicy: { kind: "local-file", path: String(follower.environment.CANONFIG_LOCAL_CREDENTIAL_ROOT) },
+      credentialDirectory: join(String(follower.environment.XDG_DATA_HOME), "canonfig", "credentials"),
     }))));
     const repaired = new DatabaseSync(candidate.source.state);
     repaired.exec("DROP TRIGGER interrupt_finalize");
@@ -337,7 +336,7 @@ describe("folder sync across a Source and its followers", () => {
     previousServer.kill("SIGTERM");
     await stopped;
     servers.splice(servers.indexOf(previousServer), 1);
-    const store = String(follower.environment.CANONFIG_LOCAL_CREDENTIAL_ROOT);
+    const store = join(String(follower.environment.XDG_DATA_HOME), "canonfig", "credentials");
     const retained = readdirSync(store).sort();
     expect(retained).toHaveLength(2);
     const offline = follower.run(command, envelope);

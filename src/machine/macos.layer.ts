@@ -1,18 +1,12 @@
 import { installedLaunchdCommand } from "./installed-scheduler-command.ts";
 import { fileSchedulerIdentity } from "./scheduler-identity.ts";
-import { createHash } from "node:crypto";
-import { access, lstat, readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { homedir, uptime } from "node:os";
 import { dirname, join, normalize, resolve } from "node:path";
 
-import { Effect, Layer, Redacted, Schema } from "effect";
+import { Effect, Layer } from "effect";
 
 import {
-  CredentialReference,
-  type CredentialReference as CredentialReferenceType,
-} from "../domain/brand.ts";
-import {
-  CredentialStorageError,
   HumanActionRequiredError,
   InvalidMachinePathError,
   InvalidSchedulerJobError,
@@ -20,17 +14,10 @@ import {
   type MachineStateError,
 } from "./machine-state.errors.ts";
 import { MachineState } from "./machine-state.service.ts";
-import {
-  keychainSessionGuidance,
-  keychainSessionProbe,
-  securityExitMeaning,
-  type SecurityRunner,
-} from "./keychain-session-probe.ts";
+import { createPrivateCredentialStore } from "./credential-store.ts";
 import { linuxMachineStateLayer } from "./linux.layer.ts";
 import { installDestinationDirectories } from "./install-destinations.ts";
 import type {
-  CredentialPolicy,
-  CredentialStorageCapability,
   MachinePath,
   NormalizePathInput,
   ProcessEnvironmentEntry,
@@ -44,25 +31,17 @@ import type {
 } from "./machine-state.types.ts";
 
 export interface MacosMachineStateOptions {
-  readonly credentialPolicy?: CredentialPolicy | undefined;
-  readonly credentialStoreAccess?:
-    | "auto"
-    | "available"
-    | "unavailable"
-    | undefined;
+  /** Override the outside-folder private credentials directory (defaults to ~/Library/Application Support/canonfig/credentials). */
+  readonly credentialDirectory?: string | undefined;
+  /** Test seam: when false, reports private credential storage unavailable. */
+  readonly credentialAvailable?: boolean | undefined;
   readonly environment?: ReadonlyArray<ProcessEnvironmentEntry> | undefined;
   readonly schedulerBackend?: SchedulerBackend | undefined;
-  /** Test seam invoked after the managed root is opened but before traversal. */
-  readonly beforeSafeRootMutation?: (() => Promise<void>) | undefined;
   /** Test seam for launchd command results. */
   readonly launchctlRunner?: ((
     arguments_: ReadonlyArray<string>,
   ) => Effect.Effect<ProcessResult, MachineStateError>) | undefined;
-  /** Test seam for the Keychain session-probe process results. */
-  readonly securityRunner?: SecurityRunner | undefined;
 }
-
-const decode = Schema.decodeUnknownSync;
 
 const environmentEntries = (): ReadonlyArray<ProcessEnvironmentEntry> =>
   Object.entries(process.env).flatMap(([name, value]) =>
@@ -93,12 +72,6 @@ const requireMacosPath = (
       path: path.absolute,
       message: `expected a macOS path, received ${path.platform}`,
     }));
-
-const macosPathWithAnchor = (path: MachinePath, anchor?: MachinePath) =>
-  Effect.all({
-    path: requireMacosPath(path),
-    anchor: anchor === undefined ? Effect.succeed(undefined) : requireMacosPath(anchor),
-  });
 
 const normalizedPath = (
   input: NormalizePathInput,
@@ -236,21 +209,6 @@ const renderLaunchdJob = (
     };
   });
 
-const keychainKey = (
-  reference: CredentialReferenceType,
-): Effect.Effect<string, CredentialStorageError> => {
-  const prefix = "keychain:";
-  const value = String(reference);
-  if (!value.startsWith(prefix) || value.length === prefix.length) {
-    return Effect.fail(new CredentialStorageError({
-      operation: "resolve credential reference",
-      reference: value,
-      message: "credential reference is not owned by macOS Keychain",
-    }));
-  }
-  return Effect.succeed(value.slice(prefix.length));
-};
-
 /** launchd can keep the old zone until the next boot after /etc/localtime changes. */
 const timezoneChangedSinceBoot = (): Effect.Effect<boolean, MachineFilesystemError> =>
   process.platform !== "darwin"
@@ -270,69 +228,31 @@ export const macosMachineStateLayer = (
 ): Layer.Layer<MachineState> => {
   const environment = options.environment ?? environmentEntries();
   const home = environmentValue(environment, "HOME") ?? homedir();
-  const policy = options.credentialPolicy ?? { kind: "secure-store" };
-  const security = "/usr/bin/security";
+  const xdgData = environmentValue(environment, "XDG_DATA_HOME");
+  const dataDirectory = xdgData !== undefined && xdgData.length > 0
+    ? xdgData
+    : join(home, "Library", "Application Support");
+  const credentialDirectory = options.credentialDirectory
+    ?? join(dataDirectory, "canonfig", "credentials");
+  const credentials = createPrivateCredentialStore({
+    platform: "macos",
+    directory: credentialDirectory,
+    available: options.credentialAvailable,
+    unavailableRecovery: `Ensure ${credentialDirectory} is writable by this user, then retry.`,
+  });
   const base = linuxMachineStateLayer({
-    credentialPolicy: policy,
+    credentialDirectory,
+    credentialAvailable: options.credentialAvailable,
     environment,
-    beforeSafeRootMutation: options.beforeSafeRootMutation,
-    safeRootMutationStrategy: "portable",
   });
 
   return Layer.effect(
     MachineState,
     Effect.gen(function*() {
       const machine = yield* MachineState;
-      const secureStoreAvailable = Effect.promise(() =>
-        options.credentialStoreAccess === "available"
-          ? Promise.resolve(true)
-          : options.credentialStoreAccess !== "unavailable"
-            && process.platform === "darwin"
-            ? access(security).then(() => true).catch(() => false)
-            : Promise.resolve(false)
-      );
-      const requireSecurity = Effect.gen(function*() {
-        if (yield* secureStoreAvailable) return security;
-        return yield* new HumanActionRequiredError({
-          action: "configure macOS credential storage",
-          recovery:
-            `canonfig could not find the macOS Keychain tool ${security}. Restore it, or explicitly select the local-file credential policy.`,
-        });
-      });
-      const runSecurity = (
-        arguments_: ReadonlyArray<string>,
-      ) => machine.runProcess({
-        executable: { platform: "linux", absolute: security },
-        arguments: arguments_,
-        timeoutMilliseconds: 5_000,
-        maximumOutputBytes: 1024 * 1024,
-      });
-      /**
-       * The session probe runs the Keychain lifecycle in THIS process
-       * context: its result is only meaningful if nothing re-executes the
-       * work in a different session.
-       */
-      const runSessionProbe: SecurityRunner = options.securityRunner
-        ?? ((invocation) =>
-          machine.runProcess({
-            executable: { platform: "linux", absolute: security },
-            arguments: invocation.arguments,
-            standardInput: invocation.standardInput,
-            timeoutMilliseconds: 5_000,
-            maximumOutputBytes: 1024 * 1024,
-          }));
       const launchAgents = join(home, "Library", "LaunchAgents");
       const launchctl = "/bin/launchctl";
       const launchDomain = `gui/${process.getuid?.() ?? 0}`;
-      const sessionGuidance = keychainSessionGuidance(process.getuid?.() ?? 0);
-      const securityExit = (exitCode: number | null): string => {
-        const meaning = securityExitMeaning(exitCode);
-        return exitCode === null
-          ? "security was stopped by a signal"
-          : meaning === undefined
-          ? `security exited with code ${exitCode}`
-          : `security exited with code ${exitCode} (${meaning})`;
-      };
       const runLaunchctl = options.launchctlRunner
         ?? ((arguments_: ReadonlyArray<string>) =>
           machine.runProcess({
@@ -618,24 +538,24 @@ export const macosMachineStateLayer = (
             Effect.flatMap((path) => machine.ensureDirectory({ ...input, path })),
           ),
         atomicWrite: (input) =>
-          macosPathWithAnchor(input.path, input.anchor).pipe(
-            Effect.flatMap(({ path, anchor }) => machine.atomicWrite({ ...input, path, anchor })),
+          requireMacosPath(input.path).pipe(
+            Effect.flatMap((path) => machine.atomicWrite({ ...input, path })),
           ),
         readFile: (input) =>
-          macosPathWithAnchor(input.path, input.anchor).pipe(
-            Effect.flatMap(({ path, anchor }) => machine.readFile({ ...input, path, anchor })),
+          requireMacosPath(input.path).pipe(
+            Effect.flatMap((path) => machine.readFile({ ...input, path })),
           ),
         removeFile: (input) =>
-          macosPathWithAnchor(input.path, input.anchor).pipe(
-            Effect.flatMap((native) => machine.removeFile({ ...input, ...native })),
+          requireMacosPath(input.path).pipe(
+            Effect.flatMap((path) => machine.removeFile({ ...input, path })),
           ),
         removeEmptyDirectory: (input: RemoveEmptyDirectoryInput) =>
-          macosPathWithAnchor(input.path, input.anchor).pipe(
-            Effect.flatMap((native) => machine.removeEmptyDirectory({ ...input, ...native })),
+          requireMacosPath(input.path).pipe(
+            Effect.flatMap((path) => machine.removeEmptyDirectory({ ...input, path })),
           ),
         removeTemporaryEntries: (input) =>
-          macosPathWithAnchor(input.directory, input.anchor).pipe(
-            Effect.flatMap(({ path: directory, anchor }) => machine.removeTemporaryEntries({ ...input, directory, anchor })),
+          requireMacosPath(input.directory).pipe(
+            Effect.flatMap((directory) => machine.removeTemporaryEntries({ ...input, directory })),
           ),
         validatePathWithinRoot: (input) =>
           Effect.all({
@@ -645,38 +565,28 @@ export const macosMachineStateLayer = (
         mutateWithinRoot: (input) =>
           Effect.all({
             root: requireMacosPath(input.root),
-            target: macosPathWithAnchor(input.path, input.anchor),
+            path: requireMacosPath(input.path),
           }).pipe(
-            Effect.flatMap(({ root, target }) => machine.mutateWithinRoot({ ...input, root, ...target })),
+            Effect.flatMap(({ root, path }) => machine.mutateWithinRoot({ ...input, root, path })),
           ),
         replaceSymlink: (input) =>
           requireMacosPath(input.path).pipe(
             Effect.flatMap((path) => machine.replaceSymlink({ ...input, path })),
           ),
-        readSymlink: (path, anchor) =>
-          macosPathWithAnchor(path, anchor).pipe(
-            Effect.flatMap((native) => machine.readSymlink(native.path, native.anchor)),
-          ),
-        inspectPath: (path, anchor) =>
-          macosPathWithAnchor(path, anchor).pipe(
-            Effect.flatMap((native) => machine.inspectPath(native.path, native.anchor)),
-          ),
-        listDirectory: (path, anchor) =>
-          macosPathWithAnchor(path, anchor).pipe(
-            Effect.flatMap((native) => machine.listDirectory(native.path, native.anchor)),
-          ),
+        readSymlink: (path) =>
+          requireMacosPath(path).pipe(Effect.flatMap(machine.readSymlink)),
+        inspectPath: (path) =>
+          requireMacosPath(path).pipe(Effect.flatMap(machine.inspectPath)),
+        listDirectory: (path) =>
+          requireMacosPath(path).pipe(Effect.flatMap(machine.listDirectory)),
         setPermissions: (input) =>
-          macosPathWithAnchor(input.path, input.anchor).pipe(
-            Effect.flatMap((native) => machine.setPermissions({ ...input, ...native })),
+          requireMacosPath(input.path).pipe(
+            Effect.flatMap((path) => machine.setPermissions({ ...input, path })),
           ),
-        permissions: (path, anchor) =>
-          macosPathWithAnchor(path, anchor).pipe(
-            Effect.flatMap((native) => machine.permissions(native.path, native.anchor)),
-          ),
-        snapshotPermissions: (path, anchor) =>
-          macosPathWithAnchor(path, anchor).pipe(
-            Effect.flatMap((native) => machine.snapshotPermissions(native.path, native.anchor)),
-          ),
+        permissions: (path) =>
+          requireMacosPath(path).pipe(Effect.flatMap(machine.permissions)),
+        snapshotPermissions: (path) =>
+          requireMacosPath(path).pipe(Effect.flatMap(machine.snapshotPermissions)),
         findExecutable: (query) => {
           // The macOS destinations (Homebrew prefixes, ~/Library/pnpm) are
           // resolved here; the Linux lookup below only walks the result.
@@ -707,145 +617,13 @@ export const macosMachineStateLayer = (
             ),
           ),
         digestFile: (input) =>
-          macosPathWithAnchor(input.path, input.anchor).pipe(
-            Effect.flatMap((native) => machine.digestFile({ ...input, ...native })),
+          requireMacosPath(input.path).pipe(
+            Effect.flatMap((path) => machine.digestFile({ ...input, path })),
           ),
-        credentialCapability: (): Effect.Effect<
-          CredentialStorageCapability,
-          MachineStateError
-        > => {
-          if (policy.kind === "local-file") {
-            return Effect.succeed({
-              kind: "local-file",
-              path: macosPath(resolve(policy.path)),
-            });
-          }
-          return Effect.gen(function*() {
-            if (!(yield* secureStoreAvailable)) {
-              return {
-                kind: "unavailable" as const,
-                recovery:
-                  `canonfig could not find the macOS Keychain tool ${security}. Restore it, or explicitly select the local-file credential policy.`,
-              };
-            }
-            // Presence is not permission: only a successful disposable
-            // add/read-back/delete in this very session proves that a native
-            // credential write will work unattended here. A probe whose
-            // process cannot run at all (a locked keychain makes osascript
-            // wait on a dialog until it times out, for example) is an
-            // unavailable session, not a defect.
-            const probe = yield* keychainSessionProbe(runSessionProbe).pipe(
-              Effect.catch((error) => Effect.succeed({
-                ok: false as const,
-                stage: "error" as const,
-                exitCode: null,
-                detail: error instanceof Error ? error.message : String(error),
-              })),
-            );
-            if (probe.ok) {
-              return {
-                kind: "secure-noninteractive" as const,
-                provider: "keychain" as const,
-                verification: "session-probe" as const,
-              };
-            }
-            const probeEvidence = probe.stage === "error"
-              ? `the session probe could not run: ${probe.detail ?? "unknown error"}`
-              : `the session probe failed at ${probe.stage}: ${securityExit(probe.exitCode)}`;
-            return {
-              kind: "unavailable" as const,
-              recovery: `Keychain access is unavailable from this execution session: ${probeEvidence}. ${sessionGuidance}`,
-            };
-          });
-        },
-        storeCredential: (input) => {
-          if (policy.kind === "local-file") return machine.storeCredential(input);
-          if (input.name.trim().length === 0) {
-            return Effect.fail(new CredentialStorageError({
-              operation: "store credential",
-              reference: "keychain",
-              message: "credential name must not be empty",
-            }));
-          }
-          const key = createHash("sha256").update(input.name).digest("hex");
-          return requireSecurity.pipe(
-            Effect.andThen(input.beforeStore?.(decode(CredentialReference)(`keychain:${key}`)) ?? Effect.void),
-            Effect.flatMap(() =>
-              runSecurity([
-                "add-generic-password",
-                "-U",
-                "-a",
-                "canonfig",
-                "-s",
-                `dev.canonfig.${key}`,
-                "-w",
-                Redacted.value(input.value),
-              ])
-            ),
-            Effect.flatMap((result) =>
-              result.exitCode === 0
-                ? Effect.succeed(
-                  decode(CredentialReference)(`keychain:${key}`),
-                )
-                : Effect.fail(new HumanActionRequiredError({
-                  action: "access the macOS Keychain from this session",
-                  recovery: `The Keychain refused the credential write from this execution session (${securityExit(result.exitCode)}). ${sessionGuidance}`,
-                }))
-            ),
-          );
-        },
-        loadCredential: (input) => {
-          if (policy.kind === "local-file") return machine.loadCredential(input);
-          return Effect.gen(function*() {
-            const key = yield* keychainKey(input.reference);
-            yield* requireSecurity;
-            const result = yield* runSecurity([
-              "find-generic-password",
-              "-a",
-              "canonfig",
-              "-s",
-              `dev.canonfig.${key}`,
-              "-w",
-            ]);
-            if (result.exitCode === 44) {
-              return yield* new CredentialStorageError({
-                operation: "load credential",
-                reference: String(input.reference),
-                message: "the macOS login Keychain has no item for this credential",
-              });
-            }
-            if (result.exitCode !== 0) {
-              return yield* new HumanActionRequiredError({
-                action: "unlock the macOS login Keychain",
-                recovery: `The credential could not be read from this execution session (${securityExit(result.exitCode)}). ${sessionGuidance}`,
-              });
-            }
-            return Redacted.make(
-              Buffer.from(result.standardOutput).toString("utf8").replace(/\n$/u, ""),
-            );
-          });
-        },
-        removeCredential: (reference) => {
-          if (policy.kind === "local-file") return machine.removeCredential(reference);
-          return Effect.gen(function*() {
-            const key = yield* keychainKey(reference);
-            yield* requireSecurity;
-            const result = yield* runSecurity([
-              "delete-generic-password",
-              "-a",
-              "canonfig",
-              "-s",
-              `dev.canonfig.${key}`,
-            ]);
-            if (result.exitCode !== 0) {
-              return yield* new CredentialStorageError({
-                operation: "remove credential",
-                reference: String(reference),
-                message: "macOS Keychain did not remove the credential",
-              });
-            }
-          });
-        },
+        credentialCapability: credentials.capability,
+        storeCredential: credentials.store,
+        loadCredential: credentials.load,
+        removeCredential: credentials.remove,
         renderSchedulerJob: renderLaunchdJob,
         inspectSchedulerJob: scheduler.inspect,
         snapshotSchedulerJob: scheduler.snapshot,

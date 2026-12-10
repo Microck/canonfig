@@ -3,7 +3,7 @@ import { lstat, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { Option, Schema } from "effect";
-import { sameIdentity } from "../machine/anchored-directory.ts";
+import { sameIdentity } from "../machine/regular-file.ts";
 import { ContentDigest } from "../domain/brand.ts";
 
 const CheckpointRecord = Schema.Struct({

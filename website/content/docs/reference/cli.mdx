@@ -28,7 +28,6 @@ use `--json` for the full value and in scripts.
 | `CANONFIG_LOG=off` | Turn off the command log at `~/.canonfig/canonfig.log`. |
 | `CANONFIG_LOG_FILE` | Write the command log to another path. |
 | `CANONFIG_DEBUG=1` | Add error details to internal failures (exit 1). |
-| `CANONFIG_LOCAL_CREDENTIAL_ROOT` | Store credentials in plaintext files under this directory instead of the OS credential store. |
 | `CANONFIG_POWERSHELL` | Path to PowerShell 7 on Windows 10 ARM64. |
 
 ## Exit codes
@@ -1064,8 +1063,7 @@ native override of the job exists. See
 [Sync on a schedule](/docs/how-to/manage-schedules).
 
 `schedule run [--timeout-ms <ms>]` starts the installed native job now with
-the same identity and logon as the schedule. Use it over SSH when the remote
-shell cannot access Windows Credential Manager or the macOS login Keychain.
+the same identity and logon as the schedule.
 Windows requires the user to be logged on; macOS requires the GUI session.
 It refuses missing, disabled, stopped, or drifted jobs with exit 3 and directs
 you to `canonfig schedule set`.
@@ -1226,7 +1224,6 @@ canonfig secrets set github-token
 canonfig secrets list
 canonfig secrets sync
 canonfig secrets remove github-token
-canonfig secrets bootstrap
 ```
 
 | Command | Effect |
@@ -1250,33 +1247,6 @@ canonfig secrets bootstrap
 
 A credential-store failure exits 3 with the store's recovery text. See
 [Opt-in shared secrets](/docs/reference/security#opt-in-shared-secrets).
-
-### Headless Linux storage
-
-`secrets bootstrap` runs as you, never uses `sudo`, and stores only disposable
-test items. One may stay until doctor verifies persistence. Secret Service
-bootstrap requires `secret-tool`, `busctl`, and a provider such as
-`gnome-keyring` with a default collection. From a background shell, point it at
-your session bus:
-
-```bash
-env -i HOME=$HOME PATH=$PATH XDG_RUNTIME_DIR=/run/user/$(id -u) canonfig secrets bootstrap
-```
-
-If `/run/user/<uid>/bus` does not exist, run `sudo loginctl enable-linger
-<user>`. The login keyring must be unlocked, which a password login does. When
-bootstrap can identify the provider and its default collection, it saves a
-test credential for the restart check. After Secret Service restarts or you
-log in again, run `canonfig doctor` with the same keyring unlocked. See the
-[credentials probe](/docs/reference/diagnostics#credentials) for how to read
-the result.
-
-On a machine without Secret Service, you can choose unencrypted files with
-mode `0600` instead. Shared secrets still require a secure store.
-
-```bash
-CANONFIG_LOCAL_CREDENTIAL_ROOT="$HOME/.canonfig/credentials" canonfig secrets bootstrap
-```
 
 See [Run Canonfig unattended](/docs/how-to/run-unattended#headless-linux-credential-storage).
 

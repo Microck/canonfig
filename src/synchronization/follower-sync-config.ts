@@ -71,22 +71,6 @@ export const FollowerConfigurationFields = Schema.Struct({
   cacheDirectory: Schema.NonEmptyString,
   stateLocation: Schema.NonEmptyString,
   agentPolicy: AgentPolicy,
-  /**
-   * How this follower keeps its credential, recorded at enrollment.
-   *
-   * The policy was selected only by `CANONFIG_LOCAL_CREDENTIAL_ROOT` in the
-   * environment, which a native scheduled job does not carry, so a follower
-   * enrolled under the local-file policy had no credential during a scheduled
-   * run. Recording it here makes the enrolled configuration the authority
-   * rather than whatever environment happens to be present.
-   */
-  credentialPolicy: Schema.optional(Schema.Union([
-    Schema.Struct({ kind: Schema.Literal("secure-store") }),
-    Schema.Struct({
-      kind: Schema.Literal("local-file"),
-      path: Schema.NonEmptyString,
-    }),
-  ])),
   /** Last authorized profile-level default schedule, inherited when no override is set. */
   scheduleDefault: Schema.optional(ScheduleDefaultSchema),
   /**

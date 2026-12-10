@@ -146,7 +146,6 @@ const invokeExecutable = (
     environment: {
       ...process.env,
       HOME: homeRoot,
-      DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/canonfig-release-validation-bus",
       PATH: `${dirname(executable)}:${process.env.PATH ?? ""}`,
     },
     timeoutMilliseconds: 60_000,
@@ -167,7 +166,7 @@ const validatePackageMetadata = (metadataPath: string): void => {
     fail("package bin must map canonfig to dist/runtime/main.js");
   }
   const runtimeDependencies = Object.keys(metadata.dependencies).sort();
-  // Sigstore verifies Fleet Update provenance. Koffi opens native Windows directory handles.
+  // Sigstore verifies Fleet Update provenance.
   // Yauzl extracts verified zip binary tool archives.
   const expectedRuntimeDependencies = [
     "@canonfig/effect-platform-node-shared",
@@ -175,7 +174,6 @@ const validatePackageMetadata = (metadataPath: string): void => {
     "@sigstore/bundle",
     "effect",
     "jsonc-parser",
-    "koffi",
     "selfsigned",
     "sigstore",
     "smol-toml",

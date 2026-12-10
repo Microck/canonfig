@@ -143,6 +143,6 @@ export const installBinaryArtifact = Effect.fn("BinaryArtifact.install")(functio
     }
     return yield* new BinaryArtifactError({ message: "Binary destination is occupied; move the existing executable aside explicitly before installation" });
   }
-  yield* machine.atomicWrite({ path, anchor: home, content: bytes, mode: 0o755, noReplace: true });
+  yield* machine.atomicWrite({ path, content: bytes, mode: 0o755, noReplace: true });
   return { path, digest };
 });

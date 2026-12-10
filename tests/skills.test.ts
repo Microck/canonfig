@@ -41,13 +41,13 @@ describe("Canonfig skill structure and disclosure", () => {
 
 describe("Canonfig skill safety and platform contracts", () => {
   it.each([
-    { platform: "Linux", credentialProvider: "Secret Service", scheduler: "systemd user timer" },
-    { platform: "macOS", credentialProvider: "Keychain", scheduler: "launchd user agent" },
-    { platform: "Windows", credentialProvider: "Credential Manager", scheduler: "per-user Task Scheduler" },
-  ])("documents platform boundaries for $platform", ({ credentialProvider, scheduler }) => {
-    expect(multiMachine).toContain(credentialProvider);
+    { platform: "Linux", credentialDirectory: "$XDG_DATA_HOME/canonfig/credentials", scheduler: "systemd user timer" },
+    { platform: "macOS", credentialDirectory: "~/Library/Application Support/canonfig/credentials", scheduler: "launchd user agent" },
+    { platform: "Windows", credentialDirectory: "%LOCALAPPDATA%\\canonfig\\credentials", scheduler: "per-user Task Scheduler" },
+  ])("documents platform boundaries for $platform", ({ credentialDirectory, scheduler }) => {
+    expect(multiMachine).toContain(credentialDirectory);
     expect(multiMachine).toContain(scheduler);
-    expect(setupSource).toContain(credentialProvider);
+    expect(setupSource).toContain("private");
   });
 
   it("protects secrets, trust pins, drift, and interrupted-run recovery", () => {

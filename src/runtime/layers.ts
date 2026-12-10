@@ -3,7 +3,6 @@ import { readFollowerFleet } from "./follower-fleet-update.ts";
 import { readFleetUpdate, recordMachineHealth } from "../enrollment/fleet-update.ts";
 import type { DoctorSourceReport } from "../domain/fleet-update.ts";
 import { reportMachineHealth } from "../enrollment/follower-client.ts";
-import { runtimeCredentialPolicy } from "./credential-policy.ts";
 import { runtimeStateLayer } from "./state-layer.ts";
 import {
   createPrivateKey,
@@ -53,7 +52,6 @@ import { MachineState } from "../machine/machine-state.service.ts";
 import { linuxMachineStateLayer } from "../machine/linux.layer.ts";
 import { macosMachineStateLayer } from "../machine/macos.layer.ts";
 import { windowsMachineStateLayer } from "../machine/windows.layer.ts";
-import { nativeSecretStoreLayer } from "../secrets/native-secret-store.ts";
 import { clearTransferredSecrets } from "../secrets/secret-store.ts";
 import { synchronizeSharedSecrets } from "../secrets/secret-client.ts";
 import { secretFailureCategory } from "../secrets/cli.ts";
@@ -332,8 +330,7 @@ const effectiveScheduleInput = (
 
 /** How the Source can run unattended; appended where its keys are unreachable. */
 const supervisedSourceModes =
-  "Unlock the Source credential store in the session that runs the service, then supervise it with `canonfig source service install`. "
-  + "Linux linger (`loginctl enable-linger <user>`) extends the user manager lifecycle to boot and logout, but does not unlock an encrypted login keyring. Verify `canonfig source service status` reports `serving: true` in the intended mode";
+  "Check that this user's private credential directory is readable, then supervise the Source with `canonfig source service install` and verify `canonfig source service status` reports `serving: true`";
 
 /** Source commands; `folder` is the Canonical Folder that holds the state database. */
 const sourceCommandsLayer = (folder: string): Layer.Layer<
@@ -1042,14 +1039,7 @@ const followerCommandsLayer = (
             }
             const profile = Schema.decodeUnknownSync(ProfileId)(profiles[0]);
             const source = prepared.source;
-            const capability = yield* mapFailure(machine.credentialCapability());
-            const enrolledCredentialPolicy:
-              FollowerSynchronizationConfiguration["credentialPolicy"] =
-                capability.kind === "local-file"
-                  // MachinePath is a struct, not a string: take its absolute
-                  // path rather than stringifying the object.
-                  ? { kind: "local-file", path: capability.path.absolute }
-                  : { kind: "secure-store" };
+
             // Same identity again (a new invitation for the same name) is a
             // credential rotation: the follower-owned settings stay. A new
             // identity starts from defaults, and the reply lists every
@@ -1098,9 +1088,6 @@ const followerCommandsLayer = (
               cacheDirectory: join(dirname(statePath), "cache"),
               stateLocation: statePath,
               agentPolicy: "deterministic-only" as const,
-              // Record how this machine keeps its credential, so a later run
-              // does not have to rediscover it from the environment.
-              credentialPolicy: enrolledCredentialPolicy,
               lifecycle: { _tag: "Finalizing", previous: previous === undefined || previousSource === undefined
                 ? undefined : { ...Schema.decodeUnknownSync(FollowerConfigurationFields)(previous), sourceIdentity: previousSource } },
               scheduledInvocation: {
@@ -1976,23 +1963,15 @@ const shareDoctorReport = (
     return yield* share(record, { status: "recorded", detail: "recorded for this Source's Machines view" }, (error) => error.message);
   });
 
-const machineLayer = (statePath: string): Layer.Layer<MachineState> => {
-  // The enrolled policy wins: it is what a scheduled run has to rely on.
-  const credentialPolicy = runtimeCredentialPolicy(statePath);
-  const base = (() => {
-    switch (process.platform) {
-      case "darwin":
-        return macosMachineStateLayer({ credentialPolicy });
-      case "win32":
-        return windowsMachineStateLayer({ credentialPolicy });
-      default:
-        return linuxMachineStateLayer({ credentialPolicy });
-    }
-  })();
-  // Every runtime consumer must understand the references written by the
-  // shared-secret CLI. On macOS this also keeps credential values off argv by
-  // using the versioned keychain-hex codec for enrollment and secret bindings.
-  return nativeSecretStoreLayer(base);
+const machineLayer = (): Layer.Layer<MachineState> => {
+  switch (process.platform) {
+    case "darwin":
+      return macosMachineStateLayer();
+    case "win32":
+      return windowsMachineStateLayer();
+    default:
+      return linuxMachineStateLayer();
+  }
 };
 
 /**
@@ -2001,9 +1980,8 @@ const machineLayer = (statePath: string): Layer.Layer<MachineState> => {
  * database and the source and follower command graphs for no reason.
  */
 export const runtimeMachineLayer = (
-  options: RuntimeLayerOptions = {},
-): Layer.Layer<MachineState> =>
-  machineLayer(options.statePath ?? join(homedir(), ".canonfig", "state.sqlite"));
+  _options: RuntimeLayerOptions = {},
+): Layer.Layer<MachineState> => machineLayer();
 
 export const runtimeLayer = (
   options: RuntimeLayerOptions = {},

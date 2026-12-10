@@ -21,19 +21,10 @@ import { resolveSecretBindings } from "../../src/secrets/secret-bindings.ts";
 function machineRuntime(home: string) {
   const folder = join(home, ".canonfig");
   const statePath = join(folder, "state.sqlite");
-  const files = linuxMachineStateLayer({
+  const machine = linuxMachineStateLayer({
     environment: [{ name: "HOME", value: home }, { name: "PATH", value: "/usr/bin:/bin" }],
-    credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+    credentialDirectory: join(home, "credentials"),
   });
-  // A disposable credential backend exercises real storage and transfer. Native
-  // provider selection and refusal of plaintext stores have separate coverage.
-  const machine = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
-    ...service,
-    credentialCapability: () => Effect.succeed({
-      kind: "secure-noninteractive" as const, provider: "secret-service" as const,
-      verification: "provider-presence" as const,
-    }),
-  }))).pipe(Layer.provide(files));
   // Enrollment shares the runtime's own StateRepository. runtimeLayer creates the state folder before opening
   // the database, while Layer.merge builds siblings concurrently, so a second bare repository layer could open
   // state.sqlite before the folder exists ("unable to open database file"). A layer reference is built once per

@@ -34,7 +34,6 @@ export interface EnsureDirectoryInput {
 /** A file source is copied with bounded memory and verified before replacement. */
 export type FileContent = Uint8Array | {
   readonly file: string;
-  readonly anchor?: string | undefined;
   readonly digest: ContentDigest;
   readonly maximumBytes?: number | undefined;
 };
@@ -45,8 +44,6 @@ export const FilePermissionSnapshot = Schema.Union([
   Schema.Struct({
     platform: Schema.Literal("windows"),
     mode: Schema.Int,
-    /** Owner, group and DACL, including inheritance flags. Audit rules are not captured. */
-    securityDescriptor: Schema.NonEmptyString,
   }),
 ]);
 export type FilePermissionSnapshot = typeof FilePermissionSnapshot.Type;
@@ -59,13 +56,6 @@ export type FilePermissionPolicy =
 export type AtomicWriteInput = {
   readonly path: MachinePath;
   readonly content: FileContent;
-  /**
-   * Publish only into the existing directory reached from this one through
-   * real directories, never a link (see `anchored-directory.ts`).
-   * Parents must already exist unless `createAnchoredParents` is set.
-   */
-  readonly anchor?: MachinePath | undefined;
-  readonly createAnchoredParents?: boolean | undefined;
   /** Fail with EEXIST instead of replacing a file already at `path`; publication is a hard link. */
   readonly noReplace?: boolean | undefined;
 } & FilePermissionPolicy;
@@ -95,13 +85,10 @@ export interface ReadFileInput {
   readonly maximumBytes: number;
   /** Read only this leading byte count; maximumBytes still bounds the whole file. */
   readonly prefixBytes?: number;
-  /** Read only a file reached from this directory through real directories, never a link. */
-  readonly anchor?: MachinePath | undefined;
 }
 
 export interface RemoveFileInput {
   readonly path: MachinePath;
-  readonly anchor?: MachinePath | undefined;
   /**
    * Remove only while `path` still names this file; leave whatever else is
    * there, or nothing, alone. Rollback uses it so it never deletes a file
@@ -112,12 +99,10 @@ export interface RemoveFileInput {
 
 export interface RemoveEmptyDirectoryInput {
   readonly path: MachinePath;
-  readonly anchor?: MachinePath | undefined;
 }
 
 export interface RemoveTemporaryEntriesInput {
   readonly directory: MachinePath;
-  readonly anchor?: MachinePath | undefined;
   /** Also clean every directory beneath it, without following links. */
   readonly recursive: boolean;
 }
@@ -147,7 +132,6 @@ export type SafeRootMutation =
 
 export interface SafeRootMutationInput {
   readonly root: MachinePath;
-  readonly anchor?: MachinePath | undefined;
   readonly path: MachinePath;
   readonly mutation: SafeRootMutation;
 }
@@ -186,7 +170,6 @@ export interface MachineDirectoryEntry {
 export type SetPermissionsInput = {
   readonly path: MachinePath;
   readonly identity?: FileIdentity | undefined;
-  readonly anchor?: MachinePath | undefined;
 } & (
   | { readonly mode: number; readonly permissions?: never }
   | { readonly mode?: never; readonly permissions: FilePermissionSnapshot }
@@ -247,20 +230,10 @@ export interface ProcessResult {
 
 export interface DigestFileInput {
   readonly path: MachinePath;
-  readonly anchor?: MachinePath | undefined;
   readonly maximumBytes?: number | undefined;
 }
 
 export type CredentialStorageCapability =
-  | {
-    readonly kind: "secure-noninteractive";
-    readonly provider: "secret-service" | "keychain" | "credential-manager";
-    /**
-     * How the capability was established: a disposable write probe in the
-     * current session, or only provider presence. Presence is not permission.
-     */
-    readonly verification: "session-probe" | "provider-presence";
-  }
   | {
     readonly kind: "local-file";
     readonly path: MachinePath;
@@ -269,10 +242,6 @@ export type CredentialStorageCapability =
     readonly kind: "unavailable";
     readonly recovery: string;
   };
-
-export type CredentialPolicy =
-  | { readonly kind: "secure-store" }
-  | { readonly kind: "local-file"; readonly path: string };
 
 export interface StoreCredentialInput {
   readonly name: string;
@@ -436,13 +405,12 @@ export interface SchedulerBackend {
 }
 
 export interface LinuxMachineStateOptions {
-  readonly credentialPolicy?: CredentialPolicy | undefined;
+  /** Override the outside-folder private credentials directory (defaults to XDG data dir). */
+  readonly credentialDirectory?: string | undefined;
+  /** Test seam: when false, reports private credential storage unavailable. */
+  readonly credentialAvailable?: boolean | undefined;
   readonly environment?: ReadonlyArray<ProcessEnvironmentEntry> | undefined;
   readonly schedulerBackend?: SchedulerBackend | undefined;
-  /** Test seam invoked after the managed root is opened but before traversal. */
-  readonly beforeSafeRootMutation?: (() => Promise<void>) | undefined;
-  /** Selects the descriptor-relative or rename-isolated safe-root implementation. */
-  readonly safeRootMutationStrategy?: "descriptor" | "portable" | undefined;
 }
 
 export interface FileDigest {

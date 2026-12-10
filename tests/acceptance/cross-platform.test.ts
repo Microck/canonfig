@@ -232,7 +232,7 @@ const machineFixture = (
     }
     : { HOME: home, PATH: path };
   const options = {
-    credentialPolicy: { kind: "local-file" as const, path: credentials },
+    credentialDirectory: credentials,
     environment: Object.entries(environment).map(([name, value]) => ({ name, value })),
     schedulerBackend: scheduler,
   };

@@ -169,7 +169,7 @@ it.skipIf(process.platform === "win32").each([false, true])("observes the same q
         { name: "HOME", value: join(root, "home") }, { name: "PATH", value: join(root, "bin") },
         { name: "XDG_CONFIG_HOME", value: join(root, "config") }, { name: "XDG_DATA_HOME", value: join(root, "data") },
         { name: "XDG_CACHE_HOME", value: join(root, "cache") },
-      ], credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+      ], credentialDirectory: join(root, "credentials"),
     });
     const base = context(undefined);
     const observe = () => Effect.runPromise(observeFollowerResource({ resource: base.resource }, desired, qualification).pipe(Effect.provide(machine)));

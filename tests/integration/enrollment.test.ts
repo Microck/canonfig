@@ -94,10 +94,7 @@ const machineLayer = (root: string) =>
       { name: "HOME", value: join(root, "home") },
       { name: "PATH", value: join(root, "bin") },
     ],
-    credentialPolicy: {
-      kind: "local-file",
-      path: join(root, "credentials"),
-    },
+    credentialDirectory: join(root, "credentials"),
   });
 
 const sourceApplicationLayer = (
@@ -363,7 +360,7 @@ describe("loopback HTTPS enrollment", () => {
         const machine = linuxMachineStateLayer({ environment: [
           {name:"HOME",value:${JSON.stringify(join(setup.root, "source", "home"))}},
           {name:"PATH",value:${JSON.stringify(join(setup.root, "source", "bin"))}}
-        ], credentialPolicy:{kind:"local-file",path:${JSON.stringify(join(setup.root, "source", "credentials"))}} });
+        ], credentialDirectory:${JSON.stringify(join(setup.root, "source", "credentials"))} });
         const runtime = ManagedRuntime.make(EnrollmentLive.pipe(
           Layer.provideMerge(stateRepositoryLayer(${JSON.stringify(setup.sourceDatabase)})), Layer.provideMerge(machine)));
         try { await runtime.runPromise(Effect.flatMap(Enrollment, service => service.source())); }
@@ -723,7 +720,7 @@ describe("loopback HTTPS enrollment", () => {
         { name: "HOME", value: join(setup.root, "home") },
         { name: "PATH", value: join(setup.root, "bin") },
       ],
-      credentialPolicy: { kind: "secure-store" },
+      credentialAvailable: false,
     });
     const refused = await Effect.runPromise(Effect.flip(
       enrollFollower({ invitation: grant, followerName: "No Store Host" }).pipe(
@@ -748,7 +745,7 @@ describe("loopback HTTPS enrollment", () => {
         { name: "HOME", value: join(setup.root, "source-no-store-home") },
         { name: "PATH", value: join(setup.root, "bin") },
       ],
-      credentialPolicy: { kind: "secure-store" },
+      credentialAvailable: false,
     });
     const runtime = ManagedRuntime.make(
       sourceApplicationLayer(

@@ -48,8 +48,10 @@ canonfig --version
 canonfig doctor --no-input
 ```
 
-check the `credentials` result before continuing. canonfig uses Secret Service
-on linux, Keychain on macos, and Credential Manager on windows.
+check the `credentials` result before continuing. canonfig stores credentials
+in private owner-only files outside `~/.canonfig/` (`$XDG_DATA_HOME/canonfig/credentials`
+on linux, `~/Library/Application Support/canonfig/credentials` on macos, and
+`%LOCALAPPDATA%\canonfig\credentials` on windows).
 
 ## set up with an agent
 

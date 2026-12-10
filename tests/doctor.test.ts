@@ -380,18 +380,16 @@ describe("doctor local credential evidence", () => {
     });
   });
 
-  it("proves a present provider with a disposable write that it then removes", async () => {
-    const presence = {
-      kind: "secure-noninteractive",
-      provider: "secret-service",
-      verification: "provider-presence",
+  it("proves private credential storage with a disposable write that it then removes", async () => {
+    const local = {
+      kind: "local-file",
+      path: { platform: "linux", absolute: "/tmp/canonfig-doctor-creds" },
     } as const;
-    // An in-memory credential store standing in for the Secret Service.
     const stored = new Map<string, string>();
     const working = await run({
-      credentialCapability: () => Effect.succeed(presence),
+      credentialCapability: () => Effect.succeed(local),
       storeCredential: (input) => Effect.sync(() => {
-        const reference = Schema.decodeUnknownSync(CredentialReference)(`secret-service:${input.name}`);
+        const reference = Schema.decodeUnknownSync(CredentialReference)(`local-file:/tmp/canonfig-doctor-creds/${input.name}`);
         stored.set(reference, Redacted.value(input.value));
         return reference;
       }),
@@ -404,36 +402,34 @@ describe("doctor local credential evidence", () => {
     });
     expect(stored.size).toBe(0);
 
-    const locked = await run({
-      credentialCapability: () => Effect.succeed(presence),
+    const unwritable = await run({
+      credentialCapability: () => Effect.succeed(local),
       storeCredential: () => Effect.fail(new HumanActionRequiredError({
-        action: "unlock the Secret Service collection",
+        action: "write private credential",
         recovery: "fixture",
       })),
     });
-    expect(probe(locked, "credentials")).toMatchObject({
+    expect(probe(unwritable, "credentials")).toMatchObject({
       status: "warning",
-      message: expect.stringContaining("could not save a test value in this machine's credential store"),
+      message: expect.stringContaining("could not save a test value in this machine's private credential directory"),
       details: { verification: "session-probe-failed", reason: expect.stringContaining("store:") },
     });
   });
 });
 
 describe("readiness evidence", () => {
-  it.each(["secret-service", "keychain", "credential-manager"] as const)(
-    "reports %s as verified when a session probe proved the write",
-    (provider) => {
-      const result = credentialReadiness({
-        kind: "secure-noninteractive", provider, verification: "session-probe",
-      });
-      expect(result.status).toBe("pass");
-      expect(result.details).toMatchObject({
-        verification: "session-probe",
-        writeAccessVerified: true,
-        unattendedAccessVerified: true,
-      });
-    },
-  );
+  it("reports private credential storage as verified when a session probe succeeds", () => {
+    const result = credentialReadiness({
+      kind: "local-file",
+      path: { platform: "linux", absolute: "/private/fixture" },
+    });
+    expect(result.status).toBe("pass");
+    expect(result.details).toMatchObject({
+      verification: "session-probe",
+      writeAccessVerified: true,
+      unattendedAccessVerified: true,
+    });
+  });
 
   it("passes the capability recovery through without exposing local credential paths", () => {
     const result = credentialReadiness({

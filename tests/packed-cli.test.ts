@@ -181,7 +181,6 @@ const environmentFor = (
     XDG_DATA_HOME: resolve(target.home, ".local", "share"),
     XDG_CACHE_HOME: resolve(target.home, ".cache"),
     TMPDIR: process.env.TMPDIR ?? tmpdir(),
-    CANONFIG_LOCAL_CREDENTIAL_ROOT: resolve(target.home, ".canonfig-credentials"),
     // This file spawns the packed CLI around a hundred times, and each cold
     // start spends most of its ~1.4s compiling the same modules. Node's
     // on-disk compile cache keeps the bytecode between spawns (about 25% off
@@ -189,7 +188,6 @@ const environmentFor = (
     // lives under packedRoot so afterAll removes it.
     NODE_COMPILE_CACHE: compileCache,
     PATH: [target.bin, fixtureBin].join(delimiter),
-    DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/canonfig-packed-test-bus",
   };
   // Windows processes need these to start at all; nothing else of the host's
   // environment reaches the CLI.
@@ -794,35 +792,20 @@ describe("packed Canonfig executable", () => {
     expect(plan.data).toMatchObject({ revision: packedRevision, notInstalled: ["claude-code", "codex"] });
   });
 
-  it("resolves the enrolled credential policy without the environment", () => {
-    // A native scheduled job carries no environment, and the local-file policy
-    // used to be selected only by CANONFIG_LOCAL_CREDENTIAL_ROOT, so a follower
-    // enrolled under it had no credential during a scheduled run and every
-    // fire failed. The enrolled configuration is the authority now.
-    const withoutEnvironment = invoke(
-      transport,
-      ["status", "--json"],
-      { CANONFIG_LOCAL_CREDENTIAL_ROOT: undefined },
-    );
-    expect(withoutEnvironment.status, withoutEnvironment.stderr).toBe(0);
-    expect(JSON.parse(withoutEnvironment.stdout).data.follower.name).toBe(
+  it("resolves private credentials outside ~/.canonfig/ without extra env overrides", () => {
+    const status = invoke(transport, ["status", "--json"]);
+    expect(status.status, status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout).data.follower.name).toBe(
       "packed-transport-follower",
     );
 
-    // A plan needs the credential to authenticate to the source, so this is
-    // the assertion that actually exercises credential resolution.
-    const planned = invoke(
-      transport,
-      ["sync", "--plan", "--json"],
-      { CANONFIG_LOCAL_CREDENTIAL_ROOT: undefined },
-    );
+    const planned = invoke(transport, ["sync", "--plan", "--json"]);
     expect(planned.status, planned.stderr).toBe(0);
 
     // Conflicting environment hints must not replace the enrolled authority.
     const diagnosed = invoke(transport, [
       "doctor", "--no-input", "--timeout-ms", "5000", "--json",
     ], {
-      CANONFIG_LOCAL_CREDENTIAL_ROOT: undefined,
       CANONFIG_SOURCE_ENDPOINT: "https://127.0.0.1:9",
       CANONFIG_SOURCE_TLS_FINGERPRINT: "0".repeat(64),
       CANONFIG_SOURCE_CREDENTIAL_REFERENCE: "local-file:/missing-doctor-fixture",
@@ -1217,7 +1200,7 @@ describe("packed Canonfig executable", () => {
       noInput: true,
       probes: expect.arrayContaining([
         expect.objectContaining({ name: "source", status: "pass" }),
-        expect.objectContaining({ name: "credentials", status: "warning" }),
+        expect.objectContaining({ name: "credentials", status: "pass" }),
       ]),
     });
 

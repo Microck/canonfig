@@ -112,7 +112,7 @@ const machine = (wrap: (base: Layer.Layer<MachineState>) => Layer.Layer<MachineS
   const statePath = join(folder, "state.sqlite");
   const machineLayer = wrap(linuxMachineStateLayer({
     environment: [{ name: "HOME", value: home }, { name: "XDG_CACHE_HOME", value: join(home, ".cache") }],
-    credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+    credentialDirectory: join(home, "credentials"),
   }));
   const layer = SynchronizationLive.pipe(
     Layer.provideMerge(stateRepositoryLayer(statePath)),

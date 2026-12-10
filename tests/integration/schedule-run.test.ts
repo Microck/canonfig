@@ -50,7 +50,7 @@ const fixture = () => {
   const scheduler = new SessionScheduler();
   const machine = linuxMachineStateLayer({
     environment: [{ name: "HOME", value: root }, { name: "PATH", value: "/usr/bin:/bin" }],
-    credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+    credentialDirectory: join(root, "credentials"),
     schedulerBackend: scheduler,
   });
   return {

@@ -172,10 +172,9 @@ export const synchronizationRoutes = Effect.gen(function*() {
           try: () => realpath(target.folder),
           catch: (cause) => invalid(String(cause)),
         });
-        const anchor = yield* machine.normalizePath({ path: root });
         const readConfig = (relativePath: string, prefixBytes?: number) => Effect.gen(function*() {
           const path = yield* machine.normalizePath({ path: join(root, relativePath) });
-          return yield* machine.readFile({ path, anchor, maximumBytes: maximumAuthoringBytes, prefixBytes }).pipe(
+          return yield* machine.readFile({ path, maximumBytes: maximumAuthoringBytes, prefixBytes }).pipe(
             Effect.catchTag("MachineFilesystemError", (error) => error.message.startsWith("ENOENT:")
               ? Effect.succeed(undefined) : Effect.fail(error)),
           );
@@ -242,9 +241,8 @@ export const synchronizationRoutes = Effect.gen(function*() {
           Effect.flatMap((value) => Schema.decodeUnknownEffect(ExportResult)(value)),
           Effect.mapError((error) => error instanceof CliCommandFailure ? error : invalid("Export returned an invalid archive receipt.")),
         );
-        // Read through the same anchored, bounded file reader as export. Check the exact published bytes.
         const path = yield* machine.normalizePath({ path: exported.output });
-        const archive = yield* machine.readFile({ path, anchor: home, maximumBytes: 256 * 1024 * 1024 });
+        const archive = yield* machine.readFile({ path, maximumBytes: 256 * 1024 * 1024 });
         if (sha256BytesHex(archive) !== exported.sha256) {
           return yield* invalid("The exported archive changed before download. Export again.");
         }

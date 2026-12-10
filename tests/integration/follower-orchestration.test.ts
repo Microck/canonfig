@@ -122,7 +122,7 @@ const machineLayer = (
       { name: "HOME", value: join(root, "home") },
       { name: "PATH", value: [join(root, "bin"), ...options.path ?? []].join(":") },
     ],
-    credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+    credentialDirectory: join(root, "credentials"),
     schedulerBackend: options.schedulerBackend,
   });
 

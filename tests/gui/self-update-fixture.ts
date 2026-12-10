@@ -53,7 +53,7 @@ export async function createGuiSelfUpdateFixture(options: {
     XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"),
     XDG_STATE_HOME: join(home, ".state"), XDG_RUNTIME_DIR: join(home, "runtime"),
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(home, "runtime", "bus")}`,
-    CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"), CANONFIG_LOG: "off" };
+    XDG_DATA_HOME: join(home, "credentials"), CANONFIG_LOG: "off" };
   for (const key of Object.keys(env)) {
     if (/^npm_config_/iu.test(key) || ["NPM_TOKEN", "NODE_AUTH_TOKEN", "NODE_OPTIONS"].includes(key.toUpperCase())) delete env[key];
   }

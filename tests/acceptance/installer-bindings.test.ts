@@ -55,7 +55,7 @@ const fixture = () => {
     ...process.env, HOME: home, USERPROFILE: home, XDG_CACHE_HOME: join(home, ".cache"),
     APPDATA: join(home, "AppData", "Roaming"), LOCALAPPDATA: join(home, "AppData", "Local"), PATH: "",
   }).flatMap(([name, value]) => value === undefined || (name.toLowerCase() === "path" && name !== "PATH") ? [] : [{ name, value }]);
-  const options = { environment, credentialPolicy: { kind: "local-file" as const, path: join(home, "credentials") } };
+  const options = { environment, credentialDirectory: join(home, "credentials") };
   const layer = process.platform === "win32" ? windowsMachineStateLayer(options)
     : process.platform === "darwin" ? macosMachineStateLayer(options) : linuxMachineStateLayer(options);
   return { home, entry, output, layer };

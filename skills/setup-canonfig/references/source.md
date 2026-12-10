@@ -7,9 +7,9 @@ never both: an enrolled Follower refuses to become a Source (exit 2). Exit codes
 
 ## 1. Preflight and bootstrap plan
 
-Run `canonfig doctor --no-input --timeout-ms 5000 --json`. Confirm the native
-credential store is usable (Secret Service on Linux, Keychain on macOS,
-Credential Manager on Windows) because Source signing and TLS keys live there.
+Run `canonfig doctor --no-input --timeout-ms 5000 --json`. Confirm private
+credential storage outside `~/.canonfig/` is writable because Source signing
+and TLS keys live there.
 
 Plan without harness or import flags first so Canonfig lists what it detects:
 
