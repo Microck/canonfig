@@ -994,13 +994,16 @@ describe("agent resolution", () => {
       allowedOrigins: ["https://packages.example.test"],
     };
 
+    const pnpmTarget = join(directory, "pnpm.cjs");
     const pnpm = join(directory, "pnpm");
-    const yarn = join(directory, "yarn");
-    await Promise.all([pnpm, yarn].map(async (path) => {
+    const yarn = join(directory, "yarn.js");
+    const brew = join(directory, "brew");
+    await Promise.all([pnpmTarget, yarn, brew].map(async (path) => {
       await writeFile(path, "#!/bin/sh\nexit 0\n");
       await chmod(path, 0o755);
     }));
-    const expandedExecutables = [...allowedExecutables, pnpm, yarn];
+    await symlink(pnpmTarget, pnpm);
+    const expandedExecutables = [...allowedExecutables, pnpm, pnpmTarget, yarn, brew];
     const expandedTask = task(directory, {
       allowedExecutables: expandedExecutables,
       allowedOrigins: ["https://packages.example.test"],
@@ -1030,6 +1033,8 @@ describe("agent resolution", () => {
       [yarn, ["INSTALL", "--offline"]],
       [yarn, ["up", "--offline"]],
       [pnpm, ["install", "--registry=https://packages.example.test", "pkg"]],
+      [pnpmTarget, ["exec", "sh", "-c", "id"]],
+      [brew, ["install", "jq"]],
       [bun, ["install", "--offline"]],
       [pip, ["install", "-r", "./requirements.txt"]],
       [pip, ["install", "requests", "--offline"]],
@@ -1095,6 +1100,8 @@ describe("agent resolution", () => {
       "portal:../private-package",
       "workspace:../private-package",
       "pkg@file:../private-package",
+      "pkg@/private/package",
+      "@scope/pkg@../private-package",
       "--prefix=file:../private-package",
       "file:///etc/passwd",
     ]) {

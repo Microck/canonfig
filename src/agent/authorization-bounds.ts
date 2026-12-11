@@ -58,12 +58,25 @@ const posixShellExecutables = new Set([
  * commands. Denied before allowlist comparison so an agent cannot escape
  * executable allowlists through `sh`, `env`, `xargs`, `npx`, or `sudo`.
  */
+const normalizedPackageManager = (value: string): string => {
+  const base = normalizedCommand(value)
+    .replace(/^npm-cli\.js$/u, "npm")
+    .replace(/^npx-cli\.js$/u, "npx")
+    .replace(/^pnpm\.(?:cjs|mjs|js)$/u, "pnpm")
+    .replace(/^pnpx\.(?:cjs|mjs|js)$/u, "pnpx")
+    .replace(/^yarn\.(?:cjs|mjs|js)$/u, "yarn")
+    .replace(/^bunx\.(?:cjs|mjs|js)$/u, "bunx");
+  return /^pip(?:3(?:\.\d+(?:\.\d+)*)?|-3(?:\.\d+(?:\.\d+)*)?)?$/u.test(base)
+    ? "pip"
+    : base;
+};
+
 const nestedCommandLaunchers = new Set([
-  "at", "awk", "batch", "bazel", "bazelisk", "buck", "bun", "bundle", "bunx",
+  "at", "awk", "batch", "bazel", "bazelisk", "brew", "buck", "bun", "bundle", "bunx",
   "cargo", "ccl", "clisp", "cmd", "command", "compose", "cscript", "deno",
   "doas", "docker", "docker-compose", "dotnet", "env", "erl", "escript",
   "exec", "expect", "fd", "find", "flock", "gawk", "git", "gmake", "go",
-  "gradle", "groovy", "guile", "helm", "hg", "java", "javaw", "jshell",
+  "gradle", "groovy", "guile", "helm", "hg", "homebrew", "java", "javaw", "jshell",
   "julia", "just", "kubectl", "login", "logon", "ltrace", "lua", "luajit",
   "mage", "make", "mawk", "mix", "mshta", "mvn", "nerdctl", "nice", "ninja",
   "nohup", "npx", "open", "osascript", "parallel", "perf", "perl", "php",
@@ -76,7 +89,7 @@ const nestedCommandLaunchers = new Set([
 
 /** True when the executable runs nested commands that coarse allowlists cannot bound. */
 export const isNestedCommandLauncher = (value: string): boolean =>
-  nestedCommandLaunchers.has(normalizedCommand(value));
+  nestedCommandLaunchers.has(normalizedPackageManager(value));
 
 export const isScriptInterpreter = (value: string): boolean => {
   const command = normalizedCommand(value);
@@ -191,17 +204,7 @@ const systemdPowerStateTargets = new Set([
   "runlevel6.target",
 ]);
 
-const normalizedPackageManager = (value: string): string => {
-  const base = normalizedCommand(value)
-    .replace(/^npm-cli\.js$/u, "npm")
-    .replace(/^pnpm\.(?:cjs|js)$/u, "pnpm")
-    .replace(/^yarn\.js$/u, "yarn");
-  return /^pip(?:3(?:\.\d+(?:\.\d+)*)?|-3(?:\.\d+(?:\.\d+)*)?)?$/u.test(base)
-    ? "pip"
-    : base;
-};
-
-const managedPackageManagers = new Set(["npm", "uv", "pip", "brew"]);
+const managedPackageManagers = new Set(["npm", "uv", "pip"]);
 
 const npmAllowedSubcommands = new Set([
   "install", "i", "ci", "uninstall", "remove", "rm", "update", "up",
@@ -216,10 +219,7 @@ const uvPipAllowedSubcommands = new Set([
 const uvToolAllowedSubcommands = new Set([
   "install", "uninstall", "upgrade", "list", "dir",
 ]);
-const brewAllowedSubcommands = new Set([
-  "install", "reinstall", "uninstall", "remove", "upgrade", "update",
-  "list", "ls", "info", "search", "outdated", "--prefix",
-]);
+
 
 const infoOnlyFlags = new Set(["--version", "-v", "-V", "--help", "-h"]);
 const booleanLiteralPattern = /^(?:true|false|0|1|yes|no|null)$/iu;
@@ -248,12 +248,7 @@ const allowedPackageManagerFlags = new Map<
     ]),
     valueFlags: new Set(["--index-url", "-i", "--default-index", "--target", "--prefix"]),
   }],
-  ["brew", {
-    booleanFlags: new Set([
-      "--json", "--json=v2", "--quiet", "-q", "--formula", "--cask", "--installed",
-    ]),
-    valueFlags: new Set([]),
-  }],
+
 ]);
 
 const subcommandPrefixLength = (
@@ -263,9 +258,7 @@ const subcommandPrefixLength = (
   if (arguments_.length === 0) return undefined;
   const first = arguments_[0]!;
   if (arguments_.length === 1 && infoOnlyFlags.has(first)) return 1;
-  if (first.startsWith("-") && !(manager === "brew" && first === "--prefix")) {
-    return undefined;
-  }
+  if (first.startsWith("-")) return undefined;
   const second = arguments_[1];
   switch (manager) {
     case "npm":
@@ -277,8 +270,6 @@ const subcommandPrefixLength = (
       if (first === "pip" && second !== undefined && uvPipAllowedSubcommands.has(second)) return 2;
       if (first === "tool" && second !== undefined && uvToolAllowedSubcommands.has(second)) return 2;
       return undefined;
-    case "brew":
-      return brewAllowedSubcommands.has(first) ? 1 : undefined;
     default:
       return 0;
   }
@@ -342,9 +333,7 @@ const npmRegistrySubcommands = new Set([
   "install", "i", "ci", "update", "up", "outdated", "audit", "view", "info",
 ]);
 const pipRegistrySubcommands = new Set(["install", "download"]);
-const brewRegistrySubcommands = new Set([
-  "install", "reinstall", "upgrade", "update", "search", "info", "outdated",
-]);
+
 
 const hasExplicitRegistryFlag = (
   arguments_: ReadonlyArray<string>,
@@ -405,10 +394,6 @@ export const implicitPackageManagerOrigin = (
       return undefined;
     }
     return "https://pypi.org";
-  }
-  if (manager === "brew") {
-    if (first === undefined || !brewRegistrySubcommands.has(first)) return undefined;
-    return "https://formulae.brew.sh";
   }
   return undefined;
 };
@@ -563,6 +548,11 @@ const unwrapPathSpecifier = (value: string) => {
   const prefixed = /^(?:[^@\s/\\]+@)?(?:git\+file|file|link|portal|workspace):(.+)$/iu.exec(value);
   if (prefixed !== null) {
     return { value: prefixed[1]!, explicitPath: true };
+  }
+  // Unwrap aliased path specs such as pkg@/private/package or @scope/pkg@../private.
+  const aliasedPath = /^(?:@[^@\s/\\]+\/[^@\s/\\]+|[^@\s/\\]+)@((?:\/|~|[A-Za-z]:[\\/]|\.\.?[\\/]).+)$/u.exec(value);
+  if (aliasedPath !== null) {
+    return { value: aliasedPath[1]!, explicitPath: true };
   }
   return { value, explicitPath: false };
 };
