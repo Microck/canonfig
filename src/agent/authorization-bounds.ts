@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { access, realpath } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { Effect } from "effect";
 
@@ -149,6 +150,7 @@ export const derivedCapabilities = (
       || token === "rescue"
       || token === "0"
       || token === "6"
+      || systemdPowerStateTargets.has(token)
     )) {
       capabilities.add("reboot");
     }
@@ -157,6 +159,10 @@ export const derivedCapabilities = (
       || token === "reload"
       || token === "reload-or-restart"
       || token === "try-restart"
+      || token === "try-reload-or-restart"
+      || token === "isolate"
+      || token === "reenable"
+      || token === "preset"
       || token === "kickstart"
       || token === "start"
       || token === "stop"
@@ -167,6 +173,213 @@ export const derivedCapabilities = (
     }
   }
   return capabilities;
+};
+
+const systemdPowerStateTargets = new Set([
+  "reboot.target",
+  "poweroff.target",
+  "halt.target",
+  "shutdown.target",
+  "kexec.target",
+  "rescue.target",
+  "emergency.target",
+  "soft-reboot.target",
+  "ctrl-alt-del.target",
+  "sigpwr.target",
+  "runlevel0.target",
+  "runlevel1.target",
+  "runlevel6.target",
+]);
+
+const normalizedPackageManager = (value: string): string => {
+  const base = normalizedCommand(value)
+    .replace(/^npm-cli\.js$/u, "npm")
+    .replace(/^pnpm\.(?:cjs|js)$/u, "pnpm")
+    .replace(/^yarn\.js$/u, "yarn");
+  return /^pip(?:3(?:\.\d+(?:\.\d+)*)?|-3(?:\.\d+(?:\.\d+)*)?)?$/u.test(base)
+    ? "pip"
+    : base;
+};
+
+const optionTakesValue = new Set([
+  "-c",
+  "-i",
+  "--prefix",
+  "--directory",
+  "--project",
+  "--cwd",
+  "--config",
+  "--config-file",
+  "--cache",
+  "--cache-dir",
+  "--userconfig",
+  "--globalconfig",
+  "--registry",
+  "--index-url",
+  "--default-index",
+  "--extra-index-url",
+  "--python",
+]);
+
+const positionalArguments = (arguments_: ReadonlyArray<string>): ReadonlyArray<string> => {
+  const result: Array<string> = [];
+  for (let index = 0; index < arguments_.length; index += 1) {
+    const token = arguments_[index]!;
+    if (token === "--") {
+      result.push(...arguments_.slice(index + 1));
+      break;
+    }
+    if (token.startsWith("-")) {
+      if (!token.includes("=") && optionTakesValue.has(token.toLowerCase())) {
+        index += 1;
+      }
+      continue;
+    }
+    result.push(token);
+  }
+  return result;
+};
+
+const npmCommandRunners = new Set([
+  "exec", "x", "run", "run-script", "rum", "urn", "start", "stop", "restart",
+  "test", "t", "tst", "explore", "init", "create", "npx",
+]);
+const pnpmCommandRunners = new Set([
+  "exec", "dlx", "run", "run-script", "start", "stop", "restart",
+  "test", "t", "init", "create", "env",
+]);
+const yarnCommandRunners = new Set([
+  "exec", "dlx", "run", "start", "stop", "restart", "test", "node", "create",
+]);
+const bunPackageSubcommands = new Set([
+  "add", "install", "i", "remove", "rm", "uninstall", "update",
+  "pm", "info", "outdated", "list", "ls", "audit", "why",
+]);
+
+/**
+ * Package managers that also expose arbitrary command-execution subcommands
+ * (for example uv run python -c, npm exec -c, pnpm dlx, bun run, or bun script.js).
+ * Denied under the same nested-command-launcher rule so a package manager
+ * allowlisted for installs cannot escape executable bounds.
+ */
+export const isPackageManagerCommandRunner = (
+  executable: string,
+  arguments_: ReadonlyArray<string>,
+): boolean => {
+  const manager = normalizedPackageManager(executable);
+  const positionals = positionalArguments(arguments_).map((token) => token.toLowerCase());
+  const first = positionals[0];
+  const second = positionals[1];
+  switch (manager) {
+    case "npm":
+      return first !== undefined && npmCommandRunners.has(first);
+    case "pnpm":
+      return first !== undefined && pnpmCommandRunners.has(first);
+    case "yarn":
+      return first !== undefined && yarnCommandRunners.has(first);
+    case "bun": {
+      if (arguments_.some((token) =>
+        token === "-e" || token === "--eval" || token === "-p" || token === "--print"
+      )) {
+        return true;
+      }
+      return first !== undefined && !bunPackageSubcommands.has(first);
+    }
+    case "uv":
+      return first === "run"
+        || first === "x"
+        || first === "python"
+        || (first === "tool" && second === "run");
+    default:
+      return false;
+  }
+};
+
+const nodeRegistrySubcommands = new Set([
+  "install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall",
+  "add", "ci", "clean-install", "ic", "update", "up", "upgrade", "outdated", "audit",
+  "view", "info", "show", "v", "search", "s", "se", "find", "publish", "unpublish",
+  "pack", "login", "adduser", "whoami", "ping", "fund", "dist-tag", "owner", "access",
+  "token", "fetch", "patch", "import",
+]);
+const pipRegistrySubcommands = new Set(["install", "download", "wheel", "search", "index"]);
+const brewRegistrySubcommands = new Set([
+  "install", "reinstall", "upgrade", "update", "fetch", "search", "info", "outdated", "tap",
+]);
+
+const hasExplicitRegistryFlag = (
+  arguments_: ReadonlyArray<string>,
+  flags: ReadonlySet<string>,
+): boolean => {
+  for (let index = 0; index < arguments_.length; index += 1) {
+    const token = arguments_[index]!;
+    const separator = token.indexOf("=");
+    if (separator > 0) {
+      const name = token.slice(0, separator).toLowerCase();
+      const value = token.slice(separator + 1);
+      if (flags.has(name) && normalizeOrigin(value) !== undefined) return true;
+      continue;
+    }
+    if (flags.has(token.toLowerCase())) {
+      const next = arguments_[index + 1];
+      if (next !== undefined && normalizeOrigin(next) !== undefined) return true;
+    }
+  }
+  return false;
+};
+
+/**
+ * Returns the default registry origin a package manager implicitly contacts
+ * when no offline mode or explicit replacement registry flag is provided.
+ */
+export const implicitPackageManagerOrigin = (
+  executable: string,
+  arguments_: ReadonlyArray<string>,
+): string | undefined => {
+  const manager = normalizedPackageManager(executable);
+  const lowerArgs = arguments_.map((token) => token.toLowerCase());
+  const offline = lowerArgs.includes("--offline") || lowerArgs.includes("--no-index");
+  if (offline) return undefined;
+  const positionals = positionalArguments(arguments_).map((token) => token.toLowerCase());
+  const first = positionals[0];
+  const second = positionals[1];
+  if (manager === "npm" || manager === "pnpm" || manager === "bun" || manager === "yarn") {
+    if (first === undefined || !nodeRegistrySubcommands.has(first)) return undefined;
+    // Yarn v2+ ignores --registry, so only npm/pnpm/bun override the default registry via CLI flag.
+    if (manager !== "yarn" && hasExplicitRegistryFlag(arguments_, new Set(["--registry"]))) {
+      return undefined;
+    }
+    return "https://registry.npmjs.org";
+  }
+  if (manager === "pip") {
+    const outdatedList = first === "list" && lowerArgs.includes("--outdated");
+    if ((first === undefined || !pipRegistrySubcommands.has(first)) && !outdatedList) {
+      return undefined;
+    }
+    if (hasExplicitRegistryFlag(arguments_, new Set(["--index-url", "-i"]))) return undefined;
+    return "https://pypi.org";
+  }
+  if (manager === "uv") {
+    const needsRegistry = (first === "pip" && (
+      (second !== undefined && (pipRegistrySubcommands.has(second) || second === "compile" || second === "sync"))
+      || (second === "list" && lowerArgs.includes("--outdated"))
+    ))
+      || (first === "tool" && (second === "install" || second === "upgrade"))
+      || first === "sync"
+      || first === "lock"
+      || first === "add"
+      || first === "self";
+    if (!needsRegistry) return undefined;
+    if (hasExplicitRegistryFlag(arguments_, new Set(["--index-url", "-i", "--default-index"]))) {
+      return undefined;
+    }
+    return "https://pypi.org";
+  }
+  if (manager === "brew") {
+    if (first === undefined || !brewRegistrySubcommands.has(first)) return undefined;
+    return "https://formulae.brew.sh";
+  }
+  return undefined;
 };
 
 export type ProcessEnvironmentEntry = {
@@ -302,17 +515,39 @@ export const optionValue = (argument: string): string | undefined => {
   return separator > 0 ? argument.slice(separator + 1) : undefined;
 };
 
+const unwrapPathSpecifier = (value: string) => {
+  if (/^file:\/\//iu.test(value)) {
+    try {
+      return { value: fileURLToPath(value), explicitPath: true };
+    } catch {
+      return { value: value.slice("file://".length), explicitPath: true };
+    }
+  }
+  const scopedPrefixed = /^@[^@\s/\\]+\/[^@\s/\\]+@(?:file|link|portal|workspace):(.+)$/iu.exec(value);
+  if (scopedPrefixed !== null) {
+    return { value: scopedPrefixed[1]!, explicitPath: true };
+  }
+  const prefixed = /^(?:[^@\s/\\]+@)?(?:file|link|portal|workspace):(.+)$/iu.exec(value);
+  if (prefixed !== null) {
+    return { value: prefixed[1]!, explicitPath: true };
+  }
+  return { value, explicitPath: false };
+};
+
 export const argumentPath = (argument: string): string | undefined => {
-  const value = optionValue(argument) ?? argument;
-  if (value.length === 0 || value.startsWith("-")) return undefined;
-  if (normalizeOrigin(value) !== undefined) return undefined;
+  const raw = optionValue(argument) ?? argument;
+  if (raw.length === 0 || raw.startsWith("-")) return undefined;
+  if (normalizeOrigin(raw) !== undefined) return undefined;
+  const { value, explicitPath } = unwrapPathSpecifier(raw);
+  if (value.length === 0) return undefined;
   const optionName = argument.includes("=")
     ? argument.slice(0, argument.indexOf("=")).replace(/^-+/u, "")
     : undefined;
   const pathOption = optionName !== undefined
     && /(?:^|[-_])(?:output|path|file|dir|directory|destination|dest|target|prefix|root|cwd|config|cache|store|write)(?:$|[-_])/iu
       .test(optionName);
-  return pathOption
+  return explicitPath
+      || pathOption
       || posix.isAbsolute(value)
       || win32.isAbsolute(value)
       || value.startsWith(".")

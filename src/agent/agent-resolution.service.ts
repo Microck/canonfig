@@ -25,7 +25,9 @@ import {
   ensureAllowedOrigin,
   ensureAllowedPath,
   executableAllowed,
+  implicitPackageManagerOrigin,
   isNestedCommandLauncher,
+  isPackageManagerCommandRunner,
   isScriptInterpreter,
   resolvedExecutableIdentity,
   taskBounds,
@@ -171,13 +173,14 @@ const behaviorAuthorized = (
 
 const authorizeExecutableBehavior = (
   executable: string,
+  arguments_: ReadonlyArray<string>,
   workingDirectory: string,
   task: AgentTask,
   harness: AuthorizationBounds & AuthorizationEnvironment,
   deniedCapability: string,
 ): Effect.Effect<void, DeniedAgentCapabilityError> =>
   Effect.gen(function*() {
-    if (isNestedCommandLauncher(executable)) {
+    if (isNestedCommandLauncher(executable) || isPackageManagerCommandRunner(executable, arguments_)) {
       return yield* new DeniedAgentCapabilityError({
         capability: "nested-command-launcher",
         value: executable,
@@ -262,6 +265,7 @@ const resolveAuthorizedAction = (
     }
     yield* authorizeExecutableBehavior(
       executable,
+      action.arguments,
       workingDirectory,
       task,
       harness,
@@ -314,6 +318,14 @@ const resolveAuthorizedAction = (
         harness.allowedOrigins,
       );
     }
+    const implicitOrigin = implicitPackageManagerOrigin(executable, action.arguments);
+    if (implicitOrigin !== undefined) {
+      yield* ensureAllowedOrigin(
+        implicitOrigin,
+        task.allowedOrigins,
+        harness.allowedOrigins,
+      );
+    }
     return {
       ...action,
       executable,
@@ -359,38 +371,41 @@ const resolveAuthorizedVerification = (
         value: requestedExecutable,
       });
     }
+    const verificationArguments = task.verification.command.slice(1);
     yield* authorizeExecutableBehavior(
       executable,
+      verificationArguments,
       workingDirectory,
       task,
       harness,
       "verification-executable-behavior",
     );
-    const verificationArguments = task.verification.command.slice(1);
-    yield* Effect.forEach(
-      verificationArguments,
-      (argument) => {
-        const path = argumentPath(argument);
-        if (path !== undefined) {
-          return ensureAllowedPath(
-            path,
-            workingDirectory,
-            task.allowedPaths,
-            harness.allowedPaths,
-          );
-        }
-        return Effect.forEach(
-          argumentOrigins(argument),
-          (origin) => ensureAllowedOrigin(
-            origin,
-            task.allowedOrigins,
-            harness.allowedOrigins,
-          ),
-          { discard: true },
+    for (const argument of verificationArguments) {
+      const path = argumentPath(argument);
+      if (path !== undefined) {
+        yield* ensureAllowedPath(
+          path,
+          workingDirectory,
+          task.allowedPaths,
+          harness.allowedPaths,
         );
-      },
-      { discard: true },
-    );
+      }
+      for (const origin of argumentOrigins(argument)) {
+        yield* ensureAllowedOrigin(
+          origin,
+          task.allowedOrigins,
+          harness.allowedOrigins,
+        );
+      }
+    }
+    const implicitOrigin = implicitPackageManagerOrigin(executable, verificationArguments);
+    if (implicitOrigin !== undefined) {
+      yield* ensureAllowedOrigin(
+        implicitOrigin,
+        task.allowedOrigins,
+        harness.allowedOrigins,
+      );
+    }
     return [executable, ...verificationArguments];
   });
 

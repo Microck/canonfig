@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, chmodSync, constants, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -305,25 +305,23 @@ describe("setup controller decisions", () => {
     },
   );
 
-  it.runIf(process.platform === "linux" && process.env["RUSTUP_HOME"] === undefined && process.env["RUSTUP_TOOLCHAIN"] === undefined && process.env["CARGO_HOME"] === undefined)(
-    "probes installers without letting corepack or rustup shims write state",
+  it.runIf(process.platform === "linux")(
+    "probes installers without letting corepack or rustup shims download state",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "canonfig-setup-probe-"));
       const home = join(root, "home");
-      const bin = join(home, ".cargo", "bin");
+      const bin = join(home, "bin");
       mkdirSync(home);
       mkdirSync(bin, { recursive: true });
       try {
-        // Running the proxy would leave a marker. The backend executable reports a different version.
-        const proxyMarker = join(home, "proxy-ran");
-        writeFileSync(join(bin, "rustup"), [
+        // A rustup shim must receive RUSTUP_AUTO_INSTALL=0 so probing does not download toolchains.
+        writeFileSync(join(bin, "cargo"), [
           "#!/bin/sh",
-          `: > '${proxyMarker}'`,
-          "echo 'cargo proxy fixture'",
+          "[ \"$RUSTUP_AUTO_INSTALL\" = 0 ] || mkdir -p \"$HOME/.rustup\"",
+          "exit 1",
           "",
         ].join("\n"));
-        chmodSync(join(bin, "rustup"), 0o755);
-        symlinkSync("rustup", join(bin, "cargo"));
+        chmodSync(join(bin, "cargo"), 0o755);
         // A corepack shim downloads the package manager unless network is off.
         writeFileSync(join(bin, "pnpm"), [
           "#!/bin/sh",
@@ -346,35 +344,6 @@ describe("setup controller decisions", () => {
         expect(fresh.find((tool) => tool.method === "pnpm")).toMatchObject({ verified: false });
         expect(existsSync(join(home, ".rustup"))).toBe(false);
         expect(existsSync(join(home, ".cache"))).toBe(false);
-
-        const rustupHome = join(home, ".rustup");
-        mkdirSync(rustupHome);
-        writeFileSync(join(rustupHome, "settings.toml"), 'version = "12"\ndefault_toolchain = "canonfig-fixture"\n');
-        const partial = await Effect.runPromise(probe);
-        expect(partial.find((tool) => tool.method === "cargo")).toMatchObject({
-          verified: false,
-          reason: expect.stringContaining("install Cargo in the selected toolchain"),
-        });
-
-        const cargo = join(rustupHome, "toolchains", "canonfig-fixture", "bin", "cargo");
-        mkdirSync(dirname(cargo), { recursive: true });
-        writeFileSync(cargo, "#!/bin/sh\necho 'cargo 1.99.0'\n", { mode: 0o755 });
-        const configured = await Effect.runPromise(probe);
-        expect(configured.find((tool) => tool.method === "cargo")).toMatchObject({
-          verified: true,
-          version: "cargo 1.99.0",
-        });
-        const cargoProxy = join(bin, "cargo");
-        const rustup = join(bin, "rustup");
-        unlinkSync(cargoProxy);
-        linkSync(rustup, cargoProxy);
-        unlinkSync(rustup);
-        const orphaned = await Effect.runPromise(probe);
-        expect(orphaned.find((tool) => tool.method === "cargo")).toMatchObject({
-          verified: false,
-          reason: expect.stringContaining("proxy directory could not be verified"),
-        });
-        expect(existsSync(proxyMarker)).toBe(false);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

@@ -1,5 +1,5 @@
 import { Effect, Schema } from "effect";
-import { win32 } from "node:path";
+import { join, win32 } from "node:path";
 
 import { normalizeInstallerMethod } from "../domain/installer-method.ts";
 import { parseNpmPackageSpecification } from "../domain/npm-package-spec.ts";
@@ -7,7 +7,6 @@ import {
   canonicalRecipeIndexUrl,
   defaultPythonIndex,
   isMissingAutomaticRecipeVersion,
-  npmVersionFromTarballSource,
   recipeSourceDetails,
   recipeValidationIssue,
 } from "../domain/recipe-versions.ts";
@@ -92,7 +91,7 @@ export const resolveInstallerInvocation = (
           const nodeExecutable = (yield* isRegular(beside))
             ? beside
             : yield* machine.findExecutable({ name: "node" }).pipe(
-              Effect.map((node) => (/.exe$/iu.test(node.path.absolute) ? node.path.absolute : undefined)),
+              Effect.map((node) => (/\.exe$/iu.test(node.path.absolute) ? node.path.absolute : undefined)),
               Effect.orElseSucceed(() => undefined),
             );
           if (nodeExecutable !== undefined) {
@@ -258,12 +257,11 @@ const validateInstallRequest = (
     }
     const npmFamily = method === "npm" || method === "pnpm" || method === "bun";
     const sourceDetailsValue = recipeSourceDetails(source);
-    const effectiveVersion = version
-      ?? (
-        npmFamily && sourceDetailsValue.source !== undefined
-          ? npmVersionFromTarballSource(packageName, sourceDetailsValue.source)
-          : undefined
-      );
+    if (npmFamily && (sourceDetailsValue.source !== undefined || sourceDetailsValue.integrity !== undefined)) {
+      return yield* new InvalidExecutionPlanError({
+        message: `${method} recipe ${packageName} specifies a custom tarball source or integrity digest; native ${method} installation installs pinned package@version directly — use a binary recipe for integrity-pinned artifacts`,
+      });
+    }
     return {
       method,
       packageName,
@@ -272,7 +270,7 @@ const validateInstallRequest = (
       replaces,
       pythonIndex,
       npmFamily,
-      effectiveVersion,
+      effectiveVersion: version,
     };
   });
 
@@ -280,6 +278,7 @@ const nullDevice = (): string => (process.platform === "win32" ? "NUL" : "/dev/n
 
 const buildPackageEnvironment = (
   request: ValidatedInstallRequest,
+  npmConfigDirectory?: string,
 ): ReadonlyArray<{ readonly name: string; readonly value: string }> | undefined => {
   const { method, pythonIndex } = request;
   if (method === "uv") {
@@ -293,9 +292,17 @@ const buildPackageEnvironment = (
     ];
   }
   if (method === "npm" || method === "pnpm" || method === "bun") {
+    // Distinct paths per config level: npm v11 rejects pointing user and global
+    // config at the same null-device path. Missing files read as empty.
+    const userConfig = npmConfigDirectory === undefined
+      ? join("canonfig", "npm-config", "user.npmrc")
+      : join(npmConfigDirectory, "user.npmrc");
+    const globalConfig = npmConfigDirectory === undefined
+      ? join("canonfig", "npm-config", "global.npmrc")
+      : join(npmConfigDirectory, "global.npmrc");
     return [
-      { name: "NPM_CONFIG_USERCONFIG", value: nullDevice() },
-      { name: "NPM_CONFIG_GLOBALCONFIG", value: nullDevice() },
+      { name: "NPM_CONFIG_USERCONFIG", value: userConfig },
+      { name: "NPM_CONFIG_GLOBALCONFIG", value: globalConfig },
       { name: "NPM_CONFIG_LOCATION", value: "global" },
       { name: "NPM_CONFIG_REGISTRY", value: "https://registry.npmjs.org/" },
       ...(method === "pnpm"
@@ -477,9 +484,12 @@ export const installInvocation = (
     const packageSpecifier = request.effectiveVersion === undefined
       ? request.packageName
       : `${request.packageName}@${request.effectiveVersion}`;
-    const packageEnvironment = buildPackageEnvironment(request);
-    const arguments_ = buildInstallerArguments(request, packageSpecifier);
     const machine = yield* MachineState;
+    const npmConfigDirectory = request.npmFamily
+      ? join((yield* machine.userDirectories()).cache.absolute, "canonfig", "npm-config")
+      : undefined;
+    const packageEnvironment = buildPackageEnvironment(request, npmConfigDirectory);
+    const arguments_ = buildInstallerArguments(request, packageSpecifier);
     const runInstaller = createInstallerRunner(context, request, installer, packageEnvironment, machine);
     if (request.method === "brew" || request.method === "homebrew") {
       yield* verifyBrewFormulaPin(context, request, runInstaller);

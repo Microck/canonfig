@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { win32 } from "node:path";
+import { homedir } from "node:os";
+import { join, win32 } from "node:path";
 
 import { Effect } from "effect";
 
@@ -127,12 +128,18 @@ const safePackageManagerEnvironment = (
     { name: "RUSTUP_AUTO_INSTALL", value: "0" },
   ];
   if (manager === "npm" || manager === "pnpm") {
+    // Distinct paths per config level: npm v11 rejects pointing user and global
+    // config at the same null-device path. Missing files read as empty.
+    const cacheBase = process.platform === "win32"
+      ? (process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"))
+      : (process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"));
+    const npmConfigDirectory = join(cacheBase, "canonfig", "npm-config");
     return [
       ...shared,
       { name: "NPM_CONFIG_IGNORE_SCRIPTS", value: "true" },
       { name: "PNPM_CONFIG_IGNORE_SCRIPTS", value: "true" },
-      { name: "NPM_CONFIG_USERCONFIG", value: emptyConfiguration },
-      { name: "NPM_CONFIG_GLOBALCONFIG", value: emptyConfiguration },
+      { name: "NPM_CONFIG_USERCONFIG", value: join(npmConfigDirectory, "user.npmrc") },
+      { name: "NPM_CONFIG_GLOBALCONFIG", value: join(npmConfigDirectory, "global.npmrc") },
       { name: "NPM_CONFIG_LOCATION", value: "global" },
     ];
   }

@@ -108,18 +108,16 @@ const mergeStdioEnvironment = (
     const sensitiveKeys = new Set([...forwarded, ...Object.keys(declared)].map(windowsEnvKey));
     return {
       env: Object.fromEntries(effective),
-      sensitive: [...effective].filter(([name]) => sensitiveKeys.has(name)),
+      sensitive: [...effective].filter(([name]) => sensitiveKeys.has(name) || isSecretField(name)),
     };
   }
   const inherited = Object.fromEntries(
     Object.entries(parent).filter((entry): entry is [string, string] => entry[1] !== undefined),
   );
   const env = { ...inherited, ...declared };
-  const forwardedPairs = forwarded.flatMap((name) => {
-    const value = env[name];
-    return value === undefined ? [] : [[name, value] as const];
-  });
-  return { env, sensitive: [...Object.entries(declared), ...forwardedPairs] };
+  const sensitiveKeys = new Set([...forwarded, ...Object.keys(declared)]);
+  const sensitive = Object.entries(env).filter(([name]) => sensitiveKeys.has(name) || isSecretField(name));
+  return { env, sensitive };
 };
 
 const stringTable = (...sources: ReadonlyArray<ConfigJson | undefined>) =>

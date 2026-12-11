@@ -3593,6 +3593,28 @@ process.exit(1);
     },
   );
 
+  it.each(["npm", "pnpm", "bun"] as const)(
+    "rejects %s recipes with custom tarball source/integrity before lookup or spawn",
+    async (method) => {
+      let lookedUp = false;
+      let spawned = false;
+      await expect(installerInvocation(
+        method,
+        "tool",
+        "1.2.3",
+        () => {
+          spawned = true;
+        },
+        () => {
+          lookedUp = true;
+        },
+        { source: "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz", integrity: "sha512-c2FtcGxl" },
+      )).rejects.toMatchObject({ _tag: "InvalidExecutionPlanError" });
+      expect(lookedUp).toBe(false);
+      expect(spawned).toBe(false);
+    },
+  );
+
   it.each([
     "HTTPS://registry.npmjs.org/tool/-/tool-1.2.3.tgz",
     "https://REGISTRY.NPMJS.ORG/tool/-/tool-1.2.3.tgz",

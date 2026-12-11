@@ -1041,16 +1041,6 @@ const checkAutomaticRecipeBlockers = (
     );
   }
   const sourceDetails = recipeSourceDetails(recipe.source);
-  // A recipe the executor is guaranteed to refuse is not a usable recipe, so it
-  // becomes a human action here rather than failing the run and rolling back
-  // every action before it. bun has no guaranteed offline mode, so it cannot
-  // install a reviewed local tarball however good its integrity value is.
-  if (recipe.method === "bun" && sourceDetails.source?.startsWith("https://") === true) {
-    return humanAction(
-      `Installing ${toolId} with bun requires Human Action Required`,
-      `bun cannot guarantee an offline installation of the reviewed tarball for ${recipe.package}@${recipe.version ?? "the declared version"}, so Canonfig will not run it. Install the package manually, or declare an npm or pnpm recipe, then run synchronization again.`,
-    );
-  }
   if (
     (recipe.method === "npm" || recipe.method === "pnpm" || recipe.method === "bun")
     && sourceDetails.source?.startsWith("https://") === true
@@ -1059,6 +1049,19 @@ const checkAutomaticRecipeBlockers = (
     return humanAction(
       `Installing ${toolId} requires a reviewed npm artifact integrity`,
       `The reviewed ${recipe.method} tarball for ${recipe.package}@${recipe.version ?? "the declared version"} has no supported sha256 or sha512 SRI value. Add a lockfile integrity value, or install the package manually and rerun synchronization.`,
+    );
+  }
+  // Native npm/pnpm/bun installs run package@version directly and do not
+  // verify custom tarball URLs or SRI digests. Route custom tarball recipes
+  // to Human Action Required at planning time instead of silently dropping
+  // integrity or failing mid-apply.
+  if (
+    (recipe.method === "npm" || recipe.method === "pnpm" || recipe.method === "bun")
+    && (sourceDetails.source !== undefined || sourceDetails.integrity !== undefined)
+  ) {
+    return humanAction(
+      `Installing ${toolId} with ${recipe.method} requires Human Action Required`,
+      `Native ${recipe.method} installation installs pinned ${recipe.package}@${recipe.version ?? "version"} directly and does not verify custom tarball sources or integrity digests. Remove the custom source, use a binary recipe for integrity-pinned artifacts, or install the package manually and rerun synchronization.`,
     );
   }
   if (recipe.buildPolicy?.mode === "required") {

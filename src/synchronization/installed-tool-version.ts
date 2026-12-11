@@ -94,6 +94,26 @@ const compareNumericDotted = (left: string, right: string): number | undefined =
  * outside SemVer or dotted-numeric order; the planner then treats it as not
  * satisfying the pin and reinstalls.
  */
+const compareBrewVersion = (left: string, right: string): number | undefined => {
+  const split = /^(\d+(?:\.\d+)*)(?:_(\d+))?$/u;
+  const a = split.exec(left);
+  const b = split.exec(right);
+  if (a === null || b === null) return undefined;
+  const base = compareNumericDotted(a[1]!, b[1]!);
+  if (base === undefined || base !== 0) return base;
+  return compareDigits(a[2] ?? "0", b[2] ?? "0");
+};
+
+const compareAptVersion = (left: string, right: string): number | undefined => {
+  const split = /^(\d+(?:\.\d+)*)(?:-(\d+))?$/u;
+  const a = split.exec(left);
+  const b = split.exec(right);
+  if (a === null || b === null) return undefined;
+  const base = compareNumericDotted(a[1]!, b[1]!);
+  if (base === undefined || base !== 0) return base;
+  return compareDigits(a[2] ?? "0", b[2] ?? "0");
+};
+
 export const compareInstalledVersion = (method: string, installed: string, pinned: string): number | undefined => {
   switch (method) {
     case "npm":
@@ -101,12 +121,14 @@ export const compareInstalledVersion = (method: string, installed: string, pinne
     case "bun":
     case "cargo":
       return compareSemver(installed, pinned);
-    case "uv":
-    case "winget":
     case "brew":
     case "homebrew":
+      return compareBrewVersion(installed, pinned);
     case "apt":
-      return compareNumericDotted(installed, pinned) ?? compareSemver(installed, pinned);
+      return compareAptVersion(installed, pinned);
+    case "uv":
+    case "winget":
+      return compareNumericDotted(installed, pinned);
     default:
       return undefined;
   }

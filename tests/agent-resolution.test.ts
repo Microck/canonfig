@@ -253,7 +253,10 @@ describe("agent resolution", () => {
     ["shutdown restart flag", "shutdown", ["/r"], ["reboot"]],
     ["systemctl reboot subcommand", "systemctl", ["reboot"], ["reboot"]],
     ["systemctl power-state subcommands", "/usr/bin/SYSTEMCTL.EXE", ["--user", "KEXEC"], ["reboot"]],
+    ["systemctl isolate reboot target", "systemctl", ["isolate", "reboot.target"], ["reboot", "restart"]],
+    ["systemctl start poweroff target", "systemctl", ["start", "poweroff.target"], ["reboot", "restart"]],
     ["systemctl restart subcommand", "systemctl", ["restart", "nginx.service"], ["restart"]],
+    ["systemctl try-reload-or-restart", "systemctl", ["try-reload-or-restart", "nginx.service"], ["restart"]],
     ["service restart subcommand", "service", ["nginx", "restart"], ["restart"]],
     ["sudo elevation", "sudo", ["echo", "ok"], ["elevation"]],
     ["login executable", "su", ["-"], ["login"]],
@@ -934,6 +937,7 @@ describe("agent resolution", () => {
         manager,
         [
           "#!/bin/sh",
+          'if [ "$NPM_CONFIG_USERCONFIG" = "$NPM_CONFIG_GLOBALCONFIG" ]; then echo duplicate-npm-config >&2; exit 2; fi',
           'if [ "$NPM_CONFIG_IGNORE_SCRIPTS" = "true" ]; then exit 0; fi',
           `printf lifecycle > ${JSON.stringify(marker)}`,
           "",
@@ -955,10 +959,12 @@ describe("agent resolution", () => {
         policy: "agent-apply",
         task: task(directory, {
           allowedExecutables,
+          allowedOrigins: ["https://registry.npmjs.org"],
           verification: { command: [verify] },
         }),
         harness: {
           ...harness(directory, allowedExecutables),
+          allowedOrigins: ["https://registry.npmjs.org"],
           harness: "custom" as const,
           executable: process.execPath,
           arguments: [harnessScript],
@@ -967,6 +973,81 @@ describe("agent resolution", () => {
     }).pipe(Effect.provide(AgentResolutionLive)));
     expect(result.outcome).toBe("applied");
     await expect(access(marker)).rejects.toThrow();
+  });
+
+  it("denies package-manager command runners, path-specifier escapes, and implicit unapproved registries", async () => {
+    const npm = join(directory, "npm");
+    const uv = join(directory, "uv");
+    const pip = join(directory, "pip");
+    const bun = join(directory, "bun");
+    await Promise.all([npm, uv, pip, bun].map(async (path) => {
+      await writeFile(path, "#!/bin/sh\nexit 0\n");
+      await chmod(path, 0o755);
+    }));
+    const allowedExecutables = [npm, uv, pip, bun, "verify"];
+    const baseTask = task(directory, {
+      allowedExecutables,
+      allowedOrigins: ["https://packages.example.test"],
+    });
+    const baseHarness = {
+      ...harness(directory, allowedExecutables),
+      allowedOrigins: ["https://packages.example.test"],
+    };
+
+    for (const [executable, arguments_] of [
+      [uv, ["run", "python", "-c", "print(1)"]],
+      [uv, ["tool", "run", "ruff"]],
+      [npm, ["exec", "-c", "id"]],
+      [npm, ["run", "build"]],
+      [bun, ["run", "dev"]],
+      [bun, ["evil.ts"]],
+    ] as const) {
+      const denied = await Effect.runPromise(
+        authorizeAction(action({ executable, arguments: [...arguments_] }), baseTask, baseHarness).pipe(Effect.flip),
+      );
+      expect(denied).toMatchObject({ capability: "nested-command-launcher" });
+    }
+
+    for (const escape of [
+      "file:../private-package",
+      "link:../private-package",
+      "portal:../private-package",
+      "workspace:../private-package",
+      "pkg@file:../private-package",
+      "--spec=file:../private-package",
+      "file:///etc/passwd",
+    ]) {
+      const denied = await Effect.runPromise(
+        authorizeAction(
+          action({ executable: npm, arguments: ["install", "--offline", escape] }),
+          baseTask,
+          baseHarness,
+        ).pipe(Effect.flip),
+      );
+      expect(denied).toMatchObject({ capability: "path" });
+    }
+
+    for (const [executable, arguments_, expectedOrigin] of [
+      [npm, ["install", "left-pad"], "https://registry.npmjs.org"],
+      [pip, ["install", "requests"], "https://pypi.org"],
+      [uv, ["tool", "install", "ruff"], "https://pypi.org"],
+    ] as const) {
+      const denied = await Effect.runPromise(
+        authorizeAction(action({ executable, arguments: [...arguments_] }), baseTask, baseHarness).pipe(Effect.flip),
+      );
+      expect(denied).toMatchObject({ capability: "network-origin", value: expectedOrigin });
+    }
+
+    await Effect.runPromise(authorizeAction(
+      action({ executable: npm, arguments: ["install", "--registry=https://packages.example.test", "left-pad"] }),
+      baseTask,
+      baseHarness,
+    ));
+    await Effect.runPromise(authorizeAction(
+      action({ executable: pip, arguments: ["install", "--index-url", "https://packages.example.test/simple", "requests"] }),
+      baseTask,
+      baseHarness,
+    ));
   });
 
   it("applies the same fail-closed behavior to verification commands", async () => {

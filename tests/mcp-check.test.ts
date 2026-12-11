@@ -223,6 +223,10 @@ describe.skipIf(process.platform === "win32")("MCP server check", () => {
       `args = [${JSON.stringify(script)}]`,
       "env_vars = [\"FIXTURE_TOOLS\", { name = \"API_TOKEN\", source = \"local\" }]",
       "env = { FIXTURE_FAIL = \"1\" }",
+      "[mcp_servers.inherited_secret]",
+      `command = ${JSON.stringify(process.execPath)}`,
+      `args = [${JSON.stringify(script)}]`,
+      "env = { FIXTURE_FAIL = \"1\" }",
       "[mcp_servers.bad_env_vars]",
       `command = ${JSON.stringify(process.execPath)}`,
       `args = [${JSON.stringify(script)}]`,
@@ -238,6 +242,9 @@ describe.skipIf(process.platform === "win32")("MCP server check", () => {
     const forwarded = results.find((result) => result.name === "forwards");
     expect(forwarded?.status).toBe("fail");
     expect(forwarded?.detail).not.toContain("codex-forwarded-secret");
+    const inheritedSecret = results.find((result) => result.name === "inherited_secret");
+    expect(inheritedSecret?.status).toBe("fail");
+    expect(inheritedSecret?.detail).not.toContain("codex-forwarded-secret");
   });
 
   it("launches Codex values literally and expands references for other harnesses", async () => {

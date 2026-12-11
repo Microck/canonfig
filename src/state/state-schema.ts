@@ -7,7 +7,7 @@ import { SqlClient } from "effect/unstable/sql";
  * before any schema or data writes, rather than converted at startup.
  */
 export const stateSchemaMigrations = [
-  { id: 1, name: "state_format_7" },
+  { id: 1, name: "state_format_8" },
 ] as const;
 
 /**
@@ -15,7 +15,7 @@ export const stateSchemaMigrations = [
  * to the schema adds a migration after the last one, and to the list above.
  */
 export const stateMigrations = SqliteMigrator.fromRecord({
-  "0001_state_format_7": Effect.gen(function*() {
+  "0001_state_format_8": Effect.gen(function*() {
     const sql = yield* SqlClient.SqlClient;
 
     yield* sql`PRAGMA foreign_keys = ON`;
@@ -349,4 +349,4 @@ export const stateMigrations = SqliteMigrator.fromRecord({
 });
 
 /** Bumped by every change to what stored state means. */
-export const stateFormatVersion = 7;
+export const stateFormatVersion = 8;
