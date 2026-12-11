@@ -1420,8 +1420,32 @@ describe("takeover snapshots", () => {
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
     rmSync(join(targetDir, "docs", "local.md"));
 
-    // Without foreign files, retrying finishes creating docs/readme.md cleanly.
+    // Even if Source adds a shallower file (notes.md) before retry and that
+    // retry fails after writing notes.md and before reaching docs/readme.md,
+    // reconciled ownership of docs/ is retained so the next retry converges.
+    write(join(value.folder, "skills", "deploy", "notes.md"), "top-level notes\n");
+    const failBeforeNested = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) =>
+        input.path.absolute.endsWith("readme.md") && input.mutation.kind === "write"
+          ? Effect.fail(new MachineFilesystemError({
+            operation: "simulated kill before nested write after shallower write",
+            path: input.path.absolute,
+            message: "killed after notes.md landed",
+          }))
+          : service.mutateWithinRoot(input),
+    }))).pipe(Layer.provide(machineLayer(value)));
+    const secondInterrupted = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, failBeforeNested))));
+    expect(secondInterrupted.outcome).toMatchObject({ outcome: "Failed" });
+    expect(readFileSync(join(targetDir, "notes.md"), "utf8")).toBe("top-level notes\n");
+    expect(existsSync(join(targetDir, "docs", "readme.md"))).toBe(false);
+
+    // Without foreign files, the final retry finishes creating docs/readme.md cleanly.
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "notes.md"), "utf8")).toBe("top-level notes\n");
     expect(readFileSync(join(targetDir, "docs", "readme.md"), "utf8")).toBe("nested docs\n");
   }, 60_000);
 

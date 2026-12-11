@@ -281,7 +281,31 @@ const prepareMirror = (
               }
             }
           }
+          // Retain ownership of any intermediate parent directories created
+          // for pending.path (or left behind before pruning) so a retry that
+          // writes a shallower file first cannot drop them if interrupted again.
+          if (pending.next === undefined || !currentEntries.has(pending.path)) {
+            for (const ancestor of relativePathAncestors([pending.path])) {
+              if (currentEntries.has(ancestor)) continue;
+              const ancestorPath = yield* normalizeRelative(root, ancestor);
+              const ancestorKind = yield* activeMachine.inspectPath(ancestorPath).pipe(
+                Effect.catchTag("MachineFilesystemError", (error) =>
+                  error.message.includes("ENOENT") ? Effect.succeed(undefined) : Effect.fail(error)),
+              );
+              if (ancestorKind?.kind === "directory") {
+                const permissions = yield* activeMachine.permissions(ancestorPath);
+                currentEntries.set(ancestor, {
+                  path: ancestor,
+                  digest: directoryDigest,
+                  executable: permissions.executableByOwner,
+                  mode: permissions.mode,
+                  objectKind: "directory",
+                });
+              }
+            }
+          }
         }
+        yield* persistProgress();
       }
       const rootKind = yield* activeMachine.inspectPath(root).pipe(
         Effect.catchTag("MachineFilesystemError", (error) =>
