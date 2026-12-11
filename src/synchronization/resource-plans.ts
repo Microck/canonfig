@@ -1205,9 +1205,65 @@ const planRequireLocal = (context: ResourcePlanningContext): ReadonlyArray<Resou
   }];
 };
 
-const planRemovedResource = (
+const reconcilePendingDirectoryApplied = (
   context: ResourcePlanningContext,
+): ResourcePlanningContext => {
+  const applied = context.applied;
+  if (
+    applied?.ownership !== "DirectoryEntries"
+    || applied.pendingEntry === undefined
+    || context.observed.state !== "directory"
+  ) {
+    return context;
+  }
+  const pending = applied.pendingEntry;
+  const nextMode = pending.kind === "root-mode" ? pending.mode : applied.mode;
+  const entries = new Map(applied.ownedFiles.map((entry) => [entry.path, entry]));
+  if (pending.kind === "entry") {
+    if (pending.next === undefined) {
+      const prefix = `${pending.path}/`;
+      for (const key of entries.keys()) {
+        if (key === pending.path || key.startsWith(prefix)) entries.delete(key);
+      }
+    } else {
+      entries.set(pending.path, pending.next);
+    }
+  }
+  const nextOwnedFiles = [...entries.values()].sort((left, right) => compareText(left.path, right.path));
+  const nextDigest = directoryEntriesDigest(nextOwnedFiles);
+  const observed = context.resource.policy === "append-local"
+    ? (() => {
+      const claimed = new Set(
+        [...applied.ownedFiles, ...nextOwnedFiles].map((entry) => topLevelEntry(entry.path)),
+      );
+      return {
+        ...context.observed,
+        files: context.observed.files.filter((file) => claimed.has(topLevelEntry(file.path))),
+      };
+    })()
+    : context.observed;
+  if (
+    observed.mode === nextMode
+    && observedDirectoryDigest(observed, nextOwnedFiles) === nextDigest
+  ) {
+    return {
+      ...context,
+      applied: {
+        ...applied,
+        mode: nextMode,
+        digest: nextDigest,
+        ownedFiles: nextOwnedFiles,
+        pendingEntry: undefined,
+      },
+    };
+  }
+  return context;
+};
+
+const planRemovedResource = (
+  rawContext: ResourcePlanningContext,
 ): ReadonlyArray<ResourceActionDraft> => {
+  const context = reconcilePendingDirectoryApplied(rawContext);
   const applied = context.applied;
   if (
     applied === undefined
@@ -1378,8 +1434,9 @@ const planLeaveAppendLocal = (
 
 /** Exhaustive Apply Policy dispatch. Transfer planning is intentionally absent. */
 export const planResource = (
-  context: ResourcePlanningContext,
+  rawContext: ResourcePlanningContext,
 ): ReadonlyArray<ResourceActionDraft> => {
+  const context = reconcilePendingDirectoryApplied(rawContext);
   const rootConflict = directoryRootConflict(context);
   if (rootConflict !== undefined) return [rootConflict];
   const memberConflict = directoryMemberConflict(context);

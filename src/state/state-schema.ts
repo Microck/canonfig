@@ -171,8 +171,15 @@ export const stateMigrations = SqliteMigrator.fromRecord({
         digest TEXT NOT NULL,
         applied_at TEXT NOT NULL,
         record_json TEXT NOT NULL,
-        run_id TEXT,
         PRIMARY KEY (follower_id, resource_id)
+      )
+    `;
+
+    yield* sql`
+      CREATE TABLE incomplete_runs (
+        follower_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        PRIMARY KEY (follower_id, run_id)
       )
     `;
 

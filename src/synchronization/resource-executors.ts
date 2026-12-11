@@ -10,7 +10,7 @@ import {
 import type { MachineStateError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { FileIdentity, MachinePath } from "../machine/machine-state.types.ts";
-import { directoryEntriesDigest } from "../profile/profile-codec.ts";
+import { directoryEntriesDigest, sha256BytesHex } from "../profile/profile-codec.ts";
 import { installBinaryArtifact } from "./binary-artifact.ts";
 import { secretConfigMode } from "./config-codec.ts";
 import { directoryDigest, relativePathAncestors } from "./resource-plans.ts";
@@ -218,7 +218,8 @@ const prepareMirror = (
           priorApplied.ownedFiles.map((entry) => [entry.path, entry]),
         );
       let currentRootMode = priorApplied?.mode;
-      const persistProgress = () => {
+      type PendingEntry = Parameters<typeof createAppliedResourceRecord>[0]["pendingEntry"];
+      const persistProgress = (pendingEntry?: PendingEntry) => {
         if (currentEntries === undefined || priorApplied === undefined || context.onPartialApplied === undefined) {
           return Effect.void;
         }
@@ -233,17 +234,64 @@ const prepareMirror = (
               appliedAt: new Date(milliseconds).toISOString(),
               desired: currentRootMode === undefined ? desired : { ...desired, mode: currentRootMode },
               ownedFiles: entries,
+              pendingEntry,
             });
             return record === undefined ? Effect.void : context.onPartialApplied!(record);
           }),
         );
       };
+      // If a previous run was killed after publishing a pending entry and
+      // before its post-mutation commit, reconcile that single entry into
+      // currentEntries before persisting further partial progress.
+      if (currentEntries !== undefined && priorApplied?.pendingEntry !== undefined) {
+        const pending = priorApplied.pendingEntry;
+        if (pending.kind === "root-mode") {
+          const observedRootMode = yield* activeMachine.permissions(root).pipe(
+            Effect.map((perm) => perm.mode),
+            Effect.catchTag("MachineFilesystemError", () => Effect.succeed(undefined)),
+          );
+          if (observedRootMode === pending.mode) currentRootMode = pending.mode;
+        } else {
+          const pendingPath = yield* normalizeRelative(root, pending.path);
+          const inspected = yield* activeMachine.inspectPath(pendingPath).pipe(
+            Effect.catchTag("MachineFilesystemError", (error) =>
+              error.message.includes("ENOENT") ? Effect.succeed(undefined) : Effect.fail(error)),
+          );
+          if (pending.next === undefined) {
+            if (inspected === undefined) {
+              const prefix = `${pending.path}/`;
+              for (const key of currentEntries.keys()) {
+                if (key === pending.path || key.startsWith(prefix)) currentEntries.delete(key);
+              }
+            }
+          } else if (inspected !== undefined && inspected.kind === pending.next.objectKind) {
+            if (pending.next.objectKind === "directory") {
+              const mode = (yield* activeMachine.permissions(pendingPath)).mode;
+              if (mode === pending.next.mode) currentEntries.set(pending.path, pending.next);
+            } else if (pending.next.objectKind === "symlink") {
+              const target = yield* activeMachine.readSymlink(pendingPath).pipe(
+                Effect.catchTag("MachineFilesystemError", () => Effect.succeed(undefined)),
+              );
+              if (target === pending.next.symlinkTo) currentEntries.set(pending.path, pending.next);
+            } else {
+              const bytes = yield* readIfPresent(pendingPath, context.limits.maximumFileBytes);
+              const mode = (yield* activeMachine.permissions(pendingPath)).mode;
+              if (bytes !== undefined && sha256BytesHex(bytes) === pending.next.digest && mode === pending.next.mode) {
+                currentEntries.set(pending.path, pending.next);
+              }
+            }
+          }
+        }
+      }
       const rootKind = yield* activeMachine.inspectPath(root).pipe(
         Effect.catchTag("MachineFilesystemError", (error) =>
           error.message.includes("ENOENT") ? Effect.succeed(undefined) : Effect.fail(error)),
       );
       if (rootKind !== undefined && rootKind.kind !== "directory") {
         yield* activeMachine.removeFile({ path: root });
+      }
+      if (currentRootMode !== undefined && currentRootMode !== traversableRootMode) {
+        yield* persistProgress({ kind: "root-mode", mode: traversableRootMode });
       }
       yield* activeMachine.ensureDirectory({ path: root, mode: traversableRootMode });
       yield* activeMachine.setPermissions({ path: root, mode: traversableRootMode });
@@ -281,10 +329,16 @@ const prepareMirror = (
           }
           const writableMode = permissions.mode | 0o700;
           if (writableMode !== permissions.mode) {
-            yield* activeMachine.setPermissions({ path, identity: current.identity, mode: writableMode });
             const existing = currentEntries?.get(relative);
-            if (existing !== undefined && existing.objectKind === "directory") {
-              currentEntries!.set(relative, { ...existing, executable: true, mode: writableMode });
+            const nextEntry = existing !== undefined && existing.objectKind === "directory"
+              ? { ...existing, executable: true, mode: writableMode }
+              : undefined;
+            if (nextEntry !== undefined) {
+              yield* persistProgress({ kind: "entry", path: relative, next: nextEntry });
+            }
+            yield* activeMachine.setPermissions({ path, identity: current.identity, mode: writableMode });
+            if (nextEntry !== undefined) {
+              currentEntries!.set(relative, nextEntry);
               yield* persistProgress();
             }
           }
@@ -294,6 +348,9 @@ const prepareMirror = (
         right.split("/").length - left.split("/").length
       );
       for (const relative of orderedRemoves) {
+        if (currentEntries !== undefined) {
+          yield* persistProgress({ kind: "entry", path: relative });
+        }
         yield* activeMachine.mutateWithinRoot({
           root,
           path: byRelative.get(relative)!,
@@ -309,6 +366,16 @@ const prepareMirror = (
       }
       for (const directory of orderedDirectories) {
         const widenedMode = directory.mode | 0o700;
+        const nextDirEntry: AppliedDirectoryEntry = {
+          path: directory.path,
+          digest: directoryDigest,
+          executable: true,
+          mode: widenedMode,
+          objectKind: "directory",
+        };
+        if (currentEntries !== undefined) {
+          yield* persistProgress({ kind: "entry", path: directory.path, next: nextDirEntry });
+        }
         const prepared = yield* activeMachine.mutateWithinRoot({
           root,
           path: byRelative.get(directory.path)!,
@@ -316,13 +383,7 @@ const prepareMirror = (
         });
         if (prepared) directoryIdentities.set(directory.path, prepared);
         if (currentEntries !== undefined) {
-          currentEntries.set(directory.path, {
-            path: directory.path,
-            digest: directoryDigest,
-            executable: true,
-            mode: widenedMode,
-            objectKind: "directory",
-          });
+          currentEntries.set(directory.path, nextDirEntry);
           yield* persistProgress();
         }
       }
@@ -334,6 +395,17 @@ const prepareMirror = (
         );
       for (const relative of orderedAdds) {
         const desiredFile = desiredByPath.get(relative)!;
+        const nextFileEntry: AppliedDirectoryEntry = {
+          path: relative,
+          digest: desiredFile.digest,
+          executable: desiredFile.executable,
+          mode: desiredFile.mode,
+          objectKind: desiredFile.symlinkTo === undefined ? "regular" : "symlink",
+          symlinkTo: desiredFile.symlinkTo,
+        };
+        if (currentEntries !== undefined) {
+          yield* persistProgress({ kind: "entry", path: relative, next: nextFileEntry });
+        }
         yield* activeMachine.mutateWithinRoot({
           root,
           path: byRelative.get(relative)!,
@@ -346,14 +418,7 @@ const prepareMirror = (
             : { kind: "symlink", target: desiredFile.symlinkTo },
         });
         if (currentEntries !== undefined) {
-          currentEntries.set(relative, {
-            path: relative,
-            digest: desiredFile.digest,
-            executable: desiredFile.executable,
-            mode: desiredFile.mode,
-            objectKind: desiredFile.symlinkTo === undefined ? "regular" : "symlink",
-            symlinkTo: desiredFile.symlinkTo,
-          });
+          currentEntries.set(relative, nextFileEntry);
           yield* persistProgress();
         }
       }
@@ -365,20 +430,29 @@ const prepareMirror = (
         (directory) => directory.path,
       );
       for (const directory of finalDirectoryModes) {
+        const existing = currentEntries?.get(directory.path);
+        const nextEntry = existing !== undefined && existing.objectKind === "directory"
+          ? {
+            ...existing,
+            executable: (directory.mode & 0o100) !== 0,
+            mode: directory.mode,
+          }
+          : undefined;
+        if (nextEntry !== undefined) {
+          yield* persistProgress({ kind: "entry", path: directory.path, next: nextEntry });
+        }
         yield* activeMachine.setPermissions({
           path: byRelative.get(directory.path)!,
           identity: directoryIdentities.get(directory.path),
           mode: directory.mode,
         });
-        const existing = currentEntries?.get(directory.path);
-        if (existing !== undefined && existing.objectKind === "directory") {
-          currentEntries!.set(directory.path, {
-            ...existing,
-            executable: (directory.mode & 0o100) !== 0,
-            mode: directory.mode,
-          });
+        if (nextEntry !== undefined) {
+          currentEntries!.set(directory.path, nextEntry);
           yield* persistProgress();
         }
+      }
+      if (currentRootMode !== undefined && currentRootMode !== rootMode) {
+        yield* persistProgress({ kind: "root-mode", mode: rootMode });
       }
       yield* activeMachine.setPermissions({ path: root, identity: rootIdentity, mode: rootMode });
       if (currentRootMode !== undefined && currentRootMode !== rootMode) {

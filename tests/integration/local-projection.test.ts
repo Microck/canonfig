@@ -1333,6 +1333,52 @@ describe("takeover snapshots", () => {
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
   }, 60_000);
 
+  it("resumes cleanly when killed after a directory file replacement lands but before its progress commit", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v1\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    // Publish v2 touching both SKILL.md and zeta.md. Allow SKILL.md to land on
+    // disk AFTER pendingEntry is persisted, then abort BEFORE the post-write
+    // progress commit runs.
+    write(join(value.folder, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy v2\n---\nDeploy v2.\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v2\n");
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    const abortAfterDiskWrite = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) =>
+        input.path.absolute.endsWith("SKILL.md") && input.mutation.kind === "write"
+          ? service.mutateWithinRoot(input).pipe(
+            Effect.andThen(Effect.fail(new MachineFilesystemError({
+              operation: "simulated kill after disk write before commit",
+              path: input.path.absolute,
+              message: "killed before progress commit",
+            }))),
+          )
+          : service.mutateWithinRoot(input),
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const killed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, abortAfterDiskWrite))));
+    expect(killed.outcome).toMatchObject({ outcome: "Failed" });
+    // SKILL.md already landed as v2 on disk while applied_resources still holds v1 + pendingEntry(SKILL.md -> v2).
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy v2.");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v1\n");
+
+    // Even if Source advances to v3 before retry, pendingEntry lets retry converge cleanly.
+    write(join(value.folder, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy v3\n---\nDeploy v3.\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v3\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy v3.");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v3\n");
+  }, 60_000);
+
   it("cleans abandoned staging files inside managed directories on retry instead of reporting drift", async () => {
     const value = fixture(["claude-code"], {
       surfaces: { "claude-code": ["skills"] },

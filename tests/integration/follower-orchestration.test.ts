@@ -1474,5 +1474,24 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(await Effect.runPromise(
       Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
     )).toBe(false);
+
+    // Removal-only partial commits (deleting an applied_resources row before run completion)
+    // must also mark the follower as having incomplete commits until a converged run reconciles it.
+    const interruptedRemovalRun = Schema.decodeUnknownSync(RunId)("run-killed-during-removal");
+    await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) =>
+        repo.recordAppliedResourceChange(follower.follower.id, interruptedRemovalRun, {
+          kind: "removed",
+          resource: applied[0]!.resource,
+        })
+      ).pipe(Effect.provide(repoLayer)),
+    );
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(true);
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(false);
   });
 });

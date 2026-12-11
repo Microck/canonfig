@@ -1761,6 +1761,10 @@ const makeRepository = Effect.gen(function*() {
         | { readonly kind: "removed"; readonly resource: typeof ResourceId.Type },
     ): Effect.fn.Return<void, StateRepositoryError> {
       const transaction = Effect.gen(function*() {
+        yield* sql`
+          INSERT OR IGNORE INTO incomplete_runs (follower_id, run_id)
+          VALUES (${follower}, ${run})
+        `;
         if (change.kind === "removed") {
           yield* sql`
             DELETE FROM applied_resources
@@ -1771,12 +1775,11 @@ const makeRepository = Effect.gen(function*() {
         }
         const record = change.record;
         yield* sql`
-          INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json, run_id)
-          VALUES (${follower}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)}, ${run})
+          INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json)
+          VALUES (${follower}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)})
           ON CONFLICT(follower_id, resource_id) DO UPDATE SET
             revision_id = excluded.revision_id, digest = excluded.digest,
-            applied_at = excluded.applied_at, record_json = excluded.record_json,
-            run_id = excluded.run_id
+            applied_at = excluded.applied_at, record_json = excluded.record_json
         `;
         const projection = parseSurfaceResourceId(record.resource);
         if (projection !== undefined) {
@@ -1856,12 +1859,11 @@ const makeRepository = Effect.gen(function*() {
         }
         for (const record of input.appliedResources) {
           yield* sql`
-            INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json, run_id)
-            VALUES (${input.follower}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)}, ${input.id})
+            INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json)
+            VALUES (${input.follower}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)})
             ON CONFLICT(follower_id, resource_id) DO UPDATE SET
               revision_id = excluded.revision_id, digest = excluded.digest,
-              applied_at = excluded.applied_at, record_json = excluded.record_json,
-              run_id = excluded.run_id
+              applied_at = excluded.applied_at, record_json = excluded.record_json
           `;
           const projection = parseSurfaceResourceId(record.resource);
           if (projection !== undefined) {
@@ -1873,12 +1875,9 @@ const makeRepository = Effect.gen(function*() {
           }
         }
         if (input.outcome.outcome === "Converged") {
-          yield* sql`
-            UPDATE applied_resources SET run_id = ${input.id}
-            WHERE follower_id = ${input.follower}
-              AND run_id IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM synchronization_runs WHERE id = applied_resources.run_id)
-          `;
+          yield* sql`DELETE FROM incomplete_runs WHERE follower_id = ${input.follower}`;
+        } else {
+          yield* sql`DELETE FROM incomplete_runs WHERE follower_id = ${input.follower} AND run_id = ${input.id}`;
         }
         if (input.recordDeploymentReceipt === true) {
           yield* sql`
@@ -2047,10 +2046,8 @@ const makeRepository = Effect.gen(function*() {
         sql,
         sql`
           SELECT COUNT(*) AS count
-          FROM applied_resources
+          FROM incomplete_runs
           WHERE follower_id = ${follower}
-            AND run_id IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM synchronization_runs WHERE id = applied_resources.run_id)
         `,
         "incomplete resource commits",
         follower,
