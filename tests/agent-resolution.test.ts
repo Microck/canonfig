@@ -1025,7 +1025,12 @@ describe("agent resolution", () => {
       [npm, ["install", "--registry=https://packages.example.test", "pkg", "--no-ignore-scripts"]],
       [npm, ["install", "--registry=https://packages.example.test", "pkg", "--foreground-scripts"]],
       [npm, ["install", "left-pad", "--offline=true", "--offline=false"]],
+      [npm, ["view", "left-pad", "--offline", "false"]],
       [npm, ["install", "left-pad", "--no-index"]],
+      [yarn, ["INSTALL", "--offline"]],
+      [yarn, ["up", "--offline"]],
+      [pnpm, ["install", "--registry=https://packages.example.test", "pkg"]],
+      [bun, ["install", "--offline"]],
       [pip, ["install", "-r", "./requirements.txt"]],
       [pip, ["install", "requests", "--offline"]],
       [pnpm, ["id"]],
@@ -1067,6 +1072,15 @@ describe("agent resolution", () => {
       ).pipe(Effect.flip),
     );
     expect(["path", "network-origin"]).toContain(gitFileDenied.capability);
+
+    const viewShorthandDenied = await Effect.runPromise(
+      authorizeAction(
+        action({ executable: npm, arguments: ["view", "npm/cli", "--registry=https://packages.example.test"] }),
+        expandedTask,
+        expandedHarness,
+      ).pipe(Effect.flip),
+    );
+    expect(viewShorthandDenied).toMatchObject({ capability: "network-origin", value: "https://github.com" });
 
     // Local relative path option values (two segments) are checked as paths, not GitHub shorthands.
     await Effect.runPromise(authorizeAction(

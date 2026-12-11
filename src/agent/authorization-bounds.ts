@@ -59,7 +59,7 @@ const posixShellExecutables = new Set([
  * executable allowlists through `sh`, `env`, `xargs`, `npx`, or `sudo`.
  */
 const nestedCommandLaunchers = new Set([
-  "at", "awk", "batch", "bazel", "bazelisk", "buck", "bundle", "bunx",
+  "at", "awk", "batch", "bazel", "bazelisk", "buck", "bun", "bundle", "bunx",
   "cargo", "ccl", "clisp", "cmd", "command", "compose", "cscript", "deno",
   "doas", "docker", "docker-compose", "dotnet", "env", "erl", "escript",
   "exec", "expect", "fd", "find", "flock", "gawk", "git", "gmake", "go",
@@ -67,11 +67,11 @@ const nestedCommandLaunchers = new Set([
   "julia", "just", "kubectl", "login", "logon", "ltrace", "lua", "luajit",
   "mage", "make", "mawk", "mix", "mshta", "mvn", "nerdctl", "nice", "ninja",
   "nohup", "npx", "open", "osascript", "parallel", "perf", "perl", "php",
-  "pipx", "pkexec", "pnpx", "podman", "qjs", "racket", "rake", "regsvr32",
+  "pipx", "pkexec", "pnpm", "pnpx", "podman", "qjs", "racket", "rake", "regsvr32",
   "rscript", "ruby", "runas", "rundll32", "sbcl", "screen", "script",
   "sqlite3", "ssh", "stdbuf", "strace", "su", "sudo", "svn", "swipl",
   "systemd-run", "tar", "task", "tclsh", "time", "timeout", "tmux", "tsx",
-  "uvx", "valgrind", "watch", "wish", "wmic", "wscript", "xargs",
+  "uvx", "valgrind", "watch", "wish", "wmic", "wscript", "xargs", "yarn",
 ]);
 
 /** True when the executable runs nested commands that coarse allowlists cannot bound. */
@@ -201,22 +201,11 @@ const normalizedPackageManager = (value: string): string => {
     : base;
 };
 
-const managedPackageManagers = new Set(["npm", "pnpm", "yarn", "bun", "uv", "pip", "brew"]);
+const managedPackageManagers = new Set(["npm", "uv", "pip", "brew"]);
 
 const npmAllowedSubcommands = new Set([
   "install", "i", "ci", "uninstall", "remove", "rm", "update", "up",
   "list", "ls", "view", "info", "outdated", "audit", "root", "prefix", "bin",
-]);
-const pnpmAllowedSubcommands = new Set([
-  "add", "install", "i", "remove", "rm", "uninstall", "update", "up",
-  "list", "ls", "info", "outdated", "audit", "root", "bin", "why",
-]);
-const yarnAllowedSubcommands = new Set([
-  "add", "install", "remove", "up", "upgrade", "info", "list", "why", "audit", "bin",
-]);
-const bunAllowedSubcommands = new Set([
-  "add", "install", "i", "remove", "rm", "uninstall", "update",
-  "info", "outdated", "list", "ls", "audit", "why",
 ]);
 const pipAllowedSubcommands = new Set([
   "install", "uninstall", "download", "list", "show", "freeze", "check",
@@ -233,6 +222,7 @@ const brewAllowedSubcommands = new Set([
 ]);
 
 const infoOnlyFlags = new Set(["--version", "-v", "-V", "--help", "-h"]);
+const booleanLiteralPattern = /^(?:true|false|0|1|yes|no|null)$/iu;
 
 const allowedPackageManagerFlags = new Map<
   string,
@@ -244,23 +234,6 @@ const allowedPackageManagerFlags = new Map<
       "--no-save", "--frozen-lockfile", "--offline", "--ignore-scripts=true",
     ]),
     valueFlags: new Set(["--prefix", "--registry", "--depth"]),
-  }],
-  ["pnpm", {
-    booleanFlags: new Set([
-      "-g", "--global", "--json", "--save-exact", "-E", "--no-save",
-      "--frozen-lockfile", "--offline", "--ignore-scripts=true",
-    ]),
-    valueFlags: new Set(["--prefix", "--registry", "--depth"]),
-  }],
-  ["bun", {
-    booleanFlags: new Set([
-      "-g", "--global", "--save-exact", "-E", "--frozen-lockfile", "--offline",
-    ]),
-    valueFlags: new Set(["--prefix", "--registry"]),
-  }],
-  ["yarn", {
-    booleanFlags: new Set(["--json", "--frozen-lockfile", "--offline"]),
-    valueFlags: new Set(["--depth"]),
   }],
   ["pip", {
     booleanFlags: new Set([
@@ -290,29 +263,22 @@ const subcommandPrefixLength = (
   if (arguments_.length === 0) return undefined;
   const first = arguments_[0]!;
   if (arguments_.length === 1 && infoOnlyFlags.has(first)) return 1;
-  const lowerFirst = first.toLowerCase();
-  if (lowerFirst.startsWith("-") && !(manager === "brew" && lowerFirst === "--prefix")) {
+  if (first.startsWith("-") && !(manager === "brew" && first === "--prefix")) {
     return undefined;
   }
-  const lowerSecond = arguments_[1]?.toLowerCase();
+  const second = arguments_[1];
   switch (manager) {
     case "npm":
-      return npmAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
-    case "pnpm":
-      return pnpmAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
-    case "yarn":
-      return yarnAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
-    case "bun":
-      return bunAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
+      return npmAllowedSubcommands.has(first) ? 1 : undefined;
     case "pip":
-      return pipAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
+      return pipAllowedSubcommands.has(first) ? 1 : undefined;
     case "uv":
-      if (lowerFirst === "version") return 1;
-      if (lowerFirst === "pip" && lowerSecond !== undefined && uvPipAllowedSubcommands.has(lowerSecond)) return 2;
-      if (lowerFirst === "tool" && lowerSecond !== undefined && uvToolAllowedSubcommands.has(lowerSecond)) return 2;
+      if (first === "version") return 1;
+      if (first === "pip" && second !== undefined && uvPipAllowedSubcommands.has(second)) return 2;
+      if (first === "tool" && second !== undefined && uvToolAllowedSubcommands.has(second)) return 2;
       return undefined;
     case "brew":
-      return brewAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
+      return brewAllowedSubcommands.has(first) ? 1 : undefined;
     default:
       return 0;
   }
@@ -329,7 +295,12 @@ const arePackageManagerFlagsAllowed = (
     const token = arguments_[index]!;
     if (!token.startsWith("-")) continue;
     if (token === "--" || token.startsWith("---")) return false;
-    if (policy.booleanFlags.has(token)) continue;
+    if (policy.booleanFlags.has(token)) {
+      // Reject separated Boolean overrides (for example npm's --offline false).
+      const next = arguments_[index + 1];
+      if (next !== undefined && booleanLiteralPattern.test(next)) return false;
+      continue;
+    }
     const separator = token.indexOf("=");
     if (separator > 0) {
       const name = token.slice(0, separator);
@@ -351,11 +322,10 @@ const arePackageManagerFlagsAllowed = (
 };
 
 /**
- * Fail-closed check for package-manager invocations: only allowlisted package
- * management subcommands placed at argv[0] with exact allowlisted flags are
- * permitted. Unknown subcommands (such as pnpm/yarn script dispatch, npm exec,
- * uv run, bun pm trust, bun script.js), bare 0-arg invocations (such as yarn),
- * leading options, and non-allowlisted or abbreviated flags are denied.
+ * Fail-closed check for package-manager invocations: only exact lowercase
+ * allowlisted subcommands placed at argv[0] with exact allowlisted flags are
+ * permitted. Unknown subcommands, bare 0-arg invocations, leading options,
+ * separated Boolean overrides, and non-allowlisted flags are denied.
  */
 export const isPackageManagerCommandRunner = (
   executable: string,
@@ -368,11 +338,8 @@ export const isPackageManagerCommandRunner = (
   return !arePackageManagerFlagsAllowed(manager, arguments_, prefixLength);
 };
 
-const nodeRegistrySubcommands = new Set([
-  "install", "i", "add", "ci", "update", "up", "upgrade", "outdated", "audit", "view", "info",
-]);
-const nodePackageSpecSubcommands = new Set([
-  "install", "i", "add", "update", "up", "upgrade",
+const npmRegistrySubcommands = new Set([
+  "install", "i", "ci", "update", "up", "outdated", "audit", "view", "info",
 ]);
 const pipRegistrySubcommands = new Set(["install", "download"]);
 const brewRegistrySubcommands = new Set([
@@ -409,15 +376,12 @@ export const implicitPackageManagerOrigin = (
   arguments_: ReadonlyArray<string>,
 ): string | undefined => {
   const manager = normalizedPackageManager(executable);
-  const first = arguments_[0]?.toLowerCase();
-  const second = arguments_[1]?.toLowerCase();
-  if (manager === "npm" || manager === "pnpm" || manager === "bun" || manager === "yarn") {
+  const first = arguments_[0];
+  const second = arguments_[1];
+  if (manager === "npm") {
     if (arguments_.includes("--offline")) return undefined;
-    if (first === undefined || !nodeRegistrySubcommands.has(first)) return undefined;
-    // Yarn v2+ ignores --registry, so only npm/pnpm/bun override the default registry via CLI flag.
-    if (manager !== "yarn" && hasExplicitRegistryFlag(arguments_, new Set(["--registry"]))) {
-      return undefined;
-    }
+    if (first === undefined || !npmRegistrySubcommands.has(first)) return undefined;
+    if (hasExplicitRegistryFlag(arguments_, new Set(["--registry"]))) return undefined;
     return "https://registry.npmjs.org";
   }
   if (manager === "pip") {
@@ -656,19 +620,17 @@ export const argumentOrigins = (
     if (mapped !== undefined) origins.push(mapped);
     return origins;
   }
-  // Only inspect bare owner/repo GitHub shorthand on positional package operands
-  // (never option values like --prefix=workspace/tools or --prefix workspace/tools).
+  // Inspect bare owner/repo GitHub shorthand on positional operands across all
+  // npm subcommands (including install, view, and info), while excluding option
+  // values such as --prefix=workspace/tools or --prefix workspace/tools.
   if (executable !== undefined && !argument.startsWith("-")) {
     const manager = normalizedPackageManager(executable);
     const valueFlags = allowedPackageManagerFlags.get(manager)?.valueFlags;
     const isOptionValue = context?.previousArgument !== undefined
       && valueFlags?.has(context.previousArgument) === true;
-    const subcommand = context?.subcommand?.toLowerCase();
     if (
       !isOptionValue
-      && (manager === "npm" || manager === "pnpm" || manager === "yarn" || manager === "bun")
-      && subcommand !== undefined
-      && nodePackageSpecSubcommands.has(subcommand)
+      && manager === "npm"
       && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:#[^\s]+)?$/u.test(raw)
       && !raw.startsWith(".")
     ) {
