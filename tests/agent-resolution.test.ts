@@ -994,18 +994,57 @@ describe("agent resolution", () => {
       allowedOrigins: ["https://packages.example.test"],
     };
 
+    const pnpm = join(directory, "pnpm");
+    await writeFile(pnpm, "#!/bin/sh\nexit 0\n");
+    await chmod(pnpm, 0o755);
+    const expandedExecutables = [...allowedExecutables, pnpm];
+    const expandedTask = task(directory, {
+      allowedExecutables: expandedExecutables,
+      allowedOrigins: ["https://packages.example.test"],
+    });
+    const expandedHarness = {
+      ...harness(directory, expandedExecutables),
+      allowedOrigins: ["https://packages.example.test"],
+    };
+
     for (const [executable, arguments_] of [
       [uv, ["run", "python", "-c", "print(1)"]],
+      [uv, ["--directory", directory, "run", "python", "-c", "print(1)"]],
+      [uv, ["--color", "never", "run", "--offline", "python", "-c", "print(1)"]],
+      [npm, ["install", "--registry=https://packages.example.test", "pkg", "--ignore-scripts", "false"]],
       [uv, ["tool", "run", "ruff"]],
       [npm, ["exec", "-c", "id"]],
+      [npm, ["--location=project", "--loglevel", "silent", "exec", "-c", "id"]],
       [npm, ["run", "build"]],
+      [npm, ["install", "--registry=https://packages.example.test", "pkg", "--ignore-scripts=false"]],
+      [npm, ["install", "--registry=https://packages.example.test", "pkg", "--no-ignore-scripts"]],
+      [npm, ["install", "--registry=https://packages.example.test", "pkg", "--foreground-scripts"]],
+      [pnpm, ["id"]],
+      [pnpm, ["dlx", "cowsay"]],
       [bun, ["run", "dev"]],
       [bun, ["evil.ts"]],
     ] as const) {
       const denied = await Effect.runPromise(
-        authorizeAction(action({ executable, arguments: [...arguments_] }), baseTask, baseHarness).pipe(Effect.flip),
+        authorizeAction(action({ executable, arguments: [...arguments_] }), expandedTask, expandedHarness).pipe(Effect.flip),
       );
       expect(denied).toMatchObject({ capability: "nested-command-launcher" });
+    }
+
+    for (const [remoteSpec, expectedOrigin] of [
+      ["github:owner/repo", "https://github.com"],
+      ["gitlab:owner/repo", "https://gitlab.com"],
+      ["bitbucket:owner/repo", "https://bitbucket.org"],
+      ["owner/repo", "https://github.com"],
+      ["git+ssh://git@github.com/owner/repo.git", "git+ssh://git@github.com/owner/repo.git"],
+    ] as const) {
+      const denied = await Effect.runPromise(
+        authorizeAction(
+          action({ executable: npm, arguments: ["install", "--registry=https://packages.example.test", remoteSpec] }),
+          expandedTask,
+          expandedHarness,
+        ).pipe(Effect.flip),
+      );
+      expect(denied).toMatchObject({ capability: "network-origin", value: expectedOrigin });
     }
 
     for (const escape of [
@@ -1029,7 +1068,9 @@ describe("agent resolution", () => {
 
     for (const [executable, arguments_, expectedOrigin] of [
       [npm, ["install", "left-pad"], "https://registry.npmjs.org"],
+      [npm, ["install", "left-pad", "--no-index"], "https://registry.npmjs.org"],
       [pip, ["install", "requests"], "https://pypi.org"],
+      [pip, ["install", "requests", "--offline"], "https://pypi.org"],
       [uv, ["tool", "install", "ruff"], "https://pypi.org"],
     ] as const) {
       const denied = await Effect.runPromise(

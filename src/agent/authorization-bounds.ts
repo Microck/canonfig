@@ -201,110 +201,150 @@ const normalizedPackageManager = (value: string): string => {
     : base;
 };
 
-const optionTakesValue = new Set([
-  "-c",
-  "-i",
-  "--prefix",
-  "--directory",
-  "--project",
-  "--cwd",
-  "--config",
-  "--config-file",
-  "--cache",
-  "--cache-dir",
-  "--userconfig",
-  "--globalconfig",
-  "--registry",
-  "--index-url",
-  "--default-index",
-  "--extra-index-url",
-  "--python",
-]);
+const managedPackageManagers = new Set(["npm", "pnpm", "yarn", "bun", "uv", "pip", "brew"]);
 
-const positionalArguments = (arguments_: ReadonlyArray<string>): ReadonlyArray<string> => {
-  const result: Array<string> = [];
-  for (let index = 0; index < arguments_.length; index += 1) {
-    const token = arguments_[index]!;
-    if (token === "--") {
-      result.push(...arguments_.slice(index + 1));
-      break;
-    }
-    if (token.startsWith("-")) {
-      if (!token.includes("=") && optionTakesValue.has(token.toLowerCase())) {
-        index += 1;
-      }
-      continue;
-    }
-    result.push(token);
-  }
-  return result;
-};
-
-const npmCommandRunners = new Set([
-  "exec", "x", "run", "run-script", "rum", "urn", "start", "stop", "restart",
-  "test", "t", "tst", "explore", "init", "create", "npx",
+const npmAllowedSubcommands = new Set([
+  "install", "i", "ci", "uninstall", "remove", "rm", "update", "up",
+  "list", "ls", "view", "info", "outdated", "audit", "root", "prefix", "bin", "doctor",
 ]);
-const pnpmCommandRunners = new Set([
-  "exec", "dlx", "run", "run-script", "start", "stop", "restart",
-  "test", "t", "init", "create", "env",
+const pnpmAllowedSubcommands = new Set([
+  "add", "install", "i", "remove", "rm", "uninstall", "update", "up",
+  "list", "ls", "info", "outdated", "audit", "store", "root", "bin", "why",
 ]);
-const yarnCommandRunners = new Set([
-  "exec", "dlx", "run", "start", "stop", "restart", "test", "node", "create",
+const yarnAllowedSubcommands = new Set([
+  "add", "install", "remove", "up", "upgrade", "info", "list", "why", "audit", "cache", "bin",
 ]);
-const bunPackageSubcommands = new Set([
+const bunAllowedSubcommands = new Set([
   "add", "install", "i", "remove", "rm", "uninstall", "update",
   "pm", "info", "outdated", "list", "ls", "audit", "why",
 ]);
+const pipAllowedSubcommands = new Set([
+  "install", "uninstall", "download", "wheel", "list", "show", "freeze", "check", "cache",
+]);
+const uvTopAllowedSubcommands = new Set([
+  "sync", "lock", "add", "remove", "cache", "version",
+]);
+const uvPipAllowedSubcommands = new Set([
+  "install", "uninstall", "list", "show", "freeze", "check", "compile", "sync", "download", "tree",
+]);
+const uvToolAllowedSubcommands = new Set([
+  "install", "uninstall", "upgrade", "list", "dir",
+]);
+const brewAllowedSubcommands = new Set([
+  "install", "reinstall", "uninstall", "remove", "upgrade", "update",
+  "list", "ls", "info", "search", "outdated", "doctor", "config", "--prefix",
+]);
+
+const infoOnlyFlags = new Set(["--version", "-v", "-V", "--help", "-h"]);
+
+const disallowedPackageManagerFlags = new Set([
+  "--no-ignore-scripts",
+  "--foreground-scripts",
+  "--allow-scripts",
+  "--enable-scripts",
+  "--scripts-prepend-node-path",
+  "--script-shell",
+  "--shell",
+  "--trust",
+  "--build",
+  "--no-build-isolation",
+  "--build-from-source",
+  "--no-binary",
+  "--userconfig",
+  "--globalconfig",
+  "--config",
+  "--config-file",
+  "--rc",
+  "--proxy",
+  "--https-proxy",
+  "--ca",
+  "--cafile",
+  "--no-strict-ssl",
+  "-c",
+  "--call",
+  "-e",
+  "--eval",
+  "-p",
+  "--print",
+  "--preload",
+]);
+
+const isUnsafePackageManagerFlag = (token: string, manager: string): boolean => {
+  if (!token.startsWith("-")) return false;
+  const separator = token.indexOf("=");
+  const name = (separator > 0 ? token.slice(0, separator) : token).toLowerCase();
+  const value = separator > 0 ? token.slice(separator + 1).toLowerCase() : undefined;
+  if (disallowedPackageManagerFlags.has(name)) return true;
+  if (manager === "brew" && name === "-s") return true;
+  if (name === "--ignore-scripts" || name === "--config.ignore-scripts") {
+    return value !== "true" && value !== "1";
+  }
+  if (name === "--only-binary") {
+    return value !== ":all:";
+  }
+  if (name === "--strict-ssl") {
+    return value !== "true" && value !== "1";
+  }
+  if (name.startsWith("--config.") && name.includes("script")) return true;
+  return false;
+};
+
+const isAllowedPackageManagerSubcommand = (
+  manager: string,
+  arguments_: ReadonlyArray<string>,
+): boolean => {
+  if (arguments_.length === 0) return true;
+  const first = arguments_[0]!.toLowerCase();
+  if (arguments_.length === 1 && infoOnlyFlags.has(arguments_[0]!)) return true;
+  // Fail closed on leading options before the subcommand so option-grammar
+  // differences (such as unknown value-taking flags) can never hide a runner.
+  if (first.startsWith("-") && !(manager === "brew" && first === "--prefix")) return false;
+  const second = arguments_[1]?.toLowerCase();
+  switch (manager) {
+    case "npm":
+      return npmAllowedSubcommands.has(first);
+    case "pnpm":
+      return pnpmAllowedSubcommands.has(first);
+    case "yarn":
+      return yarnAllowedSubcommands.has(first);
+    case "bun":
+      return bunAllowedSubcommands.has(first);
+    case "pip":
+      return pipAllowedSubcommands.has(first);
+    case "uv":
+      return uvTopAllowedSubcommands.has(first)
+        || (first === "pip" && second !== undefined && uvPipAllowedSubcommands.has(second))
+        || (first === "tool" && second !== undefined && uvToolAllowedSubcommands.has(second));
+    case "brew":
+      return brewAllowedSubcommands.has(first);
+    default:
+      return true;
+  }
+};
 
 /**
- * Package managers that also expose arbitrary command-execution subcommands
- * (for example uv run python -c, npm exec -c, pnpm dlx, bun run, or bun script.js).
- * Denied under the same nested-command-launcher rule so a package manager
- * allowlisted for installs cannot escape executable bounds.
+ * Fail-closed check for package-manager invocations: only allowlisted package
+ * management subcommands placed at argv[0] without script-enabling or
+ * config-overriding flags are permitted. Unknown subcommands (such as
+ * pnpm/yarn script dispatch, npm exec, uv run, bun script.js) and leading
+ * options are denied as nested command launchers.
  */
 export const isPackageManagerCommandRunner = (
   executable: string,
   arguments_: ReadonlyArray<string>,
 ): boolean => {
   const manager = normalizedPackageManager(executable);
-  const positionals = positionalArguments(arguments_).map((token) => token.toLowerCase());
-  const first = positionals[0];
-  const second = positionals[1];
-  switch (manager) {
-    case "npm":
-      return first !== undefined && npmCommandRunners.has(first);
-    case "pnpm":
-      return first !== undefined && pnpmCommandRunners.has(first);
-    case "yarn":
-      return first !== undefined && yarnCommandRunners.has(first);
-    case "bun": {
-      if (arguments_.some((token) =>
-        token === "-e" || token === "--eval" || token === "-p" || token === "--print"
-      )) {
-        return true;
-      }
-      return first !== undefined && !bunPackageSubcommands.has(first);
-    }
-    case "uv":
-      return first === "run"
-        || first === "x"
-        || first === "python"
-        || (first === "tool" && second === "run");
-    default:
-      return false;
-  }
+  if (!managedPackageManagers.has(manager)) return false;
+  if (!isAllowedPackageManagerSubcommand(manager, arguments_)) return true;
+  return arguments_.some((token) => isUnsafePackageManagerFlag(token, manager));
 };
 
 const nodeRegistrySubcommands = new Set([
-  "install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall",
-  "add", "ci", "clean-install", "ic", "update", "up", "upgrade", "outdated", "audit",
-  "view", "info", "show", "v", "search", "s", "se", "find", "publish", "unpublish",
-  "pack", "login", "adduser", "whoami", "ping", "fund", "dist-tag", "owner", "access",
-  "token", "fetch", "patch", "import",
+  "install", "i", "add", "ci", "update", "up", "upgrade", "outdated", "audit", "view", "info",
 ]);
-const pipRegistrySubcommands = new Set(["install", "download", "wheel", "search", "index"]);
+const pipRegistrySubcommands = new Set(["install", "download", "wheel"]);
 const brewRegistrySubcommands = new Set([
-  "install", "reinstall", "upgrade", "update", "fetch", "search", "info", "outdated", "tap",
+  "install", "reinstall", "upgrade", "update", "search", "info", "outdated",
 ]);
 
 const hasExplicitRegistryFlag = (
@@ -338,12 +378,10 @@ export const implicitPackageManagerOrigin = (
 ): string | undefined => {
   const manager = normalizedPackageManager(executable);
   const lowerArgs = arguments_.map((token) => token.toLowerCase());
-  const offline = lowerArgs.includes("--offline") || lowerArgs.includes("--no-index");
-  if (offline) return undefined;
-  const positionals = positionalArguments(arguments_).map((token) => token.toLowerCase());
-  const first = positionals[0];
-  const second = positionals[1];
+  const first = lowerArgs[0];
+  const second = lowerArgs[1];
   if (manager === "npm" || manager === "pnpm" || manager === "bun" || manager === "yarn") {
+    if (lowerArgs.includes("--offline") || lowerArgs.includes("--offline=true")) return undefined;
     if (first === undefined || !nodeRegistrySubcommands.has(first)) return undefined;
     // Yarn v2+ ignores --registry, so only npm/pnpm/bun override the default registry via CLI flag.
     if (manager !== "yarn" && hasExplicitRegistryFlag(arguments_, new Set(["--registry"]))) {
@@ -352,6 +390,7 @@ export const implicitPackageManagerOrigin = (
     return "https://registry.npmjs.org";
   }
   if (manager === "pip") {
+    if (lowerArgs.includes("--no-index")) return undefined;
     const outdatedList = first === "list" && lowerArgs.includes("--outdated");
     if ((first === undefined || !pipRegistrySubcommands.has(first)) && !outdatedList) {
       return undefined;
@@ -360,6 +399,7 @@ export const implicitPackageManagerOrigin = (
     return "https://pypi.org";
   }
   if (manager === "uv") {
+    if (lowerArgs.includes("--offline") || lowerArgs.includes("--no-index")) return undefined;
     const needsRegistry = (first === "pip" && (
       (second !== undefined && (pipRegistrySubcommands.has(second) || second === "compile" || second === "sync"))
       || (second === "list" && lowerArgs.includes("--outdated"))
@@ -367,8 +407,7 @@ export const implicitPackageManagerOrigin = (
       || (first === "tool" && (second === "install" || second === "upgrade"))
       || first === "sync"
       || first === "lock"
-      || first === "add"
-      || first === "self";
+      || first === "add";
     if (!needsRegistry) return undefined;
     if (hasExplicitRegistryFlag(arguments_, new Set(["--index-url", "-i", "--default-index"]))) {
       return undefined;
@@ -558,8 +597,43 @@ export const argumentPath = (argument: string): string | undefined => {
     : undefined;
 };
 
-export const argumentOrigins = (argument: string): ReadonlyArray<string> =>
-  [...argument.matchAll(/https?:\/\/[^\s"'<>]+/giu)].map((match) => match[0]);
+const shorthandOrigins = new Map([
+  ["github", "https://github.com"],
+  ["gitlab", "https://gitlab.com"],
+  ["bitbucket", "https://bitbucket.org"],
+  ["gist", "https://gist.github.com"],
+]);
+
+export const argumentOrigins = (
+  argument: string,
+  executable?: string,
+): ReadonlyArray<string> => {
+  const origins = [...argument.matchAll(/https?:\/\/[^\s"'<>]+/giu)].map((match) => match[0]);
+  const raw = optionValue(argument) ?? argument;
+  if (raw.length === 0 || raw.startsWith("-")) return origins;
+  // Non-HTTP remote schemes (git://, ssh://, git+ssh://, ftp://, hg+..., svn+...) fail closed.
+  if (/^(?:git\+ssh|git|ssh|ftp|sftp|hg\+|svn\+|bzr\+):/iu.test(raw)) {
+    origins.push(raw);
+    return origins;
+  }
+  const shorthand = /^(?:(?:@[^@\s/\\]+\/[^@\s/\\]+|[^@\s/\\]+)@)?(github|gitlab|bitbucket|gist):/iu.exec(raw);
+  if (shorthand !== null) {
+    const mapped = shorthandOrigins.get(shorthand[1]!.toLowerCase());
+    if (mapped !== undefined) origins.push(mapped);
+    return origins;
+  }
+  if (executable !== undefined) {
+    const manager = normalizedPackageManager(executable);
+    if (
+      (manager === "npm" || manager === "pnpm" || manager === "yarn" || manager === "bun")
+      && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:#[^\s]+)?$/u.test(raw)
+      && !raw.startsWith(".")
+    ) {
+      origins.push("https://github.com");
+    }
+  }
+  return origins;
+};
 
 export const ensureAllowedPath = (
   path: string,

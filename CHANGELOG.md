@@ -14,6 +14,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Tool installation now delegates directly to `npm`, `pnpm`, `bun`, `uv`, `cargo`, `brew`, `winget`, and `apt` on `PATH` and resolves Windows `npm.cmd`/`pnpm.cmd` shims to `node.exe` automatically, removing `canonfig installer`, the browser Installers view, custom npm tarball downloading, `uv` staging venvs, and `mcp-qualification` receipts.
 - Configuration Agent execution now enforces coarse executable, path, origin, and capability bounds alongside non-interactive, script-safe package-manager environment flags and independent verification, replacing per-CLI flag-grammar parsers and `requirements.txt` parsers.
 - `canonfig mcp check` now inherits the current session environment for stdio MCP servers instead of filtering against a hardcoded Codex environment variable list.
+- Bumped local SQLite state format from 7 to 8 after removing qualified-tool ownership and MCP qualification receipt storage. Earlier format-7 databases are refused at startup; finish or recover unfinished runs with the previous build, move `~/.canonfig/state.sqlite` aside, and run setup again.
 
 ### Hooks
 

@@ -303,7 +303,7 @@ const resolveAuthorizedAction = (
           harness.allowedPaths,
         );
       }
-      for (const origin of argumentOrigins(argument)) {
+      for (const origin of argumentOrigins(argument, executable)) {
         yield* ensureAllowedOrigin(
           origin,
           task.allowedOrigins,
@@ -390,7 +390,7 @@ const resolveAuthorizedVerification = (
           harness.allowedPaths,
         );
       }
-      for (const origin of argumentOrigins(argument)) {
+      for (const origin of argumentOrigins(argument, executable)) {
         yield* ensureAllowedOrigin(
           origin,
           task.allowedOrigins,
