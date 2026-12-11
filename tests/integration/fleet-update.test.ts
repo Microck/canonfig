@@ -102,6 +102,10 @@ it("admits all active enrolled followers immediately, binds directives to each i
     const stale = { ...healthy, health: { ...healthy.health!, recordedAt: "2000-01-01T00:00:00.000Z" } };
     expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(first.credential, stale))))._tag).toBe("Failure");
     await runtime.runPromise(controller.reportFleetUpdate(first.credential, healthy));
+    // Re-delivering the exact same healthy report (e.g. lost HTTP response) is acknowledged idempotently.
+    await runtime.runPromise(controller.reportFleetUpdate(first.credential, healthy));
+    // A conflicting report for an already-healthy attempt is still rejected.
+    expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(first.credential, { ...healthy, status: "failed", health: null }))))._tag).toBe("Failure");
 
     // A failure from the second follower halts the rollout
     await runtime.runPromise(controller.reportFleetUpdate(second.credential, {
@@ -251,6 +255,16 @@ it("reports the published Source revision after a real follower projection conve
     await follower.runtime.runPromise(finishFleetSync(true, second));
     const rollout = await source.runtime.runPromise(control.controller.fleetStatus());
     expect(rollout).toMatchObject({ status: "complete", followers: [{ status: "healthy", health: { revision: control.revision.id, run: receipt?.run } }] });
+
+    // An unacknowledged report from a superseded/stopped rollout is retired so subsequent syncs proceed.
+    writeFleetRecord(followerFleetPath(follower.state), {
+      signed: directive,
+      startedAt: second,
+      report: { rollout: "superseded-rollout", attempt: "superseded-attempt", version: buildIdentity.packageVersion, status: "healthy", detail: "Old", health: null },
+      reported: false,
+    });
+    const afterSuperseded = await syncFromCli();
+    expect(afterSuperseded.exitCode).toBe(0);
 
     // An unreachable Source defers the fleet check cleanly.
     await control.server.close();

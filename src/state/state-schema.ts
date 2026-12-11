@@ -275,4 +275,4 @@ export const stateMigrations = SqliteMigrator.fromRecord({
 });
 
 /** Bumped by every change to what stored state means. */
-export const stateFormatVersion = 9;
+export const stateFormatVersion = 10;

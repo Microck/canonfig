@@ -44,7 +44,7 @@ import { withRunLock } from "../synchronization/run-lock.ts";
 import { EnrollmentConfigurationError, type EnrollmentError } from "./enrollment.errors.ts";
 import type { AuthenticatedFollower, SourceCredentials } from "./enrollment.types.ts";
 
-export const fleetPath = (state: string): string => `${state}.fleet-update.json`;
+export const fleetPath = (state: string): string => `${state}.fleet-update.v2.json`;
 const maximumFleetRecordBytes = 1_048_576;
 
 export function readFleetUpdate(state: string): FleetUpdate | null {
@@ -368,8 +368,19 @@ export function fleetSource(dependencies: {
             return yield* failure({ message: "Unknown or superseded rollout report" });
           }
           const follower = rollout.followers.find((entry) => entry.id === authenticated.follower.id);
-          if (follower === undefined || follower.attempt !== report.attempt || follower.status === "healthy") {
+          if (follower === undefined || follower.attempt !== report.attempt) {
             return yield* failure({ message: "Follower is not awaiting this rollout report" });
+          }
+          if (follower.status === "healthy") {
+            if (
+              report.status === "healthy"
+              && follower.version === report.version
+              && follower.health?.run === report.health?.run
+              && follower.health?.revision === report.health?.revision
+            ) {
+              return;
+            }
+            return yield* failure({ message: "Follower already reported healthy for this rollout attempt" });
           }
           if (report.status === "healthy") {
             const health = report.health;

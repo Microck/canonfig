@@ -9,6 +9,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Replaced the persistent supervised SSH tunnel daemon (`canonfig tunnel start|stop`) with an ephemeral on-demand SSH tunnel (`canonfig tunnel configure|status|remove`) that allocates a free loopback port per command and tears down cleanly when finished.
 - Unified standalone updates under `canonfig update` (`status|check|apply|preflight`) with automatic npm discovery and a single updater lock, removing `canonfig self-update`, `enable|disable|auto`, `--npm-cli`, `--confirm-idle`, reader leases, and Sigstore verification.
 - Simplified `canonfig source update` so all active enrolled followers update on their next `sync --apply` without a canary queue or 1-hour admission deadline.
+- Canonfig now uses local SQLite state format 10 alongside v2 fleet sidecars (`state.sqlite.fleet-update.v2.json`, `state.sqlite.fleet-follower.v2.json`) and v3 on-demand tunnel configuration.
 
 ### Credentials and Platform Runtime
 

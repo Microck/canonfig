@@ -10,7 +10,7 @@ every machine after a minor or major change. A new major may refuse older state.
 Follow its startup refusal's recovery instructions before replacing an older build.
 Updates are independent of skill and configuration sync.
 
-This build uses state format 9 and does not convert earlier Canonfig databases.
+This build uses state format 10 and does not convert earlier Canonfig databases.
 If startup says the state came from an earlier version, move
 `~/.canonfig/state.sqlite` aside and set the machine up again.
 

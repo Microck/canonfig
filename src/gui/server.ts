@@ -185,6 +185,8 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
     administrationRoutes(
       () => {
         installedRestartRequired = true;
+      },
+      () => {
         Effect.runSync(Deferred.succeed(stopped, undefined));
       },
       updateSettled,
@@ -260,8 +262,17 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
       }
     }
     const operationPoll = request.method === "GET" && /^\/api\/operations\/[^/]+$/u.test(url.pathname);
-    if (updating && !operationPoll) {
-      json(response, 409, failureBody("human-action-required", "An update operation is in progress. Wait for its result before running another GUI operation."));
+    if ((updating || installedRestartRequired) && !operationPoll) {
+      json(
+        response,
+        409,
+        failureBody(
+          "human-action-required",
+          installedRestartRequired
+            ? "Canonfig was updated. Restart canonfig ui to continue."
+            : "An update operation is in progress. Wait for its result before running another GUI operation.",
+        ),
+      );
       return;
     }
     const updateMutation = request.method === "POST" && url.pathname === "/api/update/apply";

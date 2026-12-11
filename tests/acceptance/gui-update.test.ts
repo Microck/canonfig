@@ -153,6 +153,10 @@ describe("GUI update with a disposable npm installation", () => {
     expect((await server.api("/api/update/apply", {})).status).toBe(409);
 
     machine.allowDownload();
+    await expect.poll(() => machine.version(), { timeout: 60_000, interval: 25 }).toBe(nextMinor);
+    // Once activation commits, non-poll endpoints stay locked down even before the client polls the terminal result.
+    const blockedAfterCommit = await server.api("/api/update");
+    expect(blockedAfterCommit.status).toBe(409);
     const completed = await operation(server, ticket);
     expect(completed).toMatchObject({
       state: "succeeded",

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { Effect, Schema } from "effect";
@@ -13,6 +13,7 @@ import { verifyFleetDirective, writeFleetRecord } from "../enrollment/fleet-upda
 import { requestFleetUpdate } from "../enrollment/follower-client.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
+import { stateFormatVersion } from "../state/state-schema.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { buildIdentity } from "./build-identity.ts";
 import {
@@ -32,7 +33,7 @@ const AppliedRevisionOrigin = Schema.fromJsonString(
   Schema.Struct({ sourceRevision: ProfileRevisionId }),
 );
 
-export const followerFleetPath = (state: string): string => `${state}.fleet-follower.json`;
+export const followerFleetPath = (state: string): string => `${state}.fleet-follower.v2.json`;
 
 export function readFollowerFleet(state: string): FollowerFleetRecord | null {
   const path = followerFleetPath(state);
@@ -103,14 +104,45 @@ export const prepareFleetSync = Effect.fn("Fleet.prepareSync")(function*(
     followerFleetPath(state),
     "follower fleet update",
     Effect.gen(function*() {
-      const existing = yield* Effect.try({ try: () => readFollowerFleet(state), catch: fleetFailure });
+      let existing = yield* Effect.try({ try: () => readFollowerFleet(state), catch: fleetFailure });
+      if (
+        existing !== null
+        && (
+          existing.signed.directive.source !== configuration.source.signingFingerprint
+          || existing.signed.directive.follower !== configuration.follower.id
+        )
+      ) {
+        // Record belongs to a previous Source or follower identity after re-enrollment; retire it.
+        yield* Effect.try({
+          try: () => rmSync(followerFleetPath(state), { force: true }),
+          catch: fleetFailure,
+        });
+        existing = null;
+      }
       if (existing !== null && !existing.reported) {
         if (existing.report !== null) {
-          yield* fleetRequest(existing.report);
-          yield* Effect.try({
-            try: () => writeFleetRecord(followerFleetPath(state), { ...existing, reported: true }),
-            catch: fleetFailure,
-          });
+          const sent = yield* fleetRequest(existing.report).pipe(Effect.result);
+          if (sent._tag === "Success") {
+            yield* Effect.try({
+              try: () => writeFleetRecord(followerFleetPath(state), { ...existing, reported: true }),
+              catch: fleetFailure,
+            });
+          } else if (
+            sent.failure.category === "usage-or-configuration"
+            || sent.failure.category === "conflict-or-drift"
+          ) {
+            // The Source stopped or superseded this rollout; retire the obsolete local report so sync can proceed.
+            yield* Effect.try({
+              try: () => rmSync(followerFleetPath(state), { force: true }),
+              catch: fleetFailure,
+            });
+          } else {
+            return {
+              restart: false,
+              startedAt: null,
+              deferredCheck: "The Source could not complete the Fleet Update request",
+            };
+          }
         } else if (existing.signed.directive.version === buildIdentity.packageVersion) {
           // We restarted onto the target release; let this sync converge and finishFleetSync report health.
           return { restart: false, startedAt: existing.startedAt };
@@ -159,6 +191,19 @@ export const prepareFleetSync = Effect.fn("Fleet.prepareSync")(function*(
         return yield* fleetFailure(report.detail);
       }
 
+      if (directive.stateFormat !== stateFormatVersion) {
+        const report: FleetReport = {
+          rollout: directive.rollout,
+          attempt: directive.attempt,
+          status: "failed",
+          version: buildIdentity.packageVersion,
+          detail: `Target release requires state format ${directive.stateFormat}, which does not match this follower's state format ${stateFormatVersion}; update manually.`,
+          health: null,
+        };
+        yield* fleetRequest(report).pipe(Effect.catch(() => Effect.void));
+        return yield* fleetFailure(report.detail);
+      }
+
       yield* Effect.try({ try: () => assertNoUnfinishedRun(state), catch: fleetFailure });
 
       const activated = yield* Effect.tryPromise({
@@ -172,7 +217,7 @@ export const prepareFleetSync = Effect.fn("Fleet.prepareSync")(function*(
             true,
             {
               version: directive.version,
-              stateFormat: directive.stateFormat,
+              stateFormat: stateFormatVersion,
               prepare: (directory, prepareSignal) => download(verified, directory, prepareSignal),
             },
             { ...options.updateOptions, signal },

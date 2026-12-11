@@ -36,7 +36,11 @@ const harnessResponse = (value: CliPayload) => {
   };
 };
 
-export const administrationRoutes = (onUpdated: () => void, onSettled: () => void) => Effect.gen(function*() {
+export const administrationRoutes = (
+  onActivated: () => void,
+  onDelivered: () => void,
+  onSettled: () => void,
+) => Effect.gen(function*() {
   const source = yield* SourceCommands;
   const follower = yield* FollowerCommands;
   const queries = yield* GuiQueries;
@@ -131,14 +135,17 @@ export const administrationRoutes = (onUpdated: () => void, onSettled: () => voi
         try: (signal) =>
           update(root, true, "manual", { signal, onProgress: (progress) => { journal = progress; } })
             .then((result) => {
-              installed = result.status === "updated";
+              if (result.status === "updated") {
+                installed = true;
+                onActivated();
+              }
               return result;
             })
             .finally(onSettled),
         catch: updateFailure,
       }).pipe(Effect.map(toJson)),
       () => Effect.succeed(toJson(journal)),
-      () => { if (installed) onUpdated(); });
+      () => { if (installed) onDelivered(); });
     }, 202),
   ];
   return routes;

@@ -105,6 +105,7 @@ const bracketHost = (host: TunnelLoopbackHost): string =>
 
 const buildSshArguments = (
   config: TunnelConfiguration,
+  localHost: TunnelLoopbackHost,
   localPort: number,
   knownHostsPath: string,
   extra: ReadonlyArray<string>,
@@ -126,12 +127,25 @@ const buildSshArguments = (
   "-o",
   "ConnectTimeout=10",
   "-L",
-  `${bracketHost(config.remoteHost)}:${localPort}:${bracketHost(config.remoteHost)}:${config.remotePort}`,
+  `${bracketHost(localHost)}:${localPort}:${bracketHost(config.remoteHost)}:${config.remotePort}`,
   "-p",
   String(config.sshPort),
   ...extra,
   `${config.sshUser}@${config.sshHost}`,
 ];
+
+const allocateEphemeralLoopback = (): Effect.Effect<
+  { readonly localHost: TunnelLoopbackHost; readonly localPort: number },
+  TunnelProcessError
+> =>
+  allocateLocalPort("127.0.0.1").pipe(
+    Effect.map((localPort) => ({ localHost: "127.0.0.1" as const, localPort })),
+    Effect.catch(() =>
+      allocateLocalPort("::1").pipe(
+        Effect.map((localPort) => ({ localHost: "::1" as const, localPort })),
+      )
+    ),
+  );
 
 const stateFilePath = (directory: string): string => join(directory, stateFileName);
 
@@ -284,8 +298,8 @@ const openEphemeralTunnel = (
   Effect.gen(function*() {
     const extra = config.sshArguments ?? [];
     yield* rejectBypassArguments(extra);
-    const localPort = yield* allocateLocalPort(config.remoteHost);
-    const endpoint = remoteSourceEndpoint(config.remoteHost, localPort);
+    const { localHost, localPort } = yield* allocateEphemeralLoopback();
+    const endpoint = remoteSourceEndpoint(localHost, localPort);
     const tempDir = yield* Effect.tryPromise({
       try: () => mkdtemp(join(tmpdir(), "canonfig-ssh-")),
       catch: () =>
@@ -313,7 +327,7 @@ const openEphemeralTunnel = (
     );
 
     const executable = config.sshExecutable ?? "ssh";
-    const argv = buildSshArguments(config, localPort, knownHostsPath, extra);
+    const argv = buildSshArguments(config, localHost, localPort, knownHostsPath, extra);
     const child = spawn(executable, [...argv], {
       detached: false,
       shell: false,
@@ -372,7 +386,7 @@ const openEphemeralTunnel = (
           });
         }
 
-        const accepted = yield* Effect.promise(() => waitForTcpAccept(config.remoteHost, localPort));
+        const accepted = yield* Effect.promise(() => waitForTcpAccept(localHost, localPort));
         if (accepted) {
           firstForwardingAt ??= Date.now();
           const remaining = Math.max(500, Math.min(2_000, deadline - Date.now()));
