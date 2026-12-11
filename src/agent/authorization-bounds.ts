@@ -538,7 +538,9 @@ const unwrapPathSpecifier = (value: string) => {
     try {
       return { value: fileURLToPath(fileUrl), explicitPath: true };
     } catch {
-      return { value: fileUrl.slice("file://".length), explicitPath: true };
+      // Keep the leading slashes so host-bearing URLs like file://private/package
+      // stay absolute (//private/package) instead of resolving inside cwd.
+      return { value: fileUrl.slice("file:".length), explicitPath: true };
     }
   }
   const scopedPrefixed = /^@[^@\s/\\]+\/[^@\s/\\]+@(?:git\+file|file|link|portal|workspace):(.+)$/iu.exec(value);

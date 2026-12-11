@@ -1104,6 +1104,8 @@ describe("agent resolution", () => {
       "@scope/pkg@../private-package",
       "--prefix=file:../private-package",
       "file:///etc/passwd",
+      "file://private/package",
+      "git+file://private/package",
     ]) {
       const denied = await Effect.runPromise(
         authorizeAction(
