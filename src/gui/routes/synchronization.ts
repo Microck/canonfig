@@ -148,8 +148,6 @@ export const synchronizationRoutes = Effect.gen(function*() {
     mutationRoute("POST", "/api/sync/plan", EmptyBody, () => start(commands.synchronize({ mode: "plan", noInput: false })), 202),
     mutationRoute("POST", "/api/sync/apply", GuiSyncApplyRequest, ({ planDigest }) => start(commands.synchronize({ mode: "apply", noInput: false, expectedPlanDigest: planDigest })), 202),
     mutationRoute("POST", "/api/sync/reviews", EmptyBody, () => start(commands.synchronize({ mode: "plan", noInput: false, reviewLocal: true })), 202),
-    mutationRoute("POST", "/api/recovery", EmptyBody, () => start(commands.recover({ noInput: false })), 202),
-    mutationRoute("POST", "/api/recovery/abandon", EmptyBody, () => start(commands.abandon()), 202),
     queryRoute("/api/schedule", () => follower(commands.scheduleStatus()).pipe(
       Effect.map((status) => ({ ...Schema.decodeUnknownSync(GuiSynchronizationResult)(status), machineTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone })),
     )),

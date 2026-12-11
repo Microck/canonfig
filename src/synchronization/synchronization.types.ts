@@ -287,13 +287,4 @@ export interface SynchronizationRunInput {
   readonly agentResolution?: AgentResolution["Service"] | undefined;
 }
 
-/** Hydrated immutable inputs needed to resume one persisted follower run. */
-export interface SynchronizationRecoveryInput {
-  readonly follower: FollowerId;
-  readonly revision: PlanningRevision;
-  readonly artifacts: ReadonlyArray<SynchronizationArtifact>;
-  readonly knownSecrets?: ReadonlyArray<string> | undefined;
-  readonly limits?: Partial<SynchronizationExecutionLimits> | undefined;
-  readonly agent?: SynchronizationAgentConfiguration | undefined;
-  readonly agentResolution?: AgentResolution["Service"] | undefined;
-}
+

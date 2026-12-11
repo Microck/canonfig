@@ -6,16 +6,9 @@ import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { Deferred, Effect, Fiber, Layer, Schema } from "effect";
+import { Schema } from "effect";
 import { afterEach, expect, it } from "vitest";
 import { GuiArchiveDownload, GuiArchiveImportResult, GuiBackups, GuiLocalItems, GuiOperation, GuiOperationTicket, GuiScheduleStatus, GuiSyncApplyRequest } from "../../src/gui/contract.ts";
-import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
-import { macosMachineStateLayer } from "../../src/machine/macos.layer.ts";
-import { windowsMachineStateLayer } from "../../src/machine/windows.layer.ts";
-import { MachineState } from "../../src/machine/machine-state.service.ts";
-import { synchronizeLocal } from "../../src/projection/sync.ts";
-import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
 
 const project = resolve(import.meta.dirname, "../..");
 const children = new Set<ChildProcess>();
@@ -71,36 +64,6 @@ exit 0
   machine.env.CANONFIG_LOGINCTL = loginctl;
   machine.env.TZ = "Pacific/Honolulu";
   return { timer, calls };
-}
-/** Hold real projection preparation at its filesystem boundary, then interrupt only this fixture's fiber. */
-async function interruptLocalPreparation(machine: Fixture) {
-  const nativeLayer = process.platform === "win32" ? windowsMachineStateLayer : process.platform === "darwin" ? macosMachineStateLayer : linuxMachineStateLayer;
-  const original = nativeLayer({
-    environment: Object.entries(machine.env).flatMap(([name, value]) => value === undefined ? [] : [{ name, value }]),
-    credentialDirectory: join(machine.home, "credentials"),
-  });
-  const captured = Effect.runSync(Deferred.make<void>());
-  const paused = Layer.effect(MachineState, Effect.gen(function*() {
-    const service = yield* MachineState;
-    return MachineState.of({
-      ...service,
-      ensureDirectory: (input) => input.path.absolute.replaceAll("\\", "/").includes("/canonfig/projection/")
-        ? Deferred.succeed(captured, undefined).pipe(Effect.andThen(Effect.never))
-        : service.ensureDirectory(input),
-    });
-  })).pipe(Layer.provide(original));
-  const layer = SynchronizationLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(join(machine.folder, "state.sqlite"))),
-    Layer.provideMerge(paused),
-  );
-  const fiber = Effect.runFork(synchronizeLocal(join(machine.folder, "state.sqlite"), "apply", {
-    noBackup: false, environment: (name) => machine.env[name],
-  }).pipe(Effect.provide(layer)));
-  try {
-    await Effect.runPromise(Deferred.await(captured).pipe(Effect.timeout("10 seconds")));
-  } finally {
-    await Effect.runPromise(Fiber.interrupt(fiber));
-  }
 }
 async function unusedPort() {
   const server = createServer();
@@ -282,12 +245,10 @@ it("round trips a signed archive through GUI preview/import with signer checks, 
   const blocked = await api.operation("/api/imports", { ...replace, sha256: plan.sha256 });
   expect(blocked).toMatchObject({
     state: "failed",
-    failure: { category: "verification-or-apply-failure", exitCode: 7, message: expect.stringContaining("Run 'canonfig recover'") },
+    failure: { category: "verification-or-apply-failure", exitCode: 7, message: expect.stringContaining("cannot take a takeover snapshot") },
   });
-  if (blocked.state === "failed") expect(blocked.failure.message).toContain("cannot take a takeover snapshot");
   expect(readFileSync(join(target.folder, "AGENTS.md"), "utf8")).toBe("Keep this in a snapshot\n");
   rmSync(backupRoot);
-  await api.operation("/api/recovery");
   const replaced = await api.operation("/api/imports", { ...replace, sha256: plan.sha256 });
   expect(replaced.state).toBe("succeeded");
   if (replaced.state !== "succeeded") throw new Error("Replacement failed");
@@ -384,8 +345,8 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
     expect((await api.call(path, "POST", request)).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }
   for (const path of [
-    "/api/sync/plan", "/api/sync/apply", "/api/sync/reviews", "/api/recovery",
-    "/api/recovery/abandon", "/api/secrets/sync", "/api/tunnel/start", "/api/tunnel/stop", "/api/enrollment", "/api/schedule",
+    "/api/sync/plan", "/api/sync/apply", "/api/sync/reviews",
+    "/api/secrets/sync", "/api/tunnel/start", "/api/tunnel/stop", "/api/enrollment", "/api/schedule",
   ]) {
     const refused = await api.call(path, path === "/api/enrollment" || path === "/api/schedule" ? "DELETE" : "POST", { unexpected: true });
     expect(refused.payload, path).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
@@ -402,11 +363,6 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
   expect(applied.journal).toMatchObject({ evidence: { outcome: "Converged" } });
   expect(readFileSync(join(follower.home, ".codex/AGENTS.md"), "utf8")).toContain("Source instructions");
   expect((await api.operation("/api/sync/reviews")).state).toBe("succeeded");
-  for (const path of ["/api/recovery", "/api/recovery/abandon"]) {
-    const failed = await api.operation(path);
-    expect(failed.state).toBe("failed");
-    expect(failed.failure).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
-  }
   const localInstructions = `Local instructions\n${"a".repeat(1024 * 1024)}`;
   const change = { path: "AGENTS.md", expectedDigest: null, files: [{ path: "AGENTS.md", base64: Buffer.from(localInstructions).toString("base64"), executable: false }] };
   const created = await api.call("/api/local/items", "PUT", { changes: [change] });
@@ -540,7 +496,7 @@ for (const role of ["source", "unconfigured"] as const) {
     write(target, privateText);
     const api = await gui(machine);
     expect((await api.call("/api/status")).status).toBe(200);
-    for (const path of ["/api/sync/plan", "/api/sync/apply", "/api/sync/reviews", "/api/recovery", "/api/recovery/abandon"]) {
+    for (const path of ["/api/sync/plan", "/api/sync/apply", "/api/sync/reviews"]) {
       expect((await api.call(path, "POST", { unexpected: true })).status).toBe(400);
     }
     const plan = await api.operation("/api/sync/plan");
@@ -559,29 +515,12 @@ for (const role of ["source", "unconfigured"] as const) {
     expect(backups.snapshots).toHaveLength(1);
     expect((await api.call("/api/backups/restore", "POST", {})).status).toBe(400);
     expect((await api.operation("/api/backups/restore", { snapshot: "../outside" })).state).toBe("failed");
-    // A real filesystem failure leaves restore finalization open, without signalling a live process.
     const preferences = join(machine.folder, "local/local.jsonc");
-    mkdirSync(preferences, { recursive: true });
-    expect((await api.operation("/api/backups/restore", { snapshot: backups.snapshots[0] })).state).toBe("failed");
-    expect((await api.call("/api/status")).payload).toMatchObject({
-      activeRecovery: { run: expect.any(String) },
-      lastRun: { run: expect.any(String), revision: expect.any(String), outcome: { outcome: "Converged" } },
-      next: [{ actor: "agent", command: "canonfig recover --no-input", mutates: true }],
-    });
-    const refusedAbandon = await api.operation("/api/recovery/abandon");
-    expect(refusedAbandon.state).toBe("failed");
-    expect(refusedAbandon.failure?.message).toContain("recover");
-    rmSync(preferences, { recursive: true });
-    const recovered = await api.operation("/api/recovery");
-    expect(recovered.state, JSON.stringify(recovered)).toBe("succeeded");
+    const restoredSnapshot = await api.operation("/api/backups/restore", { snapshot: backups.snapshots[0] });
+    expect(restoredSnapshot.state, JSON.stringify(restoredSnapshot)).toBe("succeeded");
     expect(readFileSync(target, "utf8")).toBe(privateText);
     expect(JSON.parse(readFileSync(preferences, "utf8"))).toMatchObject({ excludeHarnesses: ["codex"] });
     rmSync(preferences);
-    await interruptLocalPreparation(machine);
-    const abandoned = await api.operation("/api/recovery/abandon");
-    expect(abandoned.state, JSON.stringify(abandoned)).toBe("succeeded");
-    expect(abandoned.result).toMatchObject({ abandoned: true });
-    expect((await api.call("/api/status")).payload).toMatchObject({ activeRecovery: null });
     if (role === "source") {
       const exported = Schema.decodeUnknownSync(GuiArchiveDownload)((await api.call("/api/exports", "POST", { includeHarnesses: false })).payload);
       const archive = join(machine.home, "folder.tar.gz");
@@ -619,7 +558,6 @@ it("rejects changed Source plans before takeover and applies only a fresh review
   expect(changedFolder.state).toBe("failed");
   expect(changedFolder.failure).toMatchObject({ category: "conflict-or-drift", exitCode: 4 });
   expect((await api.call("/api/backups")).payload).toEqual({ snapshots: [] });
-  expect((await api.call("/api/status")).payload).toMatchObject({ activeRecovery: null });
   const second = Schema.decodeUnknownSync(approval)((await api.operation("/api/sync/plan")).result);
   write(target, "New local instructions\n");
   const changedTarget = await api.operation("/api/sync/apply", second);

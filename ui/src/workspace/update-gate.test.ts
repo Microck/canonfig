@@ -10,14 +10,13 @@ const idle = (role: UpdateGateInput["role"]): UpdateGateInput => ({
   setupApplying: false,
   publishing: false,
   syncRunning: false,
-  syncInterrupted: false,
   skillBusy: false,
 });
 
 describe("updateGate", () => {
   it("leaves an idle machine unblocked", () => {
-    assert.deepEqual(updateGate(idle("source")), { busyWith: null, unfinished: false });
-    assert.deepEqual(updateGate(idle("follower")), { busyWith: null, unfinished: false });
+    assert.deepEqual(updateGate(idle("source")), { busyWith: null });
+    assert.deepEqual(updateGate(idle("follower")), { busyWith: null });
   });
 
   it("waits for a running source service", () => {
@@ -38,10 +37,6 @@ describe("updateGate", () => {
 
   it("waits for a follower sync", () => {
     assert.equal(updateGate({ ...idle("follower"), syncRunning: true }).busyWith, "sync");
-  });
-
-  it("refuses while a follower sync is interrupted", () => {
-    assert.deepEqual(updateGate({ ...idle("follower"), syncInterrupted: true }), { busyWith: null, unfinished: true });
   });
 
   it("waits for a skill check or update on either role", () => {

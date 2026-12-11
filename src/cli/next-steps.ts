@@ -63,12 +63,6 @@ const expectPlan = (digest: CliPayload | undefined): string | undefined =>
   isDigest(digest) ? `--expect-plan ${digest}` : undefined;
 
 const forStatus = (data: PayloadRecord | undefined): ReadonlyArray<NextStep> => {
-  const recovery = objectOf(data?.activeRecovery);
-  if (recovery !== undefined) {
-    return recovery.owner === undefined
-      ? [agent("recover --no-input", "Finish or roll back the open Synchronization Run.", true)]
-      : human(recovery.next, "A process is still applying the Synchronization Run.");
-  }
   if (data?.enrollmentRecovery !== undefined) {
     return human(data.enrollmentRecovery, "Enrollment recovery is pending.");
   }
@@ -96,10 +90,9 @@ const forSetup = (data: PayloadRecord | undefined, exitCode: CliExitCode) => {
 
 const forSync = (command: string, data: PayloadRecord | undefined, exitCode: CliExitCode, code: string | undefined) => {
   if (code === "SynchronizationPlanChangedError") return planSync("The plan changed since it was reviewed.");
-  if (code === "ActiveRunExistsError" || code === "RunLockHeldError" || exitCode === CliExitCode.verificationOrApplyFailure) {
+  if (code === "RunLockHeldError" || exitCode === CliExitCode.verificationOrApplyFailure) {
     return [agent("status", "Check the state of the Synchronization Run before retrying.")];
   }
-  if (command === "abandon" && data?.abandoned === true) return planSync("The open Synchronization Run was abandoned.");
   const steps = forOutcome(objectOf(data?.outcome));
   if (steps.length > 0 || command !== "sync.plan" || exitCode !== CliExitCode.success) return steps;
   const actions = recordsOf(objectOf(data?.plan)?.actions);
@@ -127,7 +120,7 @@ export const nextSteps = (
 ): ReadonlyArray<NextStep> | undefined => {
   if (command === "status") return forStatus(objectOf(data));
   if (command.startsWith("setup.")) return forSetup(objectOf(data), exitCode);
-  if (command.startsWith("sync.") || command === "recover" || command === "abandon") {
+  if (command.startsWith("sync.")) {
     return forSync(command, objectOf(data), exitCode, code);
   }
   return undefined;

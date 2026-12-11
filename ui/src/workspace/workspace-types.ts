@@ -362,9 +362,6 @@ export interface FollowerSlice {
   applyPlan: () => void;
   /** A drifted mirror file holds its item: kept, reported, and left out of every run until the edit moves or the Source publishes it. */
   driftOpen: boolean;
-  interrupted: boolean;
-  recover: () => void;
-  abandon: () => void;
   runs: Run[];
   humanAction: boolean;
   setHumanAction: SetState<boolean>;

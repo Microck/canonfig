@@ -140,7 +140,7 @@ function ArchiveImportDialog({ backend, onClose, onImported }: { backend: Worksp
       </fieldset>}
       {busy && <p role="status">{state.kind === "reading" ? "Reading archive…" : state.kind === "verifying" ? "Verifying archive…" : "Importing archive…"}</p>}
       {error && <ErrorNotice error={error} title={state.kind === "lost" ? "Operation observation lost" : "Archive import failed"} />}
-      {state.kind === "lost" && <div className="space-y-2 text-sm">{state.ticket ? <><Prop label="Operation"><Mono>{state.ticket}</Mono></Prop><Button onClick={() => void execute(state.submission, state.ticket)}>Resume observation</Button></> : <p>Check canonfig status, recover any interrupted run with canonfig recover, then reopen the GUI.</p>}</div>}
+      {state.kind === "lost" && <div className="space-y-2 text-sm">{state.ticket ? <><Prop label="Operation"><Mono>{state.ticket}</Mono></Prop><Button onClick={() => void execute(state.submission, state.ticket)}>Resume observation</Button></> : <p>Check canonfig status, then reopen the GUI and retry if needed.</p>}</div>}
       {result && <div className="space-y-2 text-sm">
         <Prop label="Archive file">{file?.name}</Prop>
         <p role="status">{state.kind === "complete" ? "Import complete." : "Ready to import."}</p>

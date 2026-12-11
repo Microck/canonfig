@@ -828,16 +828,6 @@ const areaEvaluators = new Map<string, (context: AreaContext) => CliOutcome>([
   ["export", evaluateExportCommand],
   ["import", evaluateImportCommand],
   ["harnesses", evaluateHarnessesCommand],
-  ["abandon", ({ arguments_, format }) => {
-    const options = parseOptions(arguments_.slice(1), new Set(), new Set());
-    return options.positionals.length > 0 ? invalid("abandon accepts no arguments") : command({ _tag: "Abandon" }, format);
-  }],
-  ["recover", ({ arguments_, format, noInput }) => {
-    const options = parseOptions(arguments_.slice(1), new Set(), new Set());
-    return options.positionals.length > 0
-      ? invalid("recover accepts no positional arguments")
-      : command({ _tag: "Recover", noInput }, format);
-  }],
   ["status", evaluateStatusCommand],
   ["tunnel", evaluateTunnelCommand],
   ["setup", evaluateSetupCommand],

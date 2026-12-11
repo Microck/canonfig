@@ -153,33 +153,29 @@ An agent's own report is never proof. After any change, Canonfig runs the
 item's verification, and only that verification counts. See
 [Let a Configuration Agent resolve work](/docs/how-to/configure-agent-policies).
 
-## The transaction boundary
+## Atomic writes and Takeover Snapshots
 
-Canonfig records a Synchronization Run's plan and each action as it runs, so
-one run behaves as one transaction for file, directory, and key changes:
+Canonfig writes each target atomically through a temporary sibling rename and
+commits Applied Resource Records as each verified action finishes. Before a
+harness surface is taken over for the first time, Canonfig copies the existing
+files into a Takeover Snapshot under `~/.canonfig/.backups/`:
 
-- **A failed action triggers rollback.** Canonfig attempts to restore every
-  file, directory, and key it changed in the run, including changes unrelated
-  to the failed action. If rollback completes, Canonfig removes any Takeover
-  Snapshot created by the run. The failure reports exit 7 and names the cause.
-  If rollback is blocked, the failure also names the rollback error and recovery
-  files are kept.
-- **Tool installs are not rolled back.** Canonfig cannot reverse a package
-  manager, a login, or an agent's commands. The next run's verification finds
-  an installed tool and leaves it in place.
-- **Human Action Required does not stop the run or roll it back.** The blocked
-  item is left as it is, items that depend on it wait, and every other item is
-  applied and verified. The run ends Human Action Required and lists every
-  item that needs you. Follower Drift does stop the run, without rolling back:
-  items that applied before it stay applied and later ones are skipped.
-  `canonfig sync --plan` lists both kinds in advance. Fix the cause, then run
-  `canonfig sync --apply` again.
+- **A failed action stops at that resource.** Earlier verified actions stay on
+  disk with their Takeover Snapshot entries intact, and unapplied surfaces
+  release their takeover reservations. Fix the cause and re-run
+  `canonfig sync --apply`, or run `canonfig restore` to put pre-Canonfig
+  files back.
+- **Tool installs stay in place.** Canonfig cannot reverse a package manager,
+  a login, or an agent's commands. The next run's verification finds an
+  installed tool and leaves it in place.
+- **Human Action Required does not stop unrelated items.** The blocked item is
+  left as it is, items that depend on it wait, and every other item is applied
+  and verified. Follower Drift stops at the drifted item without overwriting
+  local changes. `canonfig sync --plan` lists both kinds in advance.
 
-A run that stops part-way (a crash, a killed process, a reboot, or a full disk)
-stays open. `canonfig recover` finishes it or rolls it back. When a file was
-edited after the run wrote it, recovery stops and keeps both your file and the
-saved copy instead of choosing for you. See
-[Recover from a failed or blocked sync](/docs/how-to/recover).
+If a run is killed partway (a crash, reboot, or full disk), re-running
+`canonfig sync --apply` picks up cleanly from the verified state already on
+disk. See [Recover from a failed or blocked sync](/docs/how-to/recover).
 
 Before a run starts, Canonfig checks free disk space on each target's
 filesystem and on its cache, and refuses the run when either is too small.
@@ -199,7 +195,6 @@ filesystem and on its cache, and refuses the run when either is too small.
 | `~/.canonfig/tunnel/` | The managed SSH tunnel record |
 | `~/.canonfig/installers/` | Installer bindings for this machine |
 | Native credential store | Source Machine keys, the Follower Identity, and shared secrets |
-| User cache directory, under `canonfig/rollback/<run-id>/` | Copies kept to roll back a run; removed after a successful run |
 
 The user cache directory is `~/.cache` (or `$XDG_CACHE_HOME`) on Linux,
 `~/Library/Caches` on macOS, and `%LOCALAPPDATA%` on Windows.

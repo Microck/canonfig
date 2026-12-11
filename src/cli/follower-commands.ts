@@ -88,10 +88,6 @@ export interface OverlaysInput {
   readonly change?: { readonly action: "set" | "remove"; readonly item: string } | undefined;
 }
 
-export interface RecoverInput {
-  readonly noInput: boolean;
-}
-
 export interface DoctorCommandInput {
   readonly noInput: boolean;
   readonly timeoutMilliseconds: number;
@@ -129,14 +125,10 @@ export interface FollowerCommandsService {
    * record.
    */
   readonly unenroll: () => Effect.Effect<CliPayload, CliCommandFailure>;
-  readonly abandon: () => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly synchronize: <Requirements = never>(
     input: SynchronizeInput,
     execute?: SynchronizationExecution<Requirements>,
   ) => Effect.Effect<CliPayload, CliCommandFailure, Requirements>;
-  readonly recover: (
-    input: RecoverInput,
-  ) => Effect.Effect<CliPayload, CliCommandFailure>;
   /** Write a takeover snapshot back and exclude its harnesses on this machine. */
   readonly restore: (
     input: RestoreInput,

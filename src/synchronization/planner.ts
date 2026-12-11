@@ -4,7 +4,6 @@ import {
   ActionId,
   AgentTaskId,
   BlobId,
-  ResourceId,
 } from "../domain/brand.ts";
 import {
   validateResourcePathConflicts,
@@ -412,15 +411,7 @@ const planTransfers = (
         }),
       };
     }
-    const id = actionId(`transfer:${blob}`);
-    byBlob.set(blob, id);
-    actions.push({
-      id,
-      resource: Schema.decodeUnknownSync(ResourceId)(owner),
-      kind: "transfer-blob",
-      detail: { kind: "transfer-blob", blob: metadata.id, bytes: metadata.bytes },
-      before: [],
-    });
+    // Plain revision bundles deliver all blobs ahead of execution; no transfer action is emitted.
   }
   return {
     ok: true,

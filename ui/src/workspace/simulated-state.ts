@@ -4,7 +4,6 @@ import type { PendingChange, PlanItem, ProfileEdit, Run } from "./workspace-type
 
 interface FollowerEvidence { appliedRevision: number; humanAction: boolean; runs: Run[] }
 export type SimulatedRun =
-  | { kind: "recovery-required"; run: Run; plan: PlanItem[] }
   | { kind: "planned"; plan: PlanItem[] }
   | { kind: "applying"; id: number; plan: PlanItem[]; progress: number; target: number }
   | { kind: "applied"; plan: PlanItem[]; revision: number; held: number };
@@ -14,7 +13,7 @@ export type SimulatedFollowerState =
 export type SimulatedFollowerEvent =
   | { kind: "apply"; target: number; plan?: PlanItem[] }
   | { kind: "advance"; id: number; progress: number }
-  | { kind: "recover" | "abandon" | "unenroll" | "acknowledge" }
+  | { kind: "unenroll" | "acknowledge" }
   | { kind: "restore"; snapshot: string };
 export function transitionSimulatedFollower(state: SimulatedFollowerState, event: SimulatedFollowerEvent): SimulatedFollowerState {
   if (state.kind !== "enrolled") throw new TransitionError("Demo follower", state.kind, event.kind);
@@ -33,12 +32,6 @@ export function transitionSimulatedFollower(state: SimulatedFollowerState, event
         runs: [{ n: run.id, what: `Applied revision ${run.target}${held ? `, ${held} ${held === 1 ? "item" : "items"} held` : ""}`, when: "Just now", tone: "ok" }, ...evidence.runs],
       } };
     }
-    case "recover":
-    case "abandon":
-      if (run.kind !== "recovery-required") break;
-      return { ...state, run: { kind: "planned", plan: run.plan }, evidence: { ...evidence, runs: evidence.runs.map((item) => item.n === run.run.n ? {
-        ...item, what: event.kind === "recover" ? "Recovered: all 5 steps done" : "Abandoned, 3 of 5 done", when: "Just now", tone: event.kind === "recover" ? "ok" : "muted",
-      } : item) } };
     case "unenroll": {
       const actionable = run.plan.filter((item) => item.action !== "skip-drift").length;
       const lastEvidence = run.kind === "applying" ? { ...evidence, runs: [{ n: run.id, what: `Stopped, ${Math.floor(run.progress / 100 * actionable)} of ${actionable} done`, when: "Just now", tone: "muted" as const }, ...evidence.runs] } : evidence;
@@ -48,7 +41,7 @@ export function transitionSimulatedFollower(state: SimulatedFollowerState, event
       if (!evidence.humanAction) break;
       return { ...state, evidence: { ...evidence, humanAction: false } };
     case "restore":
-      if (run.kind === "applying" || run.kind === "recovery-required") break;
+      if (run.kind === "applying") break;
       return { ...state, evidence: { ...evidence, runs: [{ n: (evidence.runs[0]?.n ?? 0) + 1, what: `Restored snapshot ${event.snapshot}`, when: "Just now", tone: "ok" }, ...evidence.runs] } };
   }
   throw new TransitionError("Demo follower", run.kind, event.kind);

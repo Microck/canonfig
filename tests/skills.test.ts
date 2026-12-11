@@ -56,7 +56,7 @@ describe("Canonfig skill safety and platform contracts", () => {
     expect(setupFollower).toContain("never paste invitations in chat");
     expect(setupFollower).toContain("Never reset pins or bypass");
     expect(operateSkill).toContain("Never force-overwrite drift");
-    expect(operateSkill).toContain("canonfig recover");
+    expect(operateSkill).toContain("canonfig restore");
     expect(operateSkill).toContain("clientLoaded");
   });
 
@@ -85,7 +85,7 @@ describe("Canonfig skill safety and platform contracts", () => {
       ["local", "mcp", "status"],
       ["overlay", "list"],
       ["schedule", "run", "--timeout-ms", "600000", "--json"],
-      ["recover", "--no-input", "--json"],
+      ["restore", "--no-input", "--json"],
     ]) {
       expect(evaluateCli(argv)._tag).toBe("Command");
     }

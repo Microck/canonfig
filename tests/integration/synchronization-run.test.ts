@@ -791,126 +791,6 @@ process.exit(1);
     expect(spawned).toBe(false);
   });
 
-  it("journals agent-apply before mutation and recovers an interrupted task", async () => {
-    const fixture = agentFixture(temporaryDirectory());
-    const bin = join(fixture.root, "bin");
-    mkdirSync(bin, { recursive: true });
-    const executable = join(bin, "agent-tool");
-    writeFileSync(executable, "#!/bin/sh\nexit 0\n");
-    chmodSync(executable, 0o755);
-
-    const harness = {
-      harness: "codex" as const,
-      executable: process.execPath,
-      maximumInputBytes: 4096,
-      allowedPaths: [fixture.target],
-      allowedExecutables: ["agent-tool"],
-      executableAuthorizations: [{
-        executable: "agent-tool",
-        behavior: "leaf" as const,
-      }],
-      allowedOrigins: [],
-      allowedCapabilities: [],
-      environment: [{ name: "PATH", value: bin }],
-    };
-    let resolutions = 0;
-    let releaseInterrupted: (() => void) | undefined;
-    const interrupted = new Promise<void>((resolve) => {
-      releaseInterrupted = resolve;
-    });
-    const task = fixture.input.plan.agentTasks[0]!;
-    const applied = (): AgentResolutionOutcome => ({
-      outcome: "applied",
-      task,
-      proposal: { summary: "Install agent tool", actions: [] },
-      harness: {
-        executable: process.execPath,
-        arguments: [],
-        exitCode: 0,
-        signal: null,
-        stdout: "",
-        stderr: "",
-      },
-      executions: [],
-      verification: {
-        command: task.verification.command,
-        exitCode: 0,
-        stdout: "agent-tool 1.0",
-        stderr: "",
-        matched: true,
-      },
-    });
-    const agentResolution = AgentResolution.of({
-      resolve: () => {
-        resolutions += 1;
-        if (resolutions === 1) {
-          releaseInterrupted?.();
-          return Effect.never;
-        }
-        return Effect.succeed(applied());
-      },
-    });
-    const agent = {
-      policy: "agent-apply" as const,
-      harness,
-    };
-    const layer = applicationLayer(fixture);
-    const run = Effect.gen(function*() {
-      const repository = yield* StateRepository;
-      const {
-        desired: _desired,
-        blobs: _blobs,
-        ...persistableRevision
-      } = fixture.revision;
-      yield* repository.registerFollower({ follower });
-      yield* repository.publishRevision({ revision: persistableRevision });
-      const synchronization = yield* Synchronization;
-      return yield* synchronization.run({
-        ...fixture.input,
-        agent,
-        agentResolution,
-      });
-    }).pipe(Effect.provide(layer));
-
-    const fiber = Effect.runFork(run);
-    await interrupted;
-    await Effect.runPromise(Fiber.interrupt(fiber));
-
-    const interruptedDatabase = new DatabaseSync(fixture.database, { readOnly: true });
-    const interruptedRow = interruptedDatabase.prepare(
-      "SELECT phase FROM synchronization_runs WHERE id = ?",
-    ).get(fixture.input.id);
-    interruptedDatabase.close();
-    expect(interruptedRow?.phase).toBe("Interrupted");
-    expect(await readFile(fixture.target).catch(() => undefined)).toBeUndefined();
-
-    const recovered = await Effect.runPromise(
-      Effect.gen(function*() {
-        const synchronization = yield* Synchronization;
-        return yield* synchronization.recover({
-          follower: follower.id,
-          revision: fixture.revision,
-          artifacts: [],
-          agent,
-          agentResolution,
-        });
-      }).pipe(Effect.provide(layer)),
-    );
-    expect(recovered).toEqual({
-      outcome: "Converged",
-      run: fixture.input.id,
-      verified: ["agent-tool"],
-    });
-    expect(resolutions).toBe(2);
-    expect(actionRows(fixture.database).map((row) => row.state)).toEqual([
-      "pending",
-      "running",
-      "interrupted",
-      "running",
-      "succeeded",
-    ]);
-  });
-
   it("bounds a command verification by the local process limit, not the transport timeout", async () => {
     // The follower used to pass scheduledInvocation.timeoutMilliseconds here,
     // a 10 second HTTP timeout, so any installer or `command` verification that
@@ -1170,75 +1050,6 @@ process.exit(1);
     expect(await readFile(outsideFile, "utf8")).toBe("outside content");
   });
 
-  it("restores changed symlinks even when another absent child has a symlink ancestor", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    mkdirSync(managed);
-    for (const name of ["d", "e"]) {
-      mkdirSync(join(root, `outside-${name}`));
-      symlinkSync(`../outside-${name}`, join(managed, name));
-    }
-    const base = mirrorContext(root, managed, "d/f", "synthetic");
-    if (base.desired.kind !== "directory" || base.action.detail.kind !== "mirror-directory") throw new Error("invalid mirror fixture");
-    const context = { ...base,
-      desired: { ...base.desired, directories: [{ path: "d", mode: 0o700 }],
-        files: [...base.desired.files, { ...base.desired.files[0]!, path: "e/g" }] },
-      action: { ...base.action, detail: { ...base.action.detail, adds: ["d", "d/f", "e/g"] } },
-    };
-    const layer = machineLayer(root);
-    const prepared = await Effect.runPromise(prepareResourceAction(context).pipe(Effect.provide(layer)));
-    await expect(Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)))).rejects.toMatchObject({ _tag: "MachineFilesystemError" });
-    if (prepared.rollbackReference === undefined) throw new Error("missing rollback material");
-    await Effect.runPromise(restoreRollbackReference(context, prepared.rollbackReference).pipe(Effect.provide(layer)));
-    for (const name of ["d", "e"]) {
-      expect(readlinkSync(join(managed, name))).toBe(`../outside-${name}`);
-      expect(readdirSync(join(root, `outside-${name}`))).toEqual([]);
-    }
-  });
-
-  it("restores a tree that was absent without needing the root to exist", async () => {
-    // Interrupting a mirror-directory rolls the action back, which removes the
-    // tree, and then `canonfig recover` restored the same material again.
-    // Every non-root entry goes through the managed root, which is opened with
-    // O_DIRECTORY, so this threw ENOENT with the run still open: recover kept
-    // exiting 1 and apply kept exiting 4 until the operator created the
-    // directory by hand.
-    // The managed root does not exist yet, so the captured state records the
-    // whole tree as absent and the action is what creates it.
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const context = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "desired content",
-    );
-
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(machineLayer(root))),
-    );
-    expect(prepared.rollbackReference).toBeDefined();
-    await Effect.runPromise(
-      prepared.execute.pipe(Effect.provide(machineLayer(root))),
-    );
-
-    // Roll back once, which takes the whole tree away because the captured
-    // state recorded it as absent.
-    await Effect.runPromise(
-      restoreRollbackReference(context, prepared.rollbackReference!).pipe(
-        Effect.provide(machineLayer(root)),
-      ),
-    );
-
-    // Restoring the same material again is what recovery does, and it has to
-    // succeed rather than trip over the root it just removed.
-    await Effect.runPromise(
-      restoreRollbackReference(context, prepared.rollbackReference!).pipe(
-        Effect.provide(machineLayer(root)),
-      ),
-    );
-  });
-
   it("writes nested mirror files in-root and replaces only a final symlink", async () => {
     const root = temporaryDirectory();
     const managed = join(root, "managed");
@@ -1263,62 +1074,6 @@ process.exit(1);
 
     expect(await readFile(target, "utf8")).toBe("managed content");
     expect(await readFile(outside, "utf8")).toBe("outside content");
-  });
-
-  it("captures rollback when a mirror root is a regular file", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const target = join(managed, "nested", "settings.json");
-    writeFileSync(managed, "original root file");
-    const context = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    const layer = machineLayer(root);
-
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(layer)),
-    );
-    await Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)));
-    expect(await readFile(target, "utf8")).toBe("managed content");
-
-    await Effect.runPromise(prepared.rollback!.pipe(Effect.provide(layer)));
-    expect(await readFile(managed, "utf8")).toBe("original root file");
-  });
-
-  it("restores persisted mirror rollback material for unchanged desired directories", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const empty = join(managed, "empty");
-    mkdirSync(empty, { recursive: true });
-    chmodSync(empty, 0o750);
-    const baseContext = mirrorContext(root, managed, "new.txt", "managed content");
-    if (baseContext.desired.kind !== "directory") throw new Error("expected directory context");
-    const context: ResourceExecutionContext = {
-      ...baseContext,
-      desired: {
-        ...baseContext.desired,
-        directories: [{ path: "empty", mode: 0o750 }],
-      },
-    };
-    const layer = machineLayer(root);
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(layer)),
-    );
-    if (prepared.rollbackReference === undefined) throw new Error("expected rollback reference");
-
-    await Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)));
-    await Effect.runPromise(
-      restoreRollbackReference(context, prepared.rollbackReference).pipe(
-        Effect.provide(layer),
-      ),
-    );
-
-    await expect(access(join(managed, "new.txt"))).rejects.toMatchObject({ code: "ENOENT" });
-    expect(statSync(empty).isDirectory()).toBe(true);
-    expect(statSync(empty).mode & 0o7777).toBe(0o750);
   });
 
   it("removes managed descendants before replacing their directory with a leaf", async () => {
@@ -1347,9 +1102,6 @@ process.exit(1);
     );
     await Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)));
     expect(await readFile(join(managed, "entry"), "utf8")).toBe("replacement leaf");
-
-    await Effect.runPromise(prepared.rollback!.pipe(Effect.provide(layer)));
-    expect(await readFile(child, "utf8")).toBe("previous child");
   });
 
   it.each(["regular", "executable", "symlink"] as const)(
@@ -1390,10 +1142,6 @@ process.exit(1);
           .toBe(kind === "executable" ? 0o700 : 0o600);
         expect(readFileSync(join(managed, "entry"), "utf8")).toBe("replacement leaf");
       }
-      await Effect.runPromise(prepared.rollback!.pipe(Effect.provide(layer)));
-      expect(readFileSync(child, "utf8")).toBe("previous child");
-      expect(statSync(dirname(child)).mode & 0o7777).toBe(0o755);
-      expect(statSync(outside).mode & 0o7777).toBe(0o600);
     },
   );
 
@@ -1780,94 +1528,6 @@ process.exit(1);
     },
   );
 
-  it("recovers a skill apply killed with its own temporary files inside the new tree", async () => {
-    // An interrupted write can leave a staging entry inside a managed tree.
-    // Recovery removes its staging entry before rolling back the directory.
-    const root = temporaryDirectory();
-    const base = fileFixture(root, "run-skill-killed");
-    const target = join(root, "managed-skill");
-    const resource: PublishedResource = {
-      id: decode(ResourceId)("managed-skill"),
-      kind: "skill",
-      policy: "replace-if-unmodified",
-      target,
-      dependsOn: [],
-      blobs: [],
-    };
-    const files = ["SKILL.md", "group-12/nested-2/file-000.md"].map((path) => ({
-      path,
-      digest: base.artifact.digest,
-      executable: false,
-      mode: 0o600,
-    }));
-    const desired: DesiredResource = {
-      kind: "skill",
-      digest: directoryEntriesDigest(files.map((file) => ({ ...file, objectKind: "regular" as const }))),
-      mode: 0o700,
-      directories: [],
-      files,
-    };
-    const revision: PlanningProfileRevision = {
-      ...base.revision,
-      resources: [resource],
-      desired: [{
-        resource: resource.id,
-        desired,
-        verification: { method: "digest", digest: directoryVerificationDigest(files) },
-      }],
-    };
-    const plan = Effect.runSync(planSynchronization({
-      revision,
-      follower: follower.id,
-      observedState: {
-        platform: "linux",
-        resources: [{ resource: resource.id, observed: { state: "absent" } }],
-        availableBlobs: [],
-      },
-      appliedResources: [],
-    }));
-    const fixture: Fixture = { ...base, target, revision, input: { ...base.input, revision, plan } };
-    const unrelated = join(root, "notes.txt");
-    const unrelatedLegacyName = join(root, `.notes.txt.canonfig-${"c".repeat(24)}`);
-    const unrelatedLegacyGuard = join(root, `.canonfig-guard-${"d".repeat(24)}`);
-    writeFileSync(unrelated, "keep me");
-    writeFileSync(unrelatedLegacyName, "keep this too");
-    mkdirSync(unrelatedLegacyGuard);
-    writeFileSync(join(unrelatedLegacyGuard, "notes"), "leave this in place");
-    const { desired: _, blobs: __, ...persistable } = revision;
-    await Effect.runPromise(Effect.gen(function*() {
-      const repository = yield* StateRepository;
-      yield* repository.registerFollower({ follower });
-      yield* repository.publishRevision({ revision: persistable });
-      yield* repository.startRun({ id: fixture.input.id, follower: follower.id, revision: revision.id,
-        plan, startedAt: "2026-09-07T00:00:00Z" });
-      const states = yield* executionContexts(fixture.input, defaultSynchronizationExecutionLimits);
-      const state = states.find((entry) => entry.action.kind === "mirror-directory");
-      if (state === undefined) throw new Error("missing mirror action");
-      const prepared = yield* prepareResourceAction(state.context);
-      yield* repository.journalAction({ run: fixture.input.id, action: state.action.id,
-        state: "running", recordedAt: "2026-09-07T00:00:01Z", attempt: 1,
-        rollbackReference: prepared.rollbackReference });
-      yield* prepared.execute;
-    }).pipe(Effect.provide(applicationLayer(fixture))));
-    const nested = join(target, "group-12", "nested-2");
-    writeFileSync(join(nested, temporaryEntryName()), "partial");
-    const parentStaging = join(root, temporaryEntryName());
-    writeFileSync(parentStaging, "partial");
-
-    const outcome = await Effect.runPromise(Effect.flatMap(Synchronization, (synchronization) =>
-      synchronization.recover({ follower: follower.id, revision, artifacts: [base.artifact] })
-    ).pipe(Effect.provide(applicationLayer(fixture))));
-
-    expect(outcome.outcome).toBe("Converged");
-    expect(readdirSync(nested)).toEqual(["file-000.md"]);
-    expect(await readFile(join(nested, "file-000.md"), "utf8")).toBe("canonical content");
-    expect(readFileSync(unrelated, "utf8")).toBe("keep me");
-    expect(existsSync(parentStaging)).toBe(false);
-    expect(readFileSync(unrelatedLegacyName, "utf8")).toBe("keep this too");
-    expect(readFileSync(join(unrelatedLegacyGuard, "notes"), "utf8")).toBe("leave this in place");
-  });
-
   it("refuses a run that cannot fit before recording it", async () => {
     const fixture = fileFixture(temporaryDirectory(), "run-disk-full");
     // Larger than any filesystem the suite runs on. Only the preflight reads it.
@@ -1889,11 +1549,11 @@ process.exit(1);
     const described = describeRuntimeError(error);
     expect(described.category).toBe("verification-or-apply-failure");
     expect(described.message).toContain(`the filesystem holding ${fixture.target} needs`);
-    const open = await Effect.runPromise(
-      Effect.flatMap(StateRepository, (repository) => repository.loadRecovery(follower.id))
+    const latest = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.latestCompletedRun(follower.id))
         .pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
     );
-    expect(open).toBeUndefined();
+    expect(latest).toBeUndefined();
     await expect(access(fixture.target)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
@@ -1938,71 +1598,6 @@ process.exit(1);
       expect(error).toMatchObject({ _tag: "InsufficientDiskError", path: target, availableBytes: 0n });
     },
   );
-
-  it("rolls back a newly-created directory root to missing", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const context = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(machineLayer(root))),
-    );
-
-    await Effect.runPromise(prepared.execute.pipe(Effect.provide(machineLayer(root))));
-    expect(await readFile(join(managed, "nested", "settings.json"), "utf8"))
-      .toBe("managed content");
-
-    await Effect.runPromise(prepared.rollback!.pipe(Effect.provide(machineLayer(root))));
-    await expect(access(managed)).rejects.toThrow();
-  });
-
-  it("keeps managed directories writable until a rollback restores their descendants", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const nested = join(managed, "nested");
-    const target = join(nested, "settings.json");
-    mkdirSync(nested, { recursive: true });
-    writeFileSync(target, "original content");
-    chmodSync(nested, 0o500);
-    chmodSync(managed, 0o500);
-    const baseContext = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    if (baseContext.desired.kind !== "directory") throw new Error("expected directory context");
-    const context: ResourceExecutionContext = {
-      ...baseContext,
-      desired: {
-        ...baseContext.desired,
-        mode: 0o500,
-        directories: [{ path: "nested", mode: 0o500 }],
-      },
-    };
-    const layer = machineLayer(root);
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(layer)),
-    );
-
-    await Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)));
-    expect(await readFile(target, "utf8")).toBe("managed content");
-
-    await Effect.runPromise(prepared.rollback!.pipe(Effect.provide(layer)));
-    const restoredContent = await readFile(target, "utf8");
-    const nestedMode = statSync(nested).mode & 0o777;
-    const managedMode = statSync(managed).mode & 0o777;
-    // Leave the temporary fixture removable after proving exact restoration.
-    chmodSync(managed, 0o700);
-    chmodSync(nested, 0o700);
-    expect(restoredContent).toBe("original content");
-    expect(nestedMode).toBe(0o500);
-    expect(managedMode).toBe(0o500);
-  });
 
   it("retires an authored read-only directory and restores the surviving parent mode", async () => {
     const root = temporaryDirectory();
@@ -2068,14 +1663,15 @@ process.exit(1);
       verified: ["settings"],
     });
     expect(await readFile(fixture.target, "utf8")).toBe("canonical content");
-    expect(actionRows(fixture.database).map((row) => row.state)).toEqual([
-      "pending",
-      "running",
-      "succeeded",
-    ]);
-    expect(String(actionRows(fixture.database)[2]?.verification_json)).toContain(
-      "\"status\":\"passed\"",
+    const evidence = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.loadRunEvidence(decode(RunId)("run-1")))
+        .pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
     );
+    expect(evidence).toMatchObject({
+      outcome: "Converged",
+      verifiedActions: 1,
+      passedVerifications: 1,
+    });
   });
 
   it("verifies a no-op without rewriting the target", async () => {
@@ -2088,51 +1684,15 @@ process.exit(1);
 
     const outcome = await seedAndRun(fixture);
     expect(outcome.outcome).toBe("Converged");
-    expect(actionRows(fixture.database).map((row) => row.state)).toEqual([
-      "pending",
-      "running",
-      "succeeded",
-    ]);
-    expect(actionRows(fixture.database)[2]?.rollback_reference).toBeNull();
-  });
-
-  it("rolls back ownership from a no-op when a later action fails", async () => {
-    const root = temporaryDirectory();
-    const fixture = fileFixture(root, "run-no-op-later-failure");
-    mkdirSync(dirname(fixture.target), { recursive: true });
-    writeFileSync(fixture.target, fixture.artifact.content);
-    chmodSync(fixture.target, 0o600);
-    const noOp = fileFixture(root, "unused", fixture.artifact.digest)
-      .input.plan.actions[0]!;
-    const input = {
-      ...fixture.input,
-      plan: reencodePlan({
-        ...fixture.input.plan,
-        actions: [noOp, ...fixture.input.plan.actions],
-      }),
-      artifacts: [],
-    };
-
-    const outcome = await seedAndRun({ ...fixture, input });
-
-    // A tagged error without a message field renders its fields as the message,
-    // and the reason keeps the tag in front of it.
-    expect(outcome).toMatchObject({
-      outcome: "Failed",
-      reason: expect.stringContaining(`: MissingArtifactError: digest="${fixture.artifact.digest}"`),
-    });
-    const applied = await Effect.runPromise(
-      Effect.flatMap(StateRepository, (repository) =>
-        repository.loadAppliedResources(follower.id)
-      ).pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
+    const evidence = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.loadRunEvidence(decode(RunId)("run-no-op")))
+        .pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
     );
-    expect(applied).toEqual([]);
-    expect(actionRows(fixture.database)).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        state: "rolled-back",
-        verification_json: expect.stringContaining("run-rolled-back"),
-      }),
-    ]));
+    expect(evidence).toMatchObject({
+      outcome: "Converged",
+      mutatingActions: 0,
+      passedVerifications: 1,
+    });
   });
 
   it.each([8, 17 * 1024 * 1024])("removes a %i-byte owned resource once and preserves unowned files", async (size) => {
@@ -2190,15 +1750,11 @@ process.exit(1);
     expect(removed.outcome).toBe("Converged");
     await expect(readFile(fixture.target)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(unowned, "utf8")).toBe("keep me\n");
-    const removalJournal = actionRows(fixture.database).find((row) =>
-      String(row.verification_json).includes("owned-resource-removed")
+    const evidence = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.loadRunEvidence(decode(RunId)("run-remove-resource")))
+        .pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
     );
-    expect(String(removalJournal?.removed_resource_json)).toContain(
-      `"resource":"${fixture.revision.resources[0]!.id}"`,
-    );
-    expect(String(removalJournal?.removed_resource_json)).toContain(
-      `"target":"${fixture.revision.resources[0]!.target}"`,
-    );
+    expect(evidence?.passedVerificationMethods).toContain("owned-resource-removed");
 
     const remainingApplied = await Effect.runPromise(
       Effect.flatMap(StateRepository, (repository) =>
@@ -2231,167 +1787,6 @@ process.exit(1);
     });
     expect(repeated.outcome).toBe("Converged");
     expect(await readFile(unowned, "utf8")).toBe("keep me\n");
-  });
-
-  it.each([false, true])("rolls back successful work when a later action fails (ownership journal blocked: %s)", async (blockOwnership) => {
-    const base = fileFixture(temporaryDirectory(), "run-partial");
-    const secondTarget = join(base.root, "home", "other-settings.json");
-    const secondContent = new TextEncoder().encode("second canonical content");
-    const secondDigest = sha256BytesHex(secondContent);
-    const firstResource = base.revision.resources[0]!;
-    const secondResource: PublishedResource = {
-      ...firstResource,
-      id: decode(ResourceId)("zz-other-settings"),
-      target: secondTarget,
-    };
-    const revision: PlanningProfileRevision = {
-      ...base.revision,
-      resources: [firstResource, secondResource],
-      desired: [
-        ...base.revision.desired,
-        {
-          resource: secondResource.id,
-          desired: {
-            kind: "file",
-            digest: decode(ContentDigest)(secondDigest),
-            executable: false,
-            mode: 0o600,
-          },
-          verification: {
-            method: "digest",
-            digest: decode(ContentDigest)(secondDigest),
-          },
-        },
-      ],
-    };
-    const plan = Effect.runSync(planSynchronization({
-      revision,
-      follower: follower.id,
-      observedState: {
-        platform: "linux",
-        resources: [
-          { resource: firstResource.id, observed: { state: "absent" } },
-          { resource: secondResource.id, observed: { state: "absent" } },
-        ],
-        availableBlobs: [],
-      },
-      appliedResources: [],
-    }));
-    const failingMachine = decorateMachine(base.root, (service) => ({
-      ...service,
-      atomicWrite: (input) => {
-        if (input.path.absolute !== secondTarget) return service.atomicWrite(input);
-        if (blockOwnership) {
-          const database = new DatabaseSync(base.database);
-          database.exec(`CREATE TRIGGER refuse_ownership_inverse BEFORE INSERT ON action_journal
-            WHEN NEW.state = 'rolled-back' OR NEW.state = 'failed' AND json_extract(NEW.verification_json, '$.method') = 'run-rolled-back'
-            BEGIN SELECT RAISE(ABORT, 'ownership inverse denied'); END`);
-          database.close();
-        }
-        return Effect.fail(new MachineFilesystemError({
-          operation: "test write", path: input.path.absolute, message: "injected later-action failure",
-        }));
-      },
-    }));
-    const failed = await seedAndRun({
-      ...base,
-      revision,
-      input: {
-        ...base.input,
-        id: decode(RunId)("run-partial"),
-        plan,
-        revision,
-        artifacts: [
-          base.artifact,
-          { digest: secondDigest, content: secondContent },
-        ],
-      },
-    }, failingMachine);
-    expect(failed.outcome).toBe("Failed");
-    expect(await readFile(base.target).catch(() => undefined)).toBeUndefined();
-    expect(await readFile(secondTarget).catch(() => undefined)).toBeUndefined();
-
-    const appliedAfterFailure = await Effect.runPromise(
-      Effect.flatMap(StateRepository, (repository) =>
-        repository.loadAppliedResources(follower.id)
-      ).pipe(Effect.provide(stateRepositoryLayer(base.database))),
-    );
-    if (blockOwnership) {
-      expect(failed).toMatchObject({ rollbackIncomplete: true, failedRollbackResources: [firstResource.id] });
-      const reference = actionRows(base.database).find((row) => row.state === "succeeded")?.rollback_reference;
-      expect(reference).toEqual(expect.any(String));
-      expect(existsSync(String(reference))).toBe(true);
-      expect(appliedAfterFailure.map((record) => record.resource)).toEqual([firstResource.id]);
-      const database = new DatabaseSync(base.database);
-      database.exec("DROP TRIGGER refuse_ownership_inverse");
-      database.close();
-      const recovered = await Effect.runPromise(Effect.flatMap(Synchronization, (synchronization) =>
-        synchronization.recover({
-          follower: follower.id, revision,
-          artifacts: [base.artifact, { digest: secondDigest, content: secondContent }],
-        })).pipe(Effect.provide(applicationLayer(base))));
-      expect(recovered.outcome).toBe("Converged");
-      expect(readFileSync(base.target, "utf8")).toBe("canonical content");
-      expect(existsSync(String(reference))).toBe(false);
-      return;
-    }
-    expect(appliedAfterFailure).toEqual([]);
-
-    const nextPlan = Effect.runSync(planSynchronization({
-      revision,
-      follower: follower.id,
-      observedState: {
-        platform: "linux",
-        resources: [
-          { resource: firstResource.id, observed: { state: "absent" } },
-          { resource: secondResource.id, observed: { state: "absent" } },
-        ],
-        availableBlobs: [],
-      },
-      appliedResources: appliedAfterFailure,
-    }));
-    expect(
-      nextPlan.actions
-        .filter((action) => action.kind !== "no-op")
-        .map((action) => action.resource),
-    ).toEqual(["settings", "zz-other-settings"]);
-    const nextInput: SynchronizationRunInput = {
-      ...base.input,
-      id: decode(RunId)("run-partial-retry"),
-      plan: nextPlan,
-      revision,
-      artifacts: [
-        base.artifact,
-        { digest: secondDigest, content: secondContent },
-      ],
-    };
-    const recovered = await Effect.runPromise(
-      Effect.gen(function*() {
-        const repository = yield* StateRepository;
-        yield* repository.registerFollower({ follower });
-        const synchronization = yield* Synchronization;
-        return yield* synchronization.run(nextInput);
-      }).pipe(Effect.provide(applicationLayer({
-        ...base,
-        revision,
-        input: nextInput,
-      }))),
-    );
-    expect(recovered).toEqual({
-      outcome: "Converged",
-      run: "run-partial-retry",
-      verified: ["settings", "zz-other-settings"],
-    });
-    expect(await readFile(secondTarget, "utf8")).toBe("second canonical content");
-    const appliedAfterRetry = await Effect.runPromise(
-      Effect.flatMap(StateRepository, (repository) =>
-        repository.loadAppliedResources(follower.id)
-      ).pipe(Effect.provide(stateRepositoryLayer(base.database))),
-    );
-    expect(appliedAfterRetry.map((record) => record.resource)).toEqual([
-      "settings",
-      "zz-other-settings",
-    ]);
   });
 
   it("applies and verifies executable file intent", async () => {
@@ -2533,7 +1928,6 @@ process.exit(1);
         },
       });
       expect(second.outcome).toBe("Converged");
-      expect(actionRows(base.database).at(-1)?.rollback_reference).toBeNull();
     },
   );
 
@@ -2576,12 +1970,12 @@ process.exit(1);
           : candidate
       ),
     });
-    const outcome = await seedAndRun({
+    const error = await seedAndRun({
       ...base,
       revision,
       input: { ...base.input, plan: tampered, revision },
-    });
-    expect(outcome.outcome).toBe("Failed");
+    }).catch((cause) => cause);
+    expect(String(error)).toContain("write-file executable intent does not match");
     expect(await readFile(base.target).catch(() => undefined)).toBeUndefined();
   });
 
@@ -2739,8 +2133,11 @@ process.exit(1);
     });
 
     expect(outcome.outcome).toBe("Converged");
-    expect(String(actionRows(base.database).at(-1)?.verification_json))
-      .toContain("\"method\":\"client-load:");
+    const evidence = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.loadRunEvidence(decode(RunId)("run-declared-verification")))
+        .pipe(Effect.provide(stateRepositoryLayer(base.database))),
+    );
+    expect(evidence?.passedVerificationMethods.some((method) => method.startsWith("client-load:"))).toBe(true);
   });
 
   it.each([
@@ -2972,11 +2369,10 @@ process.exit(1);
     expect(await readFile(base.target, "utf8")).toBe(current);
   });
 
-  it.each([8, 17 * 1024 * 1024])("returns Failed and restores %i owned bytes when verification fails", async (size) => {
+  it.each([8, 17 * 1024 * 1024])("returns Failed when verification fails on %i-byte owned file", async (size) => {
     const fixture = fileFixture(temporaryDirectory(), "run-verification");
     mkdirSync(dirname(fixture.target), { recursive: true });
-    const original = Buffer.alloc(size, 0x61);
-    await writeFile(fixture.target, original);
+    await writeFile(fixture.target, Buffer.alloc(size, 0x61));
     chmodSync(fixture.target, 0o750);
     const wrongDigest = decode(ContentDigest)("f".repeat(64));
     const revision: PlanningProfileRevision = {
@@ -2987,11 +2383,6 @@ process.exit(1);
     };
     const outcome = await seedAndRun({ ...fixture, revision, input: { ...fixture.input, revision } });
     expect(outcome.outcome).toBe("Failed");
-    expect(sha256BytesHex(await readFile(fixture.target))).toBe(sha256BytesHex(original));
-    expect(statSync(fixture.target).mode & 0o777).toBe(0o750);
-    expect(actionRows(fixture.database)[2]?.rollback_reference).toContain(
-      "canonfig/rollback",
-    );
   });
 
   it("names the blocked resource and its target, not a temporary file, when a target is unwritable", async () => {
@@ -3040,29 +2431,6 @@ process.exit(1);
     expect(await readFile(fixture.target, "utf8")).toBe("original");
   });
 
-  it("reports the original apply error and a failed rollback with its retained snapshot", async () => {
-    const fixture = fileFixture(temporaryDirectory(), "run-rollback-report");
-    mkdirSync(dirname(fixture.target), { recursive: true });
-    writeFileSync(fixture.target, "original");
-    let attempts = 0;
-    const machine = decorateMachine(fixture.root, (service) => ({
-      ...service,
-      atomicWrite: (input) => input.path.absolute !== fixture.target ? service.atomicWrite(input)
-        : Effect.fail(new MachineFilesystemError({ operation: "synthetic write", path: fixture.target,
-          message: ++attempts === 1 ? "original apply refusal" : "restore refusal" })),
-    }));
-    const outcome = await seedAndRun(fixture, machine);
-    expect(outcome.outcome).toBe("Failed");
-    if (outcome.outcome !== "Failed") throw new Error("expected failure");
-    expect(outcome.reason).toContain("original apply refusal");
-    expect(outcome.reason).toContain("rollback failed:");
-    expect(outcome.reason).toContain("restore refusal");
-    const reference = decode(Schema.String)(actionRows(fixture.database).find((row) => row.state === "failed")?.rollback_reference);
-    expect(outcome.reason).toContain(reference);
-    expect(existsSync(reference)).toBe(true);
-    expect(readFileSync(fixture.target, "utf8")).toBe("original");
-  });
-
   /** The file fixture, retargeted at a path below parents that may not exist. */
   const nestedFileFixture = (root: string, run: string, ...parents: ReadonlyArray<string>): Fixture => {
     const base = fileFixture(root, run);
@@ -3105,51 +2473,6 @@ process.exit(1);
           : service.atomicWrite(input),
     }));
 
-  it("retains the authored preimage if a published file was replaced", async () => {
-    const base = nestedFileFixture(temporaryDirectory(), "run-authored-replacement", "notes");
-    const authored = decode(ResourceId)("harness:resources:notes");
-    const revision = {
-      ...base.revision,
-      resources: base.revision.resources.map((resource) => ({ ...resource, id: authored })),
-      desired: base.revision.desired.map((entry) => ({ ...entry, resource: authored })),
-    };
-    const fixture = {
-      ...base,
-      revision,
-      input: {
-        ...base.input,
-        revision,
-        plan: reencodePlan({
-          ...base.input.plan,
-          actions: base.input.plan.actions.map((action) => ({ ...action, resource: authored })),
-        }),
-      },
-    };
-    mkdirSync(dirname(fixture.target), { recursive: true });
-    await writeFile(fixture.target, "original");
-    const machine = decorateMachine(fixture.root, (service) => ({
-      ...service,
-      atomicWrite: (input) => input.path.absolute !== fixture.target ? service.atomicWrite(input)
-        : service.atomicWrite(input).pipe(Effect.flatMap((published) => Effect.gen(function*() {
-          yield* Effect.promise(async () => {
-            const replacement = join(dirname(fixture.target), "replacement");
-            await writeFile(replacement, "external edit");
-            renameSync(replacement, fixture.target);
-          });
-          return yield* new UnconfirmedPublicationError({
-            path: fixture.target, state: "replaced", published, message: "publication encountered a replacement",
-          });
-        }))),
-    }));
-
-    const outcome = await seedAndRun(fixture, machine);
-    expect(outcome).toMatchObject({ outcome: "Failed", rollbackIncomplete: true });
-    const reference = decode(Schema.String)(actionRows(fixture.database).find((row) => row.state === "failed")?.rollback_reference);
-    expect(await readFile(fixture.target, "utf8")).toBe("external edit");
-    expect(existsSync(reference)).toBe(true);
-    expect(await readFile(`${reference}.${sha256Hex(fixture.target)}.bin`, "utf8")).toBe("original");
-  });
-
   it("cleans an interrupted authored mirror while its directory replacement is still a file", async () => {
     const root = temporaryDirectory();
     const home = join(root, "home");
@@ -3170,100 +2493,8 @@ process.exit(1);
     await Effect.runPromise(removeRunTemporaryEntries([context.action], context.run).pipe(Effect.provide(layer)));
     expect(existsSync(temporary)).toBe(false);
     expect(await readFile(target, "utf8")).toBe("previous");
-    expect(existsSync(prepared.rollbackReference!)).toBe(true);
     await Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)));
     expect(await readFile(join(target, "nested", "settings.json"), "utf8")).toBe("managed");
-  });
-
-  it("removes the parents a failed write created and keeps the ones that existed", async () => {
-    const fixture = nestedFileFixture(temporaryDirectory(), "run-created-parents", "kept", "new", "deeper");
-    const kept = join(fixture.root, "home", "kept");
-    mkdirSync(kept, { recursive: true });
-    writeFileSync(join(fixture.root, "home", "sibling.txt"), "sibling");
-
-    const outcome = await seedAndRun(fixture, failAfterWriting(fixture));
-
-    expect(outcome.outcome).toBe("Failed");
-    // The pre-existing parent stays even though it is empty; the two
-    // directories the write created below it are gone.
-    expect(readdirSync(kept)).toEqual([]);
-    // `.cache` holds the run's rollback material, outside the target tree.
-    expect(readdirSync(join(fixture.root, "home")).sort()).toEqual([".cache", "kept", "sibling.txt"]);
-  });
-
-  it("removes an empty created parent but keeps one that gained foreign content", async () => {
-    const fixture = nestedFileFixture(temporaryDirectory(), "run-created-home", "new", "deeper");
-    const machine = decorateMachine(fixture.root, (service) => ({
-      ...service,
-      atomicWrite: (input) =>
-        input.path.absolute === fixture.target
-          ? service.atomicWrite(input).pipe(
-            // Something else writes into a directory the run created.
-            Effect.tap(() => Effect.promise(() => writeFile(join(fixture.root, "home", "new", "foreign.txt"), "keep"))),
-            Effect.flatMap((published) => Effect.fail(new UnconfirmedPublicationError({
-              path: input.path.absolute,
-              state: "in-place",
-              published,
-              message: "injected failure after publication",
-            }))),
-          )
-          : service.atomicWrite(input),
-    }));
-
-    const outcome = await seedAndRun(fixture, machine);
-
-    expect(outcome.outcome).toBe("Failed");
-    expect(existsSync(join(fixture.root, "home", "new", "deeper"))).toBe(false);
-    expect(readdirSync(join(fixture.root, "home", "new"))).toEqual(["foreign.txt"]);
-  });
-
-  it("removes created parents when recovery replays persisted rollback material", async () => {
-    const fixture = nestedFileFixture(temporaryDirectory(), "run-created-recover", "existing", "a", "b");
-    const existing = join(fixture.root, "home", "existing");
-    mkdirSync(existing, { recursive: true });
-    const states = await Effect.runPromise(executionContexts(fixture.input, defaultSynchronizationExecutionLimits));
-    const context = states[0]!.context;
-    const reference = await Effect.runPromise(Effect.gen(function*() {
-      const prepared = yield* prepareResourceAction(context);
-      yield* prepared.execute;
-      return prepared.rollbackReference!;
-    }).pipe(Effect.provide(machineLayer(fixture.root))));
-    expect(await readFile(fixture.target, "utf8")).toBe("canonical content");
-    expect(JSON.parse(await readFile(reference, "utf8"))).toEqual(expect.arrayContaining([
-      { path: join(existing, "a", "b"), state: "created-parent" },
-      { path: join(existing, "a"), state: "created-parent" },
-    ]));
-    // A crash during parent publication leaves a staging directory in the
-    // nearest parent that existed before the run.
-    mkdirSync(join(existing, ".cf-0123456789ab.tmp"));
-
-    // A fresh process: only the persisted material says what was created.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      await Effect.runPromise(restoreRollbackReference(context, reference).pipe(
-        Effect.provide(machineLayer(fixture.root)),
-      ));
-      expect(readdirSync(existing)).toEqual([]);
-    }
-  });
-
-  it("rejects rollback material that names a parent outside the target's ancestry", async () => {
-    const fixture = nestedFileFixture(temporaryDirectory(), "run-created-tamper", "a");
-    const states = await Effect.runPromise(executionContexts(fixture.input, defaultSynchronizationExecutionLimits));
-    const context = states[0]!.context;
-    const reference = await Effect.runPromise(Effect.gen(function*() {
-      const prepared = yield* prepareResourceAction(context);
-      return prepared.rollbackReference!;
-    }).pipe(Effect.provide(machineLayer(fixture.root))));
-    const outside = join(fixture.root, "unrelated");
-    mkdirSync(outside);
-    const stored = await readFile(reference, "utf8");
-    await writeFile(reference, `${stored.slice(0, -1)},${JSON.stringify({ path: outside, state: "created-parent" })}]`);
-
-    const error = await Effect.runPromise(Effect.flip(restoreRollbackReference(context, reference).pipe(
-      Effect.provide(machineLayer(fixture.root)),
-    )));
-    expect(error).toMatchObject({ _tag: "InvalidExecutionPlanError" });
-    expect(existsSync(outside)).toBe(true);
   });
 
   const pathLimitMachine = (root: string, limit: { readonly maximum: number; readonly longPathsEnabled: boolean }) =>
@@ -3291,11 +2522,11 @@ process.exit(1);
     expect(described.message).toContain("MAX_PATH is 260");
     expect(described.message).toContain("LongPathsEnabled");
     expect(described.message).toContain("Nothing was changed");
-    const open = await Effect.runPromise(
-      Effect.flatMap(StateRepository, (repository) => repository.loadRecovery(follower.id))
+    const latest = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.latestCompletedRun(follower.id))
         .pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
     );
-    expect(open).toBeUndefined();
+    expect(latest).toBeUndefined();
     expect(existsSync(join(root, "home"))).toBe(false);
   });
 
@@ -3324,40 +2555,6 @@ process.exit(1);
 
     expect(outcome.outcome).toBe("Converged");
     expect(await readFile(fixture.target, "utf8")).toBe("canonical content");
-  });
-
-  it("records Interrupted when cancellation reaches an in-flight mutation", async () => {
-    const fixture = fileFixture(temporaryDirectory(), "run-cancelled");
-    let notifyStarted: (() => void) | undefined;
-    const started = new Promise<void>((resolveStarted) => {
-      notifyStarted = resolveStarted;
-    });
-    const machine = decorateMachine(fixture.root, (service) => ({
-      ...service,
-      atomicWrite: (input) => {
-        if (input.path.absolute !== fixture.target) return service.atomicWrite(input);
-        notifyStarted?.();
-        return Effect.never;
-      },
-    }));
-    const layer = applicationLayer(fixture, machine);
-    const program = Effect.gen(function*() {
-      const repository = yield* StateRepository;
-      yield* repository.registerFollower({ follower });
-      yield* repository.publishRevision({ revision: fixture.revision });
-      const synchronization = yield* Synchronization;
-      return yield* synchronization.run(fixture.input);
-    }).pipe(Effect.provide(layer));
-    const fiber = Effect.runFork(program);
-    await started;
-    await Effect.runPromise(Fiber.interrupt(fiber));
-
-    const database = new DatabaseSync(fixture.database, { readOnly: true });
-    const row = database.prepare(
-      "SELECT phase FROM synchronization_runs WHERE id = ?",
-    ).get("run-cancelled");
-    database.close();
-    expect(row?.phase).toBe("Interrupted");
   });
 
   it("serializes mutations that share a target", async () => {
@@ -3392,144 +2589,6 @@ process.exit(1);
     }));
     await seedAndRun(serializedFixture, machine);
     expect(maximum).toBe(1);
-  });
-
-  it("orders running and terminal journal records around execution", async () => {
-    const fixture = fileFixture(temporaryDirectory(), "run-journal");
-    await seedAndRun(fixture);
-    const rows = actionRows(fixture.database);
-    expect(rows.map((row) => row.state)).toEqual([
-      "pending",
-      "running",
-      "succeeded",
-    ]);
-    expect(rows[1]?.verification_json).toBeNull();
-    expect(rows[2]?.verification_json).not.toBeNull();
-  });
-
-  it.each([8, 17 * 1024 * 1024])("cleans rollback material after replacing %i bytes", async (size) => {
-    const fixture = fileFixture(temporaryDirectory(), "run-rollback-material");
-    mkdirSync(dirname(fixture.target), { recursive: true });
-    await writeFile(fixture.target, Buffer.alloc(size, 0x61));
-    expect((await seedAndRun(fixture)).outcome).toBe("Converged");
-
-    const reference = actionRows(fixture.database)[2]?.rollback_reference;
-    expect(reference).toBeTypeOf("string");
-    await expect(readFile(String(reference), "utf8")).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-    await expect(access(dirname(String(reference)))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-  });
-
-  it.each(["valid", "missing", "corrupt"] as const)(
-    "recovers a persisted large-file snapshot with a %s backup",
-    async (backupState) => {
-      const base = fileFixture(temporaryDirectory(), "run-large-recovery");
-      const original = Buffer.alloc(17 * 1024 * 1024, 0x61);
-      await mkdir(dirname(base.target), { recursive: true });
-      await writeFile(base.target, original);
-      chmodSync(base.target, 0o750);
-      const revision: PlanningProfileRevision = {
-        ...base.revision,
-        desired: base.revision.desired.map((entry) => ({
-          ...entry, verification: { method: "digest", digest: decode(ContentDigest)("f".repeat(64)) },
-        })),
-      };
-      const input = { ...base.input, revision };
-      const fixture = { ...base, revision, input };
-      const reference = await Effect.runPromise(Effect.gen(function*() {
-        const repository = yield* StateRepository;
-        yield* repository.registerFollower({ follower });
-        yield* repository.publishRevision({ revision });
-        yield* repository.startRun({ id: input.id, follower: follower.id, revision: revision.id,
-          plan: input.plan, startedAt: "2026-09-07T00:00:00Z" });
-        const states = yield* executionContexts(input, defaultSynchronizationExecutionLimits);
-        const state = states.find((entry) => entry.action.kind === "write-file");
-        if (state?.context === undefined) throw new Error("missing file execution context");
-        const prepared = yield* prepareResourceAction(state.context);
-        yield* repository.journalAction({ run: input.id, action: state.action.id,
-          state: "running", recordedAt: "2026-09-07T00:00:01Z", attempt: 1,
-          rollbackReference: prepared.rollbackReference });
-        yield* prepared.execute;
-        if (prepared.rollbackReference === undefined) throw new Error("missing rollback reference");
-        return prepared.rollbackReference;
-      }).pipe(Effect.provide(applicationLayer(fixture))));
-      const backup = `${reference}.${sha256Hex(base.target)}.bin`;
-      expect(statSync(reference).size).toBeLessThan(1024);
-      expect(statSync(backup).size).toBe(original.length);
-      expect(statSync(backup).mode & 0o777).toBe(0o600);
-      if (backupState === "missing") rmSync(backup);
-      if (backupState === "corrupt") await writeFile(backup, "corrupt");
-      // Reopen the database and filesystem services; no in-memory rollback closure survives.
-      const recovery = Effect.runPromise(Effect.flatMap(Synchronization, (synchronization) =>
-        synchronization.recover({ follower: follower.id, revision, artifacts: input.artifacts })
-      ).pipe(Effect.provide(applicationLayer(fixture))));
-      if (backupState === "valid") {
-        expect((await recovery).outcome).toBe("Failed");
-        expect(sha256BytesHex(await readFile(base.target))).toBe(sha256BytesHex(original));
-        expect(statSync(base.target).mode & 0o777).toBe(0o750);
-        await expect(access(dirname(reference))).rejects.toMatchObject({ code: "ENOENT" });
-      } else {
-        await expect(recovery).rejects.toMatchObject({ _tag: "RecoveryIntegrityError" });
-        expect(await readFile(base.target, "utf8")).toBe("canonical content");
-        await access(reference);
-        if (backupState === "corrupt") expect(await readFile(backup, "utf8")).toBe("corrupt");
-      }
-    },
-  );
-
-  it("preserves the committed terminal outcome when rollback cleanup fails", async () => {
-    const fixture = fileFixture(temporaryDirectory(), "run-rollback-cleanup-failure");
-    mkdirSync(dirname(fixture.target), { recursive: true });
-    await writeFile(fixture.target, "previous");
-    const machine = decorateMachine(fixture.root, (service) => ({
-      ...service,
-      removeFile: (input) =>
-        input.path.absolute.includes("/canonfig/rollback/")
-          ? Effect.fail({
-            _tag: "MachineFilesystemError",
-            operation: "test rollback cleanup",
-            path: input.path.absolute,
-            message: "cleanup denied",
-          })
-          : service.removeFile(input),
-    }));
-
-    await expect(seedAndRun(fixture, machine)).rejects.toBeInstanceOf(RollbackCleanupError);
-    const database = new DatabaseSync(fixture.database, { readOnly: true });
-    // Cleanup failure keeps the outcome durable but the run open for retry.
-    const row = database.prepare(
-      "SELECT phase FROM synchronization_runs WHERE id = ?",
-    ).get("run-rollback-cleanup-failure");
-    database.close();
-    expect(row?.phase).toBe("Finalizing");
-  });
-
-  it("cleans rollback snapshots for absent, executable, and symlink states", async () => {
-    const absent = fileFixture(temporaryDirectory(), "run-rollback-absent");
-    const executable = fileFixture(temporaryDirectory(), "run-rollback-executable");
-    mkdirSync(dirname(executable.target), { recursive: true });
-    writeFileSync(executable.target, "script");
-    chmodSync(executable.target, 0o700);
-    const symlink = fileFixture(temporaryDirectory(), "run-rollback-symlink");
-    const symlinkTarget = join(symlink.root, "original-target");
-    mkdirSync(dirname(symlink.target), { recursive: true });
-    writeFileSync(symlinkTarget, "target");
-    symlinkSync(symlinkTarget, symlink.target);
-
-    for (const value of [absent, executable, symlink]) {
-      await seedAndRun(value);
-      const reference = actionRows(value.database)[2]?.rollback_reference;
-      expect(reference).toBeTypeOf("string");
-      await expect(readFile(String(reference), "utf8")).rejects.toMatchObject({
-        code: "ENOENT",
-      });
-      await expect(access(dirname(String(reference)))).rejects.toMatchObject({
-        code: "ENOENT",
-      });
-    }
   });
 
 
@@ -3802,70 +2861,5 @@ process.exit(1);
       _tag: "InvalidExecutionPlanError",
     });
     expect(descendantExecuted).toBe(false);
-  });
-
-  it("never claims rollback for external installer actions", async () => {
-    const root = temporaryDirectory();
-    const bin = join(root, "bin");
-    mkdirSync(bin, { recursive: true });
-    const installer = join(bin, "apt-get");
-    writeFileSync(installer, "#!/bin/sh\nexit 9\n");
-    chmodSync(installer, 0o755);
-    const base = fileFixture(root, "run-installer");
-    const tool: PublishedResource = {
-      id: decode(ResourceId)("tool"),
-      kind: "tool",
-      policy: "ensure",
-      target: "ripgrep",
-      dependsOn: [],
-      blobs: [],
-    };
-    const desired: DesiredResource = {
-      kind: "tool",
-      toolId: "rg",
-      recipes: [{
-        platform: "linux",
-        method: "apt",
-        package: "ripgrep",
-        version: "14.1.0",
-      }],
-      loginRequired: false,
-    };
-    const revision: PlanningProfileRevision = {
-      ...base.revision,
-      resources: [tool],
-      desired: [{
-        resource: tool.id,
-        desired,
-        verification: {
-          method: "executable-present",
-          executable: "rg",
-        },
-      }],
-    };
-    const plan = Effect.runSync(planSynchronization({
-      revision,
-      follower: follower.id,
-      observedState: {
-        platform: "linux",
-        resources: [{ resource: tool.id, observed: { state: "absent" } }],
-        availableBlobs: [],
-      },
-      appliedResources: [],
-    }));
-    const fixture: Fixture = {
-      ...base,
-      revision,
-      input: {
-        id: decode(RunId)("run-installer"),
-        plan,
-        revision,
-        artifacts: [],
-      },
-    };
-
-    const outcome = await seedAndRun(fixture);
-    expect(outcome.outcome).toBe("Failed");
-    expect(actionRows(fixture.database)[2]?.rollback_reference).toBeNull();
   });
 });

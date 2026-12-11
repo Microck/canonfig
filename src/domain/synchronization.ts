@@ -162,7 +162,6 @@ export interface PlannedAction {
 
 export type PlannedActionKind =
   | "no-op"
-  | "transfer-blob"
   | "write-file"
   | "write-config"
   | "mirror-directory"
@@ -183,7 +182,6 @@ export type ActionDetail =
      */
     readonly versionNotice?: string | undefined;
   }
-  | { readonly kind: "transfer-blob"; readonly blob: string; readonly bytes: number }
   | {
     readonly kind: "write-file";
     readonly target: string;
@@ -297,8 +295,6 @@ export type SynchronizationOutcome =
     readonly outcome: "Failed";
     readonly run: RunId;
     readonly reason: string;
-    readonly rollbackIncomplete?: boolean;
-    readonly failedRollbackResources?: ReadonlyArray<ResourceId>;
     /**
      * A no-replace write found this target taken by a file that appeared
      * after planning; that write published nothing and left the file alone.
@@ -390,7 +386,6 @@ export interface AppliedDirectoryEntry {
 
 export const PlannedActionKindSchema = Schema.Literals([
   "no-op",
-  "transfer-blob",
   "write-file",
   "write-config",
   "mirror-directory",
@@ -440,11 +435,6 @@ export const ActionDetailSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("no-op"),
         versionNotice: Schema.optional(Schema.NonEmptyString),
-  }),
-  Schema.Struct({
-    kind: Schema.Literal("transfer-blob"),
-    blob: BlobId,
-    bytes: Schema.Natural,
   }),
   Schema.Struct({
     kind: Schema.Literal("write-file"),
@@ -592,8 +582,6 @@ export const SynchronizationOutcomeSchema = Schema.Union([
     outcome: Schema.Literal("Failed"),
     run: RunId,
     reason: Schema.NonEmptyString,
-    rollbackIncomplete: Schema.optional(Schema.Boolean),
-    failedRollbackResources: Schema.optional(Schema.Array(ResourceIdSchema)),
     occupiedTarget: Schema.optional(Schema.NonEmptyString),
   }),
   Schema.Struct({

@@ -36,21 +36,7 @@ export const GuiCompletionReceipt = Schema.Struct({
   })),
 });
 
-export const GuiActiveRecovery = Schema.Struct({
-  run: Schema.String, revision: Schema.String, startedAt: Schema.String,
-  owner: Schema.optionalKey(Schema.Struct({
-    pid: Schema.Number, operation: Schema.String, since: Schema.String,
-  })),
-  finishedActions: Schema.Number, totalActions: Schema.Number,
-  actions: Schema.Array(Schema.Struct({
-    action: Schema.String, resource: Schema.String, kind: Schema.String,
-    state: Schema.String, attempt: Schema.Number, recordedAt: Schema.String,
-  })),
-  drift: Schema.Array(Schema.Json),
-  next: Schema.String,
-});
-
-/** Preserve the complete status payload, including role-specific run and recovery evidence. */
+/** Preserve the complete status payload, including role-specific run evidence. */
 export const GuiStatus = Schema.StructWithRest(
   Schema.Struct({
     machineRole: Schema.Struct({
@@ -66,7 +52,6 @@ export const GuiStatus = Schema.StructWithRest(
     ]))),
     tunnel: Schema.Json,
     completionReceipt: Schema.optionalKey(GuiCompletionReceipt),
-    activeRecovery: Schema.optionalKey(Schema.NullOr(GuiActiveRecovery)),
     enrollmentLifecycle: Schema.optionalKey(Schema.String),
     enrollmentRecovery: Schema.optionalKey(Schema.String),
   }),

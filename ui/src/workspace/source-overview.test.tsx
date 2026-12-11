@@ -131,7 +131,7 @@ it("a live Source whose revisions cannot be read says so instead of guessing", a
   } finally { await page.close(); }
 });
 
-it("renders a persisted receipt and open recovery without an operation ticket", () => {
+it("renders a persisted receipt and enrollment recovery without an operation ticket", () => {
   const stage = { status: "verified", detail: "Stored verification evidence" };
   const persisted = Schema.decodeUnknownSync(GuiStatus)({
     machineRole: { role: "follower" }, lifecycle: {}, tunnel: null,
@@ -142,20 +142,13 @@ it("renders a persisted receipt and open recovery without an operation ticket", 
       clientLoaded: { status: "not-verified", detail: "Check the client yourself" },
       scheduled: { status: "not-selected", detail: "No schedule selected" },
       secondRunNoOp: true,
-      build: { packageVersion: "7.3.0", identity: "build-digest", stateFormat: 7 },
-    },
-    activeRecovery: {
-      run: "run-open", revision: "profile:pending-view", startedAt: "2026-11-16T12:00:00Z",
-      owner: { pid: 1234, operation: "sync", since: "2026-11-16T12:00:00Z" },
-      finishedActions: 1, totalActions: 2, next: "Wait for the live owner",
-      actions: [{ action: "action-open", resource: "skills:review", kind: "write-file", state: "interrupted", attempt: 2, recordedAt: "2026-11-16T12:01:00Z" }],
-      drift: [{ resource: "skills:review", target: "/fixture/skill", desiredDigest: "desired-digest", observedDigest: "observed-digest", lastAppliedDigest: "last-applied-digest" }],
+      build: { packageVersion: "7.3.0", identity: "build-digest", stateFormat: 9 },
     },
   });
   // Rendering again has no session-local operation state to reconstruct.
   for (let session = 0; session < 2; session++) {
     const html = renderToStaticMarkup(<PersistentStatusEvidence status={persisted} />);
-    for (const expected of ["profile:applied-view", "run-completed", "Check the client yourself", "No schedule selected", "build-digest", "RollbackPending", "Retry enrollment", "run-open", "profile:pending-view", "PID 1234", "1 of 2", "Wait for the live owner", "action-open", "interrupted", "desired-digest", "observed-digest", "last-applied-digest"]) {
+    for (const expected of ["profile:applied-view", "run-completed", "Check the client yourself", "No schedule selected", "build-digest", "RollbackPending", "Retry enrollment"]) {
       assert.ok(html.includes(expected), expected);
     }
   }

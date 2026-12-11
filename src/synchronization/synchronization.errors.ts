@@ -160,23 +160,10 @@ export class ActionExecutionError extends TaggedError<ActionExecutionError>()(
   },
 ) {}
 
-export class RecoveryRunNotFoundError extends TaggedError<RecoveryRunNotFoundError>()(
-  "RecoveryRunNotFoundError",
-  { follower: Schema.String },
-) {}
-
-export class RecoveryIntegrityError extends TaggedError<RecoveryIntegrityError>()(
-  "RecoveryIntegrityError",
-  {
-    run: Schema.String,
-    message: Schema.String,
-  },
-) {}
-
 /**
- * Another live process owns this follower's run: it is applying, recovering or
- * abandoning. `pid` is absent only when the lock was created an instant ago
- * and its owner has not written its record yet.
+ * Another live process owns this follower's run lock. `pid` is absent only
+ * when the lock was created an instant ago and its owner has not written its
+ * record yet.
  */
 export class RunLockHeldError extends TaggedError<RunLockHeldError>()(
   "RunLockHeldError",
@@ -188,32 +175,7 @@ export class RunLockHeldError extends TaggedError<RunLockHeldError>()(
   },
 ) {}
 
-/**
- * Recovery found a target whose current state is neither what it was before
- * the interrupted run nor what the run was writing: someone changed it
- * afterwards. Recovery stops before touching anything and keeps the run open,
- * the changed files and the rollback snapshot.
- */
-export class RecoveryLocalEditError extends TaggedError<RecoveryLocalEditError>()(
-  "RecoveryLocalEditError",
-  {
-    run: Schema.String,
-    resource: Schema.String,
-    paths: Schema.Array(Schema.String),
-    snapshot: Schema.String,
-  },
-) {}
-
-export class RollbackCleanupError extends TaggedError<RollbackCleanupError>()(
-  "RollbackCleanupError",
-  {
-    run: Schema.String,
-    outcome: Schema.String,
-    message: Schema.String,
-  },
-) {}
-
-/** An archive run failed before its outcome or rollback cleanup could be confirmed. */
+/** An archive run completed its writes before its outcome could be recorded. */
 export class RunOutcomeFollowUpError extends TaggedError<RunOutcomeFollowUpError>()(
   "RunOutcomeFollowUpError",
   {
@@ -245,14 +207,7 @@ export type SynchronizationExecutionInputError =
   | MissingArtifactError
   | InvalidArtifactError
   | ActionExecutionError
-  | RollbackCleanupError
   | RunOutcomeFollowUpError
   | InsufficientDiskError
   | PathTooLongError
   | ScheduleManagerError;
-
-export type SynchronizationRecoveryError =
-  | RecoveryRunNotFoundError
-  | RecoveryIntegrityError
-  | RecoveryLocalEditError
-  | SynchronizationExecutionInputError;

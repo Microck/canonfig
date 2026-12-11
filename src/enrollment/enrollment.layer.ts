@@ -1011,50 +1011,20 @@ const makeEnrollment = Effect.gen(function*() {
       metadataDigest,
       signature,
     };
-    return metadata;
+    const authorizedBlobIds = [...new Set(resources.flatMap((resource) => resource.blobs))];
+    const storedBlobs = yield* repository.readRevisionBlobs(authorizedBlobIds).pipe(
+      Effect.mapError(repositoryError("read authorized revision blobs")),
+    );
+    const blobs: Record<string, string> = {};
+    for (const blobId of authorizedBlobIds) {
+      const content = storedBlobs.get(blobId);
+      if (content === undefined) {
+        return yield* new TransportResourceNotFoundError({ resource: "blob" });
+      }
+      blobs[blobId] = Buffer.from(content).toString("base64");
+    }
+    return { metadata, blobs };
   });
-
-  const getAuthorizedBlobRange = Effect.fn("Enrollment.getAuthorizedBlobRange")(
-    function*(credential: string, input: {
-      readonly revisionId: string;
-      readonly blobId: typeof BlobId.Type;
-      readonly offset: number;
-      readonly maximumBytes: number;
-    }) {
-      const authenticated = yield* authenticate(credential);
-      const groups = new Set<string>(authenticated.follower.groups);
-      const revisionId = decode(ProfileRevisionId)(input.revisionId);
-      const revisions = yield* repository.listRevisions().pipe(
-        Effect.mapError(repositoryError("list authorized blob revisions")),
-      );
-      const revision = revisions.find((candidate) => candidate.id === revisionId);
-      if (revision === undefined) {
-        return yield* new TransportResourceNotFoundError({ resource: "blob" });
-      }
-      const keys = yield* signingKeys();
-      const profile = yield* cachedRevision(
-        revision,
-        keys.material.source.keyId,
-        keys.material.source.publicKeyFingerprint,
-        keys.publicKey,
-      );
-      const authorized = visibleResources(profile.resources, groups).some((candidate) =>
-        candidate.blobs.includes(input.blobId)
-      );
-      if (!authorized) {
-        return yield* new TransportResourceNotFoundError({ resource: "blob" });
-      }
-      const range = yield* repository.readResourceBlobRange({
-        blob: input.blobId,
-        offset: input.offset,
-        maximumBytes: input.maximumBytes,
-      }).pipe(Effect.mapError(repositoryError("read authorized blob range")));
-      if (range === undefined) {
-        return yield* new TransportResourceNotFoundError({ resource: "blob" });
-      }
-      return range;
-    },
-  );
 
   const revokeFollower = Effect.fn("Enrollment.revokeFollower")(function*(
     follower: typeof FollowerId.Type,
@@ -1103,7 +1073,6 @@ const makeEnrollment = Effect.gen(function*() {
     authenticate,
     listAuthorizedRevisions,
     getAuthorizedRevision,
-    getAuthorizedBlobRange,
     revokeFollower,
     updateFollowerGroups,
     getFollower,

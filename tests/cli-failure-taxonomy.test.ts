@@ -29,8 +29,6 @@ it("pins the classified error tags exposed in CLI JSON", () => {
       "ActionCycleError",
       "ActionExecutionError",
       "ActionKindMismatchError",
-      "ActionNotInPlanError",
-      "ActiveRunExistsError",
       "AgentExecutionCancelledError",
       "AgentExecutionTimeoutError",
       "AgentInputLimitError",
@@ -128,9 +126,6 @@ it("pins the classified error tags exposed in CLI JSON", () => {
       "PublicationNotConfiguredError",
       "PublicationSigningError",
       "PublicationSourceError",
-      "RecoveryIntegrityError",
-      "RecoveryLocalEditError",
-      "RecoveryRunNotFoundError",
       "RepositoryDecodeError",
       "RepositorySqlError",
       "ResidentReplacedError",
@@ -138,9 +133,7 @@ it("pins the classified error tags exposed in CLI JSON", () => {
       "RevisionImmutableError",
       "RevisionNotFoundError",
       "RevokedFollowerCredentialError",
-      "RollbackCleanupError",
       "RunLockHeldError",
-      "RunNotFoundError",
       "RunOutcomeFollowUpError",
       "ScheduleHumanActionRequiredError",
       "ScheduleRunTimeoutError",
@@ -170,7 +163,6 @@ it("pins the classified error tags exposed in CLI JSON", () => {
       "UnmanageableFilesystemModeError",
       "UnsupportedHarnessError",
       "UpdateTransitionError",
-      "UpgradeGateError",
       "VerificationDigestMismatchError",
       "VerificationKindMismatchError",
     ]
@@ -342,7 +334,6 @@ describe("CLI failure taxonomy", () => {
         "ImportChangedError",
         "ImportSizeLimitError",
         "PublicationSigningError",
-        "RecoveryIntegrityError",
       ]
     ) {
       const described = describeRuntimeError(Object.assign(new Error(""), { _tag: tag }));

@@ -51,15 +51,11 @@ import {
   enrollFollower,
   atomicCacheWrite,
   fetchRevision,
+  getRevisionBundle,
   getRevisionMetadata,
   listRevisions,
-  retrieveBlob,
   probeSourceDescriptor,
 } from "../../src/enrollment/follower-client.ts";
-import {
-  BlobTransferProgress,
-  type BlobTransferEvent,
-} from "../../src/enrollment/blob-transfer-progress.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
 import type {
   FollowerEnrollment,
@@ -458,17 +454,17 @@ describe("authenticated content-addressed transport", () => {
     ]);
     expect(first.downloadedBlobs).toBe(2);
     expect(first.reusedBlobs).toBe(0);
-    expect(server.blobRequests()).toBe(2);
+    expect(server.revisionRequests()).toBe(1);
 
     writeFileSync(first.blobs[1]!.path, "tampered cache content");
-    const resumed = await runFollower(setup, fetchRevision({
+    const repaired = await runFollower(setup, fetchRevision({
       ...input,
       revisionId: published.revision.id,
       cacheDirectory,
     }));
-    expect(resumed.downloadedBlobs).toBe(1);
-    expect(resumed.reusedBlobs).toBe(1);
-    expect(server.blobRequests()).toBe(3);
+    expect(repaired.downloadedBlobs).toBe(1);
+    expect(repaired.reusedBlobs).toBe(1);
+    expect(server.revisionRequests()).toBe(2);
 
     const converged = await runFollower(setup, fetchRevision({
       ...input,
@@ -477,7 +473,6 @@ describe("authenticated content-addressed transport", () => {
     }));
     expect(converged.downloadedBlobs).toBe(0);
     expect(converged.reusedBlobs).toBe(2);
-    expect(server.blobRequests()).toBe(3);
   });
 
   it("authenticates by pin across address changes and refuses a mismatched pin before HTTP", async () => {
@@ -522,95 +517,7 @@ describe("authenticated content-addressed transport", () => {
     }
   });
 
-  it("reports blob progress and resumes an interrupted fetch from the verified cached blobs", async () => {
-    const setup = fixture();
-    const published = await publishFixtureRevision(setup);
-    const server = await start(setup);
-    const enrolled = await enroll(setup, server);
-    const cacheDirectory = join(setup.root, "cache");
-    const request = {
-      ...transportInput(server, enrolled),
-      revisionId: published.revision.id,
-      cacheDirectory,
-    };
-    const events: Array<BlobTransferEvent> = [];
-    const controller = new AbortController();
-    // The connection drops right after the first blob arrives.
-    const interrupted = await Effect.runPromise(Effect.flip(
-      fetchRevision({ ...request, signal: controller.signal }).pipe(
-        Effect.provideService(BlobTransferProgress, (event) => {
-          events.push(event);
-          if (event.blobReceived === event.blobBytes) controller.abort();
-        }),
-        Effect.provide(setup.followerMachine),
-      ),
-    ));
-    expect(interrupted).toBeInstanceOf(TransportInterruptedError);
-    // Smallest blob first, with its own bytes and the fetch's running total.
-    const shared = Buffer.byteLength("shared\n");
-    const alpha = Buffer.byteLength("alpha-1\n");
-    expect(events).toEqual([{
-      blob: sha256BytesHex(Buffer.from("shared\n")),
-      blobIndex: 1,
-      blobCount: 2,
-      blobReceived: shared,
-      blobBytes: shared,
-      received: shared,
-      total: shared + alpha,
-    }]);
-    expect(await readdir(join(cacheDirectory, "blobs"))).toEqual([events[0]!.blob]);
 
-    const resumed = await runFollower(setup, fetchRevision(request));
-    expect(resumed).toMatchObject({ downloadedBlobs: 1, reusedBlobs: 1 });
-    expect(server.blobRequests()).toBe(2);
-  });
-
-  it.each(["valid", "corrupt", "foreign"] as const)(
-    "resumes or discards a %s interrupted blob prefix",
-    async (checkpoint) => {
-      const setup = fixture();
-      const published = await publishFixtureRevision(setup);
-      const server = await start(setup);
-      const enrolled = await enroll(setup, server);
-      const cacheDirectory = join(setup.root, "cache");
-      const request = {
-        ...transportInput(server, enrolled),
-        revisionId: published.revision.id,
-        cacheDirectory,
-        maximumBlobBytes: 3,
-      };
-      const controller = new AbortController();
-      const interrupted = await Effect.runPromise(Effect.flip(
-        fetchRevision({ ...request, signal: controller.signal }).pipe(
-          Effect.provideService(BlobTransferProgress, (event) => {
-            if (event.blobIndex === 2 && event.blobReceived === 3) controller.abort();
-          }),
-          Effect.provide(setup.followerMachine),
-        ),
-      ));
-      expect(interrupted).toBeInstanceOf(TransportInterruptedError);
-      const dataPath = join(cacheDirectory, "transfer.part");
-      const recordPath = join(cacheDirectory, "transfer.json");
-      expect(readFileSync(dataPath, "utf8")).toBe("alp");
-      expect(await readdir(join(cacheDirectory, "blobs"))).toEqual([published.blobs[0]]);
-      if (checkpoint === "valid") {
-        // The marker is durable before the process can accept a subsequent range.
-        // Simulate a crash after writing that range, before committing its marker.
-        writeFileSync(dataPath, "alpXXX");
-      }
-      if (checkpoint === "corrupt") writeFileSync(dataPath, "XXX");
-      if (checkpoint === "foreign") {
-        const record = JSON.parse(readFileSync(recordPath, "utf8"));
-        writeFileSync(recordPath, JSON.stringify({ ...record, transfer: "0".repeat(64) }));
-      }
-      const before = server.blobRequests();
-      const finished = await runFollower(setup, fetchRevision(request));
-      expect(finished).toMatchObject({ downloadedBlobs: 1, reusedBlobs: 1 });
-      expect(server.blobRequests() - before).toBe(checkpoint === "valid" ? 2 : 3);
-      expect(readFileSync(join(cacheDirectory, "blobs", published.blobs[1]!), "utf8")).toBe("alpha-1\n");
-      expect(await readdir(cacheDirectory)).toEqual(["blobs", "revisions", "transfer-lock.sqlite"]);
-    },
-  );
 
   it("publishes and reuses an empty verified blob", async () => {
     const setup = fixture();
@@ -624,63 +531,6 @@ describe("authenticated content-addressed transport", () => {
     expect(first.downloadedBlobs).toBe(2);
     const second = await runFollower(setup, fetchRevision(request));
     expect(second.reusedBlobs).toBe(2);
-    expect(server.blobRequests()).toBe(2);
-  });
-
-  it("refuses to publish staged data changed after the last range", async () => {
-    const setup = fixture();
-    const published = await publishFixtureRevision(setup);
-    const server = await start(setup);
-    const enrolled = await enroll(setup, server);
-    const cacheDirectory = join(setup.root, "cache");
-    const result = await Effect.runPromise(Effect.flip(fetchRevision({
-      ...transportInput(server, enrolled), revisionId: published.revision.id, cacheDirectory,
-    }).pipe(
-      Effect.provideService(BlobTransferProgress, (event) => {
-        if (event.blobReceived === event.blobBytes) {
-          writeFileSync(join(cacheDirectory, "transfer.part"), Buffer.alloc(event.blobBytes, 7));
-        }
-      }),
-      Effect.provide(setup.followerMachine),
-    )));
-    expect(result).toBeInstanceOf(TransportIntegrityError);
-    expect(await readdir(join(cacheDirectory, "blobs"))).toEqual([]);
-    expect(await readdir(cacheDirectory)).toEqual(["blobs", "revisions", "transfer-lock.sqlite"]);
-  });
-
-  it("excludes live cache writers and resumes after a terminated owner", async () => {
-    const setup = fixture();
-    const published = await publishFixtureRevision(setup);
-    const server = await start(setup);
-    const enrolled = await enroll(setup, server);
-    const cacheDirectory = join(setup.root, "cache");
-    await mkdir(cacheDirectory);
-    const request = {
-      ...transportInput(server, enrolled), revisionId: published.revision.id, cacheDirectory,
-    };
-    const fetch = () => runFollower(setup, fetchRevision(request));
-    const owner = spawn(process.execPath, ["--input-type=module", "-e", `
-      import { DatabaseSync } from "node:sqlite";
-      const lock = new DatabaseSync(process.argv[1]);
-      lock.exec("BEGIN IMMEDIATE");
-      process.stdout.write("locked");
-      process.stdin.resume();
-    `, join(cacheDirectory, "transfer-lock.sqlite")], { stdio: "pipe" });
-    const stopped = once(owner, "close");
-    try {
-      const ready = once(owner.stdout, "data", { signal: AbortSignal.timeout(5_000) });
-      await expect(ready.then(([chunk]) => String(chunk))).resolves.toBe("locked");
-      const blocked = await Promise.allSettled([fetch(), fetch(), fetch()]);
-      expect(blocked.every((attempt) => attempt.status === "rejected")).toBe(true);
-      expect(server.blobRequests()).toBe(0);
-    } finally {
-      owner.kill("SIGKILL");
-      await stopped;
-    }
-    const competing = await Promise.allSettled([fetch(), fetch(), fetch()]);
-    expect(competing.some((attempt) => attempt.status === "fulfilled")).toBe(true);
-    expect(server.blobRequests()).toBe(2);
-    expect(readFileSync(join(cacheDirectory, "blobs", published.blobs[1]!), "utf8")).toBe("alpha-1\n");
   });
 
   it("uses the persisted blob index across historical revisions and invalidates cached validation", async () => {
@@ -692,7 +542,7 @@ describe("authenticated content-addressed transport", () => {
     const latest = history.at(-1)!;
     const database = new DatabaseSync(setup.database);
     const indexedCandidates = database.prepare(
-      "SELECT count(*) AS count FROM profile_revision_blobs WHERE blob_id = ?",
+      "SELECT count(*) AS count FROM revision_blobs WHERE blob_id = ?",
     ).get(latest.blobs[1]!);
     database.close();
     expect(indexedCandidates).toMatchObject({ count: 1 });
@@ -700,40 +550,23 @@ describe("authenticated content-addressed transport", () => {
     const server = await start(setup);
     const enrolled = await enroll(setup, server);
     const input = transportInput(server, enrolled);
-    const first = await runFollower(setup, retrieveBlob({
+    const first = await runFollower(setup, getRevisionBundle({
       ...input,
-      blobId: latest.blobs[1]!,
       revisionId: latest.revision.id,
-      blobBytes: latest.blobBytes[1]!,
     }));
-    const second = await runFollower(setup, retrieveBlob({
+    const second = await runFollower(setup, getRevisionBundle({
       ...input,
-      blobId: latest.blobs[1]!,
       revisionId: latest.revision.id,
-      blobBytes: latest.blobBytes[1]!,
     }));
-    expect(Buffer.from(first)).toEqual(Buffer.from(second));
+    expect(first.blobs[latest.blobs[1]!]).toEqual(second.blobs[latest.blobs[1]!]);
 
     const missing = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
+      getRevisionBundle({
         ...input,
-        blobId: decode(BlobId)("e".repeat(64)),
-        revisionId: latest.revision.id,
-        blobBytes: 1,
+        revisionId: "profile-transport:missing",
       }).pipe(Effect.provide(setup.followerMachine)),
     ));
     expect(missing).toBeInstanceOf(TransportResourceNotFoundError);
-
-    const firstRevision = history[0]!;
-    const crossRevision = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
-        ...input,
-        blobId: firstRevision.blobs[1]!,
-        revisionId: latest.revision.id,
-        blobBytes: firstRevision.blobBytes[1]!,
-      }).pipe(Effect.provide(setup.followerMachine)),
-    ));
-    expect(crossRevision).toBeInstanceOf(TransportResourceNotFoundError);
 
     const tamperedDatabase = new DatabaseSync(setup.database);
     tamperedDatabase.exec("DROP TRIGGER profile_revisions_immutable_update");
@@ -750,11 +583,9 @@ describe("authenticated content-addressed transport", () => {
     tamperedDatabase.close();
 
     const invalidated = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
+      getRevisionBundle({
         ...input,
-        blobId: latest.blobs[1]!,
         revisionId: latest.revision.id,
-        blobBytes: latest.blobBytes[1]!,
       }).pipe(Effect.provide(setup.followerMachine)),
     ));
     expect(invalidated).toBeInstanceOf(TransportIntegrityError);
@@ -766,11 +597,9 @@ describe("authenticated content-addressed transport", () => {
     const server = await start(setup);
     const enrolled = await enroll(setup, server);
     const input = transportInput(server, enrolled);
-    await runFollower(setup, retrieveBlob({
+    await runFollower(setup, getRevisionBundle({
       ...input,
-      blobId: published.blobs[1]!,
       revisionId: published.revision.id,
-      blobBytes: published.blobBytes[1]!,
     }));
 
     await setup.runtime.runPromise(Effect.gen(function*() {
@@ -805,11 +634,9 @@ describe("authenticated content-addressed transport", () => {
     }));
 
     const rotated = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
+      getRevisionBundle({
         ...input,
-        blobId: published.blobs[1]!,
         revisionId: published.revision.id,
-        blobBytes: published.blobBytes[1]!,
       }).pipe(Effect.provide(setup.followerMachine)),
     ));
     expect(rotated).toBeInstanceOf(TransportIntegrityError);
@@ -892,24 +719,11 @@ describe("authenticated content-addressed transport", () => {
     }));
     expect(updated.resources.map((resource) => resource.id)).toEqual(["shared"]);
 
-    const unauthorized = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
-        ...input,
-        blobId: published.blobs[1]!,
-        revisionId: published.revision.id,
-        blobBytes: published.blobBytes[1]!,
-      }).pipe(Effect.provide(setup.followerMachine)),
-    ));
-    const missing = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
-        ...input,
-        blobId: decode(BlobId)("f".repeat(64)),
-        revisionId: published.revision.id,
-        blobBytes: 1,
-      }).pipe(Effect.provide(setup.followerMachine)),
-    ));
-    expect(unauthorized).toBeInstanceOf(TransportResourceNotFoundError);
-    expect(missing).toBeInstanceOf(TransportResourceNotFoundError);
+    const updatedBundle = await runFollower(setup, getRevisionBundle({
+      ...input,
+      revisionId: published.revision.id,
+    }));
+    expect(Object.keys(updatedBundle.blobs)).toEqual([published.blobs[0]]);
 
     await setup.runtime.runPromise(Effect.gen(function*() {
       const enrollment = yield* Enrollment;
@@ -937,16 +751,14 @@ describe("authenticated content-addressed transport", () => {
     ));
     expect(oversized).toBeInstanceOf(TransportSizeLimitError);
 
-    const oversizedBlob = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
+    const oversizedBundle = await Effect.runPromise(Effect.flip(
+      getRevisionBundle({
         ...input,
-        blobId: published.blobs[0]!,
         revisionId: published.revision.id,
-        blobBytes: published.blobBytes[0]!,
-        maximumBlobBytes: 0,
+        maximumBundleBytes: 32,
       }).pipe(Effect.provide(setup.followerMachine)),
     ));
-    expect(oversizedBlob).toBeInstanceOf(TransportSizeLimitError);
+    expect(oversizedBundle).toBeInstanceOf(TransportSizeLimitError);
 
     const controller = new AbortController();
     controller.abort();
@@ -1003,7 +815,6 @@ describe("authenticated content-addressed transport", () => {
     }));
     expect(result.downloadedBlobs).toBe(0);
     expect(result.reusedBlobs).toBe(2);
-    expect(secondServer.blobRequests()).toBe(0);
   });
 });
 

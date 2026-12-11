@@ -149,7 +149,6 @@ function importedItems(ids: readonly string[]): Resource[] {
 const ONBOARDING_PROPOSED = SCANNED_TOOLS.slice(0, 2).map(toolFromScan);
 
 const SEED_RUNS: Run[] = [
-  { n: 41, what: "Interrupted, 3 of 5 done", when: "Yesterday 21:14", tone: "bad" },
   { n: 40, what: "Applied revision 7", when: "Yesterday 08:45" },
   { n: 39, what: "No changes", when: "Oct 26" },
 ];
@@ -311,7 +310,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       ? { kind: "planned", plan: [] }
       : joined
         ? { kind: "planned", plan: JOINED_PLAN }
-        : { kind: "recovery-required", run: SEED_RUNS[0], plan: FOLLOWER_PLAN.map((item) => item.action === "skip-drift" ? { ...item, appliedRevision: followerSelf.revision } : item) },
+        : { kind: "planned", plan: FOLLOWER_PLAN.map((item) => item.action === "skip-drift" ? { ...item, appliedRevision: followerSelf.revision } : item) },
     evidence: { appliedRevision: joined || role === "source" ? 0 : followerSelf.revision, humanAction: false, runs: joined || role === "source" ? [] : SEED_RUNS },
   }));
   const followerFlow = useStateMachine<SimulatedFollowerState, SimulatedFollowerEvent>(initialFollower, transitionSimulatedFollower);
@@ -323,7 +322,6 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   const phase = running ? "running" : completed && (role !== "source" || sourceChanges.length === 0) ? "done" : "plan";
   const plan = role === "source" && phase === "plan" ? sourceChanges.map(({ step }) => step) : simulatedPlan(follower);
   const progress = follower.kind === "enrolled" && follower.run.kind === "applying" ? follower.run.progress : phase === "done" ? 100 : 0;
-  const interrupted = follower.kind === "enrolled" && follower.run.kind === "recovery-required";
   const { appliedRevision, humanAction, runs } = evidence;
   const [unenrollOpen, setUnenrollOpen] = useState(false);
   const unenrolled = follower.kind === "unenrolled";
@@ -380,18 +378,6 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     });
   }, [role]);
 
-  const recover = useCallback(() => {
-    const current = followerCurrent.current;
-    const number = current.kind === "enrolled" && current.run.kind === "recovery-required" ? current.run.run.n : null;
-    sendFollower({ kind: "recover" });
-    toast.success(`Run #${number} recovered`, { description: "Finished the 2 remaining steps from the journal." });
-  }, [sendFollower, followerCurrent]);
-  const abandon = useCallback(() => {
-    const current = followerCurrent.current;
-    const number = current.kind === "enrolled" && current.run.kind === "recovery-required" ? current.run.run.n : null;
-    sendFollower({ kind: "abandon" });
-    toast(`Run #${number} abandoned`, { description: "Its 3 finished steps stay in place.\nNothing was rolled back." });
-  }, [sendFollower, followerCurrent]);
   const unenroll = useCallback(() => {
     sendFollower({ kind: "unenroll" });
     window.clearInterval(timer.current);
@@ -527,9 +513,6 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     progress,
     applyPlan,
     driftOpen: plan.some((p) => p.action === "skip-drift"),
-    interrupted,
-    recover,
-    abandon,
     runs,
     humanAction,
     setHumanAction,

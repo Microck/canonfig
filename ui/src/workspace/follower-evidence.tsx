@@ -105,9 +105,8 @@ const receiptStages = [
 /** Persisted status survives a new browser session; operation tickets do not. */
 export function PersistentStatusEvidence({ status }: { status: GuiStatus }) {
   const receipt = status.completionReceipt;
-  const recovery = status.activeRecovery ?? undefined;
-  const hasRecovery = recovery !== undefined || status.enrollmentRecovery !== undefined;
-  if (status.machineRole.role !== "follower" || (!receipt && !hasRecovery)) return null;
+  const hasEnrollmentRecovery = status.enrollmentRecovery !== undefined;
+  if (status.machineRole.role !== "follower" || (!receipt && !hasEnrollmentRecovery)) return null;
   return <div className="mt-4 space-y-5">
     {receipt && <section aria-label="Completion receipt">
       <SectionLabel>Completion receipt</SectionLabel>
@@ -125,33 +124,12 @@ export function PersistentStatusEvidence({ status }: { status: GuiStatus }) {
         </>}
       </div>
     </section>}
-    {hasRecovery && <section aria-label="Recovery">
+    {hasEnrollmentRecovery && <section aria-label="Recovery">
       <SectionLabel>Recovery</SectionLabel>
       <div className={settingsGroup}>
         {status.enrollmentLifecycle && <SettingRow title="Enrollment lifecycle">{status.enrollmentLifecycle}</SettingRow>}
         {status.enrollmentRecovery && <SettingRow title="Enrollment recovery"><CliText>{status.enrollmentRecovery}</CliText></SettingRow>}
-        {recovery && <>
-          <SettingRow title="Open run"><Mono className="break-all">{recovery.run}</Mono></SettingRow>
-          <SettingRow title="Recovery revision"><Mono className="break-all">{recovery.revision}</Mono></SettingRow>
-          <SettingRow title="Started at">{recovery.startedAt}</SettingRow>
-          {recovery.owner && <SettingRow title="Run owner">{recovery.owner.operation}, PID {recovery.owner.pid}, since {recovery.owner.since}</SettingRow>}
-          <SettingRow title="Finished actions">{recovery.finishedActions} of {recovery.totalActions}</SettingRow>
-          <SettingRow title="Next step"><CliText>{recovery.next}</CliText></SettingRow>
-        </>}
       </div>
-      {recovery && <details className="mt-3">
-        <summary className="cursor-pointer">Actions ({recovery.actions.length}), drift ({recovery.drift.length})</summary>
-        {recovery.actions.map((action) => <SettingRow key={action.action} title={resourceLabel(action.resource)} description={`${action.kind}, attempt ${action.attempt}, ${action.recordedAt}`}><Mono className="break-all">{action.action}</Mono> {action.state}</SettingRow>)}
-        {recovery.drift.map((value, index) => {
-          const conflict = record(value);
-          return <div key={index} className="mt-3">
-            <SettingRow title={resourceLabel(text(conflict.resource))}><Mono className="break-all">{text(conflict.target)}</Mono></SettingRow>
-            {(["desiredDigest", "observedDigest", "lastAppliedDigest", "desiredExecutable", "observedExecutable", "desiredMode", "observedMode"] as const).map((key) =>
-              conflict[key] !== undefined && <SettingRow key={key} title={key}><Mono className="break-all">{String(conflict[key])}</Mono></SettingRow>,
-            )}
-          </div>;
-        })}
-      </details>}
     </section>}
   </div>;
 }
@@ -200,7 +178,6 @@ export function FollowerOperationEvidence() {
         {text(report.restored) && <SettingRow title="Restored snapshot"><Mono>{text(report.restored)}</Mono></SettingRow>}
         {strings(report.excludedHarnesses).length > 0 && <SettingRow title="Harnesses excluded after restore">{strings(report.excludedHarnesses).join(", ")}</SettingRow>}
         {text(record(report.schedule).detail) && <SettingRow title="Schedule"><CliText>{text(record(report.schedule).detail)!}</CliText></SettingRow>}
-        {report.abandoned === true && <SettingRow title="Recovery">Run abandoned. Applied changes remain; nothing was rolled back.</SettingRow>}
       </div>
       {human.map((action, index) => <div key={index} className="border-b border-border py-3"><h3 className="font-medium">{text(action.reason)}</h3><p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground"><CliText>{text(action.instructions) ?? ""}</CliText></p></div>)}
       {conflicts.map((conflict, index) => <div key={index} className="border-b border-border py-3"><h3 className="font-medium">Held: {resourceLabel(text(conflict.resource))}</h3><Mono>{text(conflict.target)}</Mono>{ws.session?.role === "follower" && <p className="mt-1 text-sm text-muted-foreground">Move your edit into the Local folder, ask the Source to publish it, or restore the published content.</p>}</div>)}

@@ -102,8 +102,7 @@ export function assertNoUnfinishedRun(state: string): void {
   regular(state);
   const db=new DatabaseSync(state,{readOnly:true});
   try {
-    const row=db.prepare("SELECT id FROM synchronization_runs WHERE phase != 'Complete' LIMIT 1").get();
-    if(row)throw new Error("An unfinished sync exists. Finish or recover it with the current build before updating.");
+    db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
   } finally {db.close();}
 }
 function syncFile(path: string): void {const fd=openSync(path,"r+");try{fsyncSync(fd);}finally{closeSync(fd);}}

@@ -54,7 +54,6 @@ directory, so it belongs to the machine that took it.
 
 Canonfig writes each file to a temporary sibling named `.cf-<12 hex>.tmp`,
 then renames it over the target, so a target is never left half written.
-`canonfig recover` removes leftover temporary files.
 
 ### Windows path length and symbolic links
 
@@ -75,9 +74,9 @@ open another session:
 Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1
 ```
 
-If an apply fails after it created parent directories, rollback and
-`canonfig recover` remove the directories that run created, and only while
-they are empty. Directories that existed before the run stay.
+Parent directories created during apply stay in place if a later action fails;
+re-run `canonfig sync --apply` once the failing action is fixed, or run
+`canonfig restore` to undo a takeover.
 
 Creating a symbolic link on Windows, for example when `canonfig restore`
 writes back a link the snapshot recorded, needs Developer Mode or the "Create

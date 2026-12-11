@@ -32,8 +32,8 @@ import type {
 import { binaryRecipeProblem } from "./binary-artifact.ts";
 
 export interface ResourceActionDraft {
-  readonly kind: Exclude<PlannedActionKind, "transfer-blob">;
-  readonly detail: Exclude<ActionDetail, { readonly kind: "transfer-blob" }>;
+  readonly kind: PlannedActionKind;
+  readonly detail: ActionDetail;
   readonly task?: Omit<PlannedAgentTask, "id"> | undefined;
 }
 

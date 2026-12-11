@@ -42,9 +42,7 @@ import {
 } from "../machine/machine-state.errors.ts";
 import { SourceLook } from "../domain/source-look.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import { withSqliteWriteLock } from "../state/sqlite-write-lock.ts";
-import { blobCacheCheckpoint } from "./blob-cache-checkpoint.ts";
-import { BlobTransferProgress } from "./blob-transfer-progress.ts";
+
 import { checkSourceServerIdentity } from "./tls-identity.ts";
 import {
   DuplicateFollowerIdentityError,
@@ -69,10 +67,9 @@ import {
 import {
   AuthenticatedFollowerSchema,
   EnrollFollowerResponseSchema,
+  RevisionBundleSchema,
   RevisionListSchema,
-  RevisionMetadataSchema,
   WireEnrollmentErrorSchema,
-  type BlobRetrievalInput,
   type CachedBlob,
   type FetchRevisionInput,
   type FetchedRevision,
@@ -81,6 +78,7 @@ import {
   type FollowerEnrollment,
   type FollowerEnrollmentInput,
   type EnrollFollowerRequest,
+  type RevisionBundle,
   type RevisionList,
   type RevisionMetadata,
   type RevisionMetadataInput,
@@ -103,7 +101,7 @@ import {
 const decode = Schema.decodeUnknownSync;
 const maximumResponseBytes = 64 * 1024;
 
-const defaultMaximumBlobBytes = 8 * 1024 * 1024;
+const defaultMaximumBundleBytes = 64 * 1024 * 1024;
 const defaultTimeoutMilliseconds = 10_000;
 
 interface PinnedCertificate {
@@ -116,11 +114,9 @@ interface JsonResponse {
   readonly body: unknown;
 }
 
-interface BinaryResponse {
+interface TransportResponse {
   readonly status: number;
   readonly body: Buffer;
-  readonly contentRange?: string | undefined;
-  readonly contentLength?: number | undefined;
   readonly errorBody?: unknown | undefined;
 }
 
@@ -909,13 +905,12 @@ const transportRequest = (
   maximumBytes: number,
   timeoutMilliseconds: number,
   signal: AbortSignal | undefined,
-  range?: { readonly start: number; readonly end: number } | undefined,
-): Effect.Effect<BinaryResponse, EnrollmentError> =>
+): Effect.Effect<TransportResponse, EnrollmentError> =>
   Effect.tryPromise({
     try: () =>
-      new Promise<BinaryResponse>((resolveResponse, rejectResponse) => {
+      new Promise<TransportResponse>((resolveResponse, rejectResponse) => {
         let settled = false;
-        const resolveOnce = (response: BinaryResponse): void => {
+        const resolveOnce = (response: TransportResponse): void => {
           if (settled) return;
           settled = true;
           resolveResponse(response);
@@ -933,10 +928,9 @@ const transportRequest = (
         }
         const headers: OutgoingHttpHeaders = {
           authorization: `Bearer ${Redacted.value(credential)}`,
-          accept: "application/json, application/octet-stream",
+          accept: "application/json",
           [canonfigVersionHeader]: buildIdentity.packageVersion,
         };
-        if (range !== undefined) headers.range = `bytes=${range.start}-${range.end}`;
         const request = httpsRequest({
           protocol: "https:",
           hostname: endpoint.hostname.replaceAll("[", "").replaceAll("]", ""),
@@ -991,8 +985,6 @@ const transportRequest = (
                 resolveOnce({
                   status: response.statusCode ?? 500,
                   body,
-                  contentRange: response.headers["content-range"],
-                  contentLength: Number(response.headers["content-length"]),
                   errorBody: JSON.parse(body.toString("utf8")),
                 });
               } catch {
@@ -1006,8 +998,6 @@ const transportRequest = (
             resolveOnce({
               status: response.statusCode ?? 500,
               body,
-              contentRange: response.headers["content-range"],
-              contentLength: Number(response.headers["content-length"]),
             });
           });
         });
@@ -1085,7 +1075,7 @@ export const reportMachineHealth = (input: FollowerTransportInput, report: Machi
 });
 
 const transportFailure = (
-  response: BinaryResponse,
+  response: TransportResponse,
 ): Effect.Effect<never, EnrollmentError> =>
   wireError({ status: response.status, body: response.errorBody });
 
@@ -1093,7 +1083,7 @@ const decodeJsonBody = <
   SchemaValue extends Schema.ConstraintDecoder<unknown, never>,
 >(
   schema: SchemaValue,
-  response: BinaryResponse,
+  response: TransportResponse,
   operation: string,
 ): Effect.Effect<SchemaValue["Type"], TransportMalformedResponseError> =>
   Effect.try({
@@ -1185,120 +1175,54 @@ export const listRevisions = (
     );
   });
 
-export const getRevisionMetadata = (
+export const getRevisionBundle = (
   input: RevisionMetadataInput,
-): Effect.Effect<RevisionMetadata, EnrollmentError, MachineState> =>
+): Effect.Effect<RevisionBundle, EnrollmentError, MachineState> =>
   Effect.gen(function*() {
+    const maximumMetadataBytes = input.maximumMetadataBytes ?? defaultMaximumMetadataBytes;
+    const maximumBundleBytes = input.maximumBundleBytes ?? defaultMaximumBundleBytes;
+    if (!Number.isSafeInteger(maximumMetadataBytes) || maximumMetadataBytes <= 0) {
+      return yield* new TransportSizeLimitError({
+        artifact: "revision-metadata",
+        limit: maximumMetadataBytes,
+      });
+    }
+    if (!Number.isSafeInteger(maximumBundleBytes) || maximumBundleBytes <= 0) {
+      return yield* new TransportSizeLimitError({
+        artifact: "revision-bundle",
+        limit: maximumBundleBytes,
+      });
+    }
     const context = yield* transportContext(input);
     const response = yield* transportRequest(
       context.endpoint,
       `/v1/transport/revisions/${encodeURIComponent(input.revisionId)}`,
       context.certificate,
       context.credential,
-      input.maximumMetadataBytes ?? defaultMaximumMetadataBytes,
+      maximumBundleBytes,
       input.timeoutMilliseconds ?? defaultTimeoutMilliseconds,
       input.signal,
     );
     if (response.status !== 200) return yield* transportFailure(response);
-    const metadata = yield* decodeJsonBody(
-      RevisionMetadataSchema,
+    const bundle = yield* decodeJsonBody(
+      RevisionBundleSchema,
       response,
-      "decode revision metadata",
+      "decode revision bundle",
     );
-    return yield* verifyMetadata(metadata, input.sourceFingerprint);
-  });
-
-/** Only hand a range to the caller after its authenticated response matches the signed blob length. */
-const retrieveBlobRanges = <E>(
-  input: BlobRetrievalInput,
-  start: number,
-  accept: (offset: number, bytes: Buffer) => Effect.Effect<void, E>,
-): Effect.Effect<void, EnrollmentError | E, MachineState> =>
-  Effect.gen(function*() {
-    const context = yield* transportContext(input);
-    const maximumRangeBytes = input.maximumBlobBytes ?? defaultMaximumBlobBytes;
-    if (!Number.isSafeInteger(maximumRangeBytes) || maximumRangeBytes <= 0) {
+    if (Buffer.byteLength(JSON.stringify(bundle.metadata)) > maximumMetadataBytes) {
       return yield* new TransportSizeLimitError({
-        artifact: input.blobId,
-        limit: maximumRangeBytes,
+        artifact: "revision-metadata",
+        limit: maximumMetadataBytes,
       });
     }
-    if (input.revisionId === undefined || input.blobBytes === undefined) {
-      return yield* new TransportMalformedResponseError({
-        operation: "retrieve blob",
-        message: "selected revision and signed blob length are required",
-      });
-    }
-    let offset = start;
-    if (offset > 0 && offset === input.blobBytes) return;
-    do {
-      const end: number = input.blobBytes === 0
-        ? 0
-        : Math.min(input.blobBytes - 1, offset + maximumRangeBytes - 1);
-      const response: BinaryResponse = yield* transportRequest(
-        context.endpoint,
-        `/v1/transport/revisions/${encodeURIComponent(input.revisionId)}/blobs/${input.blobId}`,
-        context.certificate,
-        context.credential,
-        maximumRangeBytes,
-        input.timeoutMilliseconds ?? defaultTimeoutMilliseconds,
-        input.signal,
-        { start: offset, end },
-      );
-      if (input.blobBytes === 0) {
-        if (
-          response.status !== 200
-          || response.body.byteLength !== 0
-          || response.contentLength !== 0
-        ) {
-          return yield* new TransportMalformedResponseError({
-            operation: "retrieve empty blob",
-            message: "the source returned invalid empty blob metadata",
-          });
-        }
-        break;
-      }
-      if (response.status !== 206) return yield* transportFailure(response);
-      const range: RegExpExecArray | null = response.contentRange === undefined
-        ? null
-        : /^bytes (\d+)-(\d+)\/(\d+)$/u.exec(response.contentRange);
-      const observedStart = Number(range?.[1]);
-      const observedEnd = Number(range?.[2]);
-      const observedTotal: number = Number(range?.[3]);
-      if (
-        range === null
-        || observedStart !== offset
-        || observedEnd !== end
-        || observedTotal !== input.blobBytes
-        || response.body.byteLength !== end - offset + 1
-        || response.contentLength !== response.body.byteLength
-      ) {
-        return yield* new TransportMalformedResponseError({
-          operation: "retrieve blob range",
-          message: "the source returned inconsistent byte range metadata",
-        });
-      }
-      yield* accept(offset, response.body);
-      offset = end + 1;
-      input.onProgress?.(offset);
-    } while (offset < input.blobBytes);
+    const metadata = yield* verifyMetadata(bundle.metadata, input.sourceFingerprint);
+    return { metadata, blobs: bundle.blobs };
   });
 
-export const retrieveBlob = (
-  input: BlobRetrievalInput,
-): Effect.Effect<Uint8Array, EnrollmentError, MachineState> =>
-  Effect.gen(function*() {
-    const chunks: Array<Buffer> = [];
-    yield* retrieveBlobRanges(input, 0, (_offset, bytes) => Effect.sync(() => { chunks.push(bytes); }));
-    const bytes = Buffer.concat(chunks, input.blobBytes);
-    if (sha256BytesHex(bytes) !== input.blobId) {
-      return yield* new TransportIntegrityError({
-        artifact: input.blobId,
-        message: "blob digest mismatch",
-      });
-    }
-    return bytes;
-  });
+export const getRevisionMetadata = (
+  input: RevisionMetadataInput,
+): Effect.Effect<RevisionMetadata, EnrollmentError, MachineState> =>
+  getRevisionBundle(input).pipe(Effect.map((bundle) => bundle.metadata));
 
 const atomicWrite = (
   path: string,
@@ -1394,12 +1318,12 @@ const cacheWrite = <A>(directory: string, bytes: number, operation: string, use:
   );
 
 const fetchIntoCache = (
-  input: FetchRevisionInput,
-  metadata: RevisionMetadata,
+  bundle: RevisionBundle,
   blobDirectory: string,
   revisionDirectory: string,
-): Effect.Effect<FetchedRevision, EnrollmentError | InsufficientDiskError, MachineState> =>
+): Effect.Effect<FetchedRevision, EnrollmentError | InsufficientDiskError> =>
   Effect.gen(function*() {
+    const { metadata } = bundle;
     const blobBytes = new Map<typeof BlobId.Type, number>();
     for (const resource of metadata.resources) {
       const files = resource.spec.kind === "file"
@@ -1429,88 +1353,55 @@ const fetchIntoCache = (
       }
     }
     const ids = [...blobBytes.keys()];
-    const cached = new Map<typeof BlobId.Type, CachedBlob>();
-    let missingBytes = 0n;
-    for (const id of ids) {
-      const existing = yield* Effect.promise(() =>
-        cachedBlob(blobDirectory, id, blobBytes.get(id)!)
-      ).pipe(Effect.uninterruptible);
-      if (existing === undefined) {
-        missingBytes += BigInt(blobBytes.get(id)!);
-      } else {
-        cached.set(id, existing);
-      }
-    }
-    // Smallest first preserves every verified small blob when a larger
-    // transfer is interrupted. Only the first missing blob can have a prefix.
-    const missing = ids
-      .filter((id) => !cached.has(id))
-      .sort((left, right) => blobBytes.get(left)! - blobBytes.get(right)!);
-    const progress = yield* BlobTransferProgress;
-    const checkpoint = blobCacheCheckpoint(input.cacheDirectory);
-    const transferId = (id: typeof BlobId.Type) => digestOf([
-      input.sourceFingerprint, metadata.id, id, blobBytes.get(id)!,
-    ]);
-    const first = missing[0];
-    const firstTransfer = first === undefined ? undefined : {
-      id: transferId(first),
-      length: blobBytes.get(first)!,
-    };
-    const prefix = firstTransfer === undefined
-      ? yield* cacheWrite(blobDirectory, 0, "clear blob checkpoint", checkpoint.clear)
-      : yield* cacheWrite(blobDirectory, 0, "read blob checkpoint", () =>
-        checkpoint.resume(firstTransfer.id, firstTransfer.length));
-    yield* requireFreeSpace([{ path: blobDirectory, bytes: missingBytes - BigInt(prefix?.bytes ?? 0) }]);
-    const total = Number(missingBytes);
-    let received = 0;
-    for (const [index, id] of missing.entries()) {
-      const bytesOfBlob = blobBytes.get(id)!;
-      const saved = index === 0 ? prefix : undefined;
-      const hash = saved?.hash ?? createHash("sha256");
-      const transfer = index === 0 && firstTransfer !== undefined ? firstTransfer.id : transferId(id);
-      yield* retrieveBlobRanges({
-        endpoint: input.endpoint,
-        tlsFingerprint: input.tlsFingerprint,
-        credentialReference: input.credentialReference,
-        sourceFingerprint: input.sourceFingerprint,
-        revisionId: metadata.id,
-        blobId: id,
-        blobBytes: bytesOfBlob,
-        timeoutMilliseconds: input.timeoutMilliseconds,
-        maximumBlobBytes: input.maximumBlobBytes,
-        signal: input.signal,
-        onProgress: (blobReceived) => progress({
-          blob: id,
-          blobIndex: index + 1,
-          blobCount: missing.length,
-          blobReceived,
-          blobBytes: bytesOfBlob,
-          received: received + blobReceived,
-          total,
-        }),
-      }, saved?.bytes ?? 0, (offset, range) =>
-        cacheWrite(blobDirectory, range.byteLength, "checkpoint blob range", () =>
-          checkpoint.append(transfer, offset, range, hash)));
-      const path = join(blobDirectory, id);
-      const verified = yield* cacheWrite(blobDirectory, 0, "cache verified blob", () =>
-        checkpoint.publish(path, id, bytesOfBlob));
-      if (!verified) {
-        yield* cacheWrite(blobDirectory, 0, "clear invalid blob checkpoint", checkpoint.clear);
-        return yield* new TransportIntegrityError({ artifact: id, message: "blob length or digest mismatch" });
-      }
-      received += bytesOfBlob;
-      // An empty blob has no range, so it reports once it is cached.
-      if (bytesOfBlob === 0) {
-        progress({
-          blob: id, blobIndex: index + 1, blobCount: missing.length,
-          blobReceived: 0, blobBytes: 0, received, total,
+    for (const key of Object.keys(bundle.blobs)) {
+      if (!blobBytes.has(decode(BlobId)(key))) {
+        return yield* new TransportIntegrityError({
+          artifact: key,
+          message: "revision bundle included an unexpected blob",
         });
       }
-      cached.set(id, { id, path });
+    }
+    const cached = new Map<typeof BlobId.Type, CachedBlob>();
+    const toWrite: Array<{ readonly id: typeof BlobId.Type; readonly bytes: Buffer }> = [];
+    let missingBytes = 0n;
+    for (const id of ids) {
+      const expectedBytes = blobBytes.get(id)!;
+      const existing = yield* Effect.promise(() =>
+        cachedBlob(blobDirectory, id, expectedBytes)
+      ).pipe(Effect.uninterruptible);
+      if (existing !== undefined) {
+        cached.set(id, existing);
+        continue;
+      }
+      const encoded = Object.hasOwn(bundle.blobs, id) ? bundle.blobs[id] : undefined;
+      if (encoded === undefined) {
+        return yield* new TransportIntegrityError({
+          artifact: id,
+          message: "revision bundle is missing a signed blob",
+        });
+      }
+      const decoded = Buffer.from(encoded, "base64");
+      if (decoded.byteLength !== expectedBytes || sha256BytesHex(decoded) !== id) {
+        return yield* new TransportIntegrityError({
+          artifact: id,
+          message: "blob length or digest mismatch",
+        });
+      }
+      missingBytes += BigInt(decoded.byteLength);
+      toWrite.push({ id, bytes: decoded });
+    }
+    if (missingBytes > 0n) {
+      yield* requireFreeSpace([{ path: blobDirectory, bytes: missingBytes }]);
+    }
+    for (const entry of toWrite) {
+      const path = join(blobDirectory, entry.id);
+      yield* cacheWrite(blobDirectory, entry.bytes.byteLength, "cache verified blob", () =>
+        atomicWrite(path, entry.bytes));
+      cached.set(entry.id, { id: entry.id, path });
     }
     const blobs = ids.map((id) => cached.get(id)!);
-    const downloadedBlobs = missing.length;
-    const reusedBlobs = ids.length - missing.length;
+    const downloadedBlobs = toWrite.length;
+    const reusedBlobs = ids.length - downloadedBlobs;
     const metadataPath = join(
       revisionDirectory,
       `${createHash("sha256").update(metadata.id).digest("hex")}.json`,
@@ -1520,12 +1411,11 @@ const fetchIntoCache = (
     return { metadata, blobs, downloadedBlobs, reusedBlobs };
   });
 
-
 export const fetchRevision = (
   input: FetchRevisionInput,
 ): Effect.Effect<FetchedRevision, EnrollmentError | InsufficientDiskError, MachineState> =>
   Effect.gen(function*() {
-    const metadata = yield* getRevisionMetadata(input);
+    const bundle = yield* getRevisionBundle(input);
     const blobDirectory = join(input.cacheDirectory, "blobs");
     const revisionDirectory = join(input.cacheDirectory, "revisions");
     yield* Effect.tryPromise({
@@ -1535,9 +1425,5 @@ export const fetchRevision = (
       ]),
       catch: (cause) => cacheFailure("create follower transport cache", cause),
     });
-    return yield* withSqliteWriteLock(
-      join(input.cacheDirectory, "transfer-lock.sqlite"),
-      fetchIntoCache(input, metadata, blobDirectory, revisionDirectory),
-      (cause) => cacheFailure("lock follower transport cache", cause),
-    );
+    return yield* fetchIntoCache(bundle, blobDirectory, revisionDirectory);
   });

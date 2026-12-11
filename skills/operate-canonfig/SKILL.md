@@ -1,6 +1,6 @@
 ---
 name: operate-canonfig
-description: Operate an existing Canonfig setup. Edit ~/.canonfig/, plan and apply syncs, exclude harnesses or preserve MCPs, restore Takeover Snapshots, resolve Follower Drift or Human Action Required, recover interrupted runs, or manage Source and Follower machines.
+description: Operate an existing Canonfig setup. Edit ~/.canonfig/, plan and apply syncs, exclude harnesses or preserve MCPs, restore Takeover Snapshots, resolve Follower Drift or Human Action Required, or manage Source and Follower machines.
 ---
 
 # Operate Canonfig
@@ -108,9 +108,9 @@ write, and keep the digest from the plan the user approved.
 - Preserve local edits on Follower Drift. Show the conflict and let the user
   choose whether to publish the edit on the Source, move it to allowed local
   configuration, or move it aside and apply the Source version. Never force-overwrite drift.
-- Read `status --json` for `data.activeRecovery`. Wait for a live owner. Get
-  approval before running `canonfig recover` on an interrupted run. Only offer abandonment if recovery
-  cannot finish, and explain that abandonment keeps the files as they are.
+- If a previous apply stopped partway or was killed, re-run `canonfig sync --plan`
+  and `canonfig sync --apply` to finish converging, or restore pre-Canonfig files from
+  the Takeover Snapshot with `canonfig restore [snapshot]`.
 - Keep the existing identity pins after an authentication refusal. Obtain a
   fresh invitation before re-enrolling. For transport failures, check the
   Source service and any managed tunnel.

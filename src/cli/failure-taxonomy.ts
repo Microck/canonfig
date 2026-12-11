@@ -159,11 +159,6 @@ export const failureTaxonomy = {
     "internal",
     (error) => `action ${text(error.id)} does not match its declared kind`,
   ),
-  ActionNotInPlanError: describe(
-    "internal",
-    (error) =>
-      `run ${text(error.run)} refers to action ${text(error.action)}, which is not in its plan`,
-  ),
   DuplicateActionError: describe(
     "internal",
     (error) => `the execution plan declares action ${text(error.id)} twice`,
@@ -418,14 +413,7 @@ export const failureTaxonomy = {
     "usage-or-configuration",
     (error) => `no published profile revision ${text(error.revision)}`,
   ),
-  RunNotFoundError: describe(
-    "usage-or-configuration",
-    (error) => `no synchronization run ${text(error.run)}`,
-  ),
-  RecoveryRunNotFoundError: describe(
-    "usage-or-configuration",
-    (error) => `follower ${text(error.follower)} has no run to recover`,
-  ),
+
 
   // Machine and scheduler configuration.
   ExecutableNotFoundError: describe(
@@ -613,15 +601,6 @@ export const failureTaxonomy = {
     (error) =>
       `credential ${text(error.reference)} could not be ${text(error.operation)}`,
   ),
-  RecoveryIntegrityError: declared(
-    "human-action-required",
-    (error) => `the rollback material for run ${text(error.run)} is not intact`,
-  ),
-  RecoveryLocalEditError: describe(
-    "human-action-required",
-    (error) =>
-      `${list(error.paths)} changed after run ${text(error.run)} was interrupted: the current content matches neither the content before the run nor what the run was writing, so recovery stopped without changing anything. The file and the pre-run snapshot ${text(error.snapshot)} are kept. Save your edit elsewhere or restore one of those versions, then run 'canonfig recover' again, or run 'canonfig abandon' to keep the files as they are`,
-  ),
 
   // Agent harness refusals. A refused, timed-out or unusable proposal is work a
   // person must finish, not a failed apply, because resolution happens before
@@ -673,11 +652,7 @@ export const failureTaxonomy = {
   ),
 
   // Something already on this machine blocks the requested change.
-  ActiveRunExistsError: describe(
-    "conflict-or-drift",
-    (error) =>
-      `follower ${text(error.follower)} has a run still open; run 'canonfig recover' first, or 'canonfig abandon' to close it without rollback when it cannot be recovered`,
-  ),
+
   RunLockHeldError: describe(
     "conflict-or-drift",
     (error) =>
@@ -685,19 +660,7 @@ export const failureTaxonomy = {
         ? `another canonfig process is starting '${text(error.operation ?? "a run")}' for this follower (lock ${text(error.path)}); wait a moment, then retry`
         : `another canonfig process (PID ${count(error.pid)}) has been running '${text(error.operation)}' for this follower since ${text(error.since)}; wait for it to finish, then retry. If PID ${count(error.pid)} is not a canonfig process, delete ${text(error.path)} and retry`,
   ),
-  UpgradeGateError: describe(
-    "conflict-or-drift",
-    (error) => {
-      const creatingFormat = count(error.creatingStateFormat);
-      const currentFormat = count(error.currentStateFormat);
-      // The same build can meet a run recorded under another state format;
-      // naming that build twice told the operator to use the build already
-      // running.
-      return error.creatingIdentity === error.currentIdentity && error.creatingVersion === error.currentVersion
-        ? `run ${text(error.run)} was recorded in state format ${creatingFormat}, but this canonfig ${text(error.currentVersion)} (source ${text(error.currentIdentity)}) uses state format ${currentFormat}. run 'canonfig recover' with a build that uses state format ${creatingFormat}, then upgrade`
-        : `run ${text(error.run)} was created by canonfig ${text(error.creatingVersion)} (source ${text(error.creatingIdentity)}, state format ${creatingFormat}); this is canonfig ${text(error.currentVersion)} (source ${text(error.currentIdentity)}, state format ${currentFormat}). run 'canonfig recover' with the creating build, then upgrade`;
-    },
-  ),
+
   DuplicateFollowerIdentityError: declared(
     "conflict-or-drift",
     () => "the follower identity is already enrolled",
@@ -811,12 +774,7 @@ export const failureTaxonomy = {
   ),
   RunOutcomeFollowUpError: describe(
     "verification-or-apply-failure",
-    () => "an archive run could not record its outcome or clean up its rollback material. Run 'canonfig recover'",
-  ),
-  RollbackCleanupError: declared(
-    "verification-or-apply-failure",
-    (error) =>
-      `rollback material for run ${text(error.run)} could not be cleaned up (${text(error.outcome)})`,
+    () => "an archive run could not record its outcome. Re-run the command to verify final state",
   ),
   // The target is valid, but this machine cannot take a path that long until
   // the operator enables Windows long paths or shortens the target.

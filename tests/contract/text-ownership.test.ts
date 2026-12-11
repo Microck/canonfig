@@ -200,16 +200,13 @@ describe("explicit text ownership transitions", () => {
     expect(readFileSync(value.target)).toEqual(Buffer.from(local));
   });
 
-  it("leaves an empty shared section as plain text and rolls it back exactly", async () => {
+  it("leaves an empty shared section as plain text", async () => {
     const before = composeTextFile("Previous instructions.\n");
     const value = fixture({ kind: "leave-section", previousSourceDigest: previousDigest }, before);
     await Effect.runPromise(Effect.gen(function*() {
       const prepared = yield* prepareResourceAction(value.context);
       yield* prepared.execute;
       expect(readFileSync(value.target, "utf8")).toBe(source);
-      if (prepared.rollback === undefined) throw new Error("a text write must have rollback evidence");
-      yield* prepared.rollback;
     }).pipe(Effect.provide(value.layer)));
-    expect(readFileSync(value.target)).toEqual(Buffer.from(before));
   });
 });

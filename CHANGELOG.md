@@ -9,6 +9,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Credentials now live in autonomous owner-only files outside `~/.canonfig/` (`0700`/`0600` on Linux and macOS, owner-only inheriting NTFS ACLs via `icacls.exe` on Windows), removing OS keychain daemon dependencies, `CANONFIG_LOCAL_CREDENTIAL_ROOT`, and `canonfig secrets bootstrap`.
 - Removed native `koffi` FFI and adversarial filesystem lease/anchor machinery in favor of standard atomic writes and path containment checks.
 
+### Synchronization and Revision Transport
+
+- Synchronization now relies on atomic writes, per-action Applied Resource Record commits, and Takeover Snapshots instead of a crash-recoverable rollback journal, removing `canonfig recover`, `canonfig abandon`, `/api/recovery`, and rollback staging caches.
+- Follower revision fetches now download signed revision bundles directly from `GET /v1/transport/revisions/:id` bounded by `maximumBundleBytes`, removing the chunked binary `/blobs/:id` HTTP range protocol, blob transfer checkpoints, and transfer progress reporting.
+- Canonfig now uses local SQLite state format 9 after dropping the action journal and multi-phase run lifecycle columns.
+
 ### Tool Installation, Agent Policy, and MCP Check
 
 - Tool installation now delegates directly to `npm`, `pnpm`, `bun`, `uv`, `cargo`, `brew`, `winget`, and `apt` on `PATH` and resolves Windows `npm.cmd`/`pnpm.cmd` shims to `node.exe` automatically, removing `canonfig installer`, the browser Installers view, custom npm tarball downloading, `uv` staging venvs, and `mcp-qualification` receipts.

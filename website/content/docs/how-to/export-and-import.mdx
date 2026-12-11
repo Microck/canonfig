@@ -33,9 +33,9 @@ Source identity, enroll this machine or apply harness files.
 
 If observation fails after the browser receives an operation ID, choose
 **Resume observation** to check the same operation. If there is no operation ID
-after you confirm the import, inspect `canonfig status` before trying again. Run
-`canonfig recover` if the run was interrupted. To undo a replacement, use
-`canonfig restore <snapshot>` with the reported snapshot.
+after you confirm the import, inspect `canonfig status` before trying again. To
+undo a replacement, use `canonfig restore <snapshot>` with the reported
+snapshot.
 
 
 ## Export the folder
@@ -129,9 +129,8 @@ canonfig import ~/canonfig-setup.tar.gz --dry-run --expect-key 3f1c0a9e6b2d4f8a7
    canonfig import ~/canonfig-setup.tar.gz
    ```
 
-   Import runs as one journaled Synchronization Run. If an action fails it
-   rolls back, and if the process stops part way, `canonfig recover` finishes
-   or rolls back the run. The result ends with `outcome: Converged`. If the
+   Import writes the folder entries atomically and snapshots replaced entries
+   first when `--replace` is used. The result ends with `outcome: Converged`. If the
    archive came from your Source Machine, add `--expect-key` with its
    fingerprint, as above.
 

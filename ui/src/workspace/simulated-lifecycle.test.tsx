@@ -88,7 +88,6 @@ it("blocks a Source backup restore while local apply is running", async () => {
 it("held plan entries never become pending, running or done", async () => {
   const close = await fixture("follower");
   try {
-    await act(async () => { ws.recover(); });
     await act(async () => { ws.applyPlan(); });
     assert.equal(ws.plan.find((item) => item.action === "skip-drift")?.status, undefined);
     await wait(3700);
@@ -99,10 +98,9 @@ it("held plan entries never become pending, running or done", async () => {
   } finally { await close(); }
 });
 
-it("store commands reject apply before recovery and after unenrollment", async () => {
+it("store commands reject apply after unenrollment", async () => {
   const close = await fixture("follower");
   try {
-    assert.throws(() => ws.applyPlan(), { name: "Error", _tag: "TransitionError" });
     await act(async () => { ws.unenroll(); });
     assert.throws(() => ws.applyPlan(), { name: "Error", _tag: "TransitionError" });
   } finally { await close(); }

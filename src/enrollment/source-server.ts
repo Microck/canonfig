@@ -10,7 +10,7 @@ import { detectTailnet, isTailnetAddress, tailnetBinding } from "./tailnet.ts";
 
 import { MachineState } from "../machine/machine-state.service.ts";
 import { CredentialStorageError } from "../machine/machine-state.errors.ts";
-import { BlobId, type CertificateFingerprint } from "../domain/brand.ts";
+import type { CertificateFingerprint } from "../domain/brand.ts";
 import { SourceCredentialMismatchError, type SourceIdentity } from "../domain/identity.ts";
 import {
   loadSharedSecrets,
@@ -40,8 +40,8 @@ import {
   type AuthenticatedFollower,
   type EnrollFollowerResponse,
   EnrollFollowerRequestSchema,
+  type RevisionBundle,
   type RevisionList,
-  type RevisionMetadata,
   type SourceServerHandle,
   type StartSourceServerInput,
 } from "./enrollment.types.ts";
@@ -57,7 +57,7 @@ import { readSourceLook } from "./source-look.ts";
 
 const maximumRequestBytes = 64 * 1024;
 
-const defaultMaximumBlobBytes = 8 * 1024 * 1024;
+const defaultMaximumBundleBytes = 64 * 1024 * 1024;
 const AddressInfoSchema = Schema.Struct({
   address: Schema.String,
   family: Schema.String,
@@ -79,7 +79,7 @@ type SourceServerResponse =
   | EnrollFollowerResponse
   | AuthenticatedFollower
   | RevisionList
-  | RevisionMetadata
+  | RevisionBundle
   | TransferredSecrets
   | { readonly directive: SignedFleetDirective | null }
   | { readonly ok: true }
@@ -272,8 +272,8 @@ const startSourceServerScoped = (
       error instanceof EnrollmentConfigurationError ? error : new EnrollmentConfigurationError({
         operation: "start source session", message: "Pending enrollment recovery failed; the Source server was not started.",
       })));
-    const maximumBlobBytes = input.maximumBlobBytes ?? defaultMaximumBlobBytes;
-    let blobRequests = 0;
+    const maximumBundleBytes = input.maximumBundleBytes ?? defaultMaximumBundleBytes;
+    let revisionRequests = 0;
     const connections = new Set<Duplex>();
     let closing = false;
     const requestEffects = new Set<Promise<unknown>>();
@@ -476,84 +476,26 @@ const startSourceServerScoped = (
             requestUrl.pathname,
           );
           if (request.method === "GET" && revisionMatch !== null) {
-            const metadata = await runRequestEffect(
+            revisionRequests += 1;
+            const bundle: RevisionBundle = await runRequestEffect(
               enrollment.getAuthorizedRevision(
                 bearerCredential(request.headers.authorization),
                 decodeURIComponent(revisionMatch[1]!),
               ),
             );
-            if (Buffer.byteLength(JSON.stringify(metadata)) > maximumMetadataBytes) {
+            if (Buffer.byteLength(JSON.stringify(bundle.metadata)) > maximumMetadataBytes) {
               throw new TransportSizeLimitError({
                 artifact: "revision-metadata",
                 limit: maximumMetadataBytes,
               });
             }
-            sendJson(response, 200, metadata);
-            return;
-          }
-          const blobMatch =
-            /^\/v1\/transport\/revisions\/([^/]+)\/blobs\/([a-f0-9]{64})$/u.exec(
-              requestUrl.pathname,
-            );
-          if (request.method === "GET" && blobMatch !== null) {
-            const rangeHeader = request.headers.range;
-            const rangeMatch = Schema.is(Schema.String)(rangeHeader)
-              ? /^bytes=(\d+)-(\d+)$/u.exec(rangeHeader)
-              : null;
-            const start = Number(rangeMatch?.[1]);
-            const requestedEnd = Number(rangeMatch?.[2]);
-            const requestedBytes = requestedEnd - start + 1;
-            if (
-              rangeMatch === null
-              || !Number.isSafeInteger(start)
-              || !Number.isSafeInteger(requestedEnd)
-              || start < 0
-              || requestedEnd < start
-              || requestedBytes > maximumBlobBytes
-            ) {
-              throw new MalformedEnrollmentRequestError({
-                message: "blob request must contain one bounded byte range",
+            if (Buffer.byteLength(JSON.stringify(bundle)) > maximumBundleBytes) {
+              throw new TransportSizeLimitError({
+                artifact: "revision-bundle",
+                limit: maximumBundleBytes,
               });
             }
-            blobRequests += 1;
-            const blob = await runRequestEffect(
-              enrollment.getAuthorizedBlobRange(
-                bearerCredential(request.headers.authorization),
-                {
-                  revisionId: decodeURIComponent(blobMatch[1]!),
-                  blobId: Schema.decodeUnknownSync(BlobId)(blobMatch[2]!),
-                  offset: start,
-                  maximumBytes: requestedBytes,
-                },
-              ),
-            );
-            if (blob.totalBytes === 0 && start === 0) {
-              response.writeHead(200, {
-                "content-type": "application/octet-stream",
-                "content-length": 0,
-                "accept-ranges": "bytes",
-                "cache-control": "no-store",
-                [canonfigVersionHeader]: buildIdentity.packageVersion,
-              });
-              response.end();
-              return;
-            }
-            if (start >= blob.totalBytes || blob.byteLength === 0) {
-              throw new MalformedEnrollmentRequestError({
-                message: "blob range starts beyond the authorized content",
-              });
-            }
-            const end = start + blob.byteLength - 1;
-            response.writeHead(206, {
-              "content-type": "application/octet-stream",
-              "content-length": blob.byteLength,
-              "content-range": `bytes ${start}-${end}/${blob.totalBytes}`,
-              "accept-ranges": "bytes",
-              "cache-control": "no-store",
-              [canonfigVersionHeader]: buildIdentity.packageVersion,
-            });
-            for (const chunk of blob.chunks) response.write(chunk);
-            response.end();
+            sendJson(response, 200, bundle);
             return;
           }
           sendJson(response, 404, {
@@ -644,7 +586,7 @@ const startSourceServerScoped = (
     return {
       endpoint: `https://${host}:${address.port}`,
       fingerprint: source.tlsFingerprint,
-      blobRequests: () => blobRequests,
+      revisionRequests: () => revisionRequests,
       close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
     };
   });

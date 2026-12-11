@@ -68,7 +68,6 @@ import {
   FollowerSynchronizationConfiguration,
 } from "../../src/synchronization/follower-sync-config.ts";
 import {
-  recoverFollower,
   synchronizeFollower,
 } from "../../src/synchronization/follower-orchestration.ts";
 import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
@@ -244,17 +243,19 @@ const machineFixture = (
   return { platform, home, folder: join(home, ".canonfig"), bin, environment, layer };
 };
 
-/** The follower's most recent run: its status and the kinds of its planned actions. */
+/** The follower's most recent run: its status and mutating action count. */
 const LatestRun = Schema.Struct({
   status: Schema.String,
-  plan: Schema.fromJsonString(Schema.Struct({ actions: Schema.Array(Schema.Struct({ kind: Schema.String })) })),
+  mutatingActions: Schema.Number,
 });
 
 const latestRun = (databasePath: string) => {
   const database = new DatabaseSync(databasePath, { readOnly: true });
   try {
     return decode(LatestRun)(database.prepare(`
-      SELECT json_extract(outcome_json, '$.outcome') AS status, plan_json AS plan
+      SELECT
+        json_extract(outcome_json, '$.outcome') AS status,
+        json_extract(evidence_json, '$.mutatingActions') AS mutatingActions
       FROM synchronization_runs
       ORDER BY rowid DESC
       LIMIT 1
@@ -665,10 +666,7 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
       reusedBlobs: visibleBlobCount,
       outcome: { outcome: "Converged" },
     });
-    expect(server.blobRequests()).toBe(visibleBlobCount);
-    expect(latestRun(followerDatabase).plan.actions.filter(
-      (action) => action.kind !== "no-op",
-    )).toEqual([]);
+    expect(latestRun(followerDatabase).mutatingActions).toBe(0);
 
     await Effect.runPromise(
       Effect.flatMap(MachineState, (machine) =>
@@ -752,15 +750,11 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
     await writeFile(hookRunner, "interrupted local state\n");
     interruptNextResolution = true;
     await expect(sync("apply")).rejects.toThrow();
-    const interrupted = latestRun(followerDatabase);
-    expect(interrupted.status).toBe("Interrupted");
     expect(await readFile(hookRunner, "utf8")).toBe("interrupted local state\n");
 
-    const recovered = await Effect.runPromise(
-      recoverFollower(followerDatabase).pipe(Effect.provide(application)),
-    );
-    expect(recovered.revision.startsWith(`${revision.id}:view:`), recovered.revision).toBe(true);
-    expect(recovered.outcome.outcome, JSON.stringify(recovered.outcome)).toBe("Converged");
+    const retried = await sync("apply");
+    expect(retried.revision).toBe(revision.id);
+    expect(retried.outcome.outcome, JSON.stringify(retried.outcome)).toBe("Converged");
     expect(existsSync(agentInstalledExecutable)).toBe(true);
     expect(await readFile(hookRunner, "utf8")).toBe(canonicalHookRunner);
     expect(await readFile(join(mirrorSkill, "SKILL.md"), "utf8")).toBe(skillContent);

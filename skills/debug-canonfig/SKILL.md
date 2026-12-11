@@ -17,9 +17,10 @@ strictly as **Category A** (operator, profile, or local machine error) or
   `~/.canonfig/credentials/` into chat, command arguments, or GitHub issues.
 - Back up `~/.canonfig/local/local.jsonc` (for example to
   `~/.canonfig/local/local.jsonc.bak.<timestamp>`) before editing it.
-- Never delete `~/.canonfig/state.sqlite`, run journals, lock files of active
-  PIDs, or Takeover Snapshots to silence an error. Use `canonfig recover` for
-  interrupted runs.
+- Never delete `~/.canonfig/state.sqlite`, lock files of active PIDs, or
+  Takeover Snapshots to silence an error. Re-run `canonfig sync --plan` /
+  `canonfig sync --apply` after an interrupted run, or use `canonfig restore`
+  to return a surface to its Takeover Snapshot.
 - Keep private credential storage outside `~/.canonfig/` intact. When verifying
   scheduled runs on Windows over SSH, trigger the scheduled task (section 3,
   Category A, step 4).
@@ -97,7 +98,7 @@ remediation for A and B:
 3. Apply the fix in the right place:
    - Machine-local fix: edit `local/local.jsonc` or run the native Canonfig
      subcommand (`canonfig local mcp project`, `canonfig overlay remove`,
-     `canonfig recover`), then plan and apply.
+     `canonfig restore`), then plan and apply.
    - Shared profile fix: edit `~/.canonfig/` on the Source Machine, plan and
      apply there, then publish (`canonfig source publish --reviewer operator`).
 4. Verify Convergence on the Source and every affected Follower. Show the

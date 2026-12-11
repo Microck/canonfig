@@ -1036,26 +1036,7 @@ describe("packed Canonfig executable", () => {
       independentlyVerified: { status: "verified" },
       secondRunNoOp: true,
     });
-    const recovery = invoke(laptop, ["recover", "--no-input", "--json"]);
-    expect(recovery.status).toBe(2);
-    expect(recovery.stdout).toBe("");
-    expect(JSON.parse(recovery.stderr)).toMatchObject({
-      command: "recover",
-      status: "error",
-      exitCode: 2,
-    });
 
-    // `abandon` is the terminal close for a run `recover` cannot resolve. It
-    // reports the same way when there is nothing open, so an operator can tell
-    // "nothing to abandon" from "abandoned it".
-    const abandon = invoke(laptop, ["abandon", "--json"]);
-    expect(abandon.status).toBe(2);
-    expect(abandon.stdout).toBe("");
-    expect(JSON.parse(abandon.stderr)).toMatchObject({
-      command: "abandon",
-      status: "error",
-      exitCode: 2,
-    });
 
     requireSuccess(invoke(source, ["source", "revoke", follower, "--json"]), "revoke");
     const rejected = invoke(laptop, ["sync", "--apply", "--json"]);
@@ -1333,18 +1314,18 @@ describe("packed Canonfig executable", () => {
     );
     expect(scheduleDrift.data).toMatchObject({ status: { state: "current" } });
 
-    // The apply of revision two dies mid-run, after its artifacts and journal
-    // are on disk; `recover` finishes it from the journal.
+    // The apply of revision two dies mid-run; re-running `sync --apply`
+    // finishes converging cleanly without needing a recovery command.
     write(crashMarker, "armed\n");
     const interrupted = invoke(workstation, ["sync", "--apply", "--no-input", "--json"]);
     expect(interrupted.signal, interrupted.stdout + interrupted.stderr).toBe("SIGKILL");
     expect(readText(crashMarker)).toBe("");
-    const recovered = requireSuccess(
-      invoke(workstation, ["recover", "--no-input", "--json"]),
-      "recover the interrupted apply",
+    const retried = requireSuccess(
+      invoke(workstation, ["sync", "--apply", "--no-input", "--json"]),
+      "re-run sync after the interrupted apply",
     );
-    expect(recovered.data).toMatchObject({
-      revision: expect.stringMatching(new RegExp(`^${revisionTwo}:view:`, "u")),
+    expect(retried.data).toMatchObject({
+      revision: revisionTwo,
       outcome: { outcome: "Converged", run: expect.any(String) },
     });
     expect(readText(resolve(claude, "CLAUDE.md"))).toContain("Packed instructions, second edition");

@@ -22,66 +22,52 @@ blocked. `doctor` checks this machine; see
 [Doctor probes and exit codes](/docs/reference/diagnostics).
 
 <Callout title="Keep the evidence" type="warning">
-  Do not delete Canonfig's database, cache, or run journal to clear an error.
-  `canonfig recover` uses those records to restore your files.
+  Do not delete Canonfig's database or Takeover Snapshots to clear an error.
+  `canonfig restore` uses Takeover Snapshots under `~/.canonfig/.backups/` to
+  put pre-Canonfig harness files back.
 </Callout>
 
-## What a failed run leaves behind
+## What a failed or interrupted run leaves behind
 
-- **An apply failure (exit 7) can require rollback.** When rollback completes,
-  Canonfig restores the files, directories, and config it changed in that run
-  and removes the Takeover Snapshot the run took. If rollback is incomplete,
-  Canonfig keeps the recovery material. Follow the recovery instructions in
-  the error before you sync again.
-- **Human Action Required (exit 3) does not roll back or stop the run.** The
+Every file write is atomic (written to a temporary sibling and renamed over
+the target) and each verified action updates Canonfig's Applied Resource
+Records immediately. Takeover Snapshots record pre-Canonfig files before
+first takeover.
+
+- **An apply failure (exit 7) stops at the failing resource.** Resources that
+  already applied and verified stay on disk and keep their Takeover Snapshot
+  entries. Unapplied surfaces release their takeover reservations. Fix the
+  cause and re-run `canonfig sync --apply`, or undo a takeover with
+  `canonfig restore`.
+- **Human Action Required (exit 3) does not stop unrelated resources.** The
   blocked resource is unchanged, resources that depend on it wait, and every
   other resource is applied. The run lists each resource that needs you.
-- **Follower Drift (exit 4) stops the run without rolling back.** Resources
+- **Follower Drift (exit 4) stops at the drifted resource.** Resources
   applied before the conflict stay applied, the drifted resource is unchanged,
   and later resources are skipped. `canonfig sync --plan` lists blocked
   resources as `human-action` or `drift-conflict`.
-- **Tool installs are never rolled back.** A package an installer installed
-  stays installed, and the next run finds it in place.
-
-After you fix the cause, `canonfig sync --apply` applies everything that was
-rolled back or skipped.
+- **Tool installs stay in place.** A package an installer installed stays
+  installed, and the next run finds it in place.
 
 ## Finish an interrupted run
 
-A run that stopped during apply (a crash, a killed process, a reboot, or a
-full disk) stays open. `status` shows which actions finished, and the next
-sync stops with exit 4.
+If a sync stopped partway (a crash, a killed process, a reboot, or a full
+disk), every write that finished landed atomically and was already recorded.
 
-1. Run:
-
-   ```bash
-   canonfig recover
-   ```
-
-   `recover` finishes or rolls back the open run from its journal and removes
-   Canonfig's temporary files (`.cf-<12 hex>.tmp`) next to its targets. It
-   restores the file permissions it recorded before the run: POSIX modes on
-   Linux and macOS, and owner, group, and access rules on Windows. It does not
-   restore Windows audit rules.
-2. Run `canonfig sync --apply`.
-
-## Close a run that cannot be recovered
-
-Use this when `recover` cannot finish the run, for example because its Profile
-Revision is no longer authorized for this Follower Machine.
-
-<Callout title="abandon does not roll back" type="warning">
-  Whatever the run applied stays applied. The next sync treats it like any
-  other state on the machine.
-</Callout>
-
-1. Run:
+1. Preview what remains:
 
    ```bash
-   canonfig abandon
+   canonfig sync --plan
    ```
 
-2. Run `canonfig sync --apply`.
+2. Apply the remaining items:
+
+   ```bash
+   canonfig sync --apply
+   ```
+
+To return a newly taken-over harness to its pre-Canonfig files instead, run
+`canonfig restore`.
 
 ## Resolve Follower Drift
 
@@ -146,7 +132,6 @@ The sync exits 3 and the message names the step only you can take:
 | --- | --- | --- |
 | "source/follower version mismatch: source `<a>` vs follower `<b>`. install the same major.minor canonfig release on the Source Machine and on every follower" | The Source Machine and this Follower Machine run different `major.minor` releases. | Install one release line on every machine. |
 | "this machine is not enrolled; run 'canonfig follower enroll' first" | The machine has no Follower Identity. | Enroll it with an invitation from the Source Machine. |
-| "follower `<name>` has no run to recover" | You ran `canonfig recover` with no open run. | Run `canonfig sync --apply`. |
 | "`<path>`: `<reason>`", for example "/home/maria/.canonfig/canonfig.jsonc: is not valid JSONC: ..." | A file in `~/.canonfig/` is not valid. The message names the file and the problem. | Fix the file. [Publish your folder to Follower Machines](/docs/how-to/publish-from-the-folder) lists the reasons and their fixes. |
 | "`<path>` needs N characters including Canonfig's staging names, but this machine accepts file paths of at most 260 characters because Windows long paths are not enabled" | A Windows target path is too long. Nothing was changed. | Shorten the target or enable long paths; see [Platform differences](/docs/reference/cross-platform). |
 
@@ -154,7 +139,6 @@ The sync exits 3 and the message names the step only you can take:
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| "`<path>` changed after run `<run>` was interrupted: the current content matches neither the content before the run nor what the run was writing, so recovery stopped without changing anything." | Someone edited a target after the run stopped. Canonfig keeps the file and its copy from before the run. | Save your edit elsewhere or restore one of the two versions, then run `canonfig recover` again. To keep the files exactly as they are, run `canonfig abandon`. |
 | "this machine's credential store could not return the follower credential, so no Source request was made: ..." | The private credential file is missing or unreadable by this user. The Follower Identity is not revoked. | Check permissions on the outside-folder credentials directory or re-enroll. |
 | "`<harness>` was taken over at `<root>` but now resolves to `<root>`, ..." | The harness root changed after takeover, for example because `CODEX_HOME` changed. | See [Keep a harness in one place](/docs/how-to/choose-harnesses#keep-a-harness-in-one-place). |
 | "local skill `<name>` has the same name as a published one; rename or remove one of them" | A local item collides with a published one. | Rename or remove the local item. |
@@ -166,9 +150,7 @@ The sync exits 3 and the message names the step only you can take:
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| "follower `<name>` has a run still open; run 'canonfig recover' first, or 'canonfig abandon' to close it without rollback when it cannot be recovered" | A run was interrupted. | [Finish an interrupted run](#finish-an-interrupted-run). |
-| "run `<run>` was created by canonfig `<version>` ... run `canonfig recover` with the creating build, then upgrade" | You upgraded Canonfig while a run was open. | Run `canonfig recover` with the build named in the message, then upgrade. |
-| "another canonfig process (PID 48211) has been running 'sync --apply' for this follower since `<time>`; wait for it to finish, then retry. If PID 48211 is not a canonfig process, delete `<lock path>` and retry" | `sync --apply`, `recover`, `abandon`, `restore`, and the edits of `overlay set`, `overlay remove`, `harnesses include`, and `harnesses exclude` run one at a time. Canonfig takes over a lock whose process has exited. | Wait for the other run to finish, for example a scheduled run. See the warning below before you delete the lock. |
+| "another canonfig process (PID 48211) has been running 'sync --apply' for this follower since `<time>`; wait for it to finish, then retry. If PID 48211 is not a canonfig process, delete `<lock path>` and retry" | `sync --apply`, `restore`, and the edits of `overlay set`, `overlay remove`, `harnesses include`, and `harnesses exclude` run one at a time. Canonfig takes over a lock whose process has exited. | Wait for the other run to finish, for example a scheduled run. See the warning below before you delete the lock. |
 | A resource shows `drift-conflict` | Follower Drift. | [Resolve Follower Drift](#resolve-follower-drift). |
 
 <Callout title="Check the PID before you delete the lock" type="warning">
@@ -200,7 +182,6 @@ For every tunnel and service message, see
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| "resource `<id>` could not be applied to `<target>`: `<cause>`", for example "resource harness:claude-code:mcp could not be applied to /home/maria/.claude.json: atomically write file failed: EACCES: permission denied" | An action failed. The result reports whether rollback finished. | Fix the cause it names. If rollback is incomplete, follow the recovery instructions before running `canonfig sync --apply`. |
+| "resource `<id>` could not be applied to `<target>`: `<cause>`", for example "resource harness:claude-code:mcp could not be applied to /home/maria/.claude.json: atomically write file failed: EACCES: permission denied" | An action failed. Earlier verified actions stay applied and retain their Takeover Snapshots. | Fix the cause it names, then run `canonfig sync --apply` (or `canonfig restore` to undo a takeover). |
 | "verification failed for resource `<id>`: ..." or "verification failed for agent task `<resource>`" | The actions ran, but the resource does not pass its `verify` check. | Fix the cause the message names, then run `canonfig sync --apply`. For tools, see [How Canonfig installs and verifies tools](/docs/explanation/tools-and-recipes). |
-| "the filesystem holding `<path>` needs N bytes (M MiB) free but only N bytes (M MiB) are available; nothing was changed. Free space there, then retry" | Canonfig checks free space before it records a run and before it downloads content. No run was opened, so there is nothing to recover. | Free space on that filesystem, then run `canonfig sync --apply`. |
-| "restore Windows permissions failed on `<path>`" (during `canonfig recover`) | Windows refused to restore an owner or access rule Canonfig recorded. The run stays failed, and the journal and backups stay in place. | Fix the permission problem on that path, then run `canonfig recover` again. |
+| "the filesystem holding `<path>` needs N bytes (M MiB) free but only N bytes (M MiB) are available; nothing was changed. Free space there, then retry" | Canonfig checks free space before writing targets and before caching revision bundles. Nothing was changed. | Free space on that filesystem, then run `canonfig sync --apply`. |

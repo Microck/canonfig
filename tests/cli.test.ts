@@ -34,7 +34,6 @@ import {
   SetupCommands,
   type SetupCommandsService,
 } from "../src/cli/setup-commands.ts";
-import { BlobTransferProgress } from "../src/enrollment/blob-transfer-progress.ts";
 import { clientReviewSteps, plannedFileChanges } from "../src/synchronization/client-review.ts";
 import { PlannedAction } from "../src/domain/synchronization.ts";
 
@@ -88,8 +87,6 @@ const recordingLayers = (
     enroll: (input) => invoke("follower.enroll", input),
     unenroll: () => invoke("follower.unenroll"),
     synchronize: synchronize ?? ((input) => invoke("sync", input)),
-    recover: (input) => invoke("recover", input),
-    abandon: () => invoke("abandon", {}),
     restore: (input) => invoke("restore", input),
     harnesses: (input) => invoke("harnesses", input),
     overlays: (input) => invoke("overlays", input),
@@ -174,8 +171,6 @@ describe("typed CLI command boundary", () => {
     [["follower", "enroll", invitation, "--name", "workstation"], "follower.enroll"],
     [["sync", "--plan"], "sync"],
     [["sync", "--apply"], "sync"],
-    [["recover"], "recover"],
-    [["abandon"], "abandon"],
     [["status", "--follower", "follower-one"], "status"],
     [["doctor"], "doctor"],
     [["profile", "list"], "profile.list"],
@@ -895,36 +890,6 @@ describe("CLI rendering and exit semantics", () => {
     expect(result.stderr).toContain(`"exitCode":${exitCode}`);
     expect(result.stderr).not.toContain("must-not-leak");
     expect(result.stderr).toContain("[REDACTED]");
-  });
-
-  // Usability 15: a large revision downloaded for minutes with no output.
-  it("shows a long blob download on stderr for a person, never in --json or scheduled runs", async () => {
-    const mebibyte = 1024 * 1024;
-    const downloading: FollowerCommandsService["synchronize"] = () => Effect.gen(function*() {
-      const report = yield* BlobTransferProgress;
-      const first = { blob: "a".repeat(64), blobIndex: 1, blobCount: 2, blobBytes: 4 * mebibyte, total: 5 * mebibyte };
-      report({ ...first, blobReceived: mebibyte, received: mebibyte });
-      // Within the interval of the start: quiet.
-      report({ ...first, blobReceived: 2 * mebibyte, received: 2 * mebibyte });
-      vi.setSystemTime(Date.now() + 1500);
-      report({ ...first, blobReceived: 3 * mebibyte, received: 3 * mebibyte });
-      report({ ...first, blobReceived: 4 * mebibyte, received: 4 * mebibyte });
-      report({ ...first, blob: "b".repeat(64), blobIndex: 2, blobBytes: mebibyte, blobReceived: mebibyte, received: 5 * mebibyte });
-      return { mode: "apply" };
-    });
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      const human = await execute(["sync", "--apply"], undefined, downloading);
-      expect(human.stderr).toBe(
-        "downloading blob 1/2 (aaaaaaaaaaaa): 3.0 MiB of 4.0 MiB; 3.0 MiB of 5.0 MiB in total\n"
-          + "downloaded 2 blob(s), 5.0 MiB in 2 s\n",
-      );
-      for (const arguments_ of [["sync", "--apply", "--json"], ["sync", "--apply", "--no-input", "--scheduled"]]) {
-        expect((await execute(arguments_, undefined, downloading)).stderr).toBe("");
-      }
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it("recursively redacts secret values while preserving references", () => {

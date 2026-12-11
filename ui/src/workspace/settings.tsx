@@ -950,7 +950,7 @@ function EnableUpdatesForm({ unfinished, onCancel, onEnable }: { unfinished: boo
     : `${ws.role === "source" ? "/home/you" : "/Users/you"}/.npm-global/lib/node_modules/npm/bin/npm-cli.js`;
   const pathError = tried && !NPM_CLI_SHAPE.test(path.trim()) ? "Enter the absolute path to npm's npm-cli.js file." : null;
   const idleError = tried && !idle ? "Tick this once every other Canonfig process is stopped and its schedules are paused." : null;
-  const refusal = tried && !pathError && !idleError && unfinished ? "A sync was interrupted. Recover or abandon it on Sync first, then turn updates on." : null;
+  const refusal = tried && !pathError && !idleError && unfinished ? "A pending update transaction needs attention before turning updates on." : null;
   return (
     <form
       className="contents"

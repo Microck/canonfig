@@ -1,4 +1,4 @@
 interface:
   display_name: "Operate Canonfig"
-  short_description: "Sync, diagnose, and recover Canonfig safely"
-  default_prompt: "Use $operate-canonfig to inspect status, plan and apply changes, or recover Canonfig safely."
+  short_description: "Sync, diagnose, and restore Canonfig safely"
+  default_prompt: "Use $operate-canonfig to inspect status, plan and apply changes, or restore Takeover Snapshots safely."

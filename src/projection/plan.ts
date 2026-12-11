@@ -830,13 +830,7 @@ export const buildProjection = (
   held: ReadonlyArray<TargetId> = [],
 ) =>
   Effect.gen(function*() {
-    const pendingTakeover = takeovers.find((takeover) => takeover._tag !== "Owned");
-    if (pendingTakeover !== undefined) {
-      return yield* new ProjectionHumanActionError({
-        harness: pendingTakeover.harness,
-        message: `${pendingTakeover.harness} surface ${pendingTakeover.surface} has ${pendingTakeover._tag.toLowerCase()} takeover state from run ${pendingTakeover.run}; run 'canonfig recover' before syncing, or explicitly abandon that run after reviewing its recovery evidence`,
-      });
-    }
+    const ownedTakeovers = takeovers.filter((takeover) => takeover._tag === "Owned");
     if (loaded.local.excludeSkills.length > 0 && !loaded.model.appendLocal.includes("skills")) {
       return yield* new CanonicalFolderError({
         path: pathsFor(context.platform).join(loaded.model.folder, "local", "local.jsonc"),
@@ -845,8 +839,8 @@ export const buildProjection = (
     }
     const excludedSkills = new Set(loaded.local.excludeSkills);
     const model = { ...loaded.model, harnesses: loaded.model.harnesses.filter((harness) => !held.includes(harness)) };
-    const projected = yield* projectSurfaces({ ...loaded, model }, context, takeovers, excludedSkills);
-    const owned = new Set(takeovers.map((takeover) => `${takeover.harness}\0${takeover.surface}`));
+    const projected = yield* projectSurfaces({ ...loaded, model }, context, ownedTakeovers, excludedSkills);
+    const owned = new Set(ownedTakeovers.map((takeover) => `${takeover.harness}\0${takeover.surface}`));
     const isHeldHarness = heldResource([...held, ...loaded.local.excludeHarnesses], context, loaded.model);
     // A resource this machine excludes (as `restore` does) keeps its outputs and ownership too.
     const excludedResources = new Set(loaded.local.excludeResources.map((id) => surfaceResourceId(resourcesOwner, id)));

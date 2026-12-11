@@ -602,25 +602,15 @@ A scheduled run restarts a managed tunnel that is down, once, before fetching.
 If the Source Machine is still unreachable, the run exits 6 and says to run
 `canonfig tunnel start`.
 
-## Recovery
+## Restore
 
 ```bash
-canonfig recover
-canonfig recover --no-input
-canonfig abandon
 canonfig restore
 canonfig restore 2026-11-03T09-30-00-000Z
 ```
 
-`recover` resumes or rolls back an interrupted run. It accepts only
-`--no-input`; on a follower it needs that run's revision to still be
-authorized, and a local projection run resumes from the revision it recorded.
-`abandon` closes a run `recover` cannot finish; it does not undo anything, and
-the next run reconciles what was applied. Both exit 4 while another Canonfig
-process holds the run, and print its process ID. See [Recover from a failed or blocked sync](/docs/how-to/recover).
-
 `restore [<snapshot>]` writes a takeover snapshot back, the latest one when
-no id is given. It runs as a journaled run: it rewrites the files, directories
+no id is given. It rewrites the files, directories
 and owned keys the snapshot holds, removes what Canonfig added where the
 snapshot recorded nothing, deletes Canonfig's ownership records for those
 surfaces, and adds their harnesses to `excludeHarnesses` (and authored
@@ -705,9 +695,8 @@ output's `signer` is the signing key's fingerprint, or `unsigned`. With
 `--expect-key <fingerprint>`, import also refuses an unsigned archive and one
 another key signed; the fingerprint is the `sourceFingerprint` that
 `canonfig status` shows on the Source Machine.
-Import then writes the folder entries into `~/.canonfig/` as one journaled
-Synchronization Run, which rolls back on failure and resumes with
-`canonfig recover` after an interruption. Files get mode `0600`, or `0700`
+Import then writes the folder entries into `~/.canonfig/` using atomic writes.
+Files get mode `0600`, or `0700`
 when the archive marks them executable. Harness files are verified and
 counted, never written: the next `canonfig sync` projects the imported folder
 and takes each harness over with a takeover snapshot.
@@ -835,7 +824,7 @@ while a run is open or interrupted, or when the last run did not converge. On
 the Source Machine, `--follower <id>` reports that Follower Machine's
 enrollment.
 
-`status --json` includes `activeRecovery` and `lastRun` for the local machine. The
+`status --json` includes `lastRun` for the local machine. The
 last run includes its ID, revision, and recorded outcome, including any Human
 Action Required steps and Follower Drift. On a Follower Machine,
 `lifecycle.converged.revision` identifies the authorized revision when known.

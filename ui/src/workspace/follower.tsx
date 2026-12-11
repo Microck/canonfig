@@ -141,62 +141,6 @@ export function Attention({ tone, title, children, actions }: { tone: "warn" | "
   );
 }
 
-/**
- * Both actions change this machine for good (Recover writes files, Abandon gives up the last 2 steps), so each is confirmed first.
- * A stopped follower is no longer managed, so neither is offered; the journal is left as it was.
- */
-function InterruptedNotice() {
-  const ws = useWorkspace();
-  const { stopped } = useSyncBlocks();
-  const [confirming, setConfirming] = useState<"recover" | "abandon" | null>(null);
-  return (
-    <>
-      <RowPresence>
-        {ws.interrupted && (
-          <AnimatedRow key="interrupted">
-            <Attention
-              tone="bad"
-              title={
-                <>
-                  <Term term="Synchronization Run">Update</Term> {ws.followerLive ? "" : "#41 "}was interrupted
-                </>
-              }
-              actions={
-                <>
-                  <Button variant="destructive" size="xs" disabled={stopped !== null} onClick={() => setConfirming("abandon")}>
-                    Abandon…
-                  </Button>
-                  <Button variant="outline" size="xs" disabled={stopped !== null} onClick={() => setConfirming("recover")}>
-                    Recover…
-                  </Button>
-                </>
-              }
-            >
-              {ws.followerLive ? "Recover resumes the recorded writes. Abandon closes the run and leaves applied changes in place; nothing is rolled back." : "It stopped yesterday at 21:14 after 3 of 5 steps, when this machine went to sleep. Recover finishes the other 2. Abandon closes it and leaves the 3 finished steps in place; nothing is rolled back."}{stopped && ` ${stopped}`}
-            </Attention>
-          </AnimatedRow>
-        )}
-      </RowPresence>
-      <ConfirmDialog
-        open={confirming === "recover"}
-        onOpenChange={(o) => !o && setConfirming(null)}
-        title={ws.followerLive ? "Recover interrupted update?" : "Recover update #41?"}
-        body={ws.followerLive ? "Canonfig resumes this run's recorded writes. Finished steps stay in place." : "Canonfig runs the 2 remaining steps from the run's journal and writes them to this machine. The 3 finished steps stay as they are."}
-        confirm="Recover"
-        onConfirm={ws.recover}
-      />
-      <ConfirmDialog
-        open={confirming === "abandon"}
-        onOpenChange={(o) => !o && setConfirming(null)}
-        title={ws.followerLive ? "Abandon interrupted update?" : "Abandon update #41?"}
-        body={ws.followerLive ? "Finished steps stay; nothing is rolled back. The remaining steps do not run." : "3 finished steps stay; nothing is rolled back. The remaining 2 don't run."}
-        confirm="Abandon"
-        onConfirm={ws.abandon}
-      />
-    </>
-  );
-}
-
 function HumanActionItem() {
   const ws = useWorkspace();
   if (ws.followerLive) return null;
@@ -328,7 +272,6 @@ export function FollowerOverview() {
             {ws.capabilities.simulatedTelemetry && <section data-tour="follower-needs">
               <SectionLabel>Needs you</SectionLabel>
               <div className="border-t border-border">
-                <InterruptedNotice />
                 <RowPresence>
                   {drifted && (
                     <AnimatedRow key="drift">
@@ -352,7 +295,7 @@ export function FollowerOverview() {
                   )}
                 </RowPresence>
                 <HumanActionItem />
-                {!ws.interrupted && !drifted && !ws.humanAction && (
+                {!drifted && !ws.humanAction && (
                   <div className="flex h-9 items-center gap-2 px-1 text-base text-muted-foreground">
                     <Check className="size-3.5 text-ok" /> Nothing needs you.
                   </div>
@@ -643,7 +586,7 @@ function SyncForm() {
               <Button
                 size="sm"
                 variant="primary"
-                disabled={running || ws.interrupted || blocks.blocked !== null || collisions.length > 0 || (live !== undefined && !live.canApply)}
+                disabled={running || blocks.blocked !== null || collisions.length > 0 || (live !== undefined && !live.canApply)}
                 onClick={ws.applyPlan}
                 data-tour="sync-apply"
               >
@@ -668,7 +611,6 @@ function SyncForm() {
         {/* First on the page: with it on, planning and applying by hand become the fallback. */}
         {localProjection && folderWatch && <WatchSetting control={folderWatch} />}
         {live ? <>
-          <InterruptedNotice />
           {!live.operation && <EmptyState title="No plan yet" body={localProjection ? "Plan local changes to see the affected files." : "Check for updates to see the affected files."} />}
           <FollowerOperationEvidence />
           <div className="space-y-3 border-t border-border px-[18px] py-5">
@@ -713,11 +655,9 @@ function SyncForm() {
                 {!running && blocks.blocked
                   ? blocks.blocked
                   : ws.phase === "plan"
-                    ? ws.interrupted
-                      ? "Recover or abandon the interrupted update first."
-                      : collisions.length > 0
-                        ? "Settle the name collision first."
-                        : "Nothing changes until you apply."
+                    ? collisions.length > 0
+                      ? "Settle the name collision first."
+                      : "Nothing changes until you apply."
                     : ws.phase === "done" && held > 0
                       ? "What you edited here stays as you left it."
                       : null}
@@ -729,10 +669,9 @@ function SyncForm() {
             {ws.progress !== undefined && <DitherProgress value={ws.progress} running={running} label={localProjection ? "Applying local changes" : `Applying revision ${rev}`} className={cn("mt-3", !running && "invisible")} />}
           </div>
         </section>
-        {(ws.interrupted || ws.humanAction || collisions.length > 0 || adoption) && (
+        {(ws.humanAction || collisions.length > 0 || adoption) && (
           // 14px plus Attention's own 4px row inset puts the notice text on the list's 18px line.
-          <div data-tour="sync-recover" className="px-[14px]">
-            <InterruptedNotice />
+          <div className="px-[14px]">
             <HumanActionItem />
             <CollisionNotice collisions={collisions} />
             {adoption && (
