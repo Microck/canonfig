@@ -16,7 +16,7 @@ import {
   getConfigPath,
   parseConfigDocument,
 } from "./config-codec.ts";
-import type { NpmArtifactRequest, NpmArtifactTransport } from "./npm-artifact.ts";
+import type { ArtifactHttpRequest } from "./binary-artifact.ts";
 import {
   InvalidArtifactError,
   InvalidExecutionPlanError,
@@ -94,8 +94,7 @@ export interface ResourceExecutionContext {
    * lets integration tests use a local HTTPS fixture without altering a
    * reviewed source or the production transport policy.
    */
-  readonly npmArtifactTransport?: NpmArtifactTransport | undefined;
-  readonly binaryArtifactRequest?: NpmArtifactRequest | undefined;
+  readonly binaryArtifactRequest?: ArtifactHttpRequest | undefined;
 }
 
 export interface PreparedResourceAction {

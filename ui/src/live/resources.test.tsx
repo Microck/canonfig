@@ -23,10 +23,10 @@ function NavigationProbe({ backend, session }: { backend: WorkspaceBackend; sess
 
 function ResourceProbe() {
   const workspace = useWorkspace();
-  const busy = workspace.pageLoading || workspace.admin.agent.loading || workspace.admin.agent.harnessLoading || workspace.admin.installers.loading;
+  const busy = workspace.pageLoading || workspace.admin.agent.loading || workspace.admin.agent.harnessLoading || workspace.admin.version.loading;
   return <div aria-busy={busy}>
     {workspace.machineName}
-    {workspace.view === "installers" && "Installers"}
+    {workspace.view === "version" && workspace.admin.version.data && "Version"}
     {workspace.view === "agent" && workspace.admin.agent.data && "Agent policy loaded"}
     <button onClick={workspace.reload}>Reload</button>
     {workspace.view === "agent" && workspace.admin.agent.data && <button onClick={() => {
@@ -59,9 +59,11 @@ for (const role of ["source", "follower"] as const) {
     const responses: Record<string, unknown> = {
       "/api/session": { role, machineName: "Navigation fixture", folderPath: "/tmp/navigation-fixture", version: "7.1.0" },
       "/api/status": { machineRole: { role }, lifecycle: {}, tunnel: null },
-      "/api/installers": { bindings: [], detected: [] },
       "/api/agent/policy": "deterministic-only",
       "/api/agent/harness": { configured: false },
+      "/api/self-update": { enabled: false, pending: false, platform: "linux", settings: { npmCli: null } },
+      "/api/fleet-update": { directive: null, releases: [] },
+      "/api/machines": { followers: [] },
       "/api/setup": setup,
       "/api/setup/apply": { id: "setup-operation" },
       "/api/operations/setup-operation": { id: "setup-operation", state: "succeeded", journal: null, result: {} },
@@ -123,21 +125,22 @@ for (const role of ["source", "follower"] as const) {
       await act(async () => { root.render(<NavigationProbe backend={backend} session={session} />); });
       await settle("Navigation fixture");
       assert.deepEqual(requests, ["/api/session", "/api/status"]);
-      await act(async () => { navigate(`/${role}/settings/installers`); });
-      await settle("Installers");
-      assert.deepEqual(requests, ["/api/session", "/api/status", "/api/installers"]);
+      await act(async () => { navigate(`/${role}/settings/version`); });
+      await settle("Version");
+      assert.ok(requests.includes("/api/self-update"));
+      const beforeAgent = requests.length;
       // Only a Follower has an Agent policy page; on a Source the route does not exist and reads nothing.
       await act(async () => { navigate(`/${role}/settings/agent`); });
       if (role === "follower") {
         await settle("Agent policy loaded");
-        assert.deepEqual(requests.slice(3).sort(), ["/api/agent/harness", "/api/agent/policy"]);
+        assert.deepEqual(requests.slice(beforeAgent).sort(), ["/api/agent/harness", "/api/agent/policy"]);
       } else {
         await act(async () => { await delay(25); });
-        assert.deepEqual(requests.slice(3), []);
+        assert.deepEqual(requests.slice(beforeAgent), []);
       }
       const count = requests.length;
-      await act(async () => { navigate(`/${role}/settings/installers`); });
-      await settle("Installers");
+      await act(async () => { navigate(`/${role}/settings/version`); });
+      await settle("Version");
       await act(async () => { navigate(`/${role}/overview`); });
       await settle("Navigation fixture");
       assert.equal(requests.length, count);
@@ -146,8 +149,8 @@ for (const role of ["source", "follower"] as const) {
       await act(async () => { reload.click(); });
       await settle("Navigation fixture");
       assert.deepEqual(requests.slice(count), ["/api/status"]);
-      await act(async () => { navigate(`/${role}/settings/installers`); });
-      await settle("Installers");
+      await act(async () => { navigate(`/${role}/settings/version`); });
+      await settle("Version");
       assert.equal(requests.length, count + 1, "Overview Reload must not invalidate another page");
       await act(async () => { navigate(`/${role === "source" ? "follower" : "source"}/settings/agent`); });
       await act(async () => { await delay(25); });

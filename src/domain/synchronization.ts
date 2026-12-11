@@ -28,11 +28,6 @@ import {
   RecipeSourceMetadata,
   recipeValidationIssue,
 } from "./recipe-versions.ts";
-import {
-  InstallerRecipeProvenance,
-  McpQualificationInput,
-  type InstallerRecipeProvenance as InstallerRecipeProvenanceType,
-} from "./mcp-qualification.ts";
 import { PublishedResourceSchema, VerificationInputSchema } from "./profile.ts";
 import type { DesiredResource } from "../synchronization/synchronization.types.ts";
 /**
@@ -181,7 +176,6 @@ export type PlannedActionKind =
 export type ActionDetail =
   | {
     readonly kind: "no-op";
-    readonly provenance?: InstallerRecipeProvenanceType | undefined;
     /**
      * Set when a tool stays at an installed version other than its pin
      * because the recipe's `at-least` policy accepts it, so the plan says
@@ -230,7 +224,7 @@ export type ActionDetail =
   }
   | { readonly kind: "mirror-directory"; readonly target: string; readonly adds: ReadonlyArray<string>; readonly removes: ReadonlyArray<string> }
   | { readonly kind: "remove-resource"; readonly target: string; readonly paths: ReadonlyArray<string>; readonly keys: ReadonlyArray<string> }
-  | { readonly kind: "install-tool"; readonly toolId: string; readonly method: AutomaticRecipeMethod; readonly package: string; readonly version?: string | undefined; readonly replaces?: string | undefined; readonly indexPolicy?: RecipeIndexPolicy | undefined; readonly source?: RecipeSource | undefined; readonly buildPolicy?: BuildPolicy | undefined; readonly provenance?: InstallerRecipeProvenanceType | undefined; readonly platform?: "linux" | "macos" | "windows" | undefined; readonly architecture?: string | undefined; readonly entrypoint?: string | undefined }
+  | { readonly kind: "install-tool"; readonly toolId: string; readonly method: AutomaticRecipeMethod; readonly package: string; readonly version?: string | undefined; readonly replaces?: string | undefined; readonly indexPolicy?: RecipeIndexPolicy | undefined; readonly source?: RecipeSource | undefined; readonly buildPolicy?: BuildPolicy | undefined; readonly platform?: "linux" | "macos" | "windows" | undefined; readonly architecture?: string | undefined; readonly entrypoint?: string | undefined }
   | { readonly kind: "verify-only"; readonly method: string }
   | { readonly kind: "human-action"; readonly reason: string; readonly instructions: string }
   | { readonly kind: "agent-task"; readonly taskId: AgentTaskId; readonly summary: string }
@@ -424,8 +418,7 @@ const InstallToolActionDetailSchema = Schema.Struct({
     RecipeSourceMetadata,
   ])),
   buildPolicy: Schema.optional(BuildPolicySchema),
-  provenance: Schema.optional(InstallerRecipeProvenance),
-}).check(
+  }).check(
   Schema.makeFilter((detail) => {
     const issue = recipeValidationIssue(detail);
     if (issue !== undefined) return issue;
@@ -446,8 +439,7 @@ const InstallToolActionDetailSchema = Schema.Struct({
 export const ActionDetailSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("no-op"),
-    provenance: Schema.optional(InstallerRecipeProvenance),
-    versionNotice: Schema.optional(Schema.NonEmptyString),
+        versionNotice: Schema.optional(Schema.NonEmptyString),
   }),
   Schema.Struct({
     kind: Schema.Literal("transfer-blob"),
@@ -727,14 +719,6 @@ export const AppliedResourceRecordSchema = Schema.Union([
     /** The keys held values resolved from the secret store; retirement withholds parser text too. */
     holdsSecrets: Schema.optional(Schema.Boolean),
   }).annotate({ parseOptions: { onExcessProperty: "error" } }),
-  Schema.Struct({
-    ...appliedResourceFields,
-    ownership: Schema.Literal("QualifiedTool"),
-    kind: Schema.Literal("tool"),
-    policy: Schema.Literal("ensure"),
-    /** Exact qualified recipe prevents PATH discovery from impersonating it. */
-    installerRecipe: InstallerRecipeProvenance,
-  }).annotate({ parseOptions: { onExcessProperty: "error" } }),
 ]);
 
 const decodeAppliedResourceRecord = Schema.decodeUnknownSync(AppliedResourceRecordSchema);
@@ -752,7 +736,6 @@ export const createAppliedResourceRecord = (input: {
   readonly desired: DesiredResource;
   readonly ownedFiles?: ReadonlyArray<AppliedDirectoryEntry> | undefined;
   readonly ownedKeys?: ReadonlyArray<string> | undefined;
-  readonly installerRecipe?: InstallerRecipeProvenanceType | undefined;
 }): AppliedResourceRecord | undefined => {
   const { desired, resource } = input;
   if (desired.kind !== resource.kind) {
@@ -786,12 +769,7 @@ export const createAppliedResourceRecord = (input: {
         ...common, ownership: "ConfigKeys", ownedKeys: input.ownedKeys, configFormat: desired.format, holdsSecrets: desired.holdsSecrets,
       });
     case "tool":
-      return input.installerRecipe === undefined ? undefined : decodeAppliedResourceRecord({
-        ...common,
-        ownership: "QualifiedTool",
-        digest: input.installerRecipe.fingerprint,
-        installerRecipe: input.installerRecipe,
-      });
+      return undefined;
     case "credential":
       return undefined;
   }
@@ -958,7 +936,6 @@ export const PlanningLocalRevisionSchema = Schema.Struct({
         recipes: Schema.Array(ToolRecipeRef),
         loginRequired: Schema.Boolean,
         loginInstructions: Schema.optional(Schema.String),
-        qualification: Schema.optional(McpQualificationInput),
         agentInstall: Schema.optional(AgentInstallBounds),
       }),
       Schema.Struct({

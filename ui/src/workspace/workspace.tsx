@@ -13,7 +13,7 @@ import { navItem } from "./nav";
 import { ChangeGroupsDialog, InviteDialog, MachinesView } from "./machines";
 import { ProfileView } from "./profile";
 import { PublishDialog, RevisionsView, SecretsView, SourceOverview } from "./source";
-import { AgentPolicyView, DoctorView, InstallersView, ServiceView, SetupView, VersionView } from "./settings";
+import { AgentPolicyView, DoctorView, ServiceView, SetupView, VersionView } from "./settings";
 import { BackupsView } from "./harnesses";
 // Local settings is shared by both roles. Load this chunk only when one of its screens opens.
 const follower = () => import("./follower");
@@ -41,7 +41,6 @@ const SOURCE_SCREENS: Partial<Record<View, React.ComponentType>> = {
   backups: BackupsView,
   secrets: SecretsView,
   service: ServiceView,
-  installers: InstallersView,
   setup: SetupView,
   doctor: DoctorView,
   version: VersionView,
@@ -58,7 +57,6 @@ const FOLLOWER_SCREENS: Partial<Record<View, React.ComponentType>> = {
   tunnel: TunnelView,
   agent: AgentPolicyView,
   doctor: DoctorView,
-  installers: InstallersView,
   setup: SetupView,
   machine: MachineView,
   version: VersionView,

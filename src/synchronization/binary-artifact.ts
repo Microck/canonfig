@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { posix, win32 } from "node:path";
 import { Effect, Schema } from "effect";
 import { TaggedError } from "../domain/tagged-error.ts";
@@ -6,10 +9,79 @@ import type { ToolRecipeRef } from "../domain/resource.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { sha256BytesHex } from "../profile/profile-codec.ts";
 import { extractBinaryArchiveMember } from "./binary-archive.ts";
-import { incomingMessageRequest, verifyNpmArtifactBytes, type NpmArtifactRequest } from "./npm-artifact.ts";
 
 const maximumBytes = 512 * 1024 * 1024;
 const timeoutMilliseconds = 30_000;
+
+export interface ArtifactHttpRequestOptions {
+  readonly timeoutMilliseconds: number;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface ArtifactHttpResponse {
+  readonly statusCode: number;
+  readonly headers?: IncomingHttpHeaders | undefined;
+  readonly body: AsyncIterable<Uint8Array>;
+}
+
+export type ArtifactHttpRequest = (
+  source: string,
+  options: ArtifactHttpRequestOptions,
+) => Promise<ArtifactHttpResponse>;
+
+const safeBase64 = /^[A-Za-z0-9+/]+={0,2}$/u;
+
+export const verifyIntegrity = (bytes: Uint8Array, integrity: string): boolean => {
+  const match = /^(sha256|sha512)-([A-Za-z0-9+/]+={0,2})$/u.exec(integrity);
+  if (match === null || !safeBase64.test(match[2]!)) return false;
+  const algorithm = match[1];
+  if (algorithm !== "sha256" && algorithm !== "sha512") return false;
+  const expected = Buffer.from(match[2]!, "base64");
+  if (expected.byteLength !== (algorithm === "sha256" ? 32 : 64)) return false;
+  const actual = createHash(algorithm).update(bytes).digest();
+  return actual.length === expected.length && actual.equals(expected);
+};
+
+export const incomingMessageRequest: ArtifactHttpRequest = (source, options) =>
+  new Promise((resolveResponse, rejectResponse) => {
+    let settled = false;
+    const request = httpsRequest(source, {
+      method: "GET",
+      headers: {
+        accept: "application/octet-stream",
+        "accept-encoding": "identity",
+      },
+    }, (response) => {
+      settled = true;
+      resolveResponse({
+        statusCode: response.statusCode ?? 500,
+        headers: response.headers,
+        // SAFETY: IncomingMessage is Node's async iterable readable response;
+        // each yielded Buffer is a Uint8Array consumed by the bounded reader.
+        body: response as IncomingMessage & AsyncIterable<Uint8Array>,
+      });
+    });
+    const fail = (cause: unknown): void => {
+      if (settled) return;
+      settled = true;
+      rejectResponse(cause instanceof Error ? cause : new Error(String(cause)));
+    };
+    const abort = (): void => {
+      request.destroy(new Error("artifact download interrupted"));
+    };
+    if (options.signal?.aborted === true) {
+      fail(new Error("artifact download interrupted"));
+      request.destroy();
+      return;
+    }
+    options.signal?.addEventListener("abort", abort, { once: true });
+    request.setTimeout(options.timeoutMilliseconds, () => {
+      request.destroy(new Error("artifact request timed out"));
+    });
+    request.once("error", fail);
+    request.once("close", () => options.signal?.removeEventListener("abort", abort));
+    request.end();
+  });
 
 export class BinaryArtifactError extends TaggedError<BinaryArtifactError>()("BinaryArtifactError", {
   message: Schema.String,
@@ -60,8 +132,7 @@ export const binaryDestination = Effect.fn("BinaryArtifact.destination")(functio
   return { home, path: yield* machine.normalizePath({ path: paths.join(home.absolute, ".local", "bin", name) }) };
 });
 
-/** Uses the npm artifact transport's HTTPS request boundary, with a total deadline and bounded redirects. */
-export const downloadBinaryArtifact = (recipe: ToolRecipeRef, request: NpmArtifactRequest = incomingMessageRequest) => Effect.tryPromise({
+export const downloadBinaryArtifact = (recipe: ToolRecipeRef, request: ArtifactHttpRequest = incomingMessageRequest) => Effect.tryPromise({
   try: async (interrupted) => {
     const problem = binaryRecipeProblem(recipe);
     if (problem !== undefined) throw new Error(problem);
@@ -74,7 +145,6 @@ export const downloadBinaryArtifact = (recipe: ToolRecipeRef, request: NpmArtifa
       for (let redirects = 0; redirects <= 5; redirects++) {
         const response = await request(source, { timeoutMilliseconds, signal });
         if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
-          // Close rather than drain untrusted redirect bodies.
           await response.body[Symbol.asyncIterator]().return?.();
           const location = response.headers?.location;
           if (!Schema.is(Schema.String)(location) || redirects === 5) throw new Error("invalid or excessive binary artifact redirects");
@@ -96,13 +166,13 @@ export const downloadBinaryArtifact = (recipe: ToolRecipeRef, request: NpmArtifa
           chunks.push(chunk);
         }
         const downloaded = Buffer.concat(chunks, size);
-        if (!verifyNpmArtifactBytes(downloaded, metadata.integrity!)) throw new Error("binary artifact integrity mismatch");
+        if (!verifyIntegrity(downloaded, metadata.integrity!)) throw new Error("binary artifact integrity mismatch");
         const bytes = metadata.archive === undefined
           ? downloaded
           : await extractBinaryArchiveMember(downloaded, metadata.archive.format, recipe.entrypoint!, signal);
         const invalid = binaryFormatProblem(bytes, recipe.platform, recipe.architecture!);
         if (invalid !== undefined) throw new Error(invalid);
-        if (metadata.archive !== undefined && !verifyNpmArtifactBytes(bytes, metadata.archive.executableIntegrity)) {
+        if (metadata.archive !== undefined && !verifyIntegrity(bytes, metadata.archive.executableIntegrity)) {
           throw new Error("binary archive executable integrity mismatch");
         }
         return bytes;
@@ -116,15 +186,13 @@ export const downloadBinaryArtifact = (recipe: ToolRecipeRef, request: NpmArtifa
 /** No takeover: an existing destination is accepted only when its bytes already match. */
 export const installBinaryArtifact = Effect.fn("BinaryArtifact.install")(function* (
   recipe: ToolRecipeRef,
-  request: NpmArtifactRequest = incomingMessageRequest,
+  request: ArtifactHttpRequest = incomingMessageRequest,
 ) {
   const machine = yield* MachineState;
   const problem = binaryRecipeProblem(recipe);
   if (problem !== undefined) return yield* new BinaryArtifactError({ message: problem });
   const { home, path } = yield* binaryDestination(recipe);
   if (home.platform !== recipe.platform || recipe.architecture !== process.arch) return yield* new BinaryArtifactError({ message: "Binary recipe does not match the native platform and architecture" });
-  // The portable safe-root mkdir implementation renames its root. It must
-  // never operate on the user's home directory to create an install folder.
   const paths = home.platform === "windows" ? win32 : posix;
   const directory = yield* machine.normalizePath({ path: paths.dirname(path.absolute) });
   const directoryObject = yield* machine.inspectPath(directory).pipe(Effect.catchTag("MachineFilesystemError", (error) =>

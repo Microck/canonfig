@@ -5,8 +5,7 @@ import { pathToFileURL } from "node:url";
 import { parseSelfUpdateArguments } from "../../src/runtime/self-update/cli.ts";
 import { parseSkillsArguments } from "../../src/skills/cli.ts";
 import { evaluateCli } from "../../src/cli/cli.ts";
-import { installerArguments, parseMcpProxyArguments, parseReportIssueArguments, validMcpRunArguments } from "../../src/runtime/command-routing.ts";
-import { parseInstallerArguments } from "../../src/runtime/installer-cli.ts";
+import { parseMcpProxyArguments, parseReportIssueArguments, validMcpRunArguments } from "../../src/runtime/command-routing.ts";
 import {
   isPrivateEnrollmentCommand,
   privateEnrollmentArguments,
@@ -111,17 +110,6 @@ const validSecretsCommand = (arguments_: ReadonlyArray<string>): boolean => {
   return false;
 };
 
-/** The installer command is handled before evaluateCli, like secrets and skills. */
-const validInstallerCommand = (arguments_: ReadonlyArray<string>): boolean => {
-  if (arguments_.includes("--help") || arguments_.includes("-h")) return true;
-  try {
-    parseInstallerArguments(installerArguments(arguments_));
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 export interface DocumentationValidationResult {
   readonly checked: number;
   readonly files: ReadonlyArray<string>;
@@ -163,10 +151,7 @@ export const validateDocumentation = async (
         if (!validMcpRunArguments(mcp) && parseMcpProxyArguments(mcp) === undefined) {
           throw new Error(`${path} contains an invalid CLI example: ${example}`);
         }
-      } else if (arguments_[0] === "installer") {
-        if (!validInstallerCommand(arguments_)) {
-          throw new Error(`${path} contains an invalid CLI example: ${example}`);
-        }
+
       } else {
         const evaluatedArguments = isPrivateEnrollmentCommand(arguments_)
           ? [...privateEnrollmentArguments(arguments_), invitation]

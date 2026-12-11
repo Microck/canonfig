@@ -38,7 +38,7 @@ describe("Canonfig foundation CLI", () => {
   const commandAreas = [
     "source", "follower", "sync", "recover", "abandon", "status",
     "doctor", "tunnel", "profile", "agent", "setup", "schedule",
-    "secrets", "installer",
+    "secrets",
   ] as const;
 
   it.each(commandAreas)("lists the %s command group in global help", (area) => {
@@ -48,7 +48,7 @@ describe("Canonfig foundation CLI", () => {
     );
   });
 
-  it.each(commandAreas.filter((area) => !["secrets", "installer"].includes(area)))(
+  it.each(commandAreas.filter((area) => area !== "secrets"))(
     "renders group help for %s --help",
     (area) => {
       const global = evaluateCli(["--help"]);

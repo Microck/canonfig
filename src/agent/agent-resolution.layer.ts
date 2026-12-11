@@ -13,10 +13,7 @@ import {
   AgentResolution,
   decodeAgentProposal,
   nonzeroProcessError,
-  registryOriginForInvocation,
-  registryScopesForInvocation,
   redactAgentTask,
-  revalidatePipRequirementFiles,
   resolvedExecutableIdentity,
   resolveAuthorizedProposal,
   validateAgentTask,
@@ -209,28 +206,11 @@ const runResolution = (
           value: "",
         });
       }
-      yield* revalidatePipRequirementFiles(
-        action.executable,
-        action.arguments,
-        workingDirectory,
-        input.task,
-        input.harness,
-        action.pipRequirementFiles ?? [],
-      );
       const rawProcess = yield* executor({
         executable: action.executable,
         arguments: action.arguments,
         workingDirectory,
         environment: input.harness.environment,
-        packageRegistryOrigin: registryOriginForInvocation(
-          action.executable,
-          action.arguments,
-        ),
-        packageRegistryScopes: registryScopesForInvocation(
-          action.executable,
-          action.arguments,
-        ),
-        pipRequirementFiles: action.pipRequirementFiles,
         timeoutMilliseconds: remainingTime(deadline),
         maximumInputBytes: 0,
         maximumOutputBytes: Math.min(
@@ -259,34 +239,17 @@ const runResolution = (
 
     const [verificationExecutable = "", ...verificationArguments] =
       authorized.verificationCommand;
-    yield* revalidatePipRequirementFiles(
-      verificationExecutable,
-      verificationArguments,
-      input.task.allowedPaths[0] ?? process.cwd(),
-      input.task,
-      input.harness,
-      authorized.verificationPipRequirementFiles,
-    );
     const rawObserved = yield* executor({
       executable: verificationExecutable,
       arguments: verificationArguments,
       workingDirectory: input.task.allowedPaths[0],
       environment: input.harness.environment,
-      packageRegistryOrigin: registryOriginForInvocation(
-        verificationExecutable,
-        verificationArguments,
-      ),
-      packageRegistryScopes: registryScopesForInvocation(
-        verificationExecutable,
-        verificationArguments,
-      ),
-      pipRequirementFiles: authorized.verificationPipRequirementFiles,
       timeoutMilliseconds: remainingTime(deadline),
       maximumInputBytes: 0,
-        maximumOutputBytes: Math.min(
-          input.task.outputLimitBytes,
-          Math.max(0, input.task.outputLimitBytes - consumed),
-        ),
+      maximumOutputBytes: Math.min(
+        input.task.outputLimitBytes,
+        Math.max(0, input.task.outputLimitBytes - consumed),
+      ),
       secrets,
       signal: input.signal,
     });

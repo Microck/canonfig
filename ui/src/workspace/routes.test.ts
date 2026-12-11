@@ -14,7 +14,6 @@ const pages: [WorkspaceRole, View, string][] = [
   ["source", "backups", "backups"],
   ["source", "secrets", "secrets"],
   ["source", "service", "settings/service"],
-  ["source", "installers", "settings/installers"],
   ["source", "setup", "settings/setup"],
   ["source", "doctor", "settings/health"],
   ["source", "version", "settings/version"],
@@ -30,7 +29,6 @@ const pages: [WorkspaceRole, View, string][] = [
   ["follower", "doctor", "settings/health"],
   ["follower", "machine", "settings/enrollment"],
   ["follower", "version", "settings/version"],
-  ["follower", "installers", "settings/installers"],
   ["follower", "setup", "settings/setup"],
 ];
 

@@ -4,14 +4,170 @@ import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolv
 
 import { Effect } from "effect";
 
-import { parseNpmPackageSpecification } from "../domain/npm-package-spec.ts";
 import type { AgentTask } from "../domain/synchronization.ts";
 import { DeniedAgentCapabilityError } from "./agent-resolution.errors.ts";
 import type { AgentHarnessConfiguration } from "./agent-resolution.types.ts";
 import { controlledEnvironment } from "./controlled-executor.ts";
 
+export type PrivilegedCapability = "elevation" | "login" | "restart" | "reboot";
+
 const hasPathSeparator = (value: string): boolean =>
   value.includes("/") || value.includes("\\");
+
+export const portableBasename = (value: string): string =>
+  value.includes("\\") ? win32.basename(value) : basename(value);
+
+const normalizedCommand = (value: string): string =>
+  portableBasename(value)
+    .toLowerCase()
+    .replace(/\.(?:bat|cmd|com|exe|ps1)$/u, "");
+
+const elevationExecutables = new Set(["sudo", "doas", "pkexec", "runas"]);
+const loginExecutables = new Set(["login", "logon", "su"]);
+const rebootExecutables = new Set([
+  "halt",
+  "poweroff",
+  "reboot",
+  "restart-computer",
+  "shutdown",
+  "stop-computer",
+]);
+const restartExecutables = new Set(["restart", "restart-service"]);
+const serviceManagerExecutables = new Set([
+  "init",
+  "launchctl",
+  "rc-service",
+  "service",
+  "systemctl",
+  "telinit",
+]);
+const posixShellExecutables = new Set([
+  "ash",
+  "bash",
+  "dash",
+  "fish",
+  "ksh",
+  "nu",
+  "sh",
+  "zsh",
+]);
+
+/**
+ * Coarse set of shells, wrappers, and runners that launch arbitrary nested
+ * commands. Denied before allowlist comparison so an agent cannot escape
+ * executable allowlists through `sh`, `env`, `xargs`, `npx`, or `sudo`.
+ */
+const nestedCommandLaunchers = new Set([
+  "at", "awk", "batch", "bazel", "bazelisk", "buck", "bundle", "bunx",
+  "cargo", "ccl", "clisp", "cmd", "command", "compose", "cscript", "deno",
+  "doas", "docker", "docker-compose", "dotnet", "env", "erl", "escript",
+  "exec", "expect", "fd", "find", "flock", "gawk", "git", "gmake", "go",
+  "gradle", "groovy", "guile", "helm", "hg", "java", "javaw", "jshell",
+  "julia", "just", "kubectl", "login", "logon", "ltrace", "lua", "luajit",
+  "mage", "make", "mawk", "mix", "mshta", "mvn", "nerdctl", "nice", "ninja",
+  "nohup", "npx", "open", "osascript", "parallel", "perf", "perl", "php",
+  "pipx", "pkexec", "pnpx", "podman", "qjs", "racket", "rake", "regsvr32",
+  "rscript", "ruby", "runas", "rundll32", "sbcl", "screen", "script",
+  "sqlite3", "ssh", "stdbuf", "strace", "su", "sudo", "svn", "swipl",
+  "systemd-run", "tar", "task", "tclsh", "time", "timeout", "tmux", "tsx",
+  "uvx", "valgrind", "watch", "wish", "wmic", "wscript", "xargs",
+]);
+
+/** True when the executable runs nested commands that coarse allowlists cannot bound. */
+export const isNestedCommandLauncher = (value: string): boolean =>
+  nestedCommandLaunchers.has(normalizedCommand(value));
+
+export const isScriptInterpreter = (value: string): boolean => {
+  const command = normalizedCommand(value);
+  return command === "node"
+    || command === "nodejs"
+    || /^(?:python|pypy)(?:\d+(?:\.\d+)*)?$/u.test(command)
+    || command === "py"
+    || posixShellExecutables.has(command)
+    || command === "powershell"
+    || command === "pwsh";
+};
+
+/**
+ * Coarse privileged-capability classification from executable name and
+ * top-level verb tokens. Replaces full CLI flag-grammar parsing.
+ */
+export const derivedCapabilities = (
+  executable: string,
+  arguments_: ReadonlyArray<string>,
+): ReadonlySet<PrivilegedCapability> => {
+  const capabilities = new Set<PrivilegedCapability>();
+  const command = normalizedCommand(executable);
+  const tokens = arguments_.map((argument) => argument.toLowerCase());
+  const words = tokens
+    .filter((argument) => !argument.startsWith("-") && !(/^\/[^/\\]+$/u.test(argument)))
+    .map((argument) => normalizedCommand(argument));
+
+  if (
+    elevationExecutables.has(command)
+    || tokens.some((argument) =>
+      argument === "--sudo" || argument === "--elevated" || argument.startsWith("/runas")
+    )
+  ) {
+    capabilities.add("elevation");
+  }
+  if (
+    loginExecutables.has(command)
+    || words.some((word) => loginExecutables.has(word))
+    || tokens.some((argument) =>
+      argument === "login"
+      || argument === "logout"
+      || argument === "logon"
+      || argument === "session"
+    )
+  ) {
+    capabilities.add("login");
+  }
+  const wrappedServiceManager = elevationExecutables.has(command)
+    && words.some((word) => serviceManagerExecutables.has(word));
+  if (
+    rebootExecutables.has(command)
+    || (elevationExecutables.has(command) && words.some((word) => rebootExecutables.has(word)))
+  ) {
+    capabilities.add("reboot");
+  }
+  if (
+    restartExecutables.has(command)
+    || (elevationExecutables.has(command) && words.some((word) => restartExecutables.has(word)))
+  ) {
+    capabilities.add("restart");
+  }
+  if (serviceManagerExecutables.has(command) || wrappedServiceManager) {
+    if (tokens.some((token) =>
+      token === "reboot"
+      || token === "poweroff"
+      || token === "halt"
+      || token === "shutdown"
+      || token === "kexec"
+      || token === "soft-reboot"
+      || token === "emergency"
+      || token === "rescue"
+      || token === "0"
+      || token === "6"
+    )) {
+      capabilities.add("reboot");
+    }
+    if (tokens.some((token) =>
+      token === "restart"
+      || token === "reload"
+      || token === "reload-or-restart"
+      || token === "try-restart"
+      || token === "kickstart"
+      || token === "start"
+      || token === "stop"
+      || token === "enable"
+      || token === "disable"
+    )) {
+      capabilities.add("restart");
+    }
+  }
+  return capabilities;
+};
 
 export type ProcessEnvironmentEntry = {
   readonly name: string;
@@ -62,8 +218,7 @@ export const resolvedExecutableIdentity = async (
       await access(candidate, constants.X_OK);
       return await realpath(candidate);
     } catch {
-      // Continue through PATH candidates. A missing or non-executable path is
-      // never treated as equivalent to an allowlisted executable.
+      // Continue through PATH candidates.
     }
   }
   return undefined;
@@ -93,14 +248,12 @@ export const executableAllowed = (
     return false;
   });
 
-
 const isWindowsPath = (value: string): boolean =>
   /^[A-Za-z]:[\\/]/u.test(value) || value.startsWith("\\\\");
 
 /**
  * Whether `path` is `root` or below it, compared per path segment (so `bin2`
- * is not inside `bin`) and case-insensitively for Windows paths. The follower
- * also narrows Agent Task paths to its harness bounds with this.
+ * is not inside `bin`) and case-insensitively for Windows paths.
  */
 export const pathWithin = (path: string, root: string): boolean => {
   const windows = isWindowsPath(path) || isWindowsPath(root);
@@ -149,21 +302,10 @@ export const optionValue = (argument: string): string | undefined => {
   return separator > 0 ? argument.slice(separator + 1) : undefined;
 };
 
-export const argumentPath = (
-  argument: string,
-  npmPackageArgument = false,
-): string | undefined => {
+export const argumentPath = (argument: string): string | undefined => {
   const value = optionValue(argument) ?? argument;
   if (value.length === 0 || value.startsWith("-")) return undefined;
   if (normalizeOrigin(value) !== undefined) return undefined;
-  if (npmPackageArgument) {
-    const specification = parseNpmPackageSpecification(value);
-    if (specification.kind === "remote" || specification.kind === "ambiguous") {
-      return undefined;
-    }
-    if (specification.kind === "local") return specification.path;
-    return undefined;
-  }
   const optionName = argument.includes("=")
     ? argument.slice(0, argument.indexOf("=")).replace(/^-+/u, "")
     : undefined;
@@ -181,21 +323,8 @@ export const argumentPath = (
     : undefined;
 };
 
-export const argumentOrigins = (
-  argument: string,
-  npmPackageArgument = false,
-): ReadonlyArray<string> => {
-  const origins = [...argument.matchAll(/https?:\/\/[^\s"'<>]+/giu)].map((match) => match[0]);
-  if (!npmPackageArgument) return origins;
-  if (argument.startsWith("-") && !argument.includes("=")) return origins;
-  const value = optionValue(argument) ?? argument;
-  const specification = parseNpmPackageSpecification(value);
-  if (specification.kind === "remote") return [...origins, specification.origin];
-  if (specification.kind === "ambiguous" && /(?:\/|:|@|\+)/u.test(value)) {
-    return [...origins, value];
-  }
-  return origins;
-};
+export const argumentOrigins = (argument: string): ReadonlyArray<string> =>
+  [...argument.matchAll(/https?:\/\/[^\s"'<>]+/giu)].map((match) => match[0]);
 
 export const ensureAllowedPath = (
   path: string,
@@ -205,14 +334,14 @@ export const ensureAllowedPath = (
 ): Effect.Effect<void, DeniedAgentCapabilityError> =>
   Effect.promise(async () => {
     const canonical = await canonicalPath(path, workingDirectory);
-    const taskBounds = await Promise.all(taskRoots.map((root) =>
+    const taskBoundsRoots = await Promise.all(taskRoots.map((root) =>
       canonicalPath(root, workingDirectory)
     ));
-    const harnessBounds = await Promise.all(harnessRoots.map((root) =>
+    const harnessBoundsRoots = await Promise.all(harnessRoots.map((root) =>
       canonicalPath(root, workingDirectory)
     ));
-    return taskBounds.some((root) => pathWithin(canonical, root))
-      && harnessBounds.some((root) => pathWithin(canonical, root));
+    return taskBoundsRoots.some((root) => pathWithin(canonical, root))
+      && harnessBoundsRoots.some((root) => pathWithin(canonical, root));
   }).pipe(
     Effect.flatMap((allowed) =>
       allowed

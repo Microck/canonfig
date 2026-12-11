@@ -310,12 +310,6 @@ export const agentPolicy = {
   maxInputKb: 64,
 };
 
-export const installers = [
-  { name: "npm", path: "/usr/bin/npm", status: "bound" },
-  { name: "brew", path: "-", status: "not on this platform" },
-  { name: "apt", path: "/usr/bin/apt-get", status: "bound" },
-  { name: "winget", path: "-", status: "not on this platform" },
-];
 
 
 /** The only Git repository the demo can fetch from. It's made up, like everything in the demo. */

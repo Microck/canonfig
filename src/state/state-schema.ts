@@ -200,16 +200,6 @@ export const stateMigrations = SqliteMigrator.fromRecord({
     `;
 
     yield* sql`
-      CREATE TABLE mcp_qualification_receipts (
-        run_id TEXT NOT NULL REFERENCES synchronization_runs(id),
-        action_id TEXT NOT NULL,
-        attempt INTEGER NOT NULL,
-        receipt_json TEXT NOT NULL,
-        PRIMARY KEY (run_id, action_id, attempt)
-      )
-    `;
-
-    yield* sql`
       CREATE TABLE resource_blob_manifests (
         id TEXT PRIMARY KEY,
         total_bytes INTEGER NOT NULL CHECK (total_bytes >= 0),

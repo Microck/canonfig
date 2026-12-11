@@ -5,7 +5,7 @@ import { Effect } from "effect";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { windowsNpmShimCommand } from "../machine/npm-command.ts";
 import { readFolderConfig } from "../projection/folder.ts";
-import { toolInstallMethods } from "../synchronization/installer-bindings.ts";
+import { toolInstallMethods } from "../synchronization/tool-installer.ts";
 import { launchInteractiveProcess, LAUNCH_EXIT, ProcessLaunchError, resolveLaunchFields, runPreparedLaunch, withProcessEnvironment } from "./interactive-process.ts";
 import { runtimeMachineLayer } from "./layers.ts";
 

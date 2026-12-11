@@ -1289,30 +1289,6 @@ Arbitrary roots, source configuration paths and continuous `skills auto` workers
 remain CLI-only; their filesystem scope and process lifetime do not belong to a
 browser tab.
 
-## Installer bindings
-
-```bash
-canonfig installer list
-canonfig installer set uv --executable /home/dana/.local/bin/uv
-canonfig installer set npm --executable /usr/local/bin/node --arg /usr/local/lib/node_modules/npm/bin/npm-cli.js
-canonfig installer check npm
-canonfig installer remove npm
-```
-
-A binding tells this Follower Machine exactly how to start a package manager. It is
-local and never comes from the Source Machine. Methods are `apt`, `brew`,
-`bun`, `cargo`, `npm`, `pnpm`, `uv`, and `winget`.
-
-`set` takes one absolute `--executable` and at most one absolute `--arg` entry
-point, checks them by running `--version`, and saves the binding in
-`~/.canonfig/installers/<method>.json`. A binding cannot add options,
-environment variables, or a shell. `check` runs that check again. `remove`
-records that the method is not allowed; installs with it then need Human
-Action Required instead of using `PATH`.
-
-On Windows, bind npm to `node.exe` plus `npm-cli.js`; see
-[Windows package managers](/docs/reference/cross-platform#windows-package-managers).
-
 ## JSON envelope
 
 ```json

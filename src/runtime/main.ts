@@ -14,11 +14,9 @@ import {
   isSkillsCommand,
   isReportIssueCommand,
   skillsArguments,
-  installerArguments,
   groupHelpRequested,
   noninteractiveArguments,
   secretsArguments,
-  isInstallerCommand,
   isSecretsCommand,
 } from "./command-routing.ts";
 import {
@@ -143,7 +141,7 @@ const writeUsageFailure = async (message: string): Promise<void> => {
 const explicitHelp = groupHelpRequested(canonfigArguments);
 const globalVersion = !explicitHelp && (canonfigArguments.includes("--version") || canonfigArguments.includes("-V"));
 const separateDispatcher = selfUpdateCommand || isSecretsCommand(arguments_)
-  || isInstallerCommand(arguments_) || isSkillsCommand(arguments_);
+  || isSkillsCommand(arguments_);
 const early = isPublicEnrollmentCommand(arguments_) || (separateDispatcher && !globalVersion && !(explicitHelp && format === "json"))
   ? undefined
   : helpOrVersion(canonfigArguments);
@@ -228,22 +226,6 @@ if (early !== undefined) {
   process.removeListener("SIGINT", exitBeforeRuntime);
   process.removeListener("SIGTERM", exitBeforeRuntime);
   nodeCliIo.setExitCode(await runToolCli(arguments_.slice(1), lease?.close));
-} else if (isInstallerCommand(arguments_)) {
-  const installer = await import("./installer-cli.ts");
-  const installerArgv = installerArguments(arguments_);
-  if (installer.installerHelpRequested(installerArgv)) {
-    // Building the machine layer reads the enrolled credential policy from
-    // state.sqlite, and help needs neither.
-    installer.writeInstallerHelp(nodeCliIo);
-  } else {
-    const { runtimeMachineLayer } = await import("./layers.ts");
-    await runMain((effect) =>
-      installer.runInstallerCli(installerArgv, nodeCliIo).pipe(
-        effect.Effect.provide(runtimeMachineLayer()),
-      ),
-      `installer.${installerArgv.filter((value) => value !== "--json")[0] ?? "help"}`,
-    );
-  }
 // Exposure refusal precedes private dispatch: a positional token is already
 // exposed through argv even when `--stdin` or `--help` accompany it.
 } else if (isPublicEnrollmentCommand(arguments_)) {

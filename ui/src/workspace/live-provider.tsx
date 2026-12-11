@@ -34,7 +34,6 @@ export function livePageResources(session: GuiSession, route: WorkspaceRoute): r
     tunnel: ["/api/tunnel", "/api/enrollment"],
     machine: ["/api/enrollment", "/api/tunnel", "/api/local/items"],
     agent: ["/api/agent/policy", "/api/agent/harness"],
-    installers: ["/api/installers"],
     version: session.role === "source" ? ["/api/self-update", "/api/fleet-update", "/api/machines"] : ["/api/self-update"],
     setup: ["/api/setup"],
   };

@@ -23,7 +23,6 @@ import {
 import {
   type ProfileRevision,
   type PublishedResourceSpec,
-  type VerificationInput,
 } from "../domain/profile.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
 import {
@@ -89,7 +88,6 @@ import { withRunLock } from "./run-lock.ts";
 import { synchronizationReviewDigest } from "./planner.ts";
 import { SynchronizationPlanChangedError } from "./synchronization.errors.ts";
 import { assertUpgradeGate } from "./upgrade-gate.ts";
-import { installerRefusals } from "./installer-bindings.ts";
 import { clientReviewSteps, plannedFileChanges } from "./client-review.ts";
 import type {
   DesiredResource,
@@ -271,7 +269,6 @@ interface HydratedDesiredResource {
 const desiredFor = (
   spec: PublishedResourceSpec,
   contentByBlob: ReadonlyMap<string, Uint8Array>,
-  verification: VerificationInput,
 ): HydratedDesiredResource => {
   switch (spec.kind) {
     case "file": {
@@ -327,9 +324,6 @@ const desiredFor = (
             ? spec.login.howTo
             : undefined,
           agentInstall: spec.agentInstall,
-          qualification: verification.method === "mcp-qualification"
-            ? verification
-            : undefined,
         },
         artifacts: [],
       };
@@ -398,7 +392,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
       continue;
     }
     const { verify, ...published } = entry.resource;
-    const hydration = desiredFor(entry.spec, entry.content, verify);
+    const hydration = desiredFor(entry.spec, entry.content);
     if (item.kind === "file") {
       built.push({
         resource: { ...published, spec: undefined, target: yield* inFolder(item.path), dependsOn: [], blobs: [], groups: undefined },
@@ -1014,11 +1008,6 @@ export const synchronizeFollower = Effect.fn(
       configuration.scheduleOverride === undefined && fetched.metadata.scheduleDefault !== undefined
         ? { action: "available", detail: scheduleAvailableDetail(fetched.metadata.scheduleDefault) }
         : undefined;
-    // An installer this machine refuses would stop the apply partway; the
-    // plan says so now, with the command that fixes it.
-    const warnings = yield* installerRefusals(planned.plan.actions.flatMap((action) =>
-      action.detail.kind === "install-tool" ? [action.detail.method] : []
-    ));
     const adoptionReviews = projection.reviewLocal === true
       ? yield* writeAdoptionReviews(stateLocation, planned.plan, followerPlan.artifacts)
       : undefined;
@@ -1027,7 +1016,7 @@ export const synchronizeFollower = Effect.fn(
       plan: planned.plan,
       agentResolutions: planned.agentResolutions,
       schedule,
-      warnings: warnings.length === 0 ? undefined : warnings,
+      warnings: undefined,
       adoptionReviews,
       outcome: undefined,
     };

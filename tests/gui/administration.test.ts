@@ -1,8 +1,8 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { createServer, type AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it } from "vitest";
@@ -112,32 +112,9 @@ it("enforces Source role and keeps unsupported operations absent", async () => {
   }
 }, 60_000);
 
-it("adds, lists, checks and removes real installer bindings and preserves doctor failure evidence", async () => {
+it("preserves doctor failure evidence and self-update defaults", async () => {
   const machine = fixture();
-  const npmCli = process.platform === "win32"
-    ? join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js")
-    : realpathSync(join(dirname(process.execPath), "npm"));
   const api = await start(machine.env);
-  // A relative path is refused before anything is written.
-  expect((await api("/api/installers", "POST", { method: "npm", executable: "node", arguments: [] })).body)
-    .toMatchObject({ category: "human-action-required", exitCode: 3 });
-  expect((await api("/api/installers")).body.bindings).toEqual([]);
-  const added = await api("/api/installers", "POST", { method: "npm", executable: process.execPath, arguments: [npmCli] });
-  expect(added.status, JSON.stringify(added.body)).toBe(200);
-  expect(added.body).toMatchObject({ binding: { method: "npm", executable: process.execPath } });
-  const listed = (await api("/api/installers")).body;
-  expect(listed).toMatchObject({ bindings: [{ method: "npm", executable: process.execPath }] });
-  // A bound method is no longer offered as a detected choice.
-  expect(listed.detected.map((choice: { method: string }) => choice.method)).not.toContain("npm");
-  // The CLI reads the binding the GUI wrote.
-  expect(JSON.parse(machine.invoke(["installer", "list"]).stdout).data.bindings).toMatchObject([{ method: "npm" }]);
-  expect((await api("/api/installers/npm/check", "POST")).body).toMatchObject({ verified: true, scope: "current-process" });
-  expect((await api("/api/installers/brew/check", "POST")).body).toMatchObject({ category: "human-action-required", exitCode: 3 });
-  expect((await api("/api/installers/npm/check", "POST", { extra: true })).body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
-  expect((await api("/api/installers/npm", "DELETE")).body).toEqual({ removed: true });
-  expect((await api("/api/installers")).body.bindings).toEqual([]);
-  expect((await api("/api/installers/npm/check", "POST")).body).toMatchObject({ category: "human-action-required", exitCode: 3 });
-  expect((await api("/api/installers/npm", "DELETE")).body).toEqual({ removed: false });
   const doctor = await api("/api/doctor", "POST");
   expect(doctor.status).toBe(200);
   expect(doctor.body).toMatchObject({ schema: "canonfig.doctor/v1", noInput: true });

@@ -129,19 +129,17 @@ Machine that already has a newer version keeps it. Set `versionPolicy` to
 | The installer reports a newer version | Leaves it in place. The plan's `no-op` says which version it kept. | `install-tool` with `replaces` set to the installed version. Apply downgrades to the pin. |
 | The installer does not list the tool (for example it came from somewhere else) | Leaves it in place | Leaves it in place |
 
-Canonfig orders versions the way each installer does: SemVer precedence for
-`npm`, `pnpm`, `bun`, and `cargo` (so `0.172.0-alpha.1` is older than
-`0.172.0`), dpkg's rules for `apt`, and dot-separated numbers for `uv`,
-`winget`, and `brew` (where a `_1` revision suffix counts as newer). When it
-cannot order two versions, such as the PEP 440 pre-release `6.0.0rc1`, it
+Canonfig compares installed versions using SemVer precedence for `npm`,
+`pnpm`, `bun`, and `cargo` (so `0.172.0-alpha.1` is older than `0.172.0`)
+and dot-separated numeric comparison for `uv`, `winget`, `brew`, and `apt`.
+When two versions cannot be ordered, such as a PEP 440 pre-release, Canonfig
 installs the pin as `exact` would. A kept version shows in `canonfig sync
 --plan` and in the browser's Sync result:
 
 > Keeps @openai/codex 0.172.0, which is newer than the pinned 0.167.1 (versionPolicy "at-least"). Set versionPolicy to "exact" to install 0.167.1 instead.
 
-`binary` and `source` recipes are always exact, and so is a tool verified with
-`mcp-qualification`: their pin names reviewed bytes or a revision. Publishing
-refuses `"versionPolicy": "at-least"` on them.
+`binary` and `source` recipes are always exact: their pin names reviewed bytes
+or a revision. Publishing refuses `"versionPolicy": "at-least"` on them.
 
 To learn the installed version, planning only reads installer state, for example
 `uv tool list --offline`, `npm ls --global --json`, `winget list --id <id>
@@ -278,11 +276,6 @@ execution limits.
 discovery on the files you name. An accepted recipe becomes a plan item only
 when its package manager is present on the machine.
 
-`setup plan` checks Corepack's existing cache with downloads disabled. For
-Cargo installed through rustup, it reads the toolchain selection and checks
-the installed Cargo executable directly. If Cargo is unavailable, the plan
-shows how to fix the selected toolchain before you apply it.
-
 After `canonfig setup approve`, `canonfig setup apply` runs the approved
 recipes, verifies each one, and records the result. A failed optional recipe
 does not block unrelated required work. Unknown or ambiguous recipes stay
@@ -337,9 +330,7 @@ Action Required. See
 | "installer `<method>` exited with `<code>`; its last output lines: …" | The package manager failed. Up to 20 lines of its output follow, with secrets removed. | Fix the cause the output names, then run `canonfig sync --apply` again. |
 | "installer `<method>` exited successfully but reports `<package>` `<installed>` installed, not the pinned `<version>`" | The package manager installed a different version. | Check that the pinned version exists for that package manager. |
 | "verification executable `<name>` was not found (searched: …)" | The tool is not in any searched directory. | Check the recipe's install location, or verify with an absolute path. |
-| "Run \`rustup default stable\` to configure a toolchain, then rerun setup." | rustup has no default toolchain, so `cargo` cannot run. | Run `rustup default stable`, then run `canonfig setup apply` again. |
 
-On Windows, `.cmd` and `.bat` shims such as `npm.cmd` cannot run without a
-shell. Bind the package manager to its JavaScript entry point with
-`canonfig installer set`; see
+On Windows, Canonfig resolves `.cmd` shims such as `npm.cmd` and `pnpm.cmd`
+to their sibling `node.exe` and JavaScript entrypoint automatically; see
 [Windows package managers](/docs/reference/cross-platform#windows-package-managers).

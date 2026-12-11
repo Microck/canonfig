@@ -12,7 +12,6 @@ import {
   Key,
   ListChecks,
   Monitor,
-  Package,
   Plug,
   Robot,
   SquaresFour,
@@ -43,7 +42,6 @@ const SOURCE_NAV: NavItem[] = [
 
 const SOURCE_SETTINGS: NavItem[] = [
   { view: "service", label: "Source service", icon: HardDrives },
-  { view: "installers", label: "Installers", icon: Package },
   { view: "setup", label: "Setup", icon: ListChecks },
   { view: "doctor", label: "Health check", icon: Stethoscope },
   { view: "version", label: "Version", icon: CloudDownload },
@@ -88,7 +86,7 @@ export function navigationForRole(role: WorkspaceRole, live = !DEMO) {
   return {
     main: navigation.main,
     settings: role === "follower"
-      ? [...navigation.settings, ...SOURCE_SETTINGS.filter((item) => item.view === "installers" || item.view === "setup")]
+      ? [...navigation.settings, ...SOURCE_SETTINGS.filter((item) => item.view === "setup")]
       : navigation.settings,
   };
 }

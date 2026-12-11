@@ -48,7 +48,7 @@ The archive holds `canonfig.jsonc`, `AGENTS.md`, `rules/`, `skills/`,
 `agents/`, `commands/`, `hooks/`, `files/` and `local/`, so authored
 `resources` with their files, and this machine's local items, Local Overlays
 and key claims, travel with it. It never holds `state.sqlite`,
-takeover snapshots, the hook runtime, logs, installer bindings or credentials,
+takeover snapshots, the hook runtime, logs, or credentials,
 because export reads nothing else in `~/.canonfig/`. MCP secrets stay
 `{ "fromEnv": "NAME" }` references: export refuses a literal credential in
 `canonfig.jsonc` or `local/local.jsonc` with the same check publication uses,

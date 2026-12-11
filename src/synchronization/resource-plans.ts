@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { Schema } from "effect";
 import { configPathsOverlap } from "../domain/config-path.ts";
 import { secretConfigMode } from "./config-codec.ts";
@@ -21,7 +20,6 @@ import {
   recipeSourceDetails,
 } from "../domain/recipe-versions.ts";
 import { compareInstalledVersion, installedVersionMatches } from "./installed-tool-version.ts";
-import { InstallerRecipeProvenance } from "../domain/mcp-qualification.ts";
 import { InvalidObservedStateError } from "./synchronization.errors.ts";
 import type {
   DesiredResource,
@@ -32,38 +30,6 @@ import type {
   ToolRecipe,
 } from "./synchronization.types.ts";
 import { binaryRecipeProblem } from "./binary-artifact.ts";
-
-// Hashes with node:crypto, so it lives here rather than in domain/mcp-qualification.ts, which the browser GUI loads.
-const canonicalRecipeFields = (
-  recipe: Omit<InstallerRecipeProvenance, "fingerprint" | "schema">,
-) => ({
-  architecture: recipe.architecture,
-  artifactDigest: recipe.artifactDigest,
-  compatibility: recipe.compatibility,
-  dependencyPolicy: recipe.dependencyPolicy,
-  entrypoint: recipe.entrypoint,
-  executionContext: recipe.executionContext,
-  method: recipe.method,
-  package: recipe.package,
-  platform: recipe.platform,
-  target: recipe.target,
-  upstream: recipe.upstream,
-  version: recipe.version,
-});
-
-export const installerRecipeProvenance = (
-  recipe: Omit<InstallerRecipeProvenance, "fingerprint" | "schema">,
-): InstallerRecipeProvenance => {
-  const fingerprint = createHash("sha256")
-    .update(JSON.stringify(canonicalRecipeFields(recipe)))
-    .digest("hex");
-  return InstallerRecipeProvenance.make({
-    schema: "canonfig.recipe-provenance/v1",
-    ...recipe,
-    fingerprint: Schema.decodeUnknownSync(ContentDigestSchema)(fingerprint),
-  });
-};
-
 
 export interface ResourceActionDraft {
   readonly kind: Exclude<PlannedActionKind, "transfer-blob">;
@@ -81,7 +47,6 @@ interface InstallToolActionDetail {
   indexPolicy?: ToolRecipe["indexPolicy"];
   source?: ToolRecipe["source"];
   buildPolicy?: BuildPolicy;
-  provenance?: InstallerRecipeProvenance;
   platform?: ToolRecipe["platform"];
   architecture?: string;
   entrypoint?: string;
@@ -249,11 +214,9 @@ export const detectSkillDrift = (input: SkillDriftInput): SkillDriftState => {
   return "conflicting";
 };
 
-const noOp = (provenance?: InstallerRecipeProvenance): ResourceActionDraft => ({
+const noOp = (): ResourceActionDraft => ({
   kind: "no-op",
-  detail: provenance === undefined
-    ? { kind: "no-op" }
-    : { kind: "no-op", provenance },
+  detail: { kind: "no-op" },
 });
 
 const observedMatchesDesired = (
@@ -1008,42 +971,9 @@ const planReplaceIfUnmodified = (
   }
 };
 
-const qualifiedRecipeProvenance = (
-  context: ResourcePlanningContext,
-  recipe: ToolRecipe,
-): InstallerRecipeProvenance | undefined => {
-  const qualification = context.desired.kind === "tool"
-    ? context.desired.qualification
-    : undefined;
-  if (
-    qualification === undefined
-    || recipe.version === undefined
-    || recipe.upstream === undefined
-    || recipe.architecture === undefined
-    || recipe.artifactDigest === undefined
-    || recipe.entrypoint === undefined
-    || recipe.dependencyPolicy === undefined
-    || recipe.executionContext === undefined
-  ) return undefined;
-  return installerRecipeProvenance({
-    upstream: recipe.upstream,
-    version: recipe.version,
-    platform: recipe.platform,
-    architecture: recipe.architecture,
-    artifactDigest: recipe.artifactDigest,
-    entrypoint: recipe.entrypoint,
-    dependencyPolicy: recipe.dependencyPolicy,
-    executionContext: recipe.executionContext,
-    method: recipe.method,
-    package: recipe.package,
-    compatibility: qualification.compatibility,
-    target: qualification.target,
-  });
-};
-
 /**
- * The one recipe `ensure` installs a tool with on `platform`. Qualified tools
- * also need this process's architecture. Observation queries this recipe's
+ * The one recipe `ensure` installs a tool with on `platform`. Binary recipes
+ * also match this process's architecture. Observation queries this recipe's
  * installer for the installed version, so both sides must pick the same one.
  */
 export const selectToolRecipe = (
@@ -1053,10 +983,7 @@ export const selectToolRecipe = (
   [...desired.recipes]
     .filter((candidate) =>
       candidate.platform === platform
-      && (
-        (desired.qualification === undefined && candidate.method !== "binary")
-        || candidate.architecture === process.arch
-      )
+      && (candidate.method !== "binary" || candidate.architecture === process.arch)
     )
     .sort((left, right) =>
       compareText(
@@ -1148,7 +1075,6 @@ const buildInstallToolDetail = (
   method: AutomaticRecipeMethod,
   recipe: ToolRecipe,
   replaces: string | undefined,
-  provenance: InstallerRecipeProvenance | undefined,
 ): InstallToolActionDetail => {
   const detail: InstallToolActionDetail = {
     kind: "install-tool",
@@ -1166,7 +1092,6 @@ const buildInstallToolDetail = (
     if (recipe.architecture !== undefined) detail.architecture = recipe.architecture;
     if (recipe.entrypoint !== undefined) detail.entrypoint = recipe.entrypoint;
   }
-  if (provenance !== undefined) detail.provenance = provenance;
   return detail;
 };
 
@@ -1178,7 +1103,6 @@ const planEnsure = (context: ResourcePlanningContext): ReadonlyArray<ResourceAct
       observedState: context.observed.state,
     });
   }
-  const qualification = context.desired.qualification;
   if (context.observed.state === "unverifiable") {
     return [unresolvedAgentTask(context, `Verify or install tool ${context.desired.toolId}`)];
   }
@@ -1217,11 +1141,11 @@ const planEnsure = (context: ResourcePlanningContext): ReadonlyArray<ResourceAct
   const installed = present?.installedVersion;
   const mismatch = installed !== undefined && recipe?.version !== undefined
     && !installedVersionMatches(recipe.method, installed, recipe.version);
-  const order = mismatch && qualification === undefined && effectiveVersionPolicy(recipe) === "at-least"
+  const order = mismatch && effectiveVersionPolicy(recipe) === "at-least"
     ? compareInstalledVersion(recipe.method, installed, recipe.version) ?? -1
     : -1;
   const replaces = mismatch && order < 0 ? installed : undefined;
-  if (qualification === undefined && present !== undefined && replaces === undefined) {
+  if (present !== undefined && replaces === undefined) {
     if (!mismatch) return [noOp()];
     return [{
       kind: "no-op",
@@ -1233,22 +1157,6 @@ const planEnsure = (context: ResourcePlanningContext): ReadonlyArray<ResourceAct
   }
   if (recipe === undefined) {
     return [unresolvedAgentTask(context, `Find an installation recipe for ${context.desired.toolId}`)];
-  }
-  const provenance = qualifiedRecipeProvenance(context, recipe);
-  if (qualification !== undefined && provenance === undefined) {
-    return humanAction(
-      `Qualified recipe metadata for ${context.desired.toolId} is incomplete`,
-      `Declare upstream, exact version, architecture ${process.arch}, artifact digest, exact entrypoint, dependency policy, and execution context before qualifying this MCP integration.`,
-    );
-  }
-  if (qualification?.exclusion !== undefined) return [noOp(provenance)];
-  if (present !== undefined && replaces === undefined) {
-    if (provenance === undefined) return [noOp()];
-    if (context.applied?.ownership === "QualifiedTool" && context.applied.installerRecipe.fingerprint === provenance.fingerprint) {
-      return [noOp(provenance)];
-    }
-    // A PATH hit without this exact qualified binding is not evidence that the
-    // pinned recipe is installed. Continue to the deterministic install.
   }
   if (isMissingAutomaticRecipeVersion(recipe)) {
     return humanAction(
@@ -1264,7 +1172,7 @@ const planEnsure = (context: ResourcePlanningContext): ReadonlyArray<ResourceAct
   }
   const blocker = checkAutomaticRecipeBlockers(context.desired.toolId, recipe.method, recipe);
   if (blocker !== undefined) return blocker;
-  const detail = buildInstallToolDetail(context.desired.toolId, recipe.method, recipe, replaces, provenance);
+  const detail = buildInstallToolDetail(context.desired.toolId, recipe.method, recipe, replaces);
   const actions: Array<ResourceActionDraft> = [{ kind: "install-tool", detail }];
   if (context.desired.loginRequired) {
     actions.push(...humanAction(
@@ -1405,10 +1313,6 @@ const planRemovedResource = (
           keys: [],
         },
       }];
-    case "tool":
-      // Ensure and require-local intentionally do not claim ownership of
-      // follower software or secrets, so removal is never automatic.
-      return [];
   }
 };
 

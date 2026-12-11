@@ -13,13 +13,10 @@ import {
   statSync,
   symlinkSync,
   writeFileSync,
-  watch,
 } from "node:fs";
-import { createHash } from "node:crypto";
 import { access, mkdir, readFile, writeFile, type statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
-import { gzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 
 import { Effect, Fiber, Layer, Schema } from "effect";
@@ -85,7 +82,6 @@ import {
   verifyResource,
   type ResourceExecutionContext,
 } from "../../src/synchronization/resource-executors.ts";
-import type { NpmArtifactTransport } from "../../src/synchronization/npm-artifact.ts";
 import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
 import { Synchronization } from "../../src/synchronization/synchronization.service.ts";
 import type {
@@ -423,10 +419,9 @@ const windowsVerifierFixture = (
   const packagePrefix = options.shimDirectory ?? prefix;
   const launcher = win32.join(packagePrefix, "agent-browser.cmd");
   const native = win32.join(packagePrefix, "node_modules", "agent-browser", "bin", "agent-browser-win32-x64.exe");
+  const npmCmd = "C:\\Program Files\\nodejs\\npm.cmd";
   const files = new Map([
-    [win32.join(home, ".canonfig", "installers", "npm.json"), JSON.stringify({
-      schema: "canonfig.installer/v1", method: "npm", platform: "windows", executable: node, arguments: [npmCli],
-    })],
+    [npmCmd, "@echo off\r\n"],
     [node, "native Node fixture"],
     [npmCli, "npm entrypoint fixture"],
     [launcher, shim],
@@ -469,6 +464,9 @@ const windowsVerifierFixture = (
       return Effect.succeed(prefixBytes === undefined ? bytes : bytes.slice(0, prefixBytes));
     },
     findExecutable: (query) => {
+      if (query.name === "npm") {
+        return Effect.succeed({ name: "npm", path: { platform: "windows", absolute: npmCmd } });
+      }
       expect(["agent-browser", "agent-browser.cmd"]).toContain(query.name);
       expect(query.installMethods).toEqual([{ method: "npm", installer: { platform: "windows", absolute: node } }]);
       if (query.searchPath !== undefined && packagePrefix !== prefix) {
@@ -521,27 +519,6 @@ const reencodePlan = (
   return { ...plan, encoded, digest: sha256Hex(encoded) };
 };
 
-const npmTarballBytes = (
-  manifest: JsonValue,
-): Buffer => {
-  const content = Buffer.from(JSON.stringify(manifest));
-  const header = Buffer.alloc(512);
-  header.write("package/package.json", 0, 100, "utf8");
-  header.write("0000644\0", 100, 8, "ascii");
-  header.write("0000000\0", 108, 8, "ascii");
-  header.write("0000000\0", 116, 8, "ascii");
-  header.write(`${content.byteLength.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
-  header.write("00000000000\0", 136, 12, "ascii");
-  header.fill(0x20, 148, 156);
-  header[156] = 0x30;
-  header.write("ustar\0", 257, 6, "ascii");
-  header.write("00", 263, 2, "ascii");
-  const checksum = header.reduce((total, byte) => total + byte, 0);
-  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
-  const padding = Buffer.alloc((512 - (content.byteLength % 512)) % 512);
-  return gzipSync(Buffer.concat([header, content, padding, Buffer.alloc(1024)]));
-};
-
 const installerInvocation = async (
   method: string,
   packageName: string,
@@ -549,7 +526,7 @@ const installerInvocation = async (
   onInvocation?: () => void,
   onLookup?: () => void,
   source?: RecipeSource | undefined,
-  npmArtifactTransport?: ((root: string) => NpmArtifactTransport) | undefined,
+  _unused?: undefined,
   indexPolicy?: RecipeIndexPolicy | undefined,
 ) => {
   const root = temporaryDirectory();
@@ -629,7 +606,6 @@ const installerInvocation = async (
     verification: { method: "executable-present", executable: "tool" },
     artifacts: new Map(),
     limits: defaultSynchronizationExecutionLimits,
-    npmArtifactTransport: npmArtifactTransport?.(root),
   };
   await Effect.runPromise(
     Effect.gen(function*() {
@@ -686,163 +662,6 @@ const realUvInstallerContext = (
 };
 
 describe("synchronization apply run", () => {
-  it("refuses incompatible prepared Python metadata before exposing a managed tool and removes preparation", async () => {
-    const root = temporaryDirectory();
-    const bin = join(root, "bin");
-    const managed = join(root, "managed-tool");
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, "uv"), `#!${process.execPath}
-const fs = require("node:fs");
-const path = require("node:path");
-const args = process.argv.slice(2);
-if (args[0] === "python" && args[1] === "find") {
-  process.stdout.write(process.execPath + "\\n");
-} else if (args[0] === "venv") {
-  fs.mkdirSync(args[1], { recursive: true });
-} else if (args[0] === "pip" && args[1] === "install") {
-  const python = args[args.indexOf("--python") + 1];
-  fs.writeFileSync(path.join(path.dirname(path.dirname(python)), "METADATA"), "Requires-Python: <3.11,>=3.7\\n");
-} else if (args[0] === "pip" && args[1] === "check") {
-  process.stderr.write("pyinstaller==5.2 requires Python <3.11,>=3.7, but the interpreter is Python 3.12.3\\n");
-  process.exit(1);
-} else if (args[0] === "tool" && args[1] === "install") {
-  fs.writeFileSync(${JSON.stringify(managed)}, "incompatible managed tool");
-} else {
-  process.exit(42);
-}
-`);
-    chmodSync(join(bin, "uv"), 0o755);
-    const home = join(root, "home");
-    const layer = linuxMachineStateLayer({
-      environment: [{ name: "HOME", value: home }, { name: "PATH", value: bin }],
-    });
-    await Effect.runPromise(Effect.gen(function*() {
-      const prepared = yield* prepareResourceAction(realUvInstallerContext(root, "pyinstaller"));
-      return yield* prepared.execute;
-    }).pipe(Effect.provide(layer), Effect.flip));
-    expect(existsSync(managed)).toBe(false);
-    expect(readdirSync(join(home, ".cache", "canonfig", "uv-preparation"))).toEqual([]);
-  });
-
-  it("reinstalls a uv tool whose executable was deleted while uv still lists it", async () => {
-    const root = temporaryDirectory();
-    const bin = join(root, "bin");
-    const toolBin = join(root, "tool-bin");
-    const state = join(root, "uv-state.json");
-    mkdirSync(bin, { recursive: true });
-    mkdirSync(toolBin, { recursive: true });
-    // A stateful stand-in with uv's own semantics: `tool install` of a tool it
-    // already lists at that version is a no-op that exits 0 and leaves a
-    // deleted entrypoint missing, unless --reinstall (or --force) is passed.
-    writeFileSync(join(bin, "uv"), `#!${process.execPath}
-const fs = require("node:fs");
-const path = require("node:path");
-const args = process.argv.slice(2);
-const state = ${JSON.stringify(state)};
-const entrypoint = path.join(${JSON.stringify(toolBin)}, "uv-tool");
-const installed = fs.existsSync(state) ? JSON.parse(fs.readFileSync(state, "utf8")) : {};
-if (args[0] === "python" && args[1] === "find") {
-  process.stdout.write(process.execPath + "\\n");
-} else if (args[0] === "venv") {
-  fs.mkdirSync(args[1], { recursive: true });
-} else if (args[0] === "pip") {
-  if (args[1] === "freeze") process.stdout.write("pyinstaller==1.2.3\\n");
-} else if (args[0] === "tool" && args[1] === "list") {
-  for (const [name, version] of Object.entries(installed)) process.stdout.write(name + " v" + version + "\\n- uv-tool\\n");
-} else if (args[0] === "tool" && args[1] === "install") {
-  const [name, version] = args[2].split("==");
-  if (installed[name] === version && !args.includes("--reinstall") && !args.includes("--force")) {
-    process.stderr.write("\`" + args[2] + "\` is already installed\\n");
-  } else {
-    installed[name] = version;
-    fs.writeFileSync(state, JSON.stringify(installed));
-    fs.writeFileSync(entrypoint, "#!/bin/sh\\n", { mode: 0o755 });
-  }
-} else {
-  process.exit(42);
-}
-`);
-    chmodSync(join(bin, "uv"), 0o755);
-    const home = join(root, "home");
-    const layer = linuxMachineStateLayer({
-      environment: [{ name: "HOME", value: home }, { name: "PATH", value: `${bin}:${toolBin}` }],
-    });
-    const context = realUvInstallerContext(root, "pyinstaller");
-    const install = Effect.gen(function*() {
-      const prepared = yield* prepareResourceAction(context);
-      yield* prepared.execute;
-      return yield* verifyResource(context);
-    }).pipe(Effect.provide(layer));
-
-    expect((await Effect.runPromise(install)).passed).toBe(true);
-    rmSync(join(toolBin, "uv-tool"));
-    expect(JSON.parse(readFileSync(state, "utf8"))).toEqual({ pyinstaller: "1.2.3" });
-    expect((await Effect.runPromise(verifyResource(context).pipe(Effect.provide(layer)))).passed).toBe(false);
-
-    // The repair the planner schedules for the missing executable.
-    expect((await Effect.runPromise(install)).passed).toBe(true);
-    expect(existsSync(join(toolBin, "uv-tool"))).toBe(true);
-  });
-
-  it("recovers a killed Python preparation without touching another run's live preparation", async () => {
-    const root = temporaryDirectory();
-    const home = join(root, "home");
-    const context = realUvInstallerContext(root, "pyinstaller");
-    const cache = join(home, ".cache", "canonfig", "uv-preparation");
-    const abandoned = join(cache, sha256Hex(context.run));
-    const other = join(cache, sha256Hex("another-live-run"), ".cf-111111111111.tmp");
-    mkdirSync(join(abandoned, ".cf-222222222222.tmp", "venv"), { recursive: true });
-    writeFileSync(join(abandoned, ".cf-222222222222.tmp", "venv", "METADATA"), "Requires-Python: <3.11\n");
-    mkdirSync(other, { recursive: true });
-    writeFileSync(join(other, "METADATA"), "another run's installed metadata");
-    const layer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }] });
-    await Effect.runPromise(
-      removeRunTemporaryEntries([context.action], context.run).pipe(Effect.provide(layer)),
-    );
-    expect(existsSync(abandoned)).toBe(false);
-    expect(readFileSync(join(other, "METADATA"), "utf8")).toBe("another run's installed metadata");
-  });
-
-  it("waits for a bounded preparation process to close before cancellation removes its venv", async () => {
-    const root = temporaryDirectory();
-    const bin = join(root, "bin");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "uv"), `#!${process.execPath}
-const fs = require("node:fs");
-const args = process.argv.slice(2);
-if (args[0] === "python") process.stdout.write(process.execPath + "\\n");
-else if (args[0] === "venv") fs.mkdirSync(args[1], { recursive: true });
-else if (args[0] === "pip" && args[1] === "install") {
-  fs.writeFileSync(${JSON.stringify(join(root, "started"))}, String(process.pid));
-  setInterval(() => {}, 1000);
-} else process.exit(42);
-`);
-    chmodSync(join(bin, "uv"), 0o755);
-    const home = join(root, "home");
-    const context = realUvInstallerContext(root, "pyinstaller");
-    const bounded = { ...context, limits: { ...context.limits, processTimeoutMilliseconds: 500 } };
-    let signalReady!: () => void;
-    const ready = new Promise<void>((resolve) => { signalReady = resolve; });
-    const watcher = watch(root, (_event, filename) => {
-      if (filename === "started") signalReady();
-    });
-    try {
-      await Effect.runPromise(Effect.gen(function*() {
-        const prepared = yield* prepareResourceAction(bounded);
-        const fiber = yield* Effect.forkChild(prepared.execute);
-        yield* Effect.promise(() => ready);
-        yield* Fiber.interrupt(fiber);
-      }).pipe(Effect.provide(linuxMachineStateLayer({
-        environment: [{ name: "HOME", value: home }, { name: "PATH", value: bin }],
-      }))));
-    } finally {
-      watcher.close();
-    }
-    const pid = Number(readFileSync(join(root, "started"), "utf8"));
-    expect(() => process.kill(pid, 0)).toThrow();
-    expect(readdirSync(join(home, ".cache", "canonfig", "uv-preparation"))).toEqual([]);
-  });
-
   it("reports the installer's own last output lines, redacted, when it fails", async () => {
     const root = temporaryDirectory();
     const bin = join(root, "bin");
@@ -3774,310 +3593,6 @@ process.exit(1);
     },
   );
 
-  it("uses the verified local npm artifact and pins source-less installs", async () => {
-    const artifact = "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-    const artifactBytes = npmTarballBytes({
-      name: "tool",
-      version: "1.2.3",
-    });
-    const integrity = `sha512-${createHash("sha512").update(artifactBytes).digest("base64")}`;
-    const reviewed = await installerInvocation(
-      "npm",
-      "tool",
-      "1.2.3",
-      undefined,
-      undefined,
-      { source: artifact, integrity },
-      (root) => {
-        const artifactPath = join(
-          root,
-          "home",
-          ".cache",
-          "canonfig",
-          "npm-artifacts",
-          "verified.tgz",
-        );
-        return {
-          download: () => Effect.promise(async () => {
-            await mkdir(dirname(artifactPath), { recursive: true });
-            await writeFile(artifactPath, artifactBytes);
-            return {
-              path: artifactPath,
-              bytes: artifactBytes.byteLength,
-              integrity,
-              source: artifact,
-            };
-          }),
-        };
-      },
-    );
-    const artifactPath = join(
-      temporaryDirectories.at(-1)!,
-      "home",
-      ".cache",
-      "canonfig",
-      "npm-artifacts",
-      "verified.tgz",
-    );
-    expect(reviewed.invocations[0]?.arguments).toEqual([
-      "install",
-      "--global",
-      artifactPath,
-      "--ignore-scripts",
-      "--offline",
-    ]);
-    expect(reviewed.environments[0]).toContainEqual({
-      name: "NPM_CONFIG_OFFLINE",
-      value: "true",
-    });
-
-    const fallback = await installerInvocation("npm", "tool", "1.2.3");
-    expect(fallback.environments[0]).toContainEqual({
-      name: "NPM_CONFIG_REGISTRY",
-      value: "https://registry.npmjs.org/",
-    });
-    expect(fallback.invocations[0]?.arguments).toContain("tool@1.2.3");
-  });
-
-  it("installs a verified artifact with real npm without ambient config or lifecycle scripts", async () => {
-    const root = temporaryDirectory();
-    const npmCli = process.env.npm_execpath;
-    if (npmCli === undefined) throw new Error("run this integration suite through npm test");
-    const home = join(root, "home");
-    const bin = join(root, "bin");
-    const prefix = join(root, "prefix");
-    const configDirectory = join(home, ".cache", "canonfig", "npm-config");
-    const marker = join(root, "script-ran");
-    const artifactPath = join(home, ".cache", "canonfig", "npm-artifacts", "tool.tgz");
-    const source = "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-    const artifactBytes = npmTarballBytes({ name: "tool", version: "1.2.3", scripts: {
-      postinstall: `node -e "require('node:fs').writeFileSync('${marker}', 'unexpected')"`,
-    } });
-    const integrity = `sha512-${createHash("sha512").update(artifactBytes).digest("base64")}`;
-    await mkdir(bin, { recursive: true });
-    await mkdir(configDirectory, { recursive: true });
-    await mkdir(dirname(artifactPath), { recursive: true });
-    await writeFile(artifactPath, artifactBytes);
-    const hostileConfig = "global=false\ndry-run=true\nignore-scripts=false\n";
-    await writeFile(join(home, ".npmrc"), hostileConfig);
-    for (const level of ["user", "global"]) {
-      await writeFile(join(configDirectory, `${level}.npmrc`), hostileConfig);
-    }
-    // Forward to the actual npm CLI, confining its output and cache to this fixture.
-    await writeFile(join(bin, "npm"), `#!${process.execPath}
-const { spawnSync } = require('node:child_process');
-const child = spawnSync(${JSON.stringify(process.execPath)}, [
-  ${JSON.stringify(npmCli)}, ...process.argv.slice(2),
-  '--prefix', ${JSON.stringify(prefix)}, '--cache', ${JSON.stringify(join(root, "npm-cache"))}
-], { env: process.env, stdio: 'inherit' });
-process.exit(child.status ?? 1);
-`);
-    chmodSync(join(bin, "npm"), 0o755);
-    const machine = linuxMachineStateLayer({ environment: [
-      { name: "HOME", value: home },
-      { name: "PATH", value: `${bin}:${dirname(process.execPath)}` },
-      { name: "NPM_CONFIG_DRY_RUN", value: "true" },
-      { name: "NPM_CONFIG_USERCONFIG", value: join(home, ".npmrc") },
-      { name: "NPM_CONFIG_GLOBALCONFIG", value: join(home, ".npmrc") },
-    ] });
-    const id = decode(ResourceId)("tool");
-    const context: ResourceExecutionContext = {
-      run: decode(RunId)("run-real-npm"),
-      action: { id: decode(ActionId)("action:tool:install-npm"), resource: id,
-        kind: "install-tool", before: [], detail: {
-          kind: "install-tool", toolId: "tool", method: "npm", package: "tool",
-          version: "1.2.3", source: { source, integrity },
-        } },
-      resource: { id, kind: "tool", target: "tool", policy: "ensure", dependsOn: [], blobs: [] },
-      desired: { kind: "tool", toolId: "tool", recipes: [], loginRequired: false },
-      verification: { method: "executable-present", executable: "tool" },
-      artifacts: new Map(), limits: defaultSynchronizationExecutionLimits,
-      npmArtifactTransport: { download: () => Effect.succeed({
-        path: artifactPath, bytes: artifactBytes.byteLength, source, integrity,
-      }) },
-    };
-    await Effect.runPromise(Effect.gen(function*() {
-      const prepared = yield* prepareResourceAction(context);
-      yield* prepared.execute;
-    }).pipe(Effect.provide(machine)));
-    expect(JSON.parse(await readFile(join(prefix, "lib", "node_modules", "tool", "package.json"), "utf8")))
-      .toMatchObject({ name: "tool", version: "1.2.3" });
-    await expect(access(marker)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(await readFile(join(home, ".npmrc"), "utf8")).toBe(hostileConfig);
-    for (const level of ["user", "global"]) {
-      expect(await readFile(join(configDirectory, `${level}.npmrc`), "utf8")).toBe("");
-    }
-  });
-
-  it("uses offline mode for pnpm reviewed local artifacts", async () => {
-    const artifact = "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-    const artifactBytes = npmTarballBytes({ name: "tool", version: "1.2.3" });
-    const integrity = `sha512-${createHash("sha512").update(artifactBytes).digest("base64")}`;
-    const reviewed = await installerInvocation(
-      "pnpm",
-      "tool",
-      "1.2.3",
-      undefined,
-      undefined,
-      { source: artifact, integrity },
-      (root) => {
-        const artifactPath = join(
-          root,
-          "home",
-          ".cache",
-          "canonfig",
-          "npm-artifacts",
-          "verified.tgz",
-        );
-        return {
-          download: () => Effect.promise(async () => {
-            await mkdir(dirname(artifactPath), { recursive: true });
-            await writeFile(artifactPath, artifactBytes);
-            return {
-              path: artifactPath,
-              bytes: artifactBytes.byteLength,
-              integrity,
-              source: artifact,
-            };
-          }),
-        };
-      },
-    );
-    expect(reviewed.invocations[0]?.arguments).toEqual([
-      "add",
-      "--global",
-      expect.stringContaining("/.cache/canonfig/npm-artifacts/verified.tgz"),
-      "--ignore-scripts",
-      "--offline",
-    ]);
-    expect(reviewed.environments[0]).toContainEqual({
-      name: "PNPM_CONFIG_OFFLINE",
-      value: "true",
-    });
-  });
-
-  it.each([
-    ["dependency", {
-      dependencies: { dependency: "1.0.0" },
-    }],
-    ["optional dependency", {
-      optionalDependencies: { dependency: "1.0.0" },
-    }],
-    ["peer dependency", {
-      peerDependencies: { dependency: "1.0.0" },
-    }],
-    ["optional peer metadata", {
-      peerDependenciesMeta: { dependency: { optional: true } },
-    }],
-    ["workspace alias", {
-      dependencies: { dependency: "workspace:*" },
-      bundledDependencies: ["dependency"],
-    }],
-    ["package manager indirection", {
-      packageManager: "pnpm@9.0.0",
-    }],
-    ["bundled dependency inconsistency", {
-      dependencies: { dependency: "1.0.0" },
-      bundledDependencies: ["missing"],
-    }],
-  ] as const)("rejects reviewed npm artifacts with %s before lookup or spawn", async (
-    _name,
-    fields,
-  ) => {
-    const artifact = "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-    const artifactBytes = npmTarballBytes({
-      name: "tool",
-      version: "1.2.3",
-      ...fields,
-    });
-    const integrity = `sha512-${createHash("sha512").update(artifactBytes).digest("base64")}`;
-    let lookedUp = false;
-    let spawned = false;
-    await expect(installerInvocation(
-      "npm",
-      "tool",
-      "1.2.3",
-      () => {
-        spawned = true;
-      },
-      () => {
-        lookedUp = true;
-      },
-      { source: artifact, integrity },
-      (root) => {
-        const artifactPath = join(
-          root,
-          "home",
-          ".cache",
-          "canonfig",
-          "npm-artifacts",
-          "verified.tgz",
-        );
-        return {
-          download: () => Effect.promise(async () => {
-            await mkdir(dirname(artifactPath), { recursive: true });
-            await writeFile(artifactPath, artifactBytes);
-            return {
-              path: artifactPath,
-              bytes: artifactBytes.byteLength,
-              integrity,
-              source: artifact,
-            };
-          }),
-        };
-      },
-    )).rejects.toMatchObject({ _tag: "InvalidExecutionPlanError" });
-    expect(lookedUp).toBe(false);
-    expect(spawned).toBe(false);
-  });
-
-  it("does not spawn bun when offline local installation cannot be guaranteed", async () => {
-    const artifact = "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-    const artifactBytes = npmTarballBytes({ name: "tool", version: "1.2.3" });
-    const integrity = `sha512-${createHash("sha512").update(artifactBytes).digest("base64")}`;
-    let lookedUp = false;
-    let spawned = false;
-    let downloaded = false;
-    await expect(installerInvocation(
-      "bun",
-      "tool",
-      "1.2.3",
-      () => {
-        spawned = true;
-      },
-      () => {
-        lookedUp = true;
-      },
-      { source: artifact, integrity },
-      (root) => {
-        const artifactPath = join(
-          root,
-          "home",
-          ".cache",
-          "canonfig",
-          "npm-artifacts",
-          "verified.tgz",
-        );
-        return {
-          download: () => Effect.promise(async () => {
-            downloaded = true;
-            await mkdir(dirname(artifactPath), { recursive: true });
-            await writeFile(artifactPath, artifactBytes);
-            return {
-              path: artifactPath,
-              bytes: artifactBytes.byteLength,
-              integrity,
-              source: artifact,
-            };
-          }),
-        };
-      },
-    )).rejects.toMatchObject({ _tag: "InvalidExecutionPlanError" });
-    expect(lookedUp).toBe(false);
-    expect(spawned).toBe(false);
-    expect(downloaded).toBe(false);
-  });
-
   it.each([
     "HTTPS://registry.npmjs.org/tool/-/tool-1.2.3.tgz",
     "https://REGISTRY.NPMJS.ORG/tool/-/tool-1.2.3.tgz",
@@ -4104,39 +3619,6 @@ process.exit(child.status ?? 1);
     expect(lookedUp).toBe(false);
     expect(spawned).toBe(false);
   });
-
-  const missingIntegritySource: RecipeSource =
-    "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-  const unsupportedIntegritySource: RecipeSource = {
-    source: "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz",
-    integrity: "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-  };
-  it.each([
-    ["missing", missingIntegritySource],
-    ["unsupported", unsupportedIntegritySource],
-  ] satisfies ReadonlyArray<readonly [string, RecipeSource]>)(
-    "does not spawn for %s reviewed npm artifact integrity",
-    async (_name, source) => {
-    let lookedUp = false;
-    let spawned = false;
-    await expect(installerInvocation(
-      "npm",
-      "tool",
-      "1.2.3",
-      () => {
-        spawned = true;
-      },
-      () => {
-        lookedUp = true;
-      },
-      source,
-    )).rejects.toMatchObject({
-      _tag: "InvalidExecutionPlanError",
-    });
-    expect(lookedUp).toBe(false);
-    expect(spawned).toBe(false);
-    },
-  );
 
   it("rejects Cargo scripts-disabled recipes before lookup or spawn", async () => {
     let lookedUp = false;

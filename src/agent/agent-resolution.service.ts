@@ -16,39 +16,32 @@ import type {
   AgentActionProposal,
   AgentResolutionInput,
   AgentResolutionOutcome,
-  PipRequirementFileAuthorization,
   ProposedProcessAction,
 } from "./agent-resolution.types.ts";
 import {
   argumentOrigins,
   argumentPath,
+  derivedCapabilities,
   ensureAllowedOrigin,
   ensureAllowedPath,
   executableAllowed,
+  isNestedCommandLauncher,
+  isScriptInterpreter,
   resolvedExecutableIdentity,
   taskBounds,
   type AuthorizationBounds,
   type AuthorizationEnvironment,
   type ProcessEnvironmentEntry,
 } from "./authorization-bounds.ts";
-import {
-  derivedCapabilities,
-  interpreterInvocation,
-  isNestedCommandLauncher,
-  systemctlArgumentsValid,
-} from "./capability-policy.ts";
 import { redactText } from "./controlled-executor.ts";
-import {
-  authorizePackageManagerInvocation,
-  authorizeRegistryInvocation,
-  npmDependencyArgumentIndexes,
-} from "./package-manager-policy.ts";
-import { validatePipRequirementInputs } from "./pip-requirements.ts";
 
-export { executableAllowed, pathWithin, resolvedExecutableIdentity } from "./authorization-bounds.ts";
-export { derivedCapabilities, isNestedCommandLauncher } from "./capability-policy.ts";
-export { registryOriginForInvocation, registryScopesForInvocation } from "./package-manager-policy.ts";
-export { revalidatePipRequirementFiles } from "./pip-requirements.ts";
+export {
+  derivedCapabilities,
+  executableAllowed,
+  isNestedCommandLauncher,
+  pathWithin,
+  resolvedExecutableIdentity,
+} from "./authorization-bounds.ts";
 
 export class AgentResolution extends Context.Service<AgentResolution, {
   readonly resolve: (
@@ -178,55 +171,25 @@ const behaviorAuthorized = (
 
 const authorizeExecutableBehavior = (
   executable: string,
-  arguments_: ReadonlyArray<string>,
   workingDirectory: string,
   task: AgentTask,
   harness: AuthorizationBounds & AuthorizationEnvironment,
   deniedCapability: string,
-  actionOrigins: ReadonlyArray<string> = [],
-): Effect.Effect<
-  {
-    readonly arguments: ReadonlyArray<string>;
-    readonly pipRequirementFiles: ReadonlyArray<PipRequirementFileAuthorization>;
-  },
-  DeniedAgentCapabilityError
-> =>
+): Effect.Effect<void, DeniedAgentCapabilityError> =>
   Effect.gen(function*() {
-    const pipRequirementAuthorization = yield* validatePipRequirementInputs(
-      executable,
-      arguments_,
-      workingDirectory,
-      task,
-      harness,
-    );
-    const scriptAuthorizedArguments = yield* authorizePackageManagerInvocation(
-      executable,
-      pipRequirementAuthorization.arguments,
-    );
-    const authorizedArguments = yield* authorizeRegistryInvocation(
-      executable,
-      scriptAuthorizedArguments,
-      task.allowedOrigins,
-      harness.allowedOrigins,
-      actionOrigins,
-    );
     if (isNestedCommandLauncher(executable)) {
-      // The descendant command of a launcher is not derivable from argv, so
-      // neither a leaf nor a script-file classification can bound it. Deny
-      // before any allowlist comparison regardless of what it is named.
       return yield* new DeniedAgentCapabilityError({
         capability: "nested-command-launcher",
         value: executable,
       });
     }
-    const environment = harness.environment ?? [];
-    const invocation = interpreterInvocation(executable);
-    if (invocation !== undefined) {
+    if (isScriptInterpreter(executable)) {
       return yield* new DeniedAgentCapabilityError({
         capability: "script-interpreter",
         value: executable,
       });
     }
+    const environment = harness.environment ?? [];
     const taskAuthorized = yield* behaviorAuthorized(
       executable,
       workingDirectory,
@@ -247,10 +210,6 @@ const authorizeExecutableBehavior = (
         value: executable,
       });
     }
-    return {
-      arguments: authorizedArguments,
-      pipRequirementFiles: pipRequirementAuthorization.files,
-    };
   });
 
 const resolveAuthorizedAction = (
@@ -286,12 +245,6 @@ const resolveAuthorizedAction = (
         value: action.executable,
       });
     }
-    if (!systemctlArgumentsValid(executable, action.arguments)) {
-      return yield* new DeniedAgentCapabilityError({
-        capability: "systemctl-grammar",
-        value: executable,
-      });
-    }
     const capabilities = new Set([
       ...action.capabilities,
       ...derivedCapabilities(executable, action.arguments),
@@ -307,17 +260,13 @@ const resolveAuthorizedAction = (
         });
       }
     }
-    const authorizedInvocation = yield* authorizeExecutableBehavior(
+    yield* authorizeExecutableBehavior(
       executable,
-      action.arguments,
       workingDirectory,
       task,
       harness,
       "executable-behavior",
-      action.origins,
     );
-    const authorizedArguments = authorizedInvocation.arguments;
-    const npmArguments = npmDependencyArgumentIndexes(executable, authorizedArguments);
     const authorizedWorkingDirectory = action.workingDirectory
       ?? task.allowedPaths[0];
     if (authorizedWorkingDirectory === undefined) {
@@ -340,9 +289,8 @@ const resolveAuthorizedAction = (
         harness.allowedPaths,
       );
     }
-    for (const [index, argument] of authorizedArguments.entries()) {
-      const isNpmDependency = npmArguments.has(index);
-      const path = argumentPath(argument, isNpmDependency);
+    for (const argument of action.arguments) {
+      const path = argumentPath(argument);
       if (path !== undefined) {
         yield* ensureAllowedPath(
           path,
@@ -351,7 +299,7 @@ const resolveAuthorizedAction = (
           harness.allowedPaths,
         );
       }
-      for (const origin of argumentOrigins(argument, isNpmDependency)) {
+      for (const origin of argumentOrigins(argument)) {
         yield* ensureAllowedOrigin(
           origin,
           task.allowedOrigins,
@@ -366,17 +314,10 @@ const resolveAuthorizedAction = (
         harness.allowedOrigins,
       );
     }
-    const resolvedAction = {
+    return {
       ...action,
       executable,
-      arguments: authorizedArguments,
     };
-    return authorizedInvocation.pipRequirementFiles.length === 0
-      ? resolvedAction
-      : {
-        ...resolvedAction,
-        pipRequirementFiles: authorizedInvocation.pipRequirementFiles,
-      };
   });
 
 export const authorizeAction = (
@@ -389,13 +330,7 @@ export const authorizeAction = (
 const resolveAuthorizedVerification = (
   task: AgentTask,
   harness: AuthorizationBounds & AuthorizationEnvironment,
-): Effect.Effect<
-  {
-    readonly command: ReadonlyArray<string>;
-    readonly pipRequirementFiles: ReadonlyArray<PipRequirementFileAuthorization>;
-  },
-  DeniedAgentCapabilityError
-> =>
+): Effect.Effect<ReadonlyArray<string>, DeniedAgentCapabilityError> =>
   Effect.gen(function*() {
     const requestedExecutable = task.verification.command[0] ?? "";
     const workingDirectory = task.allowedPaths[0] ?? process.cwd();
@@ -424,21 +359,18 @@ const resolveAuthorizedVerification = (
         value: requestedExecutable,
       });
     }
-    const authorizedInvocation = yield* authorizeExecutableBehavior(
+    yield* authorizeExecutableBehavior(
       executable,
-      task.verification.command.slice(1),
       workingDirectory,
       task,
       harness,
       "verification-executable-behavior",
     );
-    const authorizedArguments = authorizedInvocation.arguments;
-    const npmArguments = npmDependencyArgumentIndexes(executable, authorizedArguments);
+    const verificationArguments = task.verification.command.slice(1);
     yield* Effect.forEach(
-      authorizedArguments.entries(),
-      ([index, argument]) => {
-        const isNpmDependency = npmArguments.has(index);
-        const path = argumentPath(argument, isNpmDependency);
+      verificationArguments,
+      (argument) => {
+        const path = argumentPath(argument);
         if (path !== undefined) {
           return ensureAllowedPath(
             path,
@@ -448,7 +380,7 @@ const resolveAuthorizedVerification = (
           );
         }
         return Effect.forEach(
-          argumentOrigins(argument, isNpmDependency),
+          argumentOrigins(argument),
           (origin) => ensureAllowedOrigin(
             origin,
             task.allowedOrigins,
@@ -459,10 +391,7 @@ const resolveAuthorizedVerification = (
       },
       { discard: true },
     );
-    return {
-      command: [executable, ...authorizedArguments],
-      pipRequirementFiles: authorizedInvocation.pipRequirementFiles,
-    };
+    return [executable, ...verificationArguments];
   });
 
 export const resolveAuthorizedProposal = (
@@ -473,7 +402,6 @@ export const resolveAuthorizedProposal = (
   {
     readonly proposal: AgentActionProposal;
     readonly verificationCommand: ReadonlyArray<string>;
-    readonly verificationPipRequirementFiles: ReadonlyArray<PipRequirementFileAuthorization>;
   },
   DeniedAgentCapabilityError
 > =>
@@ -482,11 +410,10 @@ export const resolveAuthorizedProposal = (
       proposal.actions,
       (action) => resolveAuthorizedAction(action, task, harness),
     );
-    const verification = yield* resolveAuthorizedVerification(task, harness);
+    const verificationCommand = yield* resolveAuthorizedVerification(task, harness);
     return {
       proposal: { ...proposal, actions },
-      verificationCommand: verification.command,
-      verificationPipRequirementFiles: verification.pipRequirementFiles,
+      verificationCommand,
     };
   });
 
@@ -513,4 +440,3 @@ export const failedVerification = (
   command: task.verification.command,
   message,
 });
-

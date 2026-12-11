@@ -25,12 +25,11 @@ export type SourceView =
   | "backups"
   | "secrets"
   | "service"
-  | "installers"
   | "setup"
   | "doctor"
   | "version";
 
-export type FollowerView = "overview" | "machines" | "sync" | "schedule" | "local" | "backups" | "secrets" | "tunnel" | "agent" | "installers" | "setup" | "doctor" | "machine" | "version";
+export type FollowerView = "overview" | "machines" | "sync" | "schedule" | "local" | "backups" | "secrets" | "tunnel" | "agent" | "setup" | "doctor" | "machine" | "version";
 
 export type View = SourceView | FollowerView | "not-found";
 

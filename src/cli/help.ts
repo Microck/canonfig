@@ -12,13 +12,6 @@ export const programVersion = "7.11.0";
 
 const helpHeader = `${programDisplayName} ${programVersion}`;
 
-export const installerHelp = [
-  "  installer list",
-  "  installer set <method> --executable <absolute-path> [--arg <absolute-entrypoint>]",
-  "  installer check <method>",
-  "  installer remove <method>",
-].join("\n");
-
 /**
  * One command group as it appears in help. `areas` are the first argv tokens
  * that select the group, so `canonfig abandon --help` finds the recovery
@@ -435,11 +428,6 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "skills auto [--name <id>]... [--apply | --dry-run] [--once] [--interval <seconds>]",
     ],
     notes: ["All skills commands accept --root <path> and --config <path>."],
-  },
-  {
-    title: "Installer bindings (details: canonfig installer --help)",
-    areas: ["installer"],
-    usage: installerHelp.split("\n").map((line) => line.trim()),
   },
 ];
 

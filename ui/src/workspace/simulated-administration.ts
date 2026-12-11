@@ -1,11 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { APP_VERSION, DEMO } from "../shared/metadata";
-import { LATEST_PATCH, agentPolicy, doctor, installers, selfUpdateSeed } from "../shared/data";
+import { LATEST_PATCH, agentPolicy, doctor, selfUpdateSeed } from "../shared/data";
 import { sharedKey, useSharedReader, useSharedState } from "./store";
 import { serviceInstalledKey, serviceSinceKey, skillBusyKey } from "./shared-keys";
 import type { Workspace } from "./workspace-types";
-import type { AdministrationSlice, DoctorCheck, InstallerChoice, SavedPolicy, SetupJournal } from "./administration-types";
+import type { AdministrationSlice, DoctorCheck, SavedPolicy, SetupJournal } from "./administration-types";
 import { updateGate } from "./update-gate";
 import { transitionUpdate, type UpdateEvent, type UpdateLifecycle } from "./live/self-update";
 import { TransitionError } from "../lib/state-machine";
@@ -30,16 +30,10 @@ const SETUP_STEPS = [
   { id: "service", label: "Install source service", detail: "systemd user unit" },
   { id: "linger", label: "You turn on linger", detail: LINGER_FIX },
 ];
-const INSTALLERS: readonly { name: string; path: string; status: "bound" | "not on this platform"; arguments: readonly string[] }[] = installers.map((installer) => ({
-  ...installer, status: installer.status === "bound" ? "bound" as const : "not on this platform" as const, arguments: [],
-}));
-
-const installersKey = sharedKey(INSTALLERS);
 const serviceActionKey = sharedKey<"install" | "remove" | "restart" | null>(null);
 const lingerMarkedKey = sharedKey(false);
 const agentPolicyKey = sharedKey(POLICY_SEED);
 const journalKey = sharedKey(JOURNAL_SEED);
-const checkingInstallerKey = sharedKey<string | null>(null);
 
 const updateLifecycleKey = (role: "source" | "follower") => sharedKey<UpdateLifecycle>({
   kind: "ready",
@@ -56,15 +50,12 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
   if (ws.role === "unconfigured") throw new Error("The demo requires a Source or Follower workspace.");
   const [, setInstalled] = useSharedState(serviceInstalledKey);
   const { serviceInstalled: installed, tunnelUp } = ws;
-  const [boundInstallers, setBoundInstallers] = useSharedState(installersKey);
   const [serviceAction, setServiceAction] = useSharedState(serviceActionKey);
   const readServiceAction = useSharedReader(serviceActionKey);
   const [since, setSince] = useSharedState(serviceSinceKey);
   const [lingerMarked, setLingerMarked] = useSharedState(lingerMarkedKey);
   const [policy, setPolicy] = useSharedState(agentPolicyKey);
   const [journal, setJournal] = useSharedState(journalKey);
-  const [checkingInstaller, setCheckingInstaller] = useSharedState(checkingInstallerKey);
-  const [checkedInstaller, setCheckedInstaller] = useState<string | null>(null);
   const [version, setVersion] = useSharedState(updateLifecycleKeys[ws.role]);
   const latestVersion = useRef(version);
   useLayoutEffect(() => { latestVersion.current = version; }, [version]);
@@ -146,26 +137,6 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
       harnessLabels: { codex: "codex 0.62", claude: "claude 2.1" },
       reload: () => toast("Agent settings refreshed", { description: "This demo uses the saved workspace policy." }),
       save: async (next) => { setPolicy(next); setSavedMessage("Policy and harness saved."); toast.success(`Agent policy saved${IN_DEMO}`); return true; },
-    },
-    installers: {
-      data: boundInstallers, loading: false, busy: checkingInstaller !== null, error: null,
-      checking: checkingInstaller, checked: checkedInstaller,
-      // The demo "finds" any method it lists as unbound, at a plausible path.
-      detected: INSTALLERS.filter((installer) => !boundInstallers.some((bound) => bound.name === installer.name) && installer.status === "bound")
-        .map((installer) => ({ method: installer.name as InstallerChoice["method"], executable: installer.path, arguments: [] })),
-      add: async (choice) => {
-        setBoundInstallers([...boundInstallers.filter((bound) => bound.name !== choice.method), { name: choice.method, path: choice.executable, status: "bound", arguments: choice.arguments }]);
-        setCheckedInstaller(choice.method);
-        toast.success(`${choice.method} installer added${IN_DEMO}`);
-        return true;
-      },
-      remove: (method) => { setBoundInstallers(boundInstallers.filter((bound) => bound.name !== method)); toast.success(`${method} installer removed${IN_DEMO}`); },
-      reload: () => toast("Installer bindings refreshed", { description: "This demo uses simulated installer bindings." }),
-      check: (method) => {
-        if (checkingInstaller) return;
-        setCheckingInstaller(method);
-        ws.later(() => { setCheckingInstaller(null); setCheckedInstaller(method); toast.success(`${method} check passed${IN_DEMO}`, { description: INSTALLERS.find((installer) => installer.name === method)?.path }); }, 600);
-      },
     },
     doctor: {
       data: checks, loading: false, busy: doctorRunning, error: null,

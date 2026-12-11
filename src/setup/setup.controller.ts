@@ -18,7 +18,6 @@ import {
   nodeRuntimeIsSupported,
 } from "../runtime/build-identity.ts";
 import { proveCredentialStorage } from "../runtime/readiness.ts";
-import { resolveCargoVersionProbe, rustupHomePath } from "../runtime/rustup-toolchain.ts";
 import type { SetupImportRequest } from "../cli/setup-commands.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
 import { runLockHolder, withRunLock } from "../synchronization/run-lock.ts";
@@ -305,7 +304,7 @@ const probeOsRelease = (
     catch: () => fail("setup inventory", "the OS release identity could not be read", "state"),
   });
 
-/** Probe Corepack without downloads, and Cargo through the selected installed toolchain. */
+/** Probe installer versions without letting Corepack or rustup trigger downloads. */
 const probeVersion = (
   machine: MachineState["Service"],
   executable: MachinePath,
@@ -314,19 +313,14 @@ const probeVersion = (
   MachineStateError
 > =>
   Effect.gen(function*() {
-    const { home } = yield* machine.userDirectories();
-    const probe = yield* resolveCargoVersionProbe(machine, executable, home);
-    if ("reason" in probe) return { ran: false, reason: probe.reason } as const;
     const result = yield* machine.runProcess({
-      executable: probe.executable,
+      executable,
       arguments: ["--version"],
       environment: [
         { name: "COREPACK_ENABLE_NETWORK", value: "0" },
         { name: "COREPACK_ENABLE_AUTO_PIN", value: "0" },
         { name: "COREPACK_ENABLE_DOWNLOAD_PROMPT", value: "0" },
         { name: "RUSTUP_AUTO_INSTALL", value: "0" },
-        { name: "RUSTUP_HOME", value: rustupHomePath(home) },
-        ...(probe.environment ?? []),
       ],
       timeoutMilliseconds: setupProcessTimeoutMilliseconds,
       maximumOutputBytes: maxSetupProcessBytes,
