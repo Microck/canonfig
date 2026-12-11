@@ -56,6 +56,10 @@ export class Enrollment extends Context.Service<Enrollment, FleetSource & {
   readonly getAuthorizedRevision: (
     credential: string,
     revisionId: string,
+    limits?: {
+      readonly maximumMetadataBytes?: number | undefined;
+      readonly maximumBundleBytes?: number | undefined;
+    },
   ) => Effect.Effect<RevisionBundle, EnrollmentError>;
   readonly revokeFollower: (
     follower: FollowerId,

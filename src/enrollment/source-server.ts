@@ -1,5 +1,5 @@
 import { FleetReport, MachineHealthReport, type SignedFleetDirective } from "../domain/fleet-update.ts";
-import { defaultMaximumMetadataBytes } from "../domain/transport-limits.ts";
+import { defaultMaximumBundleBytes, defaultMaximumMetadataBytes } from "../domain/transport-limits.ts";
 import type { ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import { isIP, Socket, type AddressInfo } from "node:net";
@@ -57,7 +57,6 @@ import { readSourceLook } from "./source-look.ts";
 
 const maximumRequestBytes = 64 * 1024;
 
-const defaultMaximumBundleBytes = 64 * 1024 * 1024;
 const AddressInfoSchema = Schema.Struct({
   address: Schema.String,
   family: Schema.String,
@@ -481,6 +480,7 @@ const startSourceServerScoped = (
               enrollment.getAuthorizedRevision(
                 bearerCredential(request.headers.authorization),
                 decodeURIComponent(revisionMatch[1]!),
+                { maximumMetadataBytes, maximumBundleBytes },
               ),
             );
             if (Buffer.byteLength(JSON.stringify(bundle.metadata)) > maximumMetadataBytes) {

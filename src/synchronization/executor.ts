@@ -164,6 +164,7 @@ const verificationCompatibleWithDesired = (
 export const executionContexts = (
   input: SynchronizationRunInput,
   limits: SynchronizationExecutionLimits,
+  onPartialApplied?: (record: AppliedResourceRecord) => Effect.Effect<void, StateRepositoryError>,
 ): Effect.Effect<ReadonlyArray<ActionState>, SynchronizationExecutionInputError> =>
   Effect.gen(function*() {
     yield* validateLimits(limits);
@@ -266,6 +267,8 @@ export const executionContexts = (
           verification: desiredEntry.verification,
           artifacts,
           limits,
+          applied: priorApplied,
+          onPartialApplied,
           previouslyHeldSecrets: priorApplied?.ownership === "ConfigKeys" && priorApplied.holdsSecrets === true
             ? true
             : undefined,
@@ -459,6 +462,7 @@ const agentActionResult = (
       } satisfies ActionResult;
     }
 
+    input.onMutationStarted?.(state.action.resource);
     const outcome = yield* resolution.resolve({
       policy: agent.policy,
       task,
@@ -534,6 +538,7 @@ export const executeSynchronizationAction = (
 
     return yield* Effect.gen(function*() {
       const prepared = yield* prepareResourceAction(state.context);
+      if (state.action.kind !== "no-op") input.onMutationStarted?.(state.action.resource);
       yield* prepared.execute;
       if (detail.kind === "remove-resource") {
         return {
@@ -803,6 +808,76 @@ export type ResourceCommittedChange =
   | { readonly kind: "applied"; readonly record: AppliedResourceRecord }
   | { readonly kind: "removed"; readonly resource: ResourceId };
 
+/**
+ * Clean abandoned Canonfig staging entries (`.cf-*.tmp`, `.cf-*.guard`)
+ * around previously applied resources and extra managed directories before
+ * observing targets under the run lock.
+ */
+export const cleanupAbandonedStagingEntries = (
+  appliedResources: ReadonlyArray<AppliedResourceRecord>,
+  extraDirectories: ReadonlyArray<string> = [],
+): Effect.Effect<ReadonlyArray<string>, MachineStateError, MachineState> =>
+  Effect.gen(function*() {
+    const machine = yield* MachineState;
+    const directories = new Map<string, {
+      readonly directory: MachinePath;
+      readonly authored: boolean;
+      recursive: boolean;
+    }>();
+    const include = (directory: MachinePath, recursive: boolean, authored = false): void => {
+      const key = `${directory.platform}:${directory.platform === "windows"
+        ? directory.absolute.toLowerCase()
+        : directory.absolute}`;
+      const existing = directories.get(key);
+      if (existing === undefined) {
+        directories.set(key, { directory, authored, recursive });
+      } else {
+        existing.recursive = !existing.authored && (existing.recursive || recursive);
+      }
+    };
+    for (const record of appliedResources) {
+      if (record.target === undefined) continue;
+      if (
+        record.kind !== "file"
+        && record.kind !== "config"
+        && record.kind !== "directory"
+        && record.kind !== "skill"
+      ) {
+        continue;
+      }
+      const target = yield* machine.normalizePath({ path: record.target });
+      const paths = target.platform === "windows" ? win32 : posix;
+      const authored = classifyAuthoredResourceId(record.resource) !== "other";
+      include({ platform: target.platform, absolute: paths.dirname(target.absolute) }, false, authored);
+      if (record.ownership === "DirectoryEntries") {
+        include(target, !authored, authored);
+        if (authored) {
+          for (const entry of record.ownedFiles) {
+            const parts = entry.path.split(/[\\/]/u);
+            let absolute = target.absolute;
+            for (const part of parts.slice(0, -1)) {
+              absolute = paths.join(absolute, part);
+              include({ platform: target.platform, absolute }, false, authored);
+            }
+          }
+        }
+      }
+    }
+    for (const extra of extraDirectories) {
+      const directory = yield* machine.normalizePath({ path: extra });
+      include(directory, false, false);
+    }
+    const removed: Array<string> = [];
+    for (const { directory, authored, recursive } of directories.values()) {
+      const entries = yield* machine.removeTemporaryEntries({ directory, recursive }).pipe(
+        Effect.catchTag("MachineFilesystemError", (error) =>
+          authored && /\bENOENT\b/u.test(error.message) ? Effect.succeed([]) : Effect.fail(error)),
+      );
+      removed.push(...entries);
+    }
+    return removed;
+  });
+
 export const executeSynchronizationPlan = (
   input: SynchronizationRunInput,
   onResourceCommitted?: (change: ResourceCommittedChange) => Effect.Effect<void, StateRepositoryError>,
@@ -812,7 +887,10 @@ export const executeSynchronizationPlan = (
   MachineState
 > =>
   Effect.gen(function*() {
-    const states = yield* executionContexts(input, executionLimits(input));
+    const onPartialApplied = onResourceCommitted === undefined
+      ? undefined
+      : (record: AppliedResourceRecord) => onResourceCommitted({ kind: "applied", record });
+    const states = yield* executionContexts(input, executionLimits(input), onPartialApplied);
     const verified = new Set<ResourceId>();
     const appliedByResource = new Map<ResourceId, AppliedResourceRecord>();
     const removedResources = new Set<ResourceId>();

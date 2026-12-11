@@ -1671,13 +1671,13 @@ const makeRepository = Effect.gen(function*() {
               ${snapshot}, ${takeover.backup._tag},
               ${takeover.run}, ${takeover.takenOverAt}, ${takeover._tag})
             ON CONFLICT(harness, surface) DO UPDATE SET
-              root = excluded.root,
               snapshot = excluded.snapshot,
               backup_mode = excluded.backup_mode,
-              run_id = excluded.run_id,
-              taken_over_at = excluded.taken_over_at,
               phase = excluded.phase
-              WHERE harness_takeovers.phase = 'Reserved'
+              WHERE harness_takeovers.run_id = excluded.run_id
+                AND harness_takeovers.root = excluded.root
+                AND (harness_takeovers.backup_mode = 'Pending'
+                  OR (harness_takeovers.backup_mode = excluded.backup_mode AND harness_takeovers.snapshot IS excluded.snapshot))
             RETURNING harness
           `;
           if (written.length !== 1) return yield* new InvalidRunTransitionError({
@@ -1771,17 +1771,21 @@ const makeRepository = Effect.gen(function*() {
         }
         const record = change.record;
         yield* sql`
-          INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json)
-          VALUES (${follower}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)})
+          INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json, run_id)
+          VALUES (${follower}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)}, ${run})
           ON CONFLICT(follower_id, resource_id) DO UPDATE SET
             revision_id = excluded.revision_id, digest = excluded.digest,
-            applied_at = excluded.applied_at, record_json = excluded.record_json
+            applied_at = excluded.applied_at, record_json = excluded.record_json,
+            run_id = excluded.run_id
         `;
         const projection = parseSurfaceResourceId(record.resource);
         if (projection !== undefined) {
+          // Promote any Reserved takeover for this surface (including one
+          // captured by an earlier interrupted run) while preserving its
+          // original pre-Canonfig Takeover Snapshot reference.
           yield* sql`
             UPDATE harness_takeovers SET phase = 'Owned'
-            WHERE run_id = ${run} AND harness = ${projection.harness} AND
+            WHERE phase = 'Reserved' AND harness = ${projection.harness} AND
               CASE WHEN instr(surface, '#') > 0 THEN substr(surface, 1, instr(surface, '#') - 1) ELSE surface END = ${projection.surface}
           `;
         }
@@ -1852,20 +1856,29 @@ const makeRepository = Effect.gen(function*() {
         }
         for (const record of input.appliedResources) {
           yield* sql`
-            INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json)
-            VALUES (${input.follower}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)})
+            INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json, run_id)
+            VALUES (${input.follower}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)}, ${input.id})
             ON CONFLICT(follower_id, resource_id) DO UPDATE SET
               revision_id = excluded.revision_id, digest = excluded.digest,
-              applied_at = excluded.applied_at, record_json = excluded.record_json
+              applied_at = excluded.applied_at, record_json = excluded.record_json,
+              run_id = excluded.run_id
           `;
           const projection = parseSurfaceResourceId(record.resource);
           if (projection !== undefined) {
             yield* sql`
               UPDATE harness_takeovers SET phase = 'Owned'
-              WHERE run_id = ${input.id} AND harness = ${projection.harness} AND
+              WHERE phase = 'Reserved' AND harness = ${projection.harness} AND
                 CASE WHEN instr(surface, '#') > 0 THEN substr(surface, 1, instr(surface, '#') - 1) ELSE surface END = ${projection.surface}
             `;
           }
+        }
+        if (input.outcome.outcome === "Converged") {
+          yield* sql`
+            UPDATE applied_resources SET run_id = ${input.id}
+            WHERE follower_id = ${input.follower}
+              AND run_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM synchronization_runs WHERE id = applied_resources.run_id)
+          `;
         }
         if (input.recordDeploymentReceipt === true) {
           yield* sql`
@@ -2008,20 +2021,43 @@ const makeRepository = Effect.gen(function*() {
   );
   const latestCompletedRun = Effect.fn("StateRepository.latestCompletedRun")(function*(follower: FollowerIdType) {
     const rows = yield* sql`
-      SELECT id, revision_id, outcome_json
+      SELECT id, revision_id, outcome_json, completed_at
       FROM synchronization_runs
       WHERE follower_id = ${follower}
       ORDER BY completed_at DESC, rowid DESC
       LIMIT 1
     `.pipe(Effect.mapError(sqlError("load latest completed run")));
     const [row] = yield* decodeRows(
-      Schema.Struct({ id: RunId, revision_id: ProfileRevisionId, outcome_json: Schema.String }),
+      Schema.Struct({
+        id: RunId,
+        revision_id: ProfileRevisionId,
+        outcome_json: Schema.String,
+        completed_at: Schema.String,
+      }),
       rows, "latest completed run", follower,
     );
     if (row === undefined) return undefined;
     const outcome = yield* parseJson(SynchronizationOutcomeSchema, row.outcome_json, "run outcome", row.id);
-    return { run: row.id, revision: row.revision_id, outcome };
+    return { run: row.id, revision: row.revision_id, outcome, completedAt: row.completed_at };
   });
+
+  const hasIncompleteResourceCommits = Effect.fn("StateRepository.hasIncompleteResourceCommits")(
+    function*(follower: FollowerIdType): Effect.fn.Return<boolean, StateRepositoryError> {
+      const count = yield* statusCount(
+        sql,
+        sql`
+          SELECT COUNT(*) AS count
+          FROM applied_resources
+          WHERE follower_id = ${follower}
+            AND run_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM synchronization_runs WHERE id = applied_resources.run_id)
+        `,
+        "incomplete resource commits",
+        follower,
+      );
+      return count > 0;
+    },
+  );
 
   const loadRunEvidence = Effect.fn("StateRepository.loadRunEvidence")(
     function*(run: RunIdType): Effect.fn.Return<RunEvidenceSummary | undefined, StateRepositoryError> {
@@ -2185,6 +2221,7 @@ const makeRepository = Effect.gen(function*() {
     latestDeploymentReceipt,
     loadRevisionApproval,
     latestCompletedRun,
+    hasIncompleteResourceCommits,
     loadRunEvidence,
     loadState,
   });

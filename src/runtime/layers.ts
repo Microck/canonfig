@@ -1388,10 +1388,11 @@ const followerCommandsLayer = (
                     tunnel: tunnelReport,
                   };
                 }
-                const [state, appliedResources, lastRun] = yield* Effect.all([
+                const [state, appliedResources, lastRun, hasIncompleteCommits] = yield* Effect.all([
                   mapFailure(repository.loadState(configuration.follower.id)),
                   mapFailure(repository.loadAppliedResources(configuration.follower.id)),
                   mapFailure(repository.latestCompletedRun(configuration.follower.id)),
+                  mapFailure(repository.hasIncompleteResourceCommits(configuration.follower.id)),
                 ]);
                 const revisions = [...new Set(
                   appliedResources.map((resource) => resource.revision),
@@ -1425,7 +1426,14 @@ const followerCommandsLayer = (
                       ? { reached: false, detail: rollbackRecoveryDetail } : lifecycle.enrolled,
                     converged: followerConvergence(
                       lifecycle.converged,
-                      lastRun?.outcome.outcome,
+                      lastRun === undefined
+                        ? undefined
+                        : {
+                          revision: lastRun.revision,
+                          outcome: lastRun.outcome.outcome,
+                          completedAt: lastRun.completedAt,
+                        },
+                      hasIncompleteCommits,
                     ),
                   },
                   tunnel: tunnelReport,

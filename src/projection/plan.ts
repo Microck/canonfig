@@ -839,7 +839,11 @@ export const buildProjection = (
     }
     const excludedSkills = new Set(loaded.local.excludeSkills);
     const model = { ...loaded.model, harnesses: loaded.model.harnesses.filter((harness) => !held.includes(harness)) };
-    const projected = yield* projectSurfaces({ ...loaded, model }, context, ownedTakeovers, excludedSkills);
+    // Keep pinned roots and pre-Canonfig Takeover Snapshots for both Owned and
+    // Reserved takeovers so retrying after an interrupted or partial first
+    // takeover never overwrites the original backup with already-modified files.
+    const projected = yield* projectSurfaces({ ...loaded, model }, context, takeovers, excludedSkills);
+    const snapshotted = new Set(takeovers.map((takeover) => `${takeover.harness}\0${takeover.surface}`));
     const owned = new Set(ownedTakeovers.map((takeover) => `${takeover.harness}\0${takeover.surface}`));
     const isHeldHarness = heldResource([...held, ...loaded.local.excludeHarnesses], context, loaded.model);
     // A resource this machine excludes (as `restore` does) keeps its outputs and ownership too.
@@ -935,7 +939,9 @@ export const buildProjection = (
         // Claims covering every key leave nothing to write or give back.
         if (entry.content.kind === "config" && entry.content.keys.length === 0 && releases.length === 0) continue;
       }
-      const pending = takeoverUnits(entry).filter((unit) => !owned.has(`${unit.harness}\0${unit.surface}`));
+      const allUnits = takeoverUnits(entry);
+      const pending = allUnits.filter((unit) => !snapshotted.has(`${unit.harness}\0${unit.surface}`));
+      const alreadyOwned = allUnits.some((unit) => owned.has(`${unit.harness}\0${unit.surface}`));
       units.push(...pending);
       const previousTarget = applied.get(id)?.target;
       if (previousTarget !== undefined && previousTarget !== entry.surface.target) {
@@ -948,7 +954,7 @@ export const buildProjection = (
       }
       // A surface shared with the machine keeps its policy from the first
       // write on: append-local never replaces what Canonfig did not write.
-      const policy = entry.appendLocal ? "append-local" : pending.length > 0 ? "replace" : "replace-if-unmodified";
+      const policy = entry.appendLocal ? "append-local" : !alreadyOwned ? "replace" : "replace-if-unmodified";
       const content = entry.content;
       if (content.kind === "file") {
         built.push(fileResource(id, entry.surface.target, policy, bytesOf(content.content), content.executable ?? false));
@@ -967,7 +973,7 @@ export const buildProjection = (
         // them: removing a locally edited key must still report drift.
         const previous = applied.get(id);
         const anyOwned = (previous?.ownership === "ConfigKeys" && previous.ownedKeys.length > 0)
-          || takeoverUnits(entry).length > pending.length;
+          || alreadyOwned;
         // Only authored resources take `fromSecret`; harness settings keep their values as written.
         const resolved = entry.harness === resourcesOwner
           ? yield* resolveResourceSecrets(entry.surface.id, entry.surface.target, content.keys)

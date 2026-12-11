@@ -104,7 +104,7 @@ export const relativePathAncestors = (
   return ancestors;
 };
 
-const directoryDigest = sha256Hex("canonfig:directory");
+export const directoryDigest = sha256Hex("canonfig:directory");
 
 export const desiredDirectoryEntries = (
   desired: Extract<DesiredResource, { readonly kind: "directory" | "skill" }>,

@@ -204,7 +204,11 @@ export class StateRepository extends Context.Service<StateRepository, {
     readonly run: RunId;
     readonly revision: ProfileRevisionId;
     readonly outcome: SynchronizationOutcome;
+    readonly completedAt: string;
   } | undefined, StateRepositoryError>;
+  readonly hasIncompleteResourceCommits: (
+    follower: FollowerId,
+  ) => Effect.Effect<boolean, StateRepositoryError>;
   readonly loadRunEvidence: (
     run: RunId,
   ) => Effect.Effect<RunEvidenceSummary | undefined, StateRepositoryError>;

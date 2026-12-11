@@ -1,14 +1,19 @@
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 import { dirname, posix, win32 } from "node:path";
 
 import { ToolRecipeRef } from "../domain/resource.ts";
-import type { PlannedAction } from "../domain/synchronization.ts";
+import {
+  createAppliedResourceRecord,
+  type AppliedDirectoryEntry,
+  type PlannedAction,
+} from "../domain/synchronization.ts";
 import type { MachineStateError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { FileIdentity, MachinePath } from "../machine/machine-state.types.ts";
+import { directoryEntriesDigest } from "../profile/profile-codec.ts";
 import { installBinaryArtifact } from "./binary-artifact.ts";
 import { secretConfigMode } from "./config-codec.ts";
-import { relativePathAncestors } from "./resource-plans.ts";
+import { directoryDigest, relativePathAncestors } from "./resource-plans.ts";
 import {
   appendLocalOutput,
   artifact,
@@ -204,6 +209,35 @@ const prepareMirror = (
       const activeMachine = yield* MachineState;
       const rootMode = desired.mode ?? 0o700;
       const traversableRootMode = rootMode | 0o700;
+      const priorApplied = context.applied?.ownership === "DirectoryEntries"
+        ? context.applied
+        : undefined;
+      const currentEntries = priorApplied === undefined || context.onPartialApplied === undefined
+        ? undefined
+        : new Map<string, AppliedDirectoryEntry>(
+          priorApplied.ownedFiles.map((entry) => [entry.path, entry]),
+        );
+      let currentRootMode = priorApplied?.mode;
+      const persistProgress = () => {
+        if (currentEntries === undefined || priorApplied === undefined || context.onPartialApplied === undefined) {
+          return Effect.void;
+        }
+        const entries = [...currentEntries.values()].sort((left, right) => left.path.localeCompare(right.path));
+        const digest = directoryEntriesDigest(entries);
+        return Clock.currentTimeMillis.pipe(
+          Effect.flatMap((milliseconds) => {
+            const record = createAppliedResourceRecord({
+              resource: context.resource,
+              revision: priorApplied.revision,
+              digest,
+              appliedAt: new Date(milliseconds).toISOString(),
+              desired: currentRootMode === undefined ? desired : { ...desired, mode: currentRootMode },
+              ownedFiles: entries,
+            });
+            return record === undefined ? Effect.void : context.onPartialApplied!(record);
+          }),
+        );
+      };
       const rootKind = yield* activeMachine.inspectPath(root).pipe(
         Effect.catchTag("MachineFilesystemError", (error) =>
           error.message.includes("ENOENT") ? Effect.succeed(undefined) : Effect.fail(error)),
@@ -213,6 +247,10 @@ const prepareMirror = (
       }
       yield* activeMachine.ensureDirectory({ path: root, mode: traversableRootMode });
       yield* activeMachine.setPermissions({ path: root, mode: traversableRootMode });
+      if (currentRootMode !== undefined && currentRootMode !== traversableRootMode) {
+        currentRootMode = traversableRootMode;
+        yield* persistProgress();
+      }
       const rootIdentity = (yield* activeMachine.inspectPath(root)).identity;
       const orderedDirectories = [...desiredDirectories.values()].sort((left, right) =>
         left.path.split("/").length - right.path.split("/").length
@@ -244,6 +282,11 @@ const prepareMirror = (
           const writableMode = permissions.mode | 0o700;
           if (writableMode !== permissions.mode) {
             yield* activeMachine.setPermissions({ path, identity: current.identity, mode: writableMode });
+            const existing = currentEntries?.get(relative);
+            if (existing !== undefined && existing.objectKind === "directory") {
+              currentEntries!.set(relative, { ...existing, executable: true, mode: writableMode });
+              yield* persistProgress();
+            }
           }
         }
       }
@@ -256,14 +299,32 @@ const prepareMirror = (
           path: byRelative.get(relative)!,
           mutation: { kind: "remove" },
         });
+        if (currentEntries !== undefined) {
+          const prefix = `${relative}/`;
+          for (const key of currentEntries.keys()) {
+            if (key === relative || key.startsWith(prefix)) currentEntries.delete(key);
+          }
+          yield* persistProgress();
+        }
       }
       for (const directory of orderedDirectories) {
+        const widenedMode = directory.mode | 0o700;
         const prepared = yield* activeMachine.mutateWithinRoot({
           root,
           path: byRelative.get(directory.path)!,
-          mutation: { kind: "directory", mode: directory.mode | 0o700 },
+          mutation: { kind: "directory", mode: widenedMode },
         });
         if (prepared) directoryIdentities.set(directory.path, prepared);
+        if (currentEntries !== undefined) {
+          currentEntries.set(directory.path, {
+            path: directory.path,
+            digest: directoryDigest,
+            executable: true,
+            mode: widenedMode,
+            objectKind: "directory",
+          });
+          yield* persistProgress();
+        }
       }
       const orderedAdds = adds
         .filter((relative) => !desiredDirectories.has(relative))
@@ -284,6 +345,17 @@ const prepareMirror = (
             }
             : { kind: "symlink", target: desiredFile.symlinkTo },
         });
+        if (currentEntries !== undefined) {
+          currentEntries.set(relative, {
+            path: relative,
+            digest: desiredFile.digest,
+            executable: desiredFile.executable,
+            mode: desiredFile.mode,
+            objectKind: desiredFile.symlinkTo === undefined ? "regular" : "symlink",
+            symlinkTo: desiredFile.symlinkTo,
+          });
+          yield* persistProgress();
+        }
       }
       const finalDirectoryModes = deepestPathFirst(
         [
@@ -298,8 +370,21 @@ const prepareMirror = (
           identity: directoryIdentities.get(directory.path),
           mode: directory.mode,
         });
+        const existing = currentEntries?.get(directory.path);
+        if (existing !== undefined && existing.objectKind === "directory") {
+          currentEntries!.set(directory.path, {
+            ...existing,
+            executable: (directory.mode & 0o100) !== 0,
+            mode: directory.mode,
+          });
+          yield* persistProgress();
+        }
       }
       yield* activeMachine.setPermissions({ path: root, identity: rootIdentity, mode: rootMode });
+      if (currentRootMode !== undefined && currentRootMode !== rootMode) {
+        currentRootMode = rootMode;
+        yield* persistProgress();
+      }
     });
     return { execute };
   });

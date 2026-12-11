@@ -16,6 +16,7 @@ import type { KeyObject } from "node:crypto";
 
 import { Effect, Layer, Redacted, Schema } from "effect";
 import { sourceEndpointUrl } from "./tailnet.ts";
+import { defaultMaximumBundleBytes, defaultMaximumMetadataBytes } from "../domain/transport-limits.ts";
 
 import {
   CertificateFingerprint,
@@ -58,6 +59,7 @@ import {
   InvalidFollowerCredentialError,
   RevokedFollowerCredentialError,
   SourceNotInitializedError,
+  TransportSizeLimitError,
   TransportIntegrityError,
   TransportResourceNotFoundError,
   type EnrollmentError,
@@ -967,7 +969,14 @@ const makeEnrollment = Effect.gen(function*() {
 
   const getAuthorizedRevision = Effect.fn(
     "Enrollment.getAuthorizedRevision",
-  )(function*(credential: string, revisionId: string) {
+  )(function*(
+    credential: string,
+    revisionId: string,
+    limits?: {
+      readonly maximumMetadataBytes?: number | undefined;
+      readonly maximumBundleBytes?: number | undefined;
+    },
+  ) {
     const { revisions, groups } = yield* authorizedRevisions(credential);
     const revision = revisions.find((candidate) => candidate.id === revisionId);
     if (revision === undefined) {
@@ -1011,15 +1020,66 @@ const makeEnrollment = Effect.gen(function*() {
       metadataDigest,
       signature,
     };
+    const maximumMetadataBytes = limits?.maximumMetadataBytes ?? defaultMaximumMetadataBytes;
+    const maximumBundleBytes = limits?.maximumBundleBytes ?? defaultMaximumBundleBytes;
+    const metadataBytes = Buffer.byteLength(JSON.stringify(metadata));
+    if (metadataBytes > maximumMetadataBytes) {
+      return yield* new TransportSizeLimitError({
+        artifact: "revision-metadata",
+        limit: maximumMetadataBytes,
+      });
+    }
+    const blobSizes = new Map<typeof BlobId.Type, number>();
+    for (const resource of resources) {
+      const entries = resource.spec.kind === "file"
+        ? [resource.spec]
+        : resource.spec.kind === "skill"
+        ? resource.spec.files
+        : [];
+      for (const entry of entries) {
+        if (!blobSizes.has(entry.blob)) blobSizes.set(entry.blob, entry.bytes);
+      }
+    }
     const authorizedBlobIds = [...new Set(resources.flatMap((resource) => resource.blobs))];
+    // Bound exact serialized JSON bundle bytes before reading or base64-encoding
+    // any blob payload from SQLite: {"metadata":<metadata>,"blobs":{<entries>}}.
+    let estimatedBytes = metadataBytes + '{"metadata":,"blobs":{}}'.length;
+    for (let index = 0; index < authorizedBlobIds.length; index += 1) {
+      const blobId = authorizedBlobIds[index]!;
+      const rawBytes = blobSizes.get(blobId) ?? 0;
+      const encodedBytes = Math.ceil(rawBytes / 3) * 4;
+      estimatedBytes += (index === 0 ? 0 : 1) + blobId.length + 5 + encodedBytes;
+      if (estimatedBytes > maximumBundleBytes) {
+        return yield* new TransportSizeLimitError({
+          artifact: "revision-bundle",
+          limit: maximumBundleBytes,
+        });
+      }
+    }
+    if (estimatedBytes > maximumBundleBytes) {
+      return yield* new TransportSizeLimitError({
+        artifact: "revision-bundle",
+        limit: maximumBundleBytes,
+      });
+    }
     const storedBlobs = yield* repository.readRevisionBlobs(authorizedBlobIds).pipe(
       Effect.mapError(repositoryError("read authorized revision blobs")),
     );
     const blobs: Record<string, string> = {};
-    for (const blobId of authorizedBlobIds) {
+    let actualBytes = metadataBytes + '{"metadata":,"blobs":{}}'.length;
+    for (let index = 0; index < authorizedBlobIds.length; index += 1) {
+      const blobId = authorizedBlobIds[index]!;
       const content = storedBlobs.get(blobId);
       if (content === undefined) {
         return yield* new TransportResourceNotFoundError({ resource: "blob" });
+      }
+      const encodedBytes = Math.ceil(content.byteLength / 3) * 4;
+      actualBytes += (index === 0 ? 0 : 1) + blobId.length + 5 + encodedBytes;
+      if (actualBytes > maximumBundleBytes) {
+        return yield* new TransportSizeLimitError({
+          artifact: "revision-bundle",
+          limit: maximumBundleBytes,
+        });
       }
       blobs[blobId] = Buffer.from(content).toString("base64");
     }

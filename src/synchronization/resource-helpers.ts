@@ -3,7 +3,8 @@ import { win32, posix } from "node:path";
 
 import { classifyAuthoredResourceId, type RunId } from "../domain/brand.ts";
 import type { PublishedResource, VerificationInput } from "../domain/profile.ts";
-import { checkTextWriteTransition, type PlannedAction } from "../domain/synchronization.ts";
+import { checkTextWriteTransition, type AppliedResourceRecord, type PlannedAction } from "../domain/synchronization.ts";
+import type { StateRepositoryError } from "../state/state-repository.errors.ts";
 import { composeTextFile, parseTextComposition, sourceTextIssue } from "../domain/text-composition.ts";
 import type { MachineStateError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
@@ -37,6 +38,8 @@ export interface ResourceExecutionContext {
   readonly verification: VerificationInput;
   readonly artifacts: ReadonlyMap<string, SynchronizationArtifact>;
   readonly limits: SynchronizationExecutionLimits;
+  readonly applied?: AppliedResourceRecord | undefined;
+  readonly onPartialApplied?: ((record: AppliedResourceRecord) => Effect.Effect<void, StateRepositoryError>) | undefined;
   readonly previouslyHeldSecrets?: boolean | undefined;
   readonly previousSchedule?: SyncSchedule | undefined;
   /**
@@ -48,7 +51,7 @@ export interface ResourceExecutionContext {
 }
 
 export interface PreparedResourceAction {
-  readonly execute: Effect.Effect<void, SynchronizationExecutionInputError | MachineStateError, MachineState>;
+  readonly execute: Effect.Effect<void, SynchronizationExecutionInputError | MachineStateError | StateRepositoryError, MachineState>;
 }
 
 export const encoder = new TextEncoder();

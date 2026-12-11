@@ -9,6 +9,7 @@ import {
   executionRevision,
   preflightDisk,
   preflightPathLengths,
+  removeRunTemporaryEntries,
 } from "./executor.ts";
 import { RunOutcomeFollowUpError } from "./synchronization.errors.ts";
 import { Synchronization } from "./synchronization.service.ts";
@@ -31,6 +32,9 @@ const makeSynchronization = Effect.gen(function*() {
           Effect.provideService(MachineState, machine),
         );
         yield* preflightDisk(input).pipe(Effect.provideService(MachineState, machine));
+        yield* removeRunTemporaryEntries(input.plan.actions, input.id).pipe(
+          Effect.provideService(MachineState, machine),
+        );
 
         const result = yield* executeSynchronizationPlan(
           {

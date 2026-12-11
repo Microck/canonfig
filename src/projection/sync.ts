@@ -5,14 +5,17 @@ import { dirname, join } from "node:path";
 import { Effect, Schema } from "effect";
 
 import { parseSurfaceResourceId, resourcesOwner, RunId, surfaceResourceId } from "../domain/brand.ts";
-import type { FollowerId, RunId as RunIdType } from "../domain/brand.ts";
+import type { FollowerId, ResourceId, RunId as RunIdType } from "../domain/brand.ts";
 import { checkTextWriteTransition, localProjectionFollower, type SynchronizationOutcome } from "../domain/synchronization.ts";
 import { composeTextFile, parseTextComposition } from "../domain/text-composition.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { sha256BytesHex } from "../profile/profile-codec.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
 import { editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
-import { defaultSynchronizationExecutionLimits } from "../synchronization/executor.ts";
+import {
+  cleanupAbandonedStagingEntries,
+  defaultSynchronizationExecutionLimits,
+} from "../synchronization/executor.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { synchronizationReviewDigest } from "../synchronization/planner.ts";
 import { SynchronizationPlanChangedError } from "../synchronization/synchronization.errors.ts";
@@ -83,12 +86,13 @@ export const finishProjectionRun = (
   run: RunIdType,
   outcome: SynchronizationOutcome,
   revision: PlanningLocalRevision,
+  attemptedMutations: ReadonlySet<ResourceId> = new Set(),
 ) =>
   Effect.gen(function*() {
     const backups = backupsOf(statePath);
     const snapshotDeleted = outcome.outcome === "Converged"
       ? false
-      : yield* releaseUnappliedTakeovers(statePath, follower, run);
+      : yield* releaseUnappliedTakeovers(statePath, follower, run, attemptedMutations);
     if (revision.origin === "snapshot" && outcome.outcome === "Converged") {
       yield* finishRestore(statePath, revision);
     }
@@ -97,12 +101,18 @@ export const finishProjectionRun = (
   });
 
 /**
- * Release takeover rows and drop Takeover Snapshot entries for surfaces that a
- * run reserved before stopping early (Human Action Required, Follower Drift,
- * or Failed) without applying. Surfaces that already applied stay taken over
- * and keep their Takeover Snapshot entries so `canonfig restore` can undo them.
+ * Release takeover rows and drop Takeover Snapshot entries ONLY for surfaces
+ * that this run reserved and never started mutating (for example skipped after
+ * an earlier failure, drift, or preparation error). Surfaces whose mutation
+ * started or verified keep their reservation and original pre-Canonfig Takeover
+ * Snapshot so retry or `canonfig restore` never loses the original copy.
  */
-export const releaseUnappliedTakeovers = (statePath: string, follower: FollowerId, run: RunIdType) =>
+export const releaseUnappliedTakeovers = (
+  statePath: string,
+  follower: FollowerId,
+  run: RunIdType,
+  attemptedMutations: ReadonlySet<ResourceId> = new Set(),
+) =>
   Effect.gen(function*() {
     const repository = yield* StateRepository;
     const applied = new Map((yield* repository.loadAppliedResources(follower)).map((record) => [record.resource, record]));
@@ -110,6 +120,7 @@ export const releaseUnappliedTakeovers = (statePath: string, follower: FollowerI
       if (takeover.run !== run) return [];
       const hash = takeover.surface.indexOf("#");
       const resource = surfaceResourceId(takeover.harness, hash < 0 ? takeover.surface : takeover.surface.slice(0, hash));
+      if (attemptedMutations.has(resource)) return [];
       const record = applied.get(resource);
       const owned = record !== undefined && (hash < 0 || (record.ownership === "ConfigKeys" && record.ownedKeys.includes(takeover.surface.slice(hash + 1))));
       return owned ? [] : [{ harness: takeover.harness, surface: takeover.surface }];
@@ -321,6 +332,7 @@ export const runProjection = (input: ProjectionRunInput) =>
       takenOverAt: startedAt,
       backup: snapshot === undefined ? { _tag: "Disabled" as const } : { _tag: "Snapshot" as const, id: snapshot },
     })));
+    const attemptedMutations = new Set<ResourceId>();
     const outcome = yield* synchronization.run({
       id: run,
       plan: planned.plan,
@@ -330,8 +342,18 @@ export const runProjection = (input: ProjectionRunInput) =>
       agent: input.agent,
       agentResolution: input.agentResolution,
       limits: input.limits,
+      onMutationStarted: (resource) => {
+        attemptedMutations.add(resource);
+      },
     });
-    const finished = yield* finishProjectionRun(input.statePath, input.follower, run, outcome, planned.revision);
+    const finished = yield* finishProjectionRun(
+      input.statePath,
+      input.follower,
+      run,
+      outcome,
+      planned.revision,
+      attemptedMutations,
+    );
     return { outcome, snapshot: finished.snapshotDeleted ? undefined : snapshot };
   });
 
@@ -419,6 +441,12 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
   const context = yield* rootContext(options.environment);
   const takeovers = yield* repository.loadHarnessTakeovers();
   const applied = yield* repository.loadAppliedResources(localProjectionFollower);
+  if (mode === "apply") {
+    yield* cleanupAbandonedStagingEntries(applied, [
+      loaded.model.folder,
+      ...takeovers.map((entry) => entry.root),
+    ]);
+  }
   const installed = new Set((yield* detectHarnesses(context, loaded.model.folder))
     .filter((entry) => entry.installed)
     .map((entry) => entry.harness));
@@ -469,6 +497,11 @@ export const restoreLocal = Effect.fn("LocalProjection.restore")(function*(
   const repository = yield* StateRepository;
   const snapshot = yield* readSnapshot(backupsOf(statePath), requested);
   const applied = yield* repository.loadAppliedResources(follower);
+  const takeovers = yield* repository.loadHarnessTakeovers();
+  yield* cleanupAbandonedStagingEntries(applied, [
+    folderOf(statePath),
+    ...takeovers.map((entry) => entry.root),
+  ]);
   const planned = yield* planRestore(snapshot, applied, follower);
   if (planned.folderEntries.length > 0 && follower !== localProjectionFollower) {
     return yield* new ProjectionHumanActionError({
@@ -515,12 +548,16 @@ export const importLocal = Effect.fn("LocalProjection.import")(function*(
       message: "is an enrolled Follower Machine's mirror of the Source, so an import cannot write it. Import on the Source or on a machine that is not enrolled, or run 'canonfig follower unenroll' first",
     });
   }
+  const applied = yield* repository.loadAppliedResources(localProjectionFollower);
+  if (mode === "apply") {
+    yield* cleanupAbandonedStagingEntries(applied, [folderOf(statePath)]);
+  }
   const planned = yield* planImport({
     folder: folderOf(statePath),
     archive,
     replace,
     expectKey,
-    appliedResources: yield* repository.loadAppliedResources(localProjectionFollower),
+    appliedResources: applied,
   });
   const harnesses = [...new Set(planned.archive.harnessFiles.map((file) => file.harness!))].sort();
   const signer = planned.archive.signer ?? "unsigned";

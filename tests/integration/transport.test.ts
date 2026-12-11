@@ -934,3 +934,38 @@ it("serves admitted revisions with an explicitly increased Source metadata limit
   }));
   expect(metadata.id).toBe(published.revision.id);
 });
+
+it("rejects oversized revision bundles before reading blob bytes from storage", async () => {
+  const setup = fixture();
+  const published = await publishFixtureRevision(setup, false, true, 1, "x".repeat(8192));
+  const server = await start(setup);
+  const enrolled = await enroll(setup, server);
+  const credential = await Effect.runPromise(
+    Effect.flatMap(MachineState, (machine) =>
+      machine.loadCredential({ reference: enrolled.credentialReference })
+    ).pipe(Effect.provide(setup.followerMachine)),
+  );
+  let blobReads = 0;
+  const guardedRepo = Layer.effect(StateRepository, Effect.map(StateRepository, (repo) => ({
+    ...repo,
+    readRevisionBlobs: (ids: ReadonlyArray<typeof BlobId.Type>) => {
+      blobReads += 1;
+      return repo.readRevisionBlobs(ids);
+    },
+  }))).pipe(Layer.provide(stateRepositoryLayer(setup.database)));
+  const guardedEnrollment = EnrollmentLive.pipe(
+    Layer.provide(guardedRepo),
+    Layer.provide(setup.sourceMachine),
+  );
+  const failure = await Effect.runPromise(
+    Effect.flatMap(Enrollment, (enrollment) =>
+      enrollment.getAuthorizedRevision(
+        Redacted.value(credential),
+        published.revision.id,
+        { maximumBundleBytes: 4096 },
+      )
+    ).pipe(Effect.flip, Effect.provide(guardedEnrollment)),
+  );
+  expect(failure).toBeInstanceOf(TransportSizeLimitError);
+  expect(blobReads).toBe(0);
+});

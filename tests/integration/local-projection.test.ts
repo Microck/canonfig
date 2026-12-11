@@ -1232,4 +1232,123 @@ describe("takeover snapshots", () => {
     expect((await restore(value)).outcome).toMatchObject({ outcome: "Converged" });
     expect(JSON.parse(readFileSync(claudeJsonPath, "utf8"))).toEqual({ mcpServers: null, theme: "dark" });
   }, 60_000);
+
+  it("preserves original takeover snapshot when a multi-file first takeover fails partway and reuses it on retry", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "canonical notes\n");
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    write(join(targetDir, "SKILL.md"), "original pre-canonfig skill\n");
+    write(join(targetDir, "zeta.md"), "original pre-canonfig notes\n");
+    let failSecond = true;
+    const partialFailMachine = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) => {
+        if (failSecond && input.path.absolute.endsWith("zeta.md") && input.mutation.kind === "write") {
+          return Effect.fail(new MachineFilesystemError({
+            operation: "write skill file",
+            path: input.path.absolute,
+            message: "fixture file locked",
+          }));
+        }
+        return service.mutateWithinRoot(input);
+      },
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const first = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, partialFailMachine))));
+    expect(first.outcome).toMatchObject({ outcome: "Failed" });
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("original pre-canonfig notes\n");
+    expect(snapshots(value)).toHaveLength(1);
+    const [originalSnapshot] = snapshots(value);
+    expect(readFileSync(join(value.folder, ".backups", originalSnapshot!, "claude-code", ".claude", "skills", "deploy", "SKILL.md"), "utf8"))
+      .toBe("original pre-canonfig skill\n");
+    expect(takeoverRows(value)).toEqual([
+      expect.objectContaining({ harness: "claude-code", surface: "skills", snapshot: originalSnapshot, phase: "Reserved" }),
+    ]);
+
+    // Retrying finishes the takeover without capturing a second corrupted snapshot.
+    failSecond = false;
+    const retried = await sync(value, "apply");
+    expect(retried.outcome).toMatchObject({ outcome: "Converged" });
+    expect(snapshots(value)).toEqual([originalSnapshot]);
+    expect(takeoverRows(value)).toEqual([
+      expect.objectContaining({ harness: "claude-code", surface: "skills", snapshot: originalSnapshot, phase: "Owned" }),
+    ]);
+    expect((await restore(value, originalSnapshot)).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toBe("original pre-canonfig skill\n");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("original pre-canonfig notes\n");
+  }, 60_000);
+
+  it("resumes an interrupted directory update from partial per-entry progress without disabling drift detection", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v1\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    // Update two files in the already-owned skill directory, failing on the second.
+    write(join(value.folder, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy v2\n---\nDeploy v2.\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v2\n");
+    let failSecond = true;
+    const partialUpdateMachine = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) => {
+        if (failSecond && input.path.absolute.endsWith("zeta.md") && input.mutation.kind === "write") {
+          return Effect.fail(new MachineFilesystemError({
+            operation: "write skill file",
+            path: input.path.absolute,
+            message: "fixture partial failure",
+          }));
+        }
+        return service.mutateWithinRoot(input);
+      },
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const failed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, partialUpdateMachine))));
+    expect(failed.outcome).toMatchObject({ outcome: "Failed" });
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy v2.");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v1\n");
+
+    // Retrying converges cleanly from the partial state instead of reporting drift.
+    failSecond = false;
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v2\n");
+
+    // Genuine user edits are still caught as FollowerDrift.
+    write(join(targetDir, "zeta.md"), "user local edit\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v3\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+  }, 60_000);
+
+  it("cleans abandoned staging files inside managed directories on retry instead of reporting drift", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const strayStaging = join(value.home, ".claude", "skills", "deploy", ".cf-0123456789ab.tmp");
+    write(strayStaging, "abandoned staged write\n");
+
+    const planned = await sync(value, "plan");
+    expect(planned.plan?.actions.some((action) => action.kind === "drift-conflict")).toBe(false);
+    expect(existsSync(strayStaging)).toBe(true);
+
+    const applied = await sync(value, "apply");
+    expect(applied.outcome).toMatchObject({ outcome: "Converged" });
+    expect(existsSync(strayStaging)).toBe(false);
+  }, 60_000);
 });

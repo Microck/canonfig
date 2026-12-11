@@ -52,6 +52,7 @@ import {
 } from "../../src/synchronization/follower-orchestration.ts";
 import { parseConfigDocument } from "../../src/synchronization/config-codec.ts";
 import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
+import { followerConvergence } from "../../src/synchronization/run-status.ts";
 
 /**
  * Follower orchestration in process: a Source publishes a real
@@ -1251,9 +1252,14 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(read(instructions)).toContain("Prefer small diffs.");
     expect(read(qwen)).toContain("Prefer small diffs.");
     const backups = join(follower.folder, ".backups");
-    const retrySnapshot = join(backups, readdirSync(backups).sort().at(-1)!);
+    const allSnapshots = readdirSync(backups).sort();
+    expect(allSnapshots).toHaveLength(2);
+    const firstSnapshot = join(backups, allSnapshots[0]!);
+    const retrySnapshot = join(backups, allSnapshots[1]!);
+    // claude-code started mutating in run 1 so its original pre-Canonfig copy stays in run 1's snapshot;
+    // qwen never started so its takeover snapshot is captured cleanly on retry.
+    expect(read(join(firstSnapshot, "claude-code", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
     expect(read(join(retrySnapshot, "qwen", ".qwen", "QWEN.md"))).toBe("old qwen\n");
-    expect(read(join(retrySnapshot, "claude-code", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
   });
 
@@ -1418,5 +1424,55 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     write(join(follower.folder, "AGENTS.md"), "Prefer small diffs.\n");
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
     expect(existsSync(projectedRule)).toBe(false);
+  });
+
+  it("never reports convergence for a partially applied or uncompleted revision", async () => {
+    const reportedA = { reached: true, detail: "applied revision prof:revA", revision: "prof:revA" };
+    const reportedB = { reached: true, detail: "applied revision prof:revB", revision: "prof:revB" };
+
+    // First-ever interrupted sync with no completed run.
+    expect(followerConvergence(reportedA, undefined, true).reached).toBe(false);
+    expect(followerConvergence(reportedA, undefined, false).reached).toBe(false);
+
+    // Revision A converged, then Revision B partially committed without completing.
+    const completedA = { revision: "prof:revA", outcome: "Converged" as const, completedAt: "2026-12-11T00:00:00.000Z" };
+    expect(followerConvergence(reportedB, completedA, true).reached).toBe(false);
+    expect(followerConvergence(reportedB, completedA, false).reached).toBe(false);
+
+    // Same revision with a subsequent incomplete resource commit.
+    expect(followerConvergence(reportedA, completedA, true).reached).toBe(false);
+    expect(followerConvergence(reportedA, completedA, false).reached).toBe(true);
+
+    // Verify StateRepository.hasIncompleteResourceCommits tracks uncommitted per-action runs.
+    const root = temporaryRoot("partial-convergence");
+    const source = await startSource(root, (folder) => authorFolder(folder, {}, {
+      "AGENTS.md": "Revision A\n",
+    }));
+    const follower = await enroll(root, source, { name: "Partial follower", harnesses: ["claude-code"] });
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    const repoLayer = stateRepositoryLayer(follower.state);
+    const applied = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.loadAppliedResources(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    );
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(false);
+
+    // Simulate a killed sync that committed one resource under a run id absent from synchronization_runs.
+    const interruptedRun = Schema.decodeUnknownSync(RunId)("run-killed-midway");
+    await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) =>
+        repo.recordAppliedResourceChange(follower.follower.id, interruptedRun, { kind: "applied", record: applied[0]! })
+      ).pipe(Effect.provide(repoLayer)),
+    );
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(true);
+
+    // A subsequent converged sync clears incomplete-commit tracking.
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(false);
   });
 });

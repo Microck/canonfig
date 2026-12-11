@@ -1,5 +1,6 @@
 import { FleetPoll, type FleetReport, type MachineHealthReport } from "../domain/fleet-update.ts";
 import { defaultMaximumMetadataBytes } from "../domain/transport-limits.ts";
+import { appliesPublishedRevision } from "../synchronization/run-status.ts";
 import {
   createHash,
   createPublicKey,
@@ -802,8 +803,6 @@ export interface FollowerLifecycleReport {
   readonly enrolled: FollowerLifecycleState;
   readonly converged: FollowerLifecycleState & { readonly revision?: string };
 }
-const appliesPublishedRevision = (applied: string, published: string): boolean =>
-  applied === published || applied.startsWith(`${published}:view:`);
 
 
 /**

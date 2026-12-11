@@ -79,6 +79,7 @@ import {
   type FollowerAgentHarnessConfiguration,
 } from "./follower-sync-config.ts";
 import {
+  cleanupAbandonedStagingEntries,
   preflightPathLengths,
 } from "./executor.ts";
 import { withRunLock } from "./run-lock.ts";
@@ -938,6 +939,13 @@ export const synchronizeFollower = Effect.fn(
   const appliedResources = yield* repository.loadAppliedResources(
     configuration.follower.id,
   );
+  if (mode === "apply") {
+    const takeovers = yield* repository.loadHarnessTakeovers();
+    yield* cleanupAbandonedStagingEntries(appliedResources, [
+      dirname(stateLocation),
+      ...takeovers.map((entry) => entry.root),
+    ]).pipe(Effect.provideService(MachineState, machine));
+  }
   const followerPlan = yield* planFollowerRun(fetched, configuration, appliedResources, projection.environment);
   // `sync --plan` must not accept a target this machine cannot write; the
   // apply repeats the check before it records the run.

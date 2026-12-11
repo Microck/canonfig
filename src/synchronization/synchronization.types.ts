@@ -285,6 +285,8 @@ export interface SynchronizationRunInput {
    */
   readonly agent?: SynchronizationAgentConfiguration | undefined;
   readonly agentResolution?: AgentResolution["Service"] | undefined;
+  /** Called immediately before an action begins mutating disk for a resource. */
+  readonly onMutationStarted?: ((resource: ResourceId) => void) | undefined;
 }
 
 
