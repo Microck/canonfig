@@ -16,6 +16,7 @@ import type { TargetId } from "../../src/projection/model.ts";
 import { CredentialReference } from "../../src/domain/brand.ts";
 import { cancelFollowerEnrollment } from "../../src/enrollment/follower-client.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
+import { windowsMachineStateLayer } from "../../src/machine/windows.layer.ts";
 
 /**
  * The folder model end to end through the CLI: a Source and its followers
@@ -63,6 +64,7 @@ interface Machine {
   readonly folder: string;
   readonly state: string;
   readonly bin: string;
+  readonly credentialStore: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly run: (arguments_: ReadonlyArray<string>, input?: string) => CliResult;
 }
@@ -83,13 +85,19 @@ const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine
     const name = adapterFor(harness).descriptor.executables[0]!;
     write(join(bin, process.platform === "win32" ? `${name}.exe` : name), "", 0o755);
   }
+  const localAppData = join(home, "AppData", "Local");
+  const xdgDataHome = join(home, ".local", "share");
+  const credentialStore = process.platform === "win32"
+    ? join(localAppData, "canonfig", "credentials")
+    : join(xdgDataHome, "canonfig", "credentials");
   const environment: NodeJS.ProcessEnv = {
     HOME: home,
     USERPROFILE: home,
+    LOCALAPPDATA: localAppData,
     PATH: bin,
     TMPDIR: process.env.TMPDIR ?? tmpdir(),
     XDG_CONFIG_HOME: join(home, ".config"),
-    XDG_DATA_HOME: join(home, ".local", "share"),
+    XDG_DATA_HOME: xdgDataHome,
     XDG_CACHE_HOME: join(home, ".cache"),
     CANONFIG_LOG: "off",
     NODE_NO_WARNINGS: "1",
@@ -116,7 +124,7 @@ const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine
     return { status: result.status, stdout: result.stdout, stderr, envelope };
   };
   const folder = join(home, ".canonfig");
-  return { home, folder, state: join(folder, "state.sqlite"), bin, environment, run };
+  return { home, folder, state: join(folder, "state.sqlite"), bin, credentialStore, environment, run };
 };
 
 const succeed = (result: CliResult, label: string): CliResult => {
@@ -262,7 +270,7 @@ describe("folder sync across a Source and its followers", () => {
     const pending = JSON.parse(String(local.prepare("SELECT configuration_json FROM follower_sync_configuration").get()?.configuration_json));
     local.close();
     expect(pending.lifecycle).toEqual({ _tag: "Finalizing" });
-    const store = join(String(follower.environment.XDG_DATA_HOME), "canonfig", "credentials");
+    const store = follower.credentialStore;
     const credentialFiles = readdirSync(store);
     expect(credentialFiles).toHaveLength(1);
     const server = servers[0];
@@ -319,14 +327,23 @@ describe("folder sync across a Source and its followers", () => {
     expect(pending.lifecycle._tag).toBe("Finalizing");
     // Cancel only the Source's prepared half, as restart recovery would do.
     // Transport leaves the locally owned item in place until rollback settles.
+    const machineLayer = process.platform === "win32"
+      ? windowsMachineStateLayer({
+        environment: [
+          { name: "USERPROFILE", value: follower.home },
+          { name: "LOCALAPPDATA", value: String(follower.environment.LOCALAPPDATA) },
+        ],
+        credentialDirectory: follower.credentialStore,
+      })
+      : linuxMachineStateLayer({
+        environment: [{ name: "HOME", value: follower.home }],
+        credentialDirectory: follower.credentialStore,
+      });
     await Effect.runPromise(cancelFollowerEnrollment({
       endpoint: candidate.endpoint,
       tlsFingerprint: pending.source.tlsFingerprint,
       credentialReference: Schema.decodeUnknownSync(CredentialReference)(pending.credentialReference),
-    }).pipe(Effect.provide(linuxMachineStateLayer({
-      environment: [{ name: "HOME", value: follower.home }],
-      credentialDirectory: join(String(follower.environment.XDG_DATA_HOME), "canonfig", "credentials"),
-    }))));
+    }).pipe(Effect.provide(machineLayer)));
     const repaired = new DatabaseSync(candidate.source.state);
     repaired.exec("DROP TRIGGER interrupt_finalize");
     repaired.close();
@@ -336,7 +353,7 @@ describe("folder sync across a Source and its followers", () => {
     previousServer.kill("SIGTERM");
     await stopped;
     servers.splice(servers.indexOf(previousServer), 1);
-    const store = join(String(follower.environment.XDG_DATA_HOME), "canonfig", "credentials");
+    const store = follower.credentialStore;
     const retained = readdirSync(store).sort();
     expect(retained).toHaveLength(2);
     const offline = follower.run(command, envelope);
