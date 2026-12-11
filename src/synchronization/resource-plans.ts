@@ -1257,6 +1257,45 @@ const reconcilePendingDirectoryApplied = (
       },
     };
   }
+  // A nested write creates missing intermediate parent directories before
+  // publishing the leaf (and a nested removal deletes the leaf before pruning
+  // empty parents). Reconcile only empty ancestor directories of pending.path
+  // so an interruption between those steps resumes cleanly while any extra
+  // file inside them still triggers FollowerDrift.
+  if (pending.kind === "entry" && observed.mode === applied.mode) {
+    const baseFiles = pending.next === undefined ? nextOwnedFiles : applied.ownedFiles;
+    const pendingAncestors = relativePathAncestors([pending.path]);
+    const basePaths = new Set(baseFiles.map((entry) => entry.path));
+    const emptyPendingAncestors = presentObservedFiles(observed.files).filter((file) =>
+      file.objectKind === "directory"
+      && pendingAncestors.has(file.path)
+      && !basePaths.has(file.path)
+    );
+    if (emptyPendingAncestors.length > 0) {
+      const reconciledFiles = [
+        ...baseFiles,
+        ...emptyPendingAncestors.map((file) => ({
+          path: file.path,
+          digest: Schema.decodeUnknownSync(ContentDigestSchema)(file.digest),
+          executable: file.executable ?? true,
+          mode: file.mode ?? 0o700,
+          objectKind: "directory" as const,
+        })),
+      ].sort((left, right) => compareText(left.path, right.path));
+      const reconciledDigest = directoryEntriesDigest(reconciledFiles);
+      if (observedDirectoryDigest(observed, reconciledFiles) === reconciledDigest) {
+        return {
+          ...context,
+          applied: {
+            ...applied,
+            digest: reconciledDigest,
+            ownedFiles: reconciledFiles,
+            pendingEntry: undefined,
+          },
+        };
+      }
+    }
+  }
   return context;
 };
 

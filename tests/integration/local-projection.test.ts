@@ -1379,6 +1379,52 @@ describe("takeover snapshots", () => {
     expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v3\n");
   }, 60_000);
 
+  it("resumes cleanly when killed after creating intermediate parent directories for a pending nested file", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    // Add a nested file docs/readme.md; simulate being killed after mkdir(docs)
+    // and before docs/readme.md lands on disk.
+    write(join(value.folder, "skills", "deploy", "docs", "readme.md"), "nested docs\n");
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    const abortAfterParentMkdir = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) =>
+        input.path.absolute.endsWith("readme.md") && input.mutation.kind === "write"
+          ? Effect.sync(() => {
+            mkdirSync(dirname(input.path.absolute), { recursive: true });
+          }).pipe(
+            Effect.andThen(Effect.fail(new MachineFilesystemError({
+              operation: "simulated kill after parent directory creation",
+              path: input.path.absolute,
+              message: "killed before nested leaf landed",
+            }))),
+          )
+          : service.mutateWithinRoot(input),
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const killed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, abortAfterParentMkdir))));
+    expect(killed.outcome).toMatchObject({ outcome: "Failed" });
+    expect(existsSync(join(targetDir, "docs"))).toBe(true);
+    expect(existsSync(join(targetDir, "docs", "readme.md"))).toBe(false);
+
+    // An extra user file inside docs/ still triggers FollowerDrift.
+    write(join(targetDir, "docs", "local.md"), "user file\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    rmSync(join(targetDir, "docs", "local.md"));
+
+    // Without foreign files, retrying finishes creating docs/readme.md cleanly.
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "docs", "readme.md"), "utf8")).toBe("nested docs\n");
+  }, 60_000);
+
   it("cleans abandoned staging files inside managed directories on retry instead of reporting drift", async () => {
     const value = fixture(["claude-code"], {
       surfaces: { "claude-code": ["skills"] },
