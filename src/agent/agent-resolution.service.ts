@@ -293,7 +293,7 @@ const resolveAuthorizedAction = (
         harness.allowedPaths,
       );
     }
-    for (const argument of action.arguments) {
+    for (const [index, argument] of action.arguments.entries()) {
       const path = argumentPath(argument);
       if (path !== undefined) {
         yield* ensureAllowedPath(
@@ -303,7 +303,10 @@ const resolveAuthorizedAction = (
           harness.allowedPaths,
         );
       }
-      for (const origin of argumentOrigins(argument, executable)) {
+      for (const origin of argumentOrigins(argument, executable, {
+        subcommand: action.arguments[0],
+        previousArgument: index > 0 ? action.arguments[index - 1] : undefined,
+      })) {
         yield* ensureAllowedOrigin(
           origin,
           task.allowedOrigins,
@@ -380,7 +383,7 @@ const resolveAuthorizedVerification = (
       harness,
       "verification-executable-behavior",
     );
-    for (const argument of verificationArguments) {
+    for (const [index, argument] of verificationArguments.entries()) {
       const path = argumentPath(argument);
       if (path !== undefined) {
         yield* ensureAllowedPath(
@@ -390,7 +393,10 @@ const resolveAuthorizedVerification = (
           harness.allowedPaths,
         );
       }
-      for (const origin of argumentOrigins(argument, executable)) {
+      for (const origin of argumentOrigins(argument, executable, {
+        subcommand: verificationArguments[0],
+        previousArgument: index > 0 ? verificationArguments[index - 1] : undefined,
+      })) {
         yield* ensureAllowedOrigin(
           origin,
           task.allowedOrigins,

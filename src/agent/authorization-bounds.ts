@@ -205,129 +205,157 @@ const managedPackageManagers = new Set(["npm", "pnpm", "yarn", "bun", "uv", "pip
 
 const npmAllowedSubcommands = new Set([
   "install", "i", "ci", "uninstall", "remove", "rm", "update", "up",
-  "list", "ls", "view", "info", "outdated", "audit", "root", "prefix", "bin", "doctor",
+  "list", "ls", "view", "info", "outdated", "audit", "root", "prefix", "bin",
 ]);
 const pnpmAllowedSubcommands = new Set([
   "add", "install", "i", "remove", "rm", "uninstall", "update", "up",
-  "list", "ls", "info", "outdated", "audit", "store", "root", "bin", "why",
+  "list", "ls", "info", "outdated", "audit", "root", "bin", "why",
 ]);
 const yarnAllowedSubcommands = new Set([
-  "add", "install", "remove", "up", "upgrade", "info", "list", "why", "audit", "cache", "bin",
+  "add", "install", "remove", "up", "upgrade", "info", "list", "why", "audit", "bin",
 ]);
 const bunAllowedSubcommands = new Set([
   "add", "install", "i", "remove", "rm", "uninstall", "update",
-  "pm", "info", "outdated", "list", "ls", "audit", "why",
+  "info", "outdated", "list", "ls", "audit", "why",
 ]);
 const pipAllowedSubcommands = new Set([
-  "install", "uninstall", "download", "wheel", "list", "show", "freeze", "check", "cache",
-]);
-const uvTopAllowedSubcommands = new Set([
-  "sync", "lock", "add", "remove", "cache", "version",
+  "install", "uninstall", "download", "list", "show", "freeze", "check",
 ]);
 const uvPipAllowedSubcommands = new Set([
-  "install", "uninstall", "list", "show", "freeze", "check", "compile", "sync", "download", "tree",
+  "install", "uninstall", "list", "show", "freeze", "check", "download", "tree",
 ]);
 const uvToolAllowedSubcommands = new Set([
   "install", "uninstall", "upgrade", "list", "dir",
 ]);
 const brewAllowedSubcommands = new Set([
   "install", "reinstall", "uninstall", "remove", "upgrade", "update",
-  "list", "ls", "info", "search", "outdated", "doctor", "config", "--prefix",
+  "list", "ls", "info", "search", "outdated", "--prefix",
 ]);
 
 const infoOnlyFlags = new Set(["--version", "-v", "-V", "--help", "-h"]);
 
-const disallowedPackageManagerFlags = new Set([
-  "--no-ignore-scripts",
-  "--foreground-scripts",
-  "--allow-scripts",
-  "--enable-scripts",
-  "--scripts-prepend-node-path",
-  "--script-shell",
-  "--shell",
-  "--trust",
-  "--build",
-  "--no-build-isolation",
-  "--build-from-source",
-  "--no-binary",
-  "--userconfig",
-  "--globalconfig",
-  "--config",
-  "--config-file",
-  "--rc",
-  "--proxy",
-  "--https-proxy",
-  "--ca",
-  "--cafile",
-  "--no-strict-ssl",
-  "-c",
-  "--call",
-  "-e",
-  "--eval",
-  "-p",
-  "--print",
-  "--preload",
+const allowedPackageManagerFlags = new Map<
+  string,
+  { readonly booleanFlags: ReadonlySet<string>; readonly valueFlags: ReadonlySet<string> }
+>([
+  ["npm", {
+    booleanFlags: new Set([
+      "-g", "--global", "--json", "--save-exact", "-E", "--no-audit", "--no-fund",
+      "--no-save", "--frozen-lockfile", "--offline", "--ignore-scripts=true",
+    ]),
+    valueFlags: new Set(["--prefix", "--registry", "--depth"]),
+  }],
+  ["pnpm", {
+    booleanFlags: new Set([
+      "-g", "--global", "--json", "--save-exact", "-E", "--no-save",
+      "--frozen-lockfile", "--offline", "--ignore-scripts=true",
+    ]),
+    valueFlags: new Set(["--prefix", "--registry", "--depth"]),
+  }],
+  ["bun", {
+    booleanFlags: new Set([
+      "-g", "--global", "--save-exact", "-E", "--frozen-lockfile", "--offline",
+    ]),
+    valueFlags: new Set(["--prefix", "--registry"]),
+  }],
+  ["yarn", {
+    booleanFlags: new Set(["--json", "--frozen-lockfile", "--offline"]),
+    valueFlags: new Set(["--depth"]),
+  }],
+  ["pip", {
+    booleanFlags: new Set([
+      "--no-index", "--no-deps", "--upgrade", "-U", "--user", "--quiet", "-q",
+      "--outdated", "--only-binary=:all:",
+    ]),
+    valueFlags: new Set(["--index-url", "-i", "--target", "-t", "--prefix", "--format"]),
+  }],
+  ["uv", {
+    booleanFlags: new Set([
+      "--offline", "--no-index", "--quiet", "-q", "--upgrade", "-U", "--no-deps",
+    ]),
+    valueFlags: new Set(["--index-url", "-i", "--default-index", "--target", "--prefix"]),
+  }],
+  ["brew", {
+    booleanFlags: new Set([
+      "--json", "--json=v2", "--quiet", "-q", "--formula", "--cask", "--installed",
+    ]),
+    valueFlags: new Set([]),
+  }],
 ]);
 
-const isUnsafePackageManagerFlag = (token: string, manager: string): boolean => {
-  if (!token.startsWith("-")) return false;
-  const separator = token.indexOf("=");
-  const name = (separator > 0 ? token.slice(0, separator) : token).toLowerCase();
-  const value = separator > 0 ? token.slice(separator + 1).toLowerCase() : undefined;
-  if (disallowedPackageManagerFlags.has(name)) return true;
-  if (manager === "brew" && name === "-s") return true;
-  if (name === "--ignore-scripts" || name === "--config.ignore-scripts") {
-    return value !== "true" && value !== "1";
-  }
-  if (name === "--only-binary") {
-    return value !== ":all:";
-  }
-  if (name === "--strict-ssl") {
-    return value !== "true" && value !== "1";
-  }
-  if (name.startsWith("--config.") && name.includes("script")) return true;
-  return false;
-};
-
-const isAllowedPackageManagerSubcommand = (
+const subcommandPrefixLength = (
   manager: string,
   arguments_: ReadonlyArray<string>,
-): boolean => {
-  if (arguments_.length === 0) return true;
-  const first = arguments_[0]!.toLowerCase();
-  if (arguments_.length === 1 && infoOnlyFlags.has(arguments_[0]!)) return true;
-  // Fail closed on leading options before the subcommand so option-grammar
-  // differences (such as unknown value-taking flags) can never hide a runner.
-  if (first.startsWith("-") && !(manager === "brew" && first === "--prefix")) return false;
-  const second = arguments_[1]?.toLowerCase();
+): number | undefined => {
+  if (arguments_.length === 0) return undefined;
+  const first = arguments_[0]!;
+  if (arguments_.length === 1 && infoOnlyFlags.has(first)) return 1;
+  const lowerFirst = first.toLowerCase();
+  if (lowerFirst.startsWith("-") && !(manager === "brew" && lowerFirst === "--prefix")) {
+    return undefined;
+  }
+  const lowerSecond = arguments_[1]?.toLowerCase();
   switch (manager) {
     case "npm":
-      return npmAllowedSubcommands.has(first);
+      return npmAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
     case "pnpm":
-      return pnpmAllowedSubcommands.has(first);
+      return pnpmAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
     case "yarn":
-      return yarnAllowedSubcommands.has(first);
+      return yarnAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
     case "bun":
-      return bunAllowedSubcommands.has(first);
+      return bunAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
     case "pip":
-      return pipAllowedSubcommands.has(first);
+      return pipAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
     case "uv":
-      return uvTopAllowedSubcommands.has(first)
-        || (first === "pip" && second !== undefined && uvPipAllowedSubcommands.has(second))
-        || (first === "tool" && second !== undefined && uvToolAllowedSubcommands.has(second));
+      if (lowerFirst === "version") return 1;
+      if (lowerFirst === "pip" && lowerSecond !== undefined && uvPipAllowedSubcommands.has(lowerSecond)) return 2;
+      if (lowerFirst === "tool" && lowerSecond !== undefined && uvToolAllowedSubcommands.has(lowerSecond)) return 2;
+      return undefined;
     case "brew":
-      return brewAllowedSubcommands.has(first);
+      return brewAllowedSubcommands.has(lowerFirst) ? 1 : undefined;
     default:
-      return true;
+      return 0;
   }
+};
+
+const arePackageManagerFlagsAllowed = (
+  manager: string,
+  arguments_: ReadonlyArray<string>,
+  startIndex: number,
+): boolean => {
+  const policy = allowedPackageManagerFlags.get(manager);
+  if (policy === undefined) return true;
+  for (let index = startIndex; index < arguments_.length; index += 1) {
+    const token = arguments_[index]!;
+    if (!token.startsWith("-")) continue;
+    if (token === "--" || token.startsWith("---")) return false;
+    if (policy.booleanFlags.has(token)) continue;
+    const separator = token.indexOf("=");
+    if (separator > 0) {
+      const name = token.slice(0, separator);
+      const value = token.slice(separator + 1);
+      if (policy.valueFlags.has(name) && value.length > 0 && !value.startsWith("-")) {
+        continue;
+      }
+      return false;
+    }
+    if (policy.valueFlags.has(token)) {
+      const next = arguments_[index + 1];
+      if (next === undefined || next.length === 0 || next.startsWith("-")) return false;
+      index += 1;
+      continue;
+    }
+    return false;
+  }
+  return true;
 };
 
 /**
  * Fail-closed check for package-manager invocations: only allowlisted package
- * management subcommands placed at argv[0] without script-enabling or
- * config-overriding flags are permitted. Unknown subcommands (such as
- * pnpm/yarn script dispatch, npm exec, uv run, bun script.js) and leading
- * options are denied as nested command launchers.
+ * management subcommands placed at argv[0] with exact allowlisted flags are
+ * permitted. Unknown subcommands (such as pnpm/yarn script dispatch, npm exec,
+ * uv run, bun pm trust, bun script.js), bare 0-arg invocations (such as yarn),
+ * leading options, and non-allowlisted or abbreviated flags are denied.
  */
 export const isPackageManagerCommandRunner = (
   executable: string,
@@ -335,14 +363,18 @@ export const isPackageManagerCommandRunner = (
 ): boolean => {
   const manager = normalizedPackageManager(executable);
   if (!managedPackageManagers.has(manager)) return false;
-  if (!isAllowedPackageManagerSubcommand(manager, arguments_)) return true;
-  return arguments_.some((token) => isUnsafePackageManagerFlag(token, manager));
+  const prefixLength = subcommandPrefixLength(manager, arguments_);
+  if (prefixLength === undefined) return true;
+  return !arePackageManagerFlagsAllowed(manager, arguments_, prefixLength);
 };
 
 const nodeRegistrySubcommands = new Set([
   "install", "i", "add", "ci", "update", "up", "upgrade", "outdated", "audit", "view", "info",
 ]);
-const pipRegistrySubcommands = new Set(["install", "download", "wheel"]);
+const nodePackageSpecSubcommands = new Set([
+  "install", "i", "add", "update", "up", "upgrade",
+]);
+const pipRegistrySubcommands = new Set(["install", "download"]);
 const brewRegistrySubcommands = new Set([
   "install", "reinstall", "upgrade", "update", "search", "info", "outdated",
 ]);
@@ -355,12 +387,12 @@ const hasExplicitRegistryFlag = (
     const token = arguments_[index]!;
     const separator = token.indexOf("=");
     if (separator > 0) {
-      const name = token.slice(0, separator).toLowerCase();
+      const name = token.slice(0, separator);
       const value = token.slice(separator + 1);
       if (flags.has(name) && normalizeOrigin(value) !== undefined) return true;
       continue;
     }
-    if (flags.has(token.toLowerCase())) {
+    if (flags.has(token)) {
       const next = arguments_[index + 1];
       if (next !== undefined && normalizeOrigin(next) !== undefined) return true;
     }
@@ -377,11 +409,10 @@ export const implicitPackageManagerOrigin = (
   arguments_: ReadonlyArray<string>,
 ): string | undefined => {
   const manager = normalizedPackageManager(executable);
-  const lowerArgs = arguments_.map((token) => token.toLowerCase());
-  const first = lowerArgs[0];
-  const second = lowerArgs[1];
+  const first = arguments_[0]?.toLowerCase();
+  const second = arguments_[1]?.toLowerCase();
   if (manager === "npm" || manager === "pnpm" || manager === "bun" || manager === "yarn") {
-    if (lowerArgs.includes("--offline") || lowerArgs.includes("--offline=true")) return undefined;
+    if (arguments_.includes("--offline")) return undefined;
     if (first === undefined || !nodeRegistrySubcommands.has(first)) return undefined;
     // Yarn v2+ ignores --registry, so only npm/pnpm/bun override the default registry via CLI flag.
     if (manager !== "yarn" && hasExplicitRegistryFlag(arguments_, new Set(["--registry"]))) {
@@ -390,8 +421,8 @@ export const implicitPackageManagerOrigin = (
     return "https://registry.npmjs.org";
   }
   if (manager === "pip") {
-    if (lowerArgs.includes("--no-index")) return undefined;
-    const outdatedList = first === "list" && lowerArgs.includes("--outdated");
+    if (arguments_.includes("--no-index")) return undefined;
+    const outdatedList = first === "list" && arguments_.includes("--outdated");
     if ((first === undefined || !pipRegistrySubcommands.has(first)) && !outdatedList) {
       return undefined;
     }
@@ -399,15 +430,12 @@ export const implicitPackageManagerOrigin = (
     return "https://pypi.org";
   }
   if (manager === "uv") {
-    if (lowerArgs.includes("--offline") || lowerArgs.includes("--no-index")) return undefined;
+    if (arguments_.includes("--offline") || arguments_.includes("--no-index")) return undefined;
     const needsRegistry = (first === "pip" && (
-      (second !== undefined && (pipRegistrySubcommands.has(second) || second === "compile" || second === "sync"))
-      || (second === "list" && lowerArgs.includes("--outdated"))
+      (second !== undefined && pipRegistrySubcommands.has(second))
+      || (second === "list" && arguments_.includes("--outdated"))
     ))
-      || (first === "tool" && (second === "install" || second === "upgrade"))
-      || first === "sync"
-      || first === "lock"
-      || first === "add";
+      || (first === "tool" && (second === "install" || second === "upgrade"));
     if (!needsRegistry) return undefined;
     if (hasExplicitRegistryFlag(arguments_, new Set(["--index-url", "-i", "--default-index"]))) {
       return undefined;
@@ -555,18 +583,20 @@ export const optionValue = (argument: string): string | undefined => {
 };
 
 const unwrapPathSpecifier = (value: string) => {
-  if (/^file:\/\//iu.test(value)) {
+  const fileUrlMatch = /^(?:git\+)?(file:\/\/.+)$/iu.exec(value);
+  if (fileUrlMatch !== null) {
+    const fileUrl = fileUrlMatch[1]!;
     try {
-      return { value: fileURLToPath(value), explicitPath: true };
+      return { value: fileURLToPath(fileUrl), explicitPath: true };
     } catch {
-      return { value: value.slice("file://".length), explicitPath: true };
+      return { value: fileUrl.slice("file://".length), explicitPath: true };
     }
   }
-  const scopedPrefixed = /^@[^@\s/\\]+\/[^@\s/\\]+@(?:file|link|portal|workspace):(.+)$/iu.exec(value);
+  const scopedPrefixed = /^@[^@\s/\\]+\/[^@\s/\\]+@(?:git\+file|file|link|portal|workspace):(.+)$/iu.exec(value);
   if (scopedPrefixed !== null) {
     return { value: scopedPrefixed[1]!, explicitPath: true };
   }
-  const prefixed = /^(?:[^@\s/\\]+@)?(?:file|link|portal|workspace):(.+)$/iu.exec(value);
+  const prefixed = /^(?:[^@\s/\\]+@)?(?:git\+file|file|link|portal|workspace):(.+)$/iu.exec(value);
   if (prefixed !== null) {
     return { value: prefixed[1]!, explicitPath: true };
   }
@@ -607,12 +637,16 @@ const shorthandOrigins = new Map([
 export const argumentOrigins = (
   argument: string,
   executable?: string,
+  context?: { readonly subcommand?: string; readonly previousArgument?: string },
 ): ReadonlyArray<string> => {
   const origins = [...argument.matchAll(/https?:\/\/[^\s"'<>]+/giu)].map((match) => match[0]);
   const raw = optionValue(argument) ?? argument;
   if (raw.length === 0 || raw.startsWith("-")) return origins;
-  // Non-HTTP remote schemes (git://, ssh://, git+ssh://, ftp://, hg+..., svn+...) fail closed.
-  if (/^(?:git\+ssh|git|ssh|ftp|sftp|hg\+|svn\+|bzr\+):/iu.test(raw)) {
+  // Non-HTTP remote schemes and SCP-style git specs (git@host:owner/repo.git) fail closed.
+  if (
+    /^(?:git\+ssh|git\+file|git|ssh|ftp|sftp|hg\+|svn\+|bzr\+):/iu.test(raw)
+    || /^[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:/u.test(raw)
+  ) {
     origins.push(raw);
     return origins;
   }
@@ -622,10 +656,19 @@ export const argumentOrigins = (
     if (mapped !== undefined) origins.push(mapped);
     return origins;
   }
-  if (executable !== undefined) {
+  // Only inspect bare owner/repo GitHub shorthand on positional package operands
+  // (never option values like --prefix=workspace/tools or --prefix workspace/tools).
+  if (executable !== undefined && !argument.startsWith("-")) {
     const manager = normalizedPackageManager(executable);
+    const valueFlags = allowedPackageManagerFlags.get(manager)?.valueFlags;
+    const isOptionValue = context?.previousArgument !== undefined
+      && valueFlags?.has(context.previousArgument) === true;
+    const subcommand = context?.subcommand?.toLowerCase();
     if (
-      (manager === "npm" || manager === "pnpm" || manager === "yarn" || manager === "bun")
+      !isOptionValue
+      && (manager === "npm" || manager === "pnpm" || manager === "yarn" || manager === "bun")
+      && subcommand !== undefined
+      && nodePackageSpecSubcommands.has(subcommand)
       && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:#[^\s]+)?$/u.test(raw)
       && !raw.startsWith(".")
     ) {
