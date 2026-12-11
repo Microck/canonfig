@@ -82,26 +82,21 @@ export const GuiDoctorReport = Schema.Struct({
   })),
   sourceReport: Schema.optionalKey(DoctorSourceReport),
 });
-export const GuiSelfUpdateStatus = Schema.Struct({
+export const GuiUpdateStatus = Schema.Struct({
   platform: Schema.String,
-  enabled: Schema.Boolean,
+  supported: Schema.Boolean,
   pending: Schema.Boolean,
-  settings: Schema.NullOr(Schema.Json),
-});
-/** Manual checks offer only the installed major's newest stable release.
- * Detail also reports newer majors and pairing/state warnings for line changes.
- */
-export const GuiSelfUpdateCheck = Schema.Struct({
-  current: Schema.String,
-  candidate: Schema.String,
-  status: Schema.Literals(["current", "available", "deferred", "updated"]),
+  version: Schema.String,
   detail: Schema.String,
 });
-export const GuiSelfUpdateEnable = Schema.Struct({
-  npmCli: Schema.NonEmptyString,
-  confirmIdle: Schema.Boolean,
+/** Checks offer the installed major's newest stable release and report newer majors in detail. */
+export const GuiUpdateCheck = Schema.Struct({
+  current: Schema.String,
+  candidate: Schema.String,
+  status: Schema.Literals(["current", "available", "updated"]),
+  detail: Schema.String,
 });
-export const GuiSelfUpdateProgress = Schema.Struct({
+export const GuiUpdateProgress = Schema.Struct({
   phase: Schema.Literals(["checking", "staging", "verifying", "activating", "complete"]),
   candidate: Schema.NullOr(Schema.String),
 });

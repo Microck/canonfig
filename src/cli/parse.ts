@@ -255,21 +255,20 @@ const evaluateUiCommand = ({ arguments_, format }: AreaContext): CliOutcome => {
 };
 
 const evaluateSourceUpdate = (rest: ReadonlyArray<string>, format: CliOutputFormat): CliOutcome => {
-  const options = parseOptions(rest, new Set(["--canary"]), new Set(["--apply"]));
+  const options = parseOptions(rest, new Set(), new Set(["--apply"]));
   const subcommand = options.positionals[0];
   const apply = options.switches.has("--apply");
   if (options.positionals.length > 1) return invalid("source update accepts only status or stop");
-  if (subcommand === "status" && !apply && one(options, "--canary") === undefined) {
+  if (subcommand === "status" && !apply) {
     return command({ _tag: "SourceUpdateStatus" }, format);
   }
-  if (subcommand === "stop" && one(options, "--canary") === undefined) {
+  if (subcommand === "stop") {
     return command({ _tag: "SourceUpdateStop", apply }, format);
   }
   if (subcommand !== undefined) {
-    return invalid("Use source update --canary <follower-id> [--apply], status, or stop [--apply]");
+    return invalid("Use source update [--apply], status, or stop [--apply]");
   }
-  const canary = decodeOption(Schema.decodeUnknownOption(FollowerId), one(options, "--canary", true)!, "canary follower id");
-  return command({ _tag: "SourceUpdate", canary, apply }, format);
+  return command({ _tag: "SourceUpdate", apply }, format);
 };
 
 const evaluateSourceService = (rest: ReadonlyArray<string>, format: CliOutputFormat): CliOutcome => {
@@ -564,12 +563,12 @@ const evaluateTunnelCommand = ({ action, rest, format }: AreaContext): CliOutcom
     if (options.positionals.length > 0) return invalid("canonfig tunnel status accepts no arguments");
     return command({ _tag: "TunnelStatus" }, format);
   }
-  if (action === "stop") {
-    const options = parseOptions(rest, new Set(), new Set(["--forget"]));
-    if (options.positionals.length > 0) return invalid("tunnel stop accepts only --forget");
-    return command({ _tag: "TunnelStop", forget: options.switches.has("--forget") }, format);
+  if (action === "remove") {
+    const options = parseOptions(rest, new Set(), new Set());
+    if (options.positionals.length > 0) return invalid("canonfig tunnel remove accepts no arguments");
+    return command({ _tag: "TunnelRemove" }, format);
   }
-  if (action !== "start") return invalid(`Unknown tunnel command: ${action ?? ""}`);
+  if (action !== "configure") return invalid(`Unknown tunnel command: ${action ?? ""}`);
   const options = parseOptions(
     rest,
     new Set([
@@ -578,8 +577,6 @@ const evaluateTunnelCommand = ({ action, rest, format }: AreaContext): CliOutcom
       "--ssh-port",
       "--ssh-user",
       "--ssh-host-key-file",
-      "--local-host",
-      "--local-port",
       "--ssh-executable",
       "--ssh-argument",
       "--timeout-ms",
@@ -587,33 +584,14 @@ const evaluateTunnelCommand = ({ action, rest, format }: AreaContext): CliOutcom
     new Set(),
     "--ssh-argument",
   );
-  if (options.positionals.length > 0) return invalid("tunnel start accepts only named options");
-  if (one(options, "--invitation") === undefined) {
-    const configurationOptions = [...options.values.keys()].filter((name) => name !== "--timeout-ms");
-    if (configurationOptions.length > 0) {
-      return invalid(
-        `tunnel start without --invitation restarts the recorded tunnel and accepts only --timeout-ms; pass --invitation to configure a new tunnel (got ${configurationOptions.join(", ")})`,
-      );
-    }
-    const timeout = one(options, "--timeout-ms");
-    return command({
-      _tag: "TunnelRestart",
-      timeoutMilliseconds: timeout === undefined ? undefined : parsePositiveInteger(timeout, "tunnel timeout", 300_000),
-    }, format);
-  }
-  const localHost = one(options, "--local-host") ?? "127.0.0.1";
-  if (localHost !== "127.0.0.1" && localHost !== "::1") {
-    return invalid(`Invalid tunnel local host: ${localHost}`);
-  }
+  if (options.positionals.length > 0) return invalid("tunnel configure accepts only named options");
   return command({
-    _tag: "TunnelStart",
+    _tag: "TunnelConfigure",
     invitationPath: one(options, "--invitation", true)!,
     sshHost: one(options, "--ssh-host", true)!,
     sshPort: parsePositiveInteger(one(options, "--ssh-port") ?? "22", "SSH port", 65_535),
     sshUser: one(options, "--ssh-user", true)!,
     sshHostKeyPath: one(options, "--ssh-host-key-file", true)!,
-    localHost,
-    localPort: parsePositiveInteger(one(options, "--local-port") ?? "17342", "tunnel local port", 65_535),
     sshExecutable: one(options, "--ssh-executable"),
     sshArguments: options.values.get("--ssh-argument") ?? [],
     timeoutMilliseconds: parsePositiveInteger(one(options, "--timeout-ms") ?? "30000", "tunnel timeout", 300_000),

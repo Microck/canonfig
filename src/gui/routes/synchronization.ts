@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { Effect, Schema } from "effect";
 import { FollowerCommands } from "../../cli/follower-commands.ts";
 import { redactText } from "../../cli/redaction.ts";
@@ -18,11 +18,12 @@ import { rootContext } from "../../projection/plan.ts";
 import { listSnapshots } from "../../projection/takeover.ts";
 import { synchronizeSharedSecrets } from "../../secrets/secret-client.ts";
 import { listSecrets, storeSecret, removeSecret, type SecretTransferError } from "../../secrets/secret-store.ts";
+import { TunnelLive } from "../../enrollment/tunnel.layer.ts";
+import { Tunnel } from "../../enrollment/tunnel.service.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
 import {
   GuiScheduleRequest, GuiSynchronizationResult, GuiHarnessRequest, GuiOverlayRequest, GuiRestoreRequest,
   GuiLocalWrite, GuiLocalConfigRequest, GuiSecretSet, GuiSecretName, GuiExportRequest, GuiSyncApplyRequest,
-  GuiTunnelStartInput, GuiTunnelStopInput,
   GuiArchiveImportInput, GuiArchiveImportApply,
   type GuiLocalItem,
 } from "../contract/synchronization.ts";
@@ -217,12 +218,27 @@ export const synchronizationRoutes = Effect.gen(function*() {
       both(secrets(storeSecret(name, value, "local")).pipe(Effect.map(({ name, origin }) => ({ name, origin })))))),
     privateRequest(mutationRoute("DELETE", "/api/secrets", GuiSecretName, ({ name }) =>
       both(secrets(removeSecret(name)).pipe(Effect.map((removed) => ({ name, removed })))))),
-    mutationRoute("POST", "/api/secrets/sync", EmptyBody, () => follower(secrets(synchronizeSharedSecrets()))),
+    mutationRoute("POST", "/api/secrets/sync", EmptyBody, () => follower(Effect.gen(function*() {
+      const configuration = yield* repository.getFollowerSynchronizationConfiguration().pipe(Effect.mapError(commandFailure));
+      const stateFile = yield* repository.databaseFile().pipe(Effect.mapError(commandFailure));
+      if (configuration === undefined) return yield* secrets(synchronizeSharedSecrets());
+      return yield* Effect.flatMap(Tunnel, (tunnel) =>
+        tunnel.withTunnel(
+          {
+            stateDirectory: join(dirname(stateFile), "tunnel"),
+            sourceEndpoint: configuration.source.endpoint,
+            tlsFingerprint: configuration.source.tlsFingerprint,
+            sourceFingerprint: configuration.source.signingFingerprint,
+          },
+          (endpoint) => secrets(synchronizeSharedSecrets(endpoint)),
+        )
+      ).pipe(
+        Effect.provide(TunnelLive),
+        Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)),
+      );
+    }))),
     queryRoute("/api/tunnel", () => follower(commands.tunnelStatus())),
-    mutationRoute("POST", "/api/tunnel/start", GuiTunnelStartInput, (input) => role(["follower"]).pipe(
-      Effect.andThen(operations.start(commands.restartTunnel(input).pipe(Effect.map(printable)), () => Effect.succeed(null))),
-    ), 202),
-    mutationRoute("POST", "/api/tunnel/stop", GuiTunnelStopInput, (input) => follower(commands.stopTunnel(input))),
+    mutationRoute("DELETE", "/api/tunnel", EmptyBody, () => follower(commands.removeTunnel())),
     mutationRoute("DELETE", "/api/enrollment", EmptyBody, () => follower(commands.unenroll())),
     privateRequest(mutationRoute("POST", "/api/imports/preview", GuiArchiveImportInput, (input) =>
       role(["source", "unconfigured"]).pipe(Effect.andThen(importArchive(input, true))),

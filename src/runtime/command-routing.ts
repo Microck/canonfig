@@ -40,7 +40,7 @@ export const secretsArguments = (arguments_: ReadonlyArray<string>): ReadonlyArr
 export const groupHelpRequested = (arguments_: ReadonlyArray<string>): boolean => {
   const positional = arguments_.filter((argument) => argument !== "--json");
   return arguments_.includes("--help") || arguments_.includes("-h")
-    || ((positional[0] === "secrets" || positional[0] === "skills" || positional[0] === "self-update") && positional[1] === "help");
+    || ((positional[0] === "secrets" || positional[0] === "skills" || positional[0] === "update") && positional[1] === "help");
 };
 
 export const isSkillsCommand = (arguments_: ReadonlyArray<string>): boolean =>

@@ -12,7 +12,10 @@ import {
   type CliExitCode as CliExitCodeValue,
 } from "../cli/exit-codes.ts";
 import type { MachineState } from "../machine/machine-state.service.ts";
-import type { StateRepository } from "../state/state-repository.service.ts";
+import { dirname, join } from "node:path";
+import { TunnelLive } from "../enrollment/tunnel.layer.ts";
+import { Tunnel } from "../enrollment/tunnel.service.ts";
+import { StateRepository } from "../state/state-repository.service.ts";
 import {
   decodeSecretName,
   listSecrets,
@@ -469,7 +472,37 @@ export const runSecretsCli = (
     }
     if (command === "sync") {
       if (rest.length !== 0) return yield* usageError("usage: canonfig secrets sync");
-      const result = yield* synchronizeSharedSecrets();
+      const repository = yield* StateRepository;
+      const configuration = yield* repository.getFollowerSynchronizationConfiguration().pipe(
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      const stateFile = yield* repository.databaseFile().pipe(
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      const result = configuration === undefined || stateFile === undefined
+        ? yield* synchronizeSharedSecrets()
+        : yield* Effect.flatMap(Tunnel, (tunnel) =>
+          tunnel.withTunnel(
+            {
+              stateDirectory: join(dirname(stateFile), "tunnel"),
+              sourceEndpoint: configuration.source.endpoint,
+              tlsFingerprint: configuration.source.tlsFingerprint,
+              sourceFingerprint: configuration.source.signingFingerprint,
+            },
+            (endpoint) => synchronizeSharedSecrets(endpoint),
+          )
+        ).pipe(
+          Effect.provide(TunnelLive),
+          Effect.mapError((error) =>
+            error instanceof SecretTransferError
+              ? error
+              : new SecretTransferError({
+                category: "transport",
+                operation: "open SSH tunnel for secret transfer",
+                message: error.message,
+              })
+          ),
+        );
       const human = result.status === "not-enrolled"
         ? "This machine is not enrolled.\n"
         : result.status === "not-shared"

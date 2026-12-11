@@ -371,13 +371,6 @@ export const skillSources: SkillSource[] = [
 /** The demo registry offers one newer stable patch, eligible for manual updates. */
 export const LATEST_PATCH = APP_VERSION.replace(/\d+$/, (patch) => String(Number(patch) + 1));
 
-/** Each demo machine's self-update opt-in: the official npm-cli.js it uses, or null before opting in. */
-export const selfUpdateSeed = {
-  source: { npmCli: "/home/ubuntu/.npm-global/lib/node_modules/npm/bin/npm-cli.js" as string | null },
-  follower: { npmCli: null as string | null },
-};
-
-
 export const followerSelf = {
   name: "laptop",
   /** Its home folder, which rule links in instructions files name (rules are linked by absolute path). */

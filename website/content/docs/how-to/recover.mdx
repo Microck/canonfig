@@ -172,8 +172,8 @@ The sync exits 3 and the message names the step only you can take:
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| "nothing answered at the Source endpoint `<host>` (ECONNREFUSED)" | The Source Machine is not serving, or the managed tunnel is down. | Start the Source Machine's service, or run `canonfig tunnel start` if you reach it through the managed tunnel. |
-| "the Source is unreachable because the managed tunnel `<endpoint>` is down" or "is stopped" | The managed tunnel is not running. | Run `canonfig tunnel start`. |
+| "nothing answered at the Source endpoint `<host>` (ECONNREFUSED)" | The Source Machine is not serving. | Start the Source Machine's service on the Source host. |
+| "SSH to `<user@host>` ..." | The on-demand SSH tunnel could not connect or forward to the Source. | Verify SSH access and run `canonfig tunnel status`. |
 
 For every tunnel and service message, see
 [Run Canonfig unattended](/docs/how-to/run-unattended#if-something-fails).

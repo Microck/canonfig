@@ -17,7 +17,7 @@ import { requestError } from "./workspace/live/resource";
 import type { GuiRequestError } from "./gui-client";
 import { CommandBox, Toolbar, ToolbarTab } from "./workspace/kit";
 import { Mono } from "./shared/shared";
-import type { InstalledUpdate } from "./workspace/live/self-update";
+import type { InstalledUpdate } from "./workspace/live/update";
 import { BackupsView } from "./workspace/harnesses";
 import { useWorkspace } from "./workspace/store";
 

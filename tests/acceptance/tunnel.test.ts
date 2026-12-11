@@ -1,17 +1,14 @@
-import { spawn } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import { access, chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpsServer, type Server } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 
 import { Effect, Schema } from "effect";
 import { generate } from "selfsigned";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { fakeSsh, freePort } from "../fixtures/tunnel-forwarder.ts";
-import { CliCommandFailure } from "../../src/cli/source-commands.ts";
+import { fakeSsh } from "../fixtures/tunnel-forwarder.ts";
 import {
   CertificateFingerprint,
   GroupName,
@@ -24,20 +21,17 @@ import {
   readInvitationEnvelope,
 } from "../../src/enrollment/invitation-envelope.ts";
 import { invitationEnvelopeEof } from "../../src/enrollment/invitation-envelope-format.ts";
-import { prepareManagedTunnel } from "../../src/enrollment/tunnel-supervision.ts";
 import { TunnelLive } from "../../src/enrollment/tunnel.layer.ts";
 import { Tunnel } from "../../src/enrollment/tunnel.service.ts";
-import type { EnrollmentInvitationGrant } from
-  "../../src/enrollment/enrollment.types.ts";
+import type { EnrollmentInvitationGrant } from "../../src/enrollment/enrollment.types.ts";
 import {
-  TunnelJournalSchema,
+  TunnelRecordSchema,
   sshHostKeyFingerprint,
-  type TunnelProcess,
-  type TunnelStartInput,
+  type TunnelConfigureInput,
 } from "../../src/enrollment/tunnel.types.ts";
 
 const decode = Schema.decodeUnknownSync;
-const decodeTunnelJournal = decode(Schema.fromJsonString(TunnelJournalSchema));
+const decodeTunnelRecord = decode(Schema.fromJsonString(TunnelRecordSchema));
 const roots: Array<string> = [];
 const cleanups: Array<() => Promise<void> | void> = [];
 const fingerprint = decode(CertificateFingerprint)("a".repeat(64));
@@ -104,72 +98,10 @@ const fakeSource = async (gate: Promise<void> = Promise.resolve()): Promise<{
   };
 };
 
-const recordedProcess = async (root: string): Promise<TunnelProcess> => {
-  const { state } = decodeTunnelJournal(await readFile(join(root, "tunnel.json"), "utf8"));
-  const process = state._tag === "Starting" ? state.ownedProcess
-    : state._tag === "Running" || state._tag === "Stopping" || state._tag === "RecoveryRequired"
-    ? state.process : state._tag === "Down" ? state.previous : undefined;
-  if (process === undefined) throw new Error("the test tunnel has no recorded process");
-  return process;
-};
-
-/** Kill the recorded SSH process, as a network drop or a reboot would. */
-const killRecordedTunnel = async (root: string): Promise<number> => {
-  const state = await recordedProcess(root);
-  process.kill(state.pid, "SIGKILL");
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(state.pid, 0);
-    } catch {
-      return state.pid;
-    }
-    await delay(10);
-  }
-  throw new Error(`disposable tunnel ${state.pid} did not exit`);
-};
-
-const runTunnel = <Success, Failure>(
-  program: Effect.Effect<Success, Failure, Tunnel>,
-): Promise<Success> => Effect.runPromise(program.pipe(Effect.provide(TunnelLive)));
-
-/** Start a real managed tunnel (fake ssh) in front of `remotePort`. */
-const startManagedTunnel = async (
-  root: string,
-  remotePort: number,
-  tlsFingerprint: typeof CertificateFingerprint.Type,
-): Promise<TunnelStartInput> => {
-  const input: TunnelStartInput = {
-    sshHost: "source.example",
-    sshPort: 22,
-    sshUser: "operator",
-    sshHostKey: hostKey,
-    localHost: "127.0.0.1",
-    localPort: await freePort(),
-    remoteHost: "127.0.0.1",
-    remotePort,
-    tlsFingerprint,
-    sourceFingerprint,
-    stateDirectory: root,
-    sshExecutable: await fakeSsh(root),
-    timeoutMilliseconds: 20_000,
-  };
-  cleanups.push(async () => {
-    try {
-      const pid = Number(await readFile(join(root, "ssh.pid"), "utf8"));
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // No live recorded tunnel.
-    }
-  });
-  return input;
-};
-
-describe("managed enrollment tunnel", () => {
+describe("on-demand ephemeral SSH tunnel", () => {
   it("delivers one bounded private envelope with explicit EOF and consumes it", async () => {
     const root = await temporaryRoot();
     const path = join(root, "invite.txt");
-
     await Effect.runPromise(deliverInvitationEnvelope({ grant, path, timeoutMilliseconds: 1_000 }));
     expect(await readFile(path, "utf8")).toMatch(
       new RegExp(`^[A-Za-z0-9_-]+\\n${invitationEnvelopeEof}\\n$`, "u"),
@@ -182,315 +114,202 @@ describe("managed enrollment tunnel", () => {
     await expect(access(path)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("rejects host-key bypass flags before starting a process", async () => {
+  it("rejects host-key bypass flags and unsafe arguments before starting a process", async () => {
     const root = await temporaryRoot();
-    const error = await Effect.runPromise(Effect.flip(
-      Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel({
+    const sshExecutable = join(root, "never-runs");
+    await writeFile(sshExecutable, "#!/bin/sh\nexit 99\n");
+    await chmod(sshExecutable, 0o700);
+    const base: TunnelConfigureInput = {
+      sshHost: "source.example",
+      sshPort: 22,
+      sshUser: "operator",
+      sshHostKey: hostKey,
+      remoteHost: "127.0.0.1",
+      remotePort: 17342,
+      tlsFingerprint: fingerprint,
+      sourceFingerprint,
+      stateDirectory: root,
+      sshExecutable,
+    };
+    for (const sshArguments of [
+      ["-o", "StrictHostKeyChecking=no"],
+      ["-o", "UserKnownHostsFile=/dev/null"],
+      ["-L", "127.0.0.1:9999:127.0.0.1:17342"],
+      ["-D", "1080"],
+      ["-R", "8080:127.0.0.1:80"],
+      ["-F", "/tmp/ssh_config"],
+    ]) {
+      const error = await Effect.runPromise(
+        Effect.flip(Effect.flatMap(Tunnel, (tunnel) => tunnel.configureTunnel({ ...base, sshArguments }))).pipe(
+          Effect.provide(TunnelLive),
+        ),
+      );
+      expect(error._tag).toBe("TunnelHostKeyBypassError");
+    }
+  });
+
+  it("rejects malformed SSH host keys and validates fingerprints", async () => {
+    const root = await temporaryRoot();
+    expect(sshHostKeyFingerprint(hostKey)).toMatch(/^SHA256:/u);
+    const error = await Effect.runPromise(
+      Effect.flip(Effect.flatMap(Tunnel, (tunnel) => tunnel.configureTunnel({
         sshHost: "source.example",
         sshPort: 22,
         sshUser: "operator",
-        sshHostKey: `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`,
-        localHost: "127.0.0.1",
-        localPort: 17342,
+        sshHostKey: "not-a-valid-key",
         remoteHost: "127.0.0.1",
         remotePort: 17342,
         tlsFingerprint: fingerprint,
         sourceFingerprint,
         stateDirectory: root,
-        sshArguments: ["-o", "StrictHostKeyChecking=no"],
-      })).pipe(Effect.provide(TunnelLive)),
-    ));
-
-    expect(error._tag).toBe("TunnelHostKeyBypassError");
+      }))).pipe(Effect.provide(TunnelLive)),
+    );
+    expect(error._tag).toBe("TunnelConfigurationError");
   });
 
-  it.skipIf(process.platform === "win32").each(["source.example", "2001:db8::1234"])(
-    "classifies an unknown or changed SSH host key for %s as an identity failure",
-    async (sshHost) => {
-      const root = await temporaryRoot();
-      const executable = join(root, "fake-ssh");
-      await writeFile(executable, "#!/bin/sh\necho 'Host key verification failed' >&2\nexit 255\n");
-      await chmod(executable, 0o700);
-
-      const error = await Effect.runPromise(Effect.flip(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel({
-          sshHost,
-          sshPort: 22,
-          sshUser: "operator",
-          sshHostKey: `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`,
-          localHost: "127.0.0.1",
-          localPort: 17342,
-          remoteHost: "127.0.0.1",
-          remotePort: 17342,
-          tlsFingerprint: fingerprint,
-          sourceFingerprint,
-          stateDirectory: root,
-          sshExecutable: executable,
-          timeoutMilliseconds: 1_000,
-        })).pipe(Effect.provide(TunnelLive)),
-      ));
-
-      expect(error._tag).toBe("TunnelHostKeyError");
-    },
-  );
-
-  it("never signals a reused PID that does not match the recorded tunnel", async () => {
+  it.skipIf(process.platform === "win32")("configures, verifies pins on a free loopback port, tears down SSH, and supports withTunnel + removeTunnel", async () => {
     const root = await temporaryRoot();
-    const knownHostsPath = join(root, "tunnel-known_hosts");
-    await writeFile(knownHostsPath, "pinned\n", { mode: 0o600 });
-    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-    cleanups.push(() => { child.kill("SIGKILL"); });
-    const pid = child.pid;
-    if (pid === undefined) throw new Error("disposable child has no PID");
-    const state: TunnelProcess = {
-      ssh: {
-        host: "source.example",
-        port: 22,
-        user: "operator",
-        hostKeyType: "ssh-ed25519",
-        hostKeyFingerprint: sshHostKeyFingerprint(hostKey),
-      },
-      local: { host: "127.0.0.1", port: 17342 },
-      remote: { host: "127.0.0.1", port: 17342 },
-      tlsFingerprint: fingerprint,
-      sourceFingerprint,
-      pid,
-      processArgumentFingerprint: "not-the-current-process",
-      startedAt: new Date().toISOString(),
-      logPath: join(root, "tunnel.log"),
-      knownHostsPath,
-    };
-    await writeFile(join(root, "tunnel.json"), JSON.stringify({
-      version: 2,
-      state: {
-        _tag: "Running",
-        config: {
-          sshHost: "source.example", sshPort: 22, sshUser: "operator", sshHostKey: hostKey,
-          localHost: "127.0.0.1", localPort: 17342, remoteHost: "127.0.0.1", remotePort: 17342,
-          tlsFingerprint: fingerprint, sourceFingerprint,
-        },
-        process: state,
-      },
-    }), { mode: 0o600 });
+    const stateDirectory = join(root, "tunnel");
+    await mkdir(stateDirectory, { recursive: true });
+    const source = await fakeSource();
+    const sshExecutable = await fakeSsh(root);
 
-    const failure = await runTunnel(Effect.flip(
-      Effect.flatMap(Tunnel, (tunnel) => tunnel.stopTunnel({ stateDirectory: root })),
-    ));
-    expect(failure._tag).toBe("TunnelProcessError");
-    expect((decodeTunnelJournal(await readFile(join(root, "tunnel.json"), "utf8"))).state)
-      .toMatchObject({ _tag: "RecoveryRequired", intent: "stopped", process: { pid } });
-    expect(() => process.kill(pid, 0)).not.toThrow();
-    expect(await readFile(knownHostsPath, "utf8")).toBe("pinned\n");
+    // Initially unconfigured
+    const initial = await Effect.runPromise(
+      Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory })).pipe(Effect.provide(TunnelLive)),
+    );
+    expect(initial.configured).toBe(false);
+
+    // Configure verifies connectivity through a one-shot ephemeral tunnel and tears down the child process
+    const configured = await Effect.runPromise(
+      Effect.flatMap(Tunnel, (tunnel) => tunnel.configureTunnel({
+        sshHost: "source.example",
+        sshPort: 2222,
+        sshUser: "operator",
+        sshHostKey: hostKey,
+        remoteHost: "127.0.0.1",
+        remotePort: source.port,
+        tlsFingerprint: source.tlsFingerprint,
+        sourceFingerprint,
+        stateDirectory,
+        sshExecutable,
+      })).pipe(Effect.provide(TunnelLive)),
+    );
+    expect(configured).toMatchObject({
+      configured: true,
+      endpoint: `https://127.0.0.1:${source.port}`,
+      sshHost: "source.example",
+      sshPort: 2222,
+      sshUser: "operator",
+      identity: {
+        sshHostKeyFingerprint: sshHostKeyFingerprint(hostKey),
+        tlsPinnedFingerprint: source.tlsFingerprint,
+        sourcePinnedFingerprint: sourceFingerprint,
+      },
+    });
+
+    // Verify saved config file is v3 and private
+    const saved = decodeTunnelRecord(await readFile(join(stateDirectory, "tunnel.json"), "utf8"));
+    expect(saved.version).toBe(3);
+    expect((await stat(join(stateDirectory, "tunnel.json"))).mode & 0o777).toBe(0o600);
+
+    // Verify the one-shot SSH process exited after configureTunnel returned
+    const configurePid = Number(await readFile(join(root, "ssh.pid"), "utf8"));
+    expect(() => process.kill(configurePid, 0)).toThrow();
+
+    // withTunnel allocates a fresh free loopback port, runs the effect against it, and tears down SSH cleanly
+    let ephemeralEndpoint = "";
+    let withTunnelPid = 0;
+    const probed = await Effect.runPromise(
+      Effect.flatMap(Tunnel, (tunnel) => tunnel.withTunnel(
+        { stateDirectory, sourceEndpoint: `https://127.0.0.1:${source.port}` },
+        (endpoint) => Effect.tryPromise(async () => {
+          ephemeralEndpoint = endpoint;
+          withTunnelPid = Number(await readFile(join(root, "ssh.pid"), "utf8"));
+          expect(withTunnelPid).not.toBe(configurePid);
+          // Process is alive during use
+          process.kill(withTunnelPid, 0);
+          return endpoint;
+        }),
+      )).pipe(Effect.provide(TunnelLive)),
+    );
+    expect(probed).toBe(ephemeralEndpoint);
+    expect(ephemeralEndpoint).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/u);
+    expect(ephemeralEndpoint).not.toBe(`https://127.0.0.1:${source.port}`);
+    // Process is terminated after withTunnel completes
+    expect(() => process.kill(withTunnelPid, 0)).toThrow();
+
+    // withTunnel passes through directly when sourceEndpoint does not match configured remote
+    const direct = await Effect.runPromise(
+      Effect.flatMap(Tunnel, (tunnel) => tunnel.withTunnel(
+        { stateDirectory, sourceEndpoint: "https://other.tailnet.ts.net:17342" },
+        (endpoint) => Effect.succeed(endpoint),
+      )).pipe(Effect.provide(TunnelLive)),
+    );
+    expect(direct).toBe("https://other.tailnet.ts.net:17342");
+
+    // removeTunnel deletes saved config
+    const removed = await Effect.runPromise(
+      Effect.flatMap(Tunnel, (tunnel) => tunnel.removeTunnel({ stateDirectory })).pipe(Effect.provide(TunnelLive)),
+    );
+    expect(removed).toEqual({ removed: true });
+    const afterRemove = await Effect.runPromise(
+      Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory })).pipe(Effect.provide(TunnelLive)),
+    );
+    expect(afterRemove.configured).toBe(false);
   });
 
-  describe.skipIf(process.platform === "win32")("lifecycle without the invitation", () => {
-    it("refuses a concurrent stop while start owns the lifecycle journal", async () => {
-      const root = await temporaryRoot();
-      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-      const source = await fakeSource(gate);
-      const input = await startManagedTunnel(root, source.port, source.tlsFingerprint);
-      const starting = runTunnel(Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel(input)));
-      try {
-        const deadline = Date.now() + 5_000;
-        for (;;) {
-          try { await access(join(root, "ssh.pid")); break; }
-          catch { if (Date.now() >= deadline) throw new Error("disposable start did not record ownership"); }
-          await delay(10);
-        }
-        const failure = await runTunnel(Effect.flip(
-          Effect.flatMap(Tunnel, (tunnel) => tunnel.stopTunnel({ stateDirectory: root })),
-        ));
-        expect(failure).toMatchObject({
-          _tag: "TunnelConfigurationError", message: expect.stringContaining("another tunnel operation"),
-        });
-      } finally { release(); await starting; }
-    });
+  it.skipIf(process.platform === "win32")("reports when SSH is connected but the Source is not answering through the forward", async () => {
+    const root = await temporaryRoot();
+    const stateDirectory = join(root, "tunnel");
+    await mkdir(stateDirectory, { recursive: true });
+    const sshExecutable = await fakeSsh(root);
+    // Use an unused loopback port so the forward opens, then upstream refuses the connection.
+    const unused = await fakeSource();
+    await cleanups.pop()?.();
 
-    it("rechecks stopped intent before a stale unattended restart", async () => {
-      const root = await temporaryRoot();
-      const source = await fakeSource();
-      const input = await startManagedTunnel(root, source.port, source.tlsFingerprint);
-      await runTunnel(Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel(input)));
-      await killRecordedTunnel(root);
-      await runTunnel(Effect.flatMap(Tunnel, (tunnel) => tunnel.stopTunnel({ stateDirectory: root })));
-      const failure = await runTunnel(Effect.flip(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.restartTunnel({ stateDirectory: root, onlyIfDown: true })),
-      ));
-      expect(failure.message).toContain("operator's latest intent");
-      expect(await runTunnel(Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory: root }))))
-        .toMatchObject({ lifecycle: "stopped" });
-    });
+    const error = await Effect.runPromise(
+      Effect.flip(Effect.flatMap(Tunnel, (tunnel) => tunnel.configureTunnel({
+        sshHost: "source.example",
+        sshPort: 22,
+        sshUser: "operator",
+        sshHostKey: hostKey,
+        remoteHost: "127.0.0.1",
+        remotePort: unused.port,
+        tlsFingerprint: unused.tlsFingerprint,
+        sourceFingerprint,
+        stateDirectory,
+        sshExecutable,
+        timeoutMilliseconds: 3_000,
+      }))).pipe(Effect.provide(TunnelLive)),
+    );
+    expect(error._tag).toBe("TunnelReadinessError");
+    expect(error.message).toContain("could not be probed");
+  });
 
-    it("restarts a dead tunnel from its recorded configuration, with no invitation (CF-55)", async () => {
-      const root = await temporaryRoot();
-      const source = await fakeSource();
-      const input = await startManagedTunnel(root, source.port, source.tlsFingerprint);
+  it.skipIf(process.platform === "win32")("fails fast with TunnelHostKeyError when SSH reports host key mismatch", async () => {
+    const root = await temporaryRoot();
+    const stateDirectory = join(root, "tunnel");
+    await mkdir(stateDirectory, { recursive: true });
+    const failingSsh = join(root, "fail-ssh");
+    await writeFile(failingSsh, "#!/bin/sh\necho 'REMOTE HOST IDENTIFICATION HAS CHANGED' >&2\nexit 255\n");
+    await chmod(failingSsh, 0o700);
 
-      const first = await runTunnel(Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel(input)));
-      expect(first.lifecycle).toBe("running");
-      const deadPid = await killRecordedTunnel(root);
-
-      const down = await runTunnel(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory: root })),
-      );
-      expect(down).toMatchObject({
-        lifecycle: "down",
-        restartable: true,
-        recovery: "canonfig tunnel start",
-      });
-
-      // Only the state directory: no envelope, host key file, or SSH options.
-      const restarted = await runTunnel(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.restartTunnel({ stateDirectory: root })),
-      );
-      expect(restarted).toMatchObject({ lifecycle: "running", reconnected: true });
-      expect(restarted.pid).not.toBe(deadPid);
-      expect(restarted.identity).toMatchObject({ tlsMatch: true, sourceMatch: true });
-    });
-
-    it("keeps stopped intent when teardown cannot remove pinned material", async () => {
-      const root = await temporaryRoot();
-      const source = await fakeSource();
-      const input = await startManagedTunnel(root, source.port, source.tlsFingerprint);
-      await runTunnel(Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel(input)));
-      await killRecordedTunnel(root);
-      const pins = (await recordedProcess(root)).knownHostsPath;
-      await rm(pins);
-      await mkdir(pins);
-
-      const failure = await runTunnel(Effect.flip(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.stopTunnel({ stateDirectory: root })),
-      ));
-      expect(failure._tag).toBe("TunnelConfigurationError");
-      expect(await runTunnel(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory: root })),
-      )).toMatchObject({ lifecycle: "stopped", restartable: false });
-      expect((decodeTunnelJournal(await readFile(join(root, "tunnel.json"), "utf8"))).state)
-        .toMatchObject({ _tag: "RecoveryRequired", intent: "stopped", process: { knownHostsPath: pins } });
-      await rm(pins, { recursive: true });
-      await runTunnel(Effect.flatMap(Tunnel, (tunnel) => tunnel.stopTunnel({ stateDirectory: root })));
-      expect(await runTunnel(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory: root })),
-      )).toMatchObject({ lifecycle: "stopped", restartable: true });
-    });
-
-    it("does not spawn when the canonical journal cannot be read or published", async () => {
-      const root = await temporaryRoot();
-      const source = await fakeSource();
-      const input = await startManagedTunnel(root, source.port, source.tlsFingerprint);
-      await mkdir(join(root, "tunnel.json"));
-
-      const error = await runTunnel(Effect.flip(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel(input)),
-      ));
-      expect(error._tag).toBe("TunnelConfigurationError");
-      await expect(access(join(root, "ssh.pid"))).rejects.toMatchObject({ code: "ENOENT" });
-    });
-
-    it.skipIf(process.platform !== "linux")("never detaches a route when native service ownership fails", async () => {
-      const root = await temporaryRoot();
-      const source = await fakeSource();
-      const input = await startManagedTunnel(root, source.port, source.tlsFingerprint);
-      vi.stubEnv("INVOCATION_ID", "a".repeat(32));
-      vi.stubEnv("CANONFIG_SYSTEMD_RUN", join(root, "missing-systemd-run"));
-      vi.stubEnv("CANONFIG_SYSTEMCTL", "/bin/true");
-
-      const error = await runTunnel(Effect.flip(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel(input)),
-      ));
-      expect(error._tag).toBe("TunnelProcessError");
-      await expect(access(join(root, "ssh.pid"))).rejects.toMatchObject({ code: "ENOENT" });
-      expect((decodeTunnelJournal(await readFile(join(root, "tunnel.json"), "utf8"))).state)
-        .toMatchObject({ _tag: "Down" });
-    });
-
-    it("keeps a stopped tunnel restartable but reports it as stopped", async () => {
-      const root = await temporaryRoot();
-      const source = await fakeSource();
-      const input = await startManagedTunnel(root, source.port, source.tlsFingerprint);
-      await runTunnel(Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel(input)));
-
-      // The fake ssh runs under node, so its argv never matches the recorded
-      // ssh argv and stop would (correctly) refuse to signal it: end it here.
-      await killRecordedTunnel(root);
-      const stopped = await runTunnel(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.stopTunnel({ stateDirectory: root })),
-      );
-      expect(stopped.restartable).toBe(true);
-      expect(await runTunnel(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory: root })),
-      )).toMatchObject({ lifecycle: "stopped", recovery: "canonfig tunnel start" });
-
-      expect(await runTunnel(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.restartTunnel({ stateDirectory: root })),
-      )).toMatchObject({ lifecycle: "running" });
-
-      await killRecordedTunnel(root);
-      await runTunnel(Effect.flatMap(Tunnel, (tunnel) =>
-        tunnel.stopTunnel({ stateDirectory: root, forget: true })
-      ));
-      const forgotten = await Effect.runPromise(Effect.flip(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.restartTunnel({ stateDirectory: root })).pipe(
-          Effect.provide(TunnelLive),
-        ),
-      ));
-      expect(forgotten._tag).toBe("TunnelConfigurationError");
-      expect(forgotten.message).toContain("--invitation");
-    });
-
-    it("says SSH is up but the Source is not answering, without waiting out the timeout (CF-57)", async () => {
-      const root = await temporaryRoot();
-      const input = await startManagedTunnel(root, await freePort(), fingerprint);
-      const started = Date.now();
-
-      const error = await Effect.runPromise(Effect.flip(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel(input)).pipe(
-          Effect.provide(TunnelLive),
-        ),
-      ));
-
-      expect(error._tag).toBe("TunnelReadinessError");
-      expect(error.message).toMatch(
-        /SSH to operator@source\.example is connected, but the Source at 127\.0\.0\.1:\d+ on that host is not answering/u,
-      );
-      expect(error.message).toContain("canonfig source service install");
-      expect(Date.now() - started).toBeLessThan(15_000);
-    });
-
-    it("reports Source transport failures behind a down tunnel as the tunnel outage (CF-54)", async () => {
-      const root = await temporaryRoot();
-      const source = await fakeSource();
-      const input = await startManagedTunnel(root, source.port, source.tlsFingerprint);
-      const running = await runTunnel(Effect.flatMap(Tunnel, (tunnel) => tunnel.startTunnel(input)));
-      await killRecordedTunnel(root);
-      const transportFailure = new CliCommandFailure({
-        category: "transport",
-        message: "the source TLS certificate could not be inspected",
-      });
-      const guard = (restart: boolean, operation: Effect.Effect<string, CliCommandFailure>) =>
-        prepareManagedTunnel({ stateDirectory: root, sourceEndpoint: running.endpoint, restart }).pipe(
-          Effect.flatMap((guard) => guard((failure) => failure.category === "transport", operation)),
-        );
-
-      const reported = await runTunnel(Effect.flip(guard(false, Effect.fail(transportFailure))));
-      expect(reported._tag).toBe("TunnelDownError");
-      expect(reported.message).toContain("managed tunnel");
-      expect(reported.message).toContain("canonfig tunnel start");
-
-      // An unattended run restarts the tunnel once, then reaches the Source.
-      expect(await runTunnel(guard(true, Effect.succeed("synchronized")))).toBe("synchronized");
-      expect(await runTunnel(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory: root })),
-      )).toMatchObject({ lifecycle: "running" });
-
-      // A deliberate stop is never undone by an unattended run.
-      await killRecordedTunnel(root);
-      await runTunnel(Effect.flatMap(Tunnel, (tunnel) => tunnel.stopTunnel({ stateDirectory: root })));
-      const stopped = await runTunnel(Effect.flip(guard(true, Effect.fail(transportFailure))));
-      expect(stopped.message).toContain("is stopped");
-      expect(await runTunnel(
-        Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory: root })),
-      )).toMatchObject({ lifecycle: "stopped" });
-    });
+    const error = await Effect.runPromise(
+      Effect.flip(Effect.flatMap(Tunnel, (tunnel) => tunnel.configureTunnel({
+        sshHost: "source.example",
+        sshPort: 22,
+        sshUser: "operator",
+        sshHostKey: hostKey,
+        remoteHost: "127.0.0.1",
+        remotePort: 17342,
+        tlsFingerprint: fingerprint,
+        sourceFingerprint,
+        stateDirectory,
+        sshExecutable: failingSsh,
+      }))).pipe(Effect.provide(TunnelLive)),
+    );
+    expect(error._tag).toBe("TunnelHostKeyError");
+    expect(error.message).toContain("SSH host key verification failed");
   });
 });

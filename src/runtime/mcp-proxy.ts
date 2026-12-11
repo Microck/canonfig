@@ -21,7 +21,6 @@ import {
 import type { RemoteMcpServer } from "../projection/model.ts";
 import { parseMcpProxyArguments } from "./command-routing.ts";
 import { LAUNCH_EXIT, ProcessLaunchError, resolveLaunchValue } from "./interactive-process.ts";
-import type { ManagedCommandLease } from "./self-update/coordination.ts";
 
 const clientHeaders = [
   "accept", "content-type", "mcp-protocol-version", "mcp-session-id", "last-event-id", "content-length",
@@ -89,7 +88,7 @@ const reply = async (
 };
 
 const serve = (
-  folder: string, binding: ReturnType<typeof newMcpProxyBinding>, hold: ManagedCommandLease["hold"] | undefined,
+  folder: string, binding: ReturnType<typeof newMcpProxyBinding>,
 ) =>
   Effect.gen(function*() {
     const context = yield* Effect.context<MachineState>();
@@ -135,28 +134,21 @@ const serve = (
     });
 
     const prepare = async (name: string, incoming: Headers, signal: AbortSignal) => {
-      // Leave the lease before upstream I/O so long-lived SSE streams cannot
-      // keep an update from activating. Later requests check for replacement.
-      const release = hold?.();
-      try {
-        const server = await loadMcpServer(folder, name);
-        if (server === undefined || server.transport !== "streamable-http" || !server.proxy) return undefined;
-        // Tie sessions to the selected URL without retaining a session map
-        // or routing to an upstream the operator has since replaced.
-        const sessionPrefix = createHmac("sha256", binding.seed).update(JSON.stringify(["session", name, server.url])).digest("hex") + ".";
-        const session = incoming.get("mcp-session-id");
-        if (session !== null) {
-          if (!session.startsWith(sessionPrefix) || session.length === sessionPrefix.length) return { expired: true };
-          incoming.set("mcp-session-id", session.slice(sessionPrefix.length));
-        }
-        const headers = await run(upstreamHeaders(server, incoming).pipe(Effect.match({
-          onFailure: (error) => error,
-          onSuccess: (headers) => headers,
-        })), { signal });
-        return { url: server.url, headers, sessionPrefix };
-      } finally {
-        release?.();
+      const server = await loadMcpServer(folder, name);
+      if (server === undefined || server.transport !== "streamable-http" || !server.proxy) return undefined;
+      // Tie sessions to the selected URL without retaining a session map
+      // or routing to an upstream the operator has since replaced.
+      const sessionPrefix = createHmac("sha256", binding.seed).update(JSON.stringify(["session", name, server.url])).digest("hex") + ".";
+      const session = incoming.get("mcp-session-id");
+      if (session !== null) {
+        if (!session.startsWith(sessionPrefix) || session.length === sessionPrefix.length) return { expired: true };
+        incoming.set("mcp-session-id", session.slice(sessionPrefix.length));
       }
+      const headers = await run(upstreamHeaders(server, incoming).pipe(Effect.match({
+        onFailure: (error) => error,
+        onSuccess: (headers) => headers,
+      })), { signal });
+      return { url: server.url, headers, sessionPrefix };
     };
 
     const forward = async (request: IncomingMessage, response: ServerResponse) => {
@@ -220,7 +212,7 @@ const serve = (
 
 /** This process has no dependency on the GUI, Source server or harness sessions. */
 export const runMcpProxy = (
-  args: ReadonlyArray<string>, output: (message: string) => void, hold?: ManagedCommandLease["hold"],
+  args: ReadonlyArray<string>, output: (message: string) => void,
 ) =>
   Effect.scoped(Effect.gen(function*() {
     const parsed = parseMcpProxyArguments(args);
@@ -242,7 +234,7 @@ export const runMcpProxy = (
       return yield* Effect.fail(new ProcessLaunchError(`This machine's MCP proxy is configured for port ${binding.port}. Start it without --port.`, LAUNCH_EXIT.configuration));
     }
     const selected = binding ?? newMcpProxyBinding(requested ?? mcpProxyDefaultPort);
-    yield* serve(folder, selected, hold);
+    yield* serve(folder, selected);
     // Publish after listening and refuse to replace another process's binding.
     if (binding === undefined) yield* machine.atomicWrite({
       path: { ...directories.home, absolute: join(folder, mcpProxyBindingFile) },

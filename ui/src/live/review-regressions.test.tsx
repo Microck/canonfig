@@ -148,15 +148,14 @@ const sourceResponses = () => ({
   "/api/machines": { followers: [follower], invitations: [], health: {} },
 });
 
-it("refreshes the canary inventory and excludes pending and revoked followers", async () => {
+it("refreshes follower inventory and disables rollout when only pending or revoked followers exist", async () => {
   const responses = {
     ...sourceResponses(),
     "/api/source-service": { report: null, error: null },
     "/api/fleet-update": null,
-    "/api/self-update": { platform: "linux", enabled: false, pending: false, settings: null },
+    "/api/update": { platform: "linux", supported: true, pending: false, version: "7.1.0", detail: "Ready" },
     "/api/machines": {
       followers: [
-        follower,
         { ...follower, id: "pending-follower", name: "Pending laptop", pending: true },
         { ...follower, id: "revoked-follower", name: "Revoked laptop", revoked: true },
       ],
@@ -164,30 +163,19 @@ it("refreshes the canary inventory and excludes pending and revoked followers", 
     },
   };
   const app = await fixture("/source/settings/version", responses);
-  const options = () => Array.from(app.container.querySelectorAll("#fleet-canary ~ select option"), (option) => option.textContent).filter(Boolean);
-  const initial = Promise.withResolvers<void>();
-  const refreshed = Promise.withResolvers<void>();
-  const updateInventory = () => {
-    const names = options();
-    if (names.includes(follower.name)) initial.resolve();
-    if (names.includes("New laptop")) refreshed.resolve();
-  };
-  const inventoryObserver = new MutationObserver(updateInventory);
-  inventoryObserver.observe(app.container, { subtree: true, childList: true });
-  updateInventory();
   try {
-    await initial.promise;
-    assert.deepEqual(options(), [follower.name]);
+    await until(() => app.container.textContent?.includes("No active enrolled followers are available to update.") === true, "Pending/revoked followers must not enable rollout");
     responses["/api/machines"].followers = [
-      { ...follower, revoked: true },
       { ...follower, id: "fresh-follower", name: "New laptop" },
     ];
     await click("Refresh followers");
-    await refreshed.promise;
-    assert.deepEqual(options(), ["New laptop"]);
+    await until(() => {
+      const btn = [...app.container.querySelectorAll("button")].find((b) => b.textContent === "Update followers…");
+      return btn !== undefined && !btn.disabled;
+    }, "Active follower after refresh should enable rollout");
     assert.equal(app.requests.filter((entry) => entry === "GET /api/machines").length, 2);
     assert.deepEqual(app.mutations, []);
-  } finally { inventoryObserver.disconnect(); await app.close(); }
+  } finally { await app.close(); }
 });
 
 for (const path of ["/source/secrets", "/source/profile/groups"]) {

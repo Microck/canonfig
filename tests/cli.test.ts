@@ -105,10 +105,9 @@ const recordingLayers = (
     enableWatch: () => invoke("watch.enable"),
     disableWatch: () => invoke("watch.disable"),
     doctor: () => invoke("doctor"),
-    startTunnel: (input) => invoke("tunnel.start", input),
-    restartTunnel: (input) => invoke("tunnel.restart", input),
+    configureTunnel: (input) => invoke("tunnel.configure", input),
     tunnelStatus: () => invoke("tunnel.status"),
-    stopTunnel: (input) => invoke("tunnel.stop", input),
+    removeTunnel: () => invoke("tunnel.remove"),
   };
   const setup: SetupCommandsService = {
     plan: (input) => invoke("setup.plan", input),
@@ -195,7 +194,7 @@ describe("typed CLI command boundary", () => {
     ], "agent.harness.set"],
     [[
       "tunnel",
-      "start",
+      "configure",
       "--invitation",
       "/tmp/canonfig-invite",
       "--ssh-host",
@@ -204,12 +203,9 @@ describe("typed CLI command boundary", () => {
       "operator",
       "--ssh-host-key-file",
       "/tmp/source-host-key.pub",
-    ], "tunnel.start"],
-    [["tunnel", "start"], "tunnel.restart"],
-    [["tunnel", "start", "--timeout-ms", "5000"], "tunnel.restart"],
+    ], "tunnel.configure"],
     [["tunnel", "status"], "tunnel.status"],
-    [["tunnel", "stop"], "tunnel.stop"],
-    [["tunnel", "stop", "--forget"], "tunnel.stop"],
+    [["tunnel", "remove"], "tunnel.remove"],
     [["source", "service", "install", "--port", "17400"], "source.service.install"],
     [["source", "service", "status"], "source.service.status"],
     [["source", "service", "remove"], "source.service.remove"],
@@ -517,11 +513,11 @@ describe("typed CLI command boundary", () => {
     expect(result.invocations).toEqual([]);
   });
 
-  it("restarts the recorded tunnel only when no new configuration is given", async () => {
-    const result = await execute(["tunnel", "start", "--ssh-host", "source.example"]);
+  it("requires invitation and SSH options for tunnel configure", async () => {
+    const result = await execute(["tunnel", "configure", "--ssh-host", "source.example"]);
     expect(result.exitCode).toBe(CliExitCode.usageOrConfiguration);
     expect(result.invocations).toEqual([]);
-    expect(result.stderr).toContain("pass --invitation to configure a new tunnel");
+    expect(result.stderr).toContain("--invitation");
   });
 
   it("reports the exit code it set, so source serve can wait only on success", async () => {
@@ -973,7 +969,7 @@ it("routes an explicit plan digest and the global noninteractive flag", () => {
     .toMatchObject({ command: { configuration: { arguments: ["--"] } } });
 });
 
-it.each(["skills", "secrets", "self-update", "report-issue"])("answers %s JSON help in the entrypoint", (area) => {
+it.each(["skills", "secrets", "update", "report-issue"])("answers %s JSON help in the entrypoint", (area) => {
   const home = mkdtempSync(join(tmpdir(), "canonfig-help-"));
   try {
     const check = spawnSync(process.execPath, ["--import", "tsx", "src/runtime/main.ts", "--no-input", area, "--help", "--json"], {

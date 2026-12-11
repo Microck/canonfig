@@ -4,6 +4,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### On-Demand SSH Tunnel and Unified Updates
+
+- Replaced the persistent supervised SSH tunnel daemon (`canonfig tunnel start|stop`) with an ephemeral on-demand SSH tunnel (`canonfig tunnel configure|status|remove`) that allocates a free loopback port per command and tears down cleanly when finished.
+- Unified standalone updates under `canonfig update` (`status|check|apply|preflight`) with automatic npm discovery and a single updater lock, removing `canonfig self-update`, `enable|disable|auto`, `--npm-cli`, `--confirm-idle`, reader leases, and Sigstore verification.
+- Simplified `canonfig source update` so all active enrolled followers update on their next `sync --apply` without a canary queue or 1-hour admission deadline.
+
 ### Credentials and Platform Runtime
 
 - Credentials now live in autonomous owner-only files outside `~/.canonfig/` (`0700`/`0600` on Linux and macOS, owner-only inheriting NTFS ACLs via `icacls.exe` on Windows), removing OS keychain daemon dependencies, `CANONFIG_LOCAL_CREDENTIAL_ROOT`, and `canonfig secrets bootstrap`.

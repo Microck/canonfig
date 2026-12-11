@@ -41,7 +41,7 @@ import type { Navigate, WorkspaceRoute } from "./routes";
 import { ScreenContext, type ScreenGroup } from "./screen-context";
 import { PAGE_TIPS } from "./page-tips";
 import { SharedStateProvider, WorkspaceContext, seedSharedValue, sharedKey, useSharedState, useWorkspace } from "./store";
-import { followerScheduleKey, secretsRefreshKey, serviceInstalledKey, serviceSinceKey, skillSourcesKey, tunnelUpKey } from "./shared-keys";
+import { followerScheduleKey, secretsRefreshKey, serviceInstalledKey, serviceSinceKey, skillSourcesKey } from "./shared-keys";
 import type { Workspace, ChangeGroupsRequest, Invitation, ScannedTool, Secret, PlanItem, ProfileEdit, Run } from "./workspace-types";
 import { serviceStartedNow, updateLifecycleKeys, useSimulatedAdministration } from "./simulated-administration";
 import { useWorkspaceNavigation } from "./navigation-state";
@@ -431,7 +431,6 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     return () => window.clearTimeout(debounce);
   }, [applyPlan, phase, sourceChanges.length, sourceHasCollisions, watchEnabled]);
   const [followerSchedule] = useSharedState(followerScheduleKey);
-  const [tunnelUp] = useSharedState(tunnelUpKey);
   const [secretsRefresh] = useSharedState(secretsRefreshKey);
   const [serviceInstalled] = useSharedState(serviceInstalledKey);
   const [trackedSkillSources] = useSharedState(skillSourcesKey);
@@ -462,7 +461,6 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     profile,
     profileSchedule: DEMO_PROFILE_SCHEDULE,
     followerSchedule,
-    tunnelUp,
     secretsRefresh,
     serviceInstalled,
     skillSources: trackedSkillSources,
@@ -552,7 +550,7 @@ function sharedSeed(setup: Setup | null) {
   const source = setup.role === "source";
   const selfUpdate = seedSharedValue(updateLifecycleKeys[setup.role], {
     kind: "ready",
-    status: { enabled: false, pending: false, platform: source ? "linux" : "darwin", settings: null },
+    status: { supported: true, pending: false, version: APP_VERSION, platform: source ? "linux" : "darwin", detail: "User-owned global npm installation is ready for updates." },
     checked: null,
   });
   if (source) return [
@@ -563,7 +561,6 @@ function sharedSeed(setup: Setup | null) {
   return [
     selfUpdate,
     seedSharedValue(skillSourcesKey, skillSources),
-    seedSharedValue(tunnelUpKey, setup.tunnel),
     ...(setup.schedule ? [] : [seedSharedValue(followerScheduleKey, null)]),
   ];
 }

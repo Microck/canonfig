@@ -40,10 +40,6 @@ import {
 import { refuseOnFollower, refuseOnSource } from "../state/machine-role.ts";
 import { TunnelLive } from "../enrollment/tunnel.layer.ts";
 import { Tunnel } from "../enrollment/tunnel.service.ts";
-import {
-  tunnelCarriesSource,
-  prepareManagedTunnel,
-} from "../enrollment/tunnel-supervision.ts";
 import { startSourceServer } from "../enrollment/source-server.ts";
 import { sourceServiceLayer } from "../source-service/source-service.layer.ts";
 import { SourceService } from "../source-service/source-service.service.ts";
@@ -646,13 +642,30 @@ const followerCommandsLayer = (
           configuration: next,
         })).pipe(Effect.as(next));
       };
+      const tunnelDir = join(dirname(statePath), "tunnel");
+      const withSourceTunnel = <A, E, R>(
+        sourceEndpoint: string,
+        tlsFingerprint: typeof configuration.source.tlsFingerprint,
+        sourceFingerprint: typeof configuration.source.signingFingerprint | undefined,
+        use: (endpoint: string) => Effect.Effect<A, E, R>,
+      ) =>
+        tunnel.withTunnel(
+          { stateDirectory: tunnelDir, sourceEndpoint, tlsFingerprint, sourceFingerprint },
+          use,
+        );
       let configuration = initial;
       if (configuration.lifecycle._tag === "Finalizing") {
-        const finalization = yield* finalizeFollowerEnrollment({
-          endpoint: configuration.source.endpoint,
-          tlsFingerprint: configuration.source.tlsFingerprint,
-          credentialReference: configuration.credentialReference,
-        }).pipe(Effect.provideService(MachineState, machine), Effect.result);
+        const finalization = yield* withSourceTunnel(
+          configuration.source.endpoint,
+          configuration.source.tlsFingerprint,
+          configuration.source.signingFingerprint,
+          (endpoint) =>
+            finalizeFollowerEnrollment({
+              endpoint,
+              tlsFingerprint: configuration.source.tlsFingerprint,
+              credentialReference: configuration.credentialReference,
+            }).pipe(Effect.provideService(MachineState, machine)),
+        ).pipe(Effect.result);
         if (finalization._tag === "Failure") {
           const previous = configuration.lifecycle.previous;
           if (finalization.failure._tag !== "InvalidFollowerCredentialError") {
@@ -680,10 +693,17 @@ const followerCommandsLayer = (
         const previous = configuration.lifecycle.previous;
         // Never guess that the old authority still works after the candidate
         // disappears. An offline check leaves both credentials durably owned.
-        yield* mapFailure(authenticateFollower({
-          endpoint: previous.source.endpoint, tlsFingerprint: previous.source.tlsFingerprint,
-          credentialReference: previous.credentialReference,
-        }).pipe(Effect.provideService(MachineState, machine))).pipe(
+        yield* mapFailure(withSourceTunnel(
+          previous.source.endpoint,
+          previous.source.tlsFingerprint,
+          previous.source.signingFingerprint,
+          (endpoint) =>
+            authenticateFollower({
+              endpoint,
+              tlsFingerprint: previous.source.tlsFingerprint,
+              credentialReference: previous.credentialReference,
+            }).pipe(Effect.provideService(MachineState, machine)),
+        )).pipe(
           Effect.mapError((error) => new CliCommandFailure({
             category: error.category,
             message: `${rollbackRecoveryDetail}. ${error.message}`,
@@ -708,11 +728,17 @@ const followerCommandsLayer = (
           // takes over the same loopback endpoint. As with unenrollment, that does
           // not keep the replacement unfinished; the reply names the command to run
           // on the old Source (docs/reference/cli: `--replace`).
-          revocation = yield* revokeFollowerEnrollment({
-            endpoint: previous.source.endpoint, tlsFingerprint: previous.source.tlsFingerprint,
-            credentialReference: previous.credentialReference,
-          }).pipe(
-            Effect.provideService(MachineState, machine),
+          revocation = yield* withSourceTunnel(
+            previous.source.endpoint,
+            previous.source.tlsFingerprint,
+            previous.source.signingFingerprint,
+            (endpoint) =>
+              revokeFollowerEnrollment({
+                endpoint,
+                tlsFingerprint: previous.source.tlsFingerprint,
+                credentialReference: previous.credentialReference,
+              }).pipe(Effect.provideService(MachineState, machine)),
+          ).pipe(
             Effect.match({
               onSuccess: () => ({ revoked: true, detail: "revoked on its Source" }),
               onFailure: (error) => ({
@@ -940,49 +966,63 @@ const followerCommandsLayer = (
               }
             }
 
-            const prepared = yield* mapFailure(enrollFollower({
-              ...input,
-              finalize: false,
-              beforeStoreCredential: (reference) => repository.stageEnrollmentCredential(reference).pipe(
-                Effect.mapError(() => new CredentialStorageError({
-                  operation: "stage follower credential", reference: "follower credential",
-                  message: "credential ownership could not be recorded; no credential was written",
-                })),
-              ),
-            }).pipe(Effect.provideService(MachineState, machine)));
+            const tunnelDir = join(dirname(statePath), "tunnel");
+            const { prepared, profile } = yield* tunnel.withTunnel(
+              {
+                stateDirectory: tunnelDir,
+                sourceEndpoint: input.invitation.endpoint,
+                tlsFingerprint: input.invitation.tlsFingerprint,
+                sourceFingerprint: input.invitation.sourceFingerprint,
+                timeoutMilliseconds: input.timeoutMilliseconds,
+              },
+              (endpoint) =>
+                Effect.gen(function*() {
+                  const enrolled = yield* mapFailure(enrollFollower({
+                    ...input,
+                    invitation: { ...input.invitation, endpoint },
+                    finalize: false,
+                    beforeStoreCredential: (reference) => repository.stageEnrollmentCredential(reference).pipe(
+                      Effect.mapError(() => new CredentialStorageError({
+                        operation: "stage follower credential", reference: "follower credential",
+                        message: "credential ownership could not be recorded; no credential was written",
+                      })),
+                    ),
+                  }).pipe(Effect.provideService(MachineState, machine)));
+                  const authorizedProfiles = enrolled.authorizedProfiles
+                    ?? (yield* mapFailure(listRevisions({
+                      endpoint,
+                      tlsFingerprint: enrolled.tlsFingerprint,
+                      sourceFingerprint: enrolled.source.publicKeyFingerprint,
+                      credentialReference: enrolled.credentialReference,
+                      timeoutMilliseconds:
+                        input.timeoutMilliseconds ?? defaultScheduledInvocation.timeoutMilliseconds,
+                    }).pipe(Effect.provideService(MachineState, machine)))).revisions;
+                  // One Source publishes one Machine Profile: the follower follows
+                  // whichever profile its authorized revisions name.
+                  const profiles = [...new Set(authorizedProfiles.map((revision) => revision.profileId))];
+                  if (profiles.length !== 1) {
+                    yield* cancelFollowerEnrollment({
+                      endpoint,
+                      tlsFingerprint: enrolled.tlsFingerprint,
+                      credentialReference: enrolled.credentialReference,
+                    }).pipe(
+                      Effect.provideService(MachineState, machine),
+                      Effect.ignore,
+                    );
+                    return yield* new CliCommandFailure({
+                      category: "usage-or-configuration",
+                      message: profiles.length === 0
+                        ? "the Source has no revision this follower may sync; run 'canonfig source publish' on the Source first"
+                        : `the Source publishes more than one profile (${profiles.join(", ")}); a Source publishes one`,
+                    });
+                  }
+                  return { prepared: enrolled, profile: Schema.decodeUnknownSync(ProfileId)(profiles[0]) };
+                }),
+            ).pipe(Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)));
             const follower = {
               ...prepared.follower,
               credentialReference: prepared.credentialReference,
             };
-            const authorizedProfiles = prepared.authorizedProfiles
-              ?? (yield* mapFailure(listRevisions({
-                endpoint: input.invitation.endpoint,
-                tlsFingerprint: prepared.tlsFingerprint,
-                sourceFingerprint: prepared.source.publicKeyFingerprint,
-                credentialReference: prepared.credentialReference,
-                timeoutMilliseconds:
-                  input.timeoutMilliseconds ?? defaultScheduledInvocation.timeoutMilliseconds,
-              }).pipe(Effect.provideService(MachineState, machine)))).revisions;
-            // One Source publishes one Machine Profile: the follower follows
-            // whichever profile its authorized revisions name.
-            const profiles = [...new Set(authorizedProfiles.map((revision) => revision.profileId))];
-            if (profiles.length !== 1) {
-              yield* cancelFollowerEnrollment({
-                endpoint: input.invitation.endpoint,
-                tlsFingerprint: prepared.tlsFingerprint,
-                credentialReference: prepared.credentialReference,
-              }).pipe(
-                Effect.provideService(MachineState, machine),
-                Effect.ignore,
-              );
-              return yield* new CliCommandFailure({
-                category: "usage-or-configuration",
-                message: profiles.length === 0
-                  ? "the Source has no revision this follower may sync; run 'canonfig source publish' on the Source first"
-                  : `the Source publishes more than one profile (${profiles.join(", ")}); a Source publishes one`,
-              });
-            }
-            const profile = Schema.decodeUnknownSync(ProfileId)(profiles[0]);
             const source = prepared.source;
 
             // Same identity again (a new invitation for the same name) is a
@@ -1056,14 +1096,20 @@ const followerCommandsLayer = (
               }),
             );
             if (!saved.ok) {
-              const cancelled = yield* cancelFollowerEnrollment({
-                endpoint: input.invitation.endpoint,
-                tlsFingerprint: prepared.tlsFingerprint,
-                credentialReference: prepared.credentialReference,
-              }).pipe(
-                Effect.provideService(MachineState, machine),
-                Effect.match({ onSuccess: () => true, onFailure: () => false }),
-              );
+              const cancelled = yield* tunnel.withTunnel(
+                {
+                  stateDirectory: tunnelDir,
+                  sourceEndpoint: input.invitation.endpoint,
+                  tlsFingerprint: prepared.tlsFingerprint,
+                  sourceFingerprint: prepared.source.publicKeyFingerprint,
+                },
+                (endpoint) =>
+                  cancelFollowerEnrollment({
+                    endpoint,
+                    tlsFingerprint: prepared.tlsFingerprint,
+                    credentialReference: prepared.credentialReference,
+                  }).pipe(Effect.provideService(MachineState, machine)),
+              ).pipe(Effect.match({ onSuccess: () => true, onFailure: () => false }));
               // This machine became a Source after the early check passed
               // (a concurrent `source init`): the save refused under the
               // write lock, and the invitation is spent on the Source.
@@ -1131,27 +1177,49 @@ const followerCommandsLayer = (
             }));
             configuration = next;
           }
+          const tunnelDir = join(dirname(statePath), "tunnel");
           if (configuration.lifecycle._tag === "Unenrolling" && configuration.lifecycle.previous !== undefined) {
             const previous = configuration.lifecycle.previous;
-            yield* revokeFollowerEnrollment({
-              endpoint: previous.source.endpoint, tlsFingerprint: previous.source.tlsFingerprint,
-              credentialReference: previous.credentialReference,
-            }).pipe(Effect.provideService(MachineState, machine), Effect.ignore);
+            yield* tunnel.withTunnel(
+              {
+                stateDirectory: tunnelDir,
+                sourceEndpoint: previous.source.endpoint,
+                tlsFingerprint: previous.source.tlsFingerprint,
+                sourceFingerprint: previous.source.signingFingerprint,
+              },
+              (endpoint) =>
+                revokeFollowerEnrollment({
+                  endpoint,
+                  tlsFingerprint: previous.source.tlsFingerprint,
+                  credentialReference: previous.credentialReference,
+                }).pipe(Effect.provideService(MachineState, machine)),
+            ).pipe(Effect.ignore);
             yield* mapFailure(machine.removeCredential(previous.credentialReference));
           }
           const follower = configuration.follower.id;
           // Revoke on the Source first, while the credential still exists.
           // An unreachable Source does not keep the machine enrolled: the
           // reply says so and names the command to run there.
-          const authority = {
-            endpoint: configuration.source.endpoint,
-            tlsFingerprint: configuration.source.tlsFingerprint,
-            credentialReference: configuration.credentialReference,
-          };
-          const source = yield* revokeFollowerEnrollment(authority).pipe(
-            Effect.provideService(MachineState, machine),
-            Effect.catchTag("InvalidFollowerCredentialError", () =>
-              cancelFollowerEnrollment(authority).pipe(Effect.provideService(MachineState, machine))),
+          const source = yield* tunnel.withTunnel(
+            {
+              stateDirectory: tunnelDir,
+              sourceEndpoint: configuration.source.endpoint,
+              tlsFingerprint: configuration.source.tlsFingerprint,
+              sourceFingerprint: configuration.source.signingFingerprint,
+            },
+            (endpoint) => {
+              const authority = {
+                endpoint,
+                tlsFingerprint: configuration.source.tlsFingerprint,
+                credentialReference: configuration.credentialReference,
+              };
+              return revokeFollowerEnrollment(authority).pipe(
+                Effect.provideService(MachineState, machine),
+                Effect.catchTag("InvalidFollowerCredentialError", () =>
+                  cancelFollowerEnrollment(authority).pipe(Effect.provideService(MachineState, machine))),
+              );
+            },
+          ).pipe(
             Effect.match({
               onSuccess: () => ({ revoked: true, detail: "revoked on the Source" }),
               onFailure: (error) => ({
@@ -1196,12 +1264,14 @@ const followerCommandsLayer = (
           expectedPlanDigest: input.expectedPlanDigest,
           environment: (name: string) => process.env[name],
         };
-        const follower: Effect.Effect<CliPayload, CliCommandFailure> = mapFailure(synchronizeFollower(
+        const followerWithEndpoint = (endpointOverride?: string): Effect.Effect<CliPayload, CliCommandFailure> =>
+          mapFailure(synchronizeFollower(
             statePath,
             input.mode,
             projection,
             undefined,
             scheduled || input.noInput,
+            endpointOverride,
           ).pipe(
             Effect.provideService(StateRepository, repository),
             Effect.provideService(MachineState, machine),
@@ -1221,62 +1291,48 @@ const followerCommandsLayer = (
             ? mapFailure(repository.transitionScheduledInvocation({ ...identity, _tag: "Running" }))
             : Effect.void;
           return start.pipe(Effect.andThen(Effect.gen(function*() {
-            const prepared = Effect.gen(function*() {
-              const configuration = yield* mapFailure(repository.getFollowerSynchronizationConfiguration());
-              // The Fleet Update poll and synchronization both need the Source connection.
-              const guard = yield* mapFailure(prepareManagedTunnel({
-                stateDirectory: join(dirname(statePath), "tunnel"),
-                sourceEndpoint: configuration?.source.endpoint,
-                restart: scheduled,
-              }).pipe(Effect.provideService(Tunnel, tunnel)));
-              // Dispatch from the role at execution time, after the fleet preflight.
+            const tunnelDir = join(dirname(statePath), "tunnel");
+            const runSync = (endpointOverride?: string) => {
+              // Dispatch from the role at execution time, after any follower update check.
               const run = mapFailure(repository.getFollowerSynchronizationConfiguration()).pipe(
-                Effect.flatMap((current) => current === undefined ? local : follower),
+                Effect.flatMap((current) => current === undefined ? local : followerWithEndpoint(endpointOverride)),
               );
-              // An apply refreshes shared secrets before the file run, so a
-              // resource that references one writes the value the Source holds
-              // now. Wrapping the refresh in the tunnel guard retries once if
-              // Canonfig recovers a dropped managed tunnel. A refresh failure
-              // does not stop the file run: the command fails after it and
-              // keeps its evidence.
               const refreshSecrets = input.mode === "apply"
-                ? guard(
-                  (error) => error.category === "transport",
-                  synchronizeSharedSecrets().pipe(
-                    Effect.provideService(MachineState, machine),
-                    Effect.provideService(StateRepository, repository),
-                  ),
-                  { retryAfterRestart: true },
-                ).pipe(Effect.result)
+                ? synchronizeSharedSecrets(endpointOverride).pipe(
+                  Effect.provideService(MachineState, machine),
+                  Effect.provideService(StateRepository, repository),
+                  Effect.result,
+                )
                 : Effect.succeed(undefined);
               const synchronize = Effect.gen(function*() {
                 const refreshed = yield* refreshSecrets;
-                // If secret refresh failed after dropping the managed tunnel,
-                // bring the tunnel back up before the file run so file sync
-                // can still converge and retain its receipt.
-                const runGuard = refreshed !== undefined && Result.isFailure(refreshed)
-                  ? yield* mapFailure(prepareManagedTunnel({
-                    stateDirectory: join(dirname(statePath), "tunnel"),
-                    sourceEndpoint: configuration?.source.endpoint,
-                    restart: scheduled,
-                  }).pipe(Effect.provideService(Tunnel, tunnel)))
-                  : guard;
-                const result = yield* runGuard((failure) => failure.category === "transport", run).pipe(
-                  Effect.catchTag("TunnelDownError", (error) => Effect.fail(commandFailure(error))),
-                );
+                const result = yield* run;
                 if (refreshed !== undefined && Result.isFailure(refreshed)) {
                   const error = refreshed.failure;
                   return yield* new CliCommandFailure({
-                    category: error._tag === "TunnelDownError" ? "transport" : secretFailureCategory(error),
+                    category: secretFailureCategory(error),
                     message: `File synchronization completed, but shared-secret synchronization failed: ${error.message}`,
                     details: result,
                   });
                 }
                 return result;
               });
-              return yield* execute === undefined
+              return execute === undefined
                 ? synchronize.pipe(Effect.map((data) => ({ payload: data, deferredFleetCheck: undefined })))
-                : execute(synchronize);
+                : execute(synchronize, endpointOverride);
+            };
+            const prepared = Effect.gen(function*() {
+              const configuration = yield* mapFailure(repository.getFollowerSynchronizationConfiguration());
+              if (configuration === undefined) return yield* runSync(undefined);
+              return yield* tunnel.withTunnel(
+                {
+                  stateDirectory: tunnelDir,
+                  sourceEndpoint: configuration.source.endpoint,
+                  tlsFingerprint: configuration.source.tlsFingerprint,
+                  sourceFingerprint: configuration.source.signingFingerprint,
+                },
+                (endpoint) => runSync(endpoint),
+              ).pipe(Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)));
             });
             const { payload: result, deferredFleetCheck } = yield* prepared.pipe(Effect.catch((error) => {
               const failed = scheduled ? mapFailure(repository.transitionScheduledInvocation({
@@ -1397,16 +1453,35 @@ const followerCommandsLayer = (
                 const revisions = [...new Set(
                   appliedResources.map((resource) => resource.revision),
                 )];
-                const lifecycle = yield* queryFollowerLifecycle({
-                  endpoint: configuration.source.endpoint,
-                  tlsFingerprint: configuration.source.tlsFingerprint,
-                  sourceFingerprint: configuration.source.signingFingerprint,
-                  credentialReference: configuration.credentialReference,
-                  timeoutMilliseconds:
-                    configuration.scheduledInvocation.timeoutMilliseconds,
-                  profile: configuration.profile,
-                  appliedRevisions: revisions,
-                }).pipe(Effect.provideService(MachineState, machine));
+                const lifecycle = yield* tunnel.withTunnel(
+                  {
+                    stateDirectory: join(dirname(statePath), "tunnel"),
+                    sourceEndpoint: configuration.source.endpoint,
+                    tlsFingerprint: configuration.source.tlsFingerprint,
+                    sourceFingerprint: configuration.source.signingFingerprint,
+                  },
+                  (endpoint) =>
+                    queryFollowerLifecycle({
+                      endpoint,
+                      tlsFingerprint: configuration.source.tlsFingerprint,
+                      sourceFingerprint: configuration.source.signingFingerprint,
+                      credentialReference: configuration.credentialReference,
+                      timeoutMilliseconds:
+                        configuration.scheduledInvocation.timeoutMilliseconds,
+                      profile: configuration.profile,
+                      appliedRevisions: revisions,
+                    }).pipe(Effect.provideService(MachineState, machine)),
+                ).pipe(
+                  Effect.catch((tunnelError) =>
+                    Effect.succeed({
+                      discovered: { reached: true, detail: configuration.source.endpoint },
+                      selected: { reached: true, detail: configuration.profile },
+                      reachable: { reached: false, detail: tunnelError.message },
+                      enrolled: { reached: false, detail: "Source unreachable through SSH tunnel" },
+                      converged: { reached: false, detail: "Source unreachable through SSH tunnel" },
+                    })
+                  ),
+                );
                 const receipt = yield* completionReceipt(configuration);
                 return {
                   machineRole: {
@@ -1660,22 +1735,17 @@ const followerCommandsLayer = (
           // and recorded, and the watcher waits for the next change; only a
           // change of role, or a defect, stops it.
           const pass = async (): Promise<WatchPass> => {
-            const release = input.hold();
-            try {
-              // Enrolling while the watcher runs turns this folder into a mirror: stop.
-              const refusal = await Effect.runPromise(refuseFollowerWatch.pipe(Effect.flip, Effect.option));
-              if (Option.isSome(refusal)) throw refusal.value;
-              const result = await Effect.runPromise(service.synchronize({ mode: "apply", noInput: true }).pipe(
-                Effect.match({
-                  onSuccess: (): WatchPass => ({ at: new Date().toISOString(), outcome: "applied", message: "applied the Canonical Folder" }),
-                  onFailure: (failure): WatchPass => ({ at: new Date().toISOString(), outcome: "failed", message: failure.message, category: failure.category }),
-                }),
-              ));
-              await Effect.runPromise(recordWatchPass(stateDirectory, result).pipe(Effect.ignore));
-              return result;
-            } finally {
-              release();
-            }
+            // Enrolling while the watcher runs turns this folder into a mirror: stop.
+            const refusal = await Effect.runPromise(refuseFollowerWatch.pipe(Effect.flip, Effect.option));
+            if (Option.isSome(refusal)) throw refusal.value;
+            const result = await Effect.runPromise(service.synchronize({ mode: "apply", noInput: true }).pipe(
+              Effect.match({
+                onSuccess: (): WatchPass => ({ at: new Date().toISOString(), outcome: "applied", message: "applied the Canonical Folder" }),
+                onFailure: (failure): WatchPass => ({ at: new Date().toISOString(), outcome: "failed", message: failure.message, category: failure.category }),
+              }),
+            ));
+            await Effect.runPromise(recordWatchPass(stateDirectory, result).pipe(Effect.ignore));
+            return result;
           };
           // Interrupting the command (SIGINT, SIGTERM) aborts the watcher and then
           // waits for it, so a pass that is applying finishes before the runtime
@@ -1713,7 +1783,7 @@ const followerCommandsLayer = (
         Effect.map(payload),
       ),
       disableWatch: () => mapFailure(watches.disable()).pipe(Effect.map(payload)),
-      startTunnel: (input) =>
+      configureTunnel: (input) =>
         Effect.gen(function*() {
           const invitation = yield* mapFailure(readInvitationEnvelope({
             path: input.invitationPath,
@@ -1739,16 +1809,14 @@ const followerCommandsLayer = (
           if (remoteHost !== "127.0.0.1" && remoteHost !== "::1") {
             return yield* new CliCommandFailure({
               category: "usage-or-configuration",
-              message: "the invitation Source endpoint is not loopback-only",
+              message: "the invitation Source endpoint is not loopback-only; tailnet invitations connect directly without an SSH tunnel",
             });
           }
-          const report = yield* mapFailure(tunnel.startTunnel({
+          const report = yield* mapFailure(tunnel.configureTunnel({
             sshHost: input.sshHost,
             sshPort: input.sshPort,
             sshUser: input.sshUser,
             sshHostKey,
-            localHost: input.localHost,
-            localPort: input.localPort,
             remoteHost,
             remotePort: endpoint.port === "" ? 443 : Number(endpoint.port),
             tlsFingerprint: invitation.tlsFingerprint,
@@ -1760,19 +1828,13 @@ const followerCommandsLayer = (
           }));
           return payload(report);
         }),
-      restartTunnel: (input) =>
-        mapFailure(tunnel.restartTunnel({
-          stateDirectory: join(dirname(statePath), "tunnel"),
-          timeoutMilliseconds: input.timeoutMilliseconds,
-        })).pipe(Effect.map(payload)),
       tunnelStatus: () =>
         mapFailure(tunnel.tunnelStatus({
           stateDirectory: join(dirname(statePath), "tunnel"),
         })).pipe(Effect.map(payload)),
-      stopTunnel: (input) =>
-        mapFailure(tunnel.stopTunnel({
+      removeTunnel: () =>
+        mapFailure(tunnel.removeTunnel({
           stateDirectory: join(dirname(statePath), "tunnel"),
-          forget: input.forget,
         })).pipe(Effect.map(payload)),
       doctor: (input) =>
         // Probe the configuration a run would actually use: the agent policy
@@ -1787,43 +1849,66 @@ const followerCommandsLayer = (
           ),
         ]).pipe(
           Effect.flatMap(([configuration, schedule, fires, tunnelReport]) => {
-            const source = configuration === undefined
+            const baseSource = configuration === undefined
               ? doctorSource
               : {
                 endpoint: configuration.source.endpoint,
                 tlsFingerprint: configuration.source.tlsFingerprint,
                 credentialReference: configuration.credentialReference,
               };
-            return runDoctorProbes({
-              ...input,
-              statePath,
-              environment: (name) => process.env[name],
-              mcpLaunch: { environment: process.env, cwd: process.cwd() },
-              agentPolicy: configuration?.agentPolicy,
-              schedule,
-              fires,
-              unscheduledDetail: unscheduledDetail(configuration),
-              source,
-              tunnel: tunnelReport !== undefined
-                  && tunnelCarriesSource(tunnelReport, source?.endpoint)
-                ? tunnelReport
-                : undefined,
-              agent: configuration?.agentHarness === undefined
-                ? doctorAgent
-                : {
-                  adapter: configuration.agentHarness.kind,
-                  executable: configuration.agentHarness.executable,
-                },
-            }).pipe(Effect.map((report) => configuration?.lifecycle._tag !== "RollbackPending" ? report : {
-              ...report,
-              status: report.status === "healthy" ? "degraded" as const : report.status,
-              probes: report.probes.map((probe) => probe.name !== "source" ? probe : {
-                ...probe,
-                status: probe.status === "pass" ? "warning" as const : probe.status,
-                message: `${rollbackRecoveryDetail}. ${probe.message}`,
-                details: { ...probe.details, enrollmentLifecycle: "RollbackPending", recovery: rollbackRecoveryDetail },
-              }),
-            }), Effect.flatMap((report) => shareDoctorReport(report, configuration, input.timeoutMilliseconds)));
+            const runWith = (endpointOverride?: string, tunnelError?: string) =>
+              runDoctorProbes({
+                ...input,
+                statePath,
+                environment: (name) => process.env[name],
+                mcpLaunch: { environment: process.env, cwd: process.cwd() },
+                agentPolicy: configuration?.agentPolicy,
+                schedule,
+                fires,
+                unscheduledDetail: unscheduledDetail(configuration),
+                source: baseSource === undefined
+                  ? undefined
+                  : { ...baseSource, endpoint: endpointOverride ?? baseSource.endpoint },
+                tunnel: tunnelReport?.configured && tunnelReport.endpoint === baseSource?.endpoint
+                  ? tunnelReport
+                  : undefined,
+                tunnelError,
+                agent: configuration?.agentHarness === undefined
+                  ? doctorAgent
+                  : {
+                    adapter: configuration.agentHarness.kind,
+                    executable: configuration.agentHarness.executable,
+                  },
+              }).pipe(
+                Effect.map((report) => configuration?.lifecycle._tag !== "RollbackPending" ? report : {
+                  ...report,
+                  status: report.status === "healthy" ? "degraded" as const : report.status,
+                  probes: report.probes.map((probe) => probe.name !== "source" ? probe : {
+                    ...probe,
+                    status: probe.status === "pass" ? "warning" as const : probe.status,
+                    message: `${rollbackRecoveryDetail}. ${probe.message}`,
+                    details: { ...probe.details, enrollmentLifecycle: "RollbackPending", recovery: rollbackRecoveryDetail },
+                  }),
+                }),
+                Effect.flatMap((report) =>
+                  shareDoctorReport(report, configuration, input.timeoutMilliseconds, endpointOverride)
+                ),
+              );
+            if (baseSource === undefined || !tunnelReport?.configured || tunnelReport.endpoint !== baseSource.endpoint) {
+              return runWith(undefined, undefined);
+            }
+            return tunnel.withTunnel(
+              {
+                stateDirectory: join(dirname(statePath), "tunnel"),
+                sourceEndpoint: baseSource.endpoint,
+                tlsFingerprint: configuration?.source.tlsFingerprint,
+                sourceFingerprint: configuration?.source.signingFingerprint,
+                timeoutMilliseconds: input.timeoutMilliseconds,
+              },
+              (endpoint) => runWith(endpoint, undefined),
+            ).pipe(
+              Effect.catch((tunnelFailure) => runWith(undefined, tunnelFailure.message)),
+            );
           }),
         ).pipe(
           Effect.provideService(MachineState, machine),
@@ -1854,6 +1939,7 @@ const shareDoctorReport = (
   report: DoctorReport,
   configuration: FollowerSynchronizationConfiguration | undefined,
   timeoutMilliseconds: number,
+  endpointOverride?: string | undefined,
 ) =>
   Effect.gen(function*() {
     const withSourceReport = (sourceReport: DoctorSourceReport): DoctorReport => ({ ...report, sourceReport });
@@ -1870,7 +1956,7 @@ const shareDoctorReport = (
         return withSourceReport({ status: "failed", detail: `not shared with the Source: ${source.message}` });
       }
       return yield* share(reportMachineHealth({
-        endpoint: configuration.source.endpoint, tlsFingerprint: configuration.source.tlsFingerprint,
+        endpoint: endpointOverride ?? configuration.source.endpoint, tlsFingerprint: configuration.source.tlsFingerprint,
         sourceFingerprint: configuration.source.signingFingerprint, credentialReference: configuration.credentialReference,
         timeoutMilliseconds,
       }, machineHealthOf(report)), { status: "sent", detail: "shared with the Source's Machines view" },

@@ -167,11 +167,12 @@ export interface DoctorInput {
   readonly fires?: ReadonlyArray<ScheduleFireEvidence> | undefined;
   readonly source?: DoctorSourceConfiguration | undefined;
   /**
-   * The managed tunnel, when the configured Source endpoint is reached through
-   * it. A transport failure of the source probe is then reported as the
-   * tunnel outage, with the command that restarts it.
+   * The on-demand SSH tunnel, when the configured Source endpoint is reached
+   * through it. If opening the ephemeral tunnel failed before probing the
+   * Source, `tunnelError` carries that diagnostic.
    */
   readonly tunnel?: TunnelStatusReport | undefined;
+  readonly tunnelError?: string | undefined;
   readonly agent?: DoctorAgentConfiguration | undefined;
   /** The environment harness roots resolve from. */
   readonly environment: (name: string) => string | undefined;
@@ -461,25 +462,25 @@ const sourceProbe = (
 };
 
 /**
- * The source probe, told what the managed tunnel carrying it is doing. An
- * unreachable Source behind a down tunnel is the tunnel's outage, and the
- * operator needs `canonfig tunnel start`, not a hunt for a network fault.
+ * Annotate the source probe when traffic is routed through an on-demand SSH
+ * tunnel, or surface an ephemeral tunnel launch failure directly.
  */
 const withTunnelEvidence = (
   probe: DoctorProbe,
   tunnel: TunnelStatusReport | undefined,
+  tunnelError: string | undefined,
 ): DoctorProbe => {
-  if (tunnel === undefined || tunnel.lifecycle === "not-configured") return probe;
-  const details = { ...probe.details, tunnel: tunnel.lifecycle };
-  if (probe.status !== "fail" || probe.category !== "transport" || tunnel.lifecycle === "running") {
-    return { ...probe, details };
+  if (tunnel === undefined || !tunnel.configured) return probe;
+  const details = { ...probe.details, tunnel: tunnel.mode };
+  if (tunnelError !== undefined) {
+    return failed(
+      "source",
+      "transport",
+      `configured source is unreachable because opening the on-demand SSH tunnel failed: ${tunnelError}`,
+      details,
+    );
   }
-  return failed(
-    "source",
-    "transport",
-    `configured source is unreachable because the managed tunnel ${tunnel.endpoint ?? ""} is ${tunnel.lifecycle}: ${tunnel.detail}`,
-    { ...details, recovery: tunnel.recovery ?? "canonfig tunnel start" },
-  );
+  return { ...probe, details };
 };
 
 export const schedulerProbe = (
@@ -757,15 +758,23 @@ export const runDoctorProbes = Effect.fn("runDoctorProbes")(function*(
         ),
       "human-action-required",
     ),
-    isolated(
-      "source",
-      timeout,
-      sourceProbe(machine, input.source, sourceStage),
-      (error) =>
-        failed("source", categoryForSourceError(error), sourceFailureMessage(error)),
-      "transport",
-      sourceTimedOut,
-    ).pipe(Effect.map((probe) => withTunnelEvidence(probe, input.tunnel))),
+    (input.tunnelError !== undefined
+      ? Effect.succeed(
+        withTunnelEvidence(
+          failed("source", "transport", input.tunnelError),
+          input.tunnel,
+          input.tunnelError,
+        ),
+      )
+      : isolated(
+        "source",
+        timeout,
+        sourceProbe(machine, input.source, sourceStage),
+        (error) =>
+          failed("source", categoryForSourceError(error), sourceFailureMessage(error)),
+        "transport",
+        sourceTimedOut,
+      ).pipe(Effect.map((probe) => withTunnelEvidence(probe, input.tunnel, undefined)))),
     isolated(
       "scheduler",
       timeout,

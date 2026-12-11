@@ -96,9 +96,8 @@ errors keep the CLI's diagnostics. map names and appearance stay in this browser
 the Source card on a Follower shows "Source" and its endpoint because enrollment
 does not store the Source machine's name.
 
-self-update status, checks, enable, disable and apply are available on the
-Version page in Settings. stop other Canonfig processes before updating; after
-activation, restart with `canonfig ui`. unenrollment leaves applied files,
+update status, checks, and apply are available on the Version page in Settings.
+after activation, restart with `canonfig ui`. unenrollment leaves applied files,
 the native schedule and tunnel configuration in place, as the CLI does.
 
 the [interactive demo](https://canonfig.micr.dev/demo/) and images below use made-up
@@ -242,12 +241,12 @@ canonfig skills update --apply
 local edits block an update rather than being discarded. see
 [tracking, local edits and recovery](docs/skill-updates.md).
 
-## self-updates
+## updates
 
-opt-in `canonfig self-update` installs stable releases for user-owned global npm
-installs. manual updates stay in the current major; automatic updates take
-current-line patches or newer majors, never an in-major minor. read
-[setup, automation and recovery](docs/self-update.md) before enabling it.
+`canonfig update` installs stable same-major releases for user-owned global npm
+installs, and `canonfig source update --apply` rolls out the Source's release to
+enrolled followers on their next sync. read
+[updates and fleet rollouts](docs/self-update.md) for details.
 
 ## what gets applied
 

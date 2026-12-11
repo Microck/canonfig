@@ -1,6 +1,4 @@
 import { FleetStart } from "../../domain/fleet-update.ts";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Effect, Schema } from "effect";
 import { isNestedCommandLauncher } from "../../agent/agent-resolution.service.ts";
@@ -9,14 +7,13 @@ import { FollowerCommands } from "../../cli/follower-commands.ts";
 import { CliCommandFailure, SourceCommands, type CliPayload } from "../../cli/source-commands.ts";
 import { sanitizeCliData } from "../../cli/render.ts";
 import { asJson as toJson } from "../../profile/profile-codec.ts";
-import { disable, enable, update, type UpdateProgress } from "../../runtime/self-update/core.ts";
-import { updateDirectory, type ManagedCommandLease } from "../../runtime/self-update/coordination.ts";
-import { readSettings } from "../../runtime/self-update/settings.ts";
+import { buildIdentity } from "../../runtime/build-identity.ts";
+import { update, updateStatus, type UpdateProgress } from "../../runtime/update/core.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
 import type { FollowerSynchronizationConfiguration } from "../../synchronization/follower-sync-config.ts";
 import {
   GuiAgentHarness, GuiAgentPolicy, type GuiAgentHarnessRead,
-  GuiDoctorInput, GuiSelfUpdateEnable, GuiSourceServiceInput,
+  GuiDoctorInput, GuiSourceServiceInput,
 } from "../contract/administration.ts";
 import { GuiQueries } from "../queries.ts";
 import { EmptyBody, commandFailure, failureBody, mutationRoute, queryRoute, type GuiRoute } from "../routing.ts";
@@ -39,7 +36,7 @@ const harnessResponse = (value: CliPayload) => {
   };
 };
 
-export const administrationRoutes = (lease: ManagedCommandLease, onUpdated: () => void, onSettled: () => void) => Effect.gen(function*() {
+export const administrationRoutes = (onUpdated: () => void, onSettled: () => void) => Effect.gen(function*() {
   const source = yield* SourceCommands;
   const follower = yield* FollowerCommands;
   const queries = yield* GuiQueries;
@@ -66,14 +63,10 @@ export const administrationRoutes = (lease: ManagedCommandLease, onUpdated: () =
   const updateFailure = (cause: unknown) => new CliCommandFailure({
     category: "human-action-required", message: cause instanceof Error ? cause.message : String(cause),
   });
-  const status = () => {
-    const directory = updateDirectory(root);
-    const enabled = existsSync(join(directory, "settings.json"));
-    return toJson({
-      platform: process.platform, enabled, pending: existsSync(join(directory, "pending.json")),
-      settings: enabled ? readSettings(directory) : null,
-    });
-  };
+  const status = () => toJson({
+    platform: process.platform,
+    ...updateStatus(root, buildIdentity.packageVersion),
+  });
   const routes: GuiRoute[] = [
     queryRoute("/api/fleet-update", () => sourceOnly(source.fleetStatus()).pipe(Effect.map(toJson))),
     mutationRoute("POST", "/api/fleet-update", FleetStart, (input) => sourceOnly(source.startFleetUpdate(input)).pipe(Effect.map(toJson))),
@@ -125,36 +118,23 @@ export const administrationRoutes = (lease: ManagedCommandLease, onUpdated: () =
       Effect.map(toJson),
       Effect.catch((error) => error.details === undefined ? Effect.fail(error) : Effect.succeed(toJson(error.details))),
     )),
-    queryRoute("/api/self-update", () => Effect.try({ try: status, catch: updateFailure })),
-    mutationRoute("POST", "/api/self-update/check", EmptyBody,
+    queryRoute("/api/update", () => Effect.try({ try: status, catch: updateFailure })),
+    mutationRoute("POST", "/api/update/check", EmptyBody,
       () => Effect.tryPromise({
-        try: (signal) => update(root, false, "manual", undefined, signal),
+        try: (signal) => update(root, false, "manual", { signal }),
         catch: updateFailure,
       }).pipe(Effect.map(toJson))),
-    mutationRoute("POST", "/api/self-update/enable", GuiSelfUpdateEnable,
-      (input) => Effect.tryPromise({
-        try: (signal) => lease.selfUpdate(
-          () => enable(root, input.npmCli, input.confirmIdle, undefined, undefined, signal),
-          () => true,
-        ).finally(onSettled),
-        catch: updateFailure,
-      }).pipe(Effect.flatMap(() => Effect.try({ try: status, catch: updateFailure })))),
-    mutationRoute("POST", "/api/self-update/disable", EmptyBody,
-      () => Effect.tryPromise({
-        try: () => lease.selfUpdate(async () => disable(root), () => true).finally(onSettled),
-        catch: updateFailure,
-      }).pipe(Effect.flatMap(() => Effect.try({ try: status, catch: updateFailure })))),
-    mutationRoute("POST", "/api/self-update/apply", EmptyBody, () => {
+    mutationRoute("POST", "/api/update/apply", EmptyBody, () => {
       let journal: UpdateProgress | null = null;
       let installed = false;
       return operations.start(Effect.tryPromise({
-        try: (signal) => lease.selfUpdate(
-          () => update(root, true, "manual", undefined, signal, undefined, (progress) => { journal = progress; }),
-          (result) => {
-            installed = result.status === "updated";
-            return !installed;
-          },
-        ).finally(onSettled),
+        try: (signal) =>
+          update(root, true, "manual", { signal, onProgress: (progress) => { journal = progress; } })
+            .then((result) => {
+              installed = result.status === "updated";
+              return result;
+            })
+            .finally(onSettled),
         catch: updateFailure,
       }).pipe(Effect.map(toJson)),
       () => Effect.succeed(toJson(journal)),

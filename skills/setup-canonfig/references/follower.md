@@ -38,7 +38,7 @@ For a remote Source with a loopback invitation, start Canonfig's managed tunnel
 first using the Source's SSH host public key read from the Source itself:
 
 ```bash
-canonfig tunnel start --invitation ./canonfig-invite --ssh-host source.example --ssh-user operator --ssh-host-key-file ./source-host-key.pub
+canonfig tunnel configure --invitation ./canonfig-invite --ssh-host source.example --ssh-user operator --ssh-host-key-file ./source-host-key.pub
 ```
 
 For a direct tailnet invitation, no tunnel is needed.

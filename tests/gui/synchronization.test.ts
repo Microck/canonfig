@@ -462,8 +462,7 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
     expect(existsSync(scheduler.timer)).toBe(false);
   }
   expect((await api.call("/api/tunnel")).status).toBe(200);
-  expect(await api.operation("/api/tunnel/start")).toMatchObject({ state: "failed", failure: { category: "usage-or-configuration", exitCode: 2 } });
-  expect((await api.call("/api/tunnel/stop", "POST", { forget: false })).status).toBe(200);
+  expect((await api.call("/api/tunnel", "DELETE", {})).status).toBe(200);
   expect((await api.call("/api/secrets")).status).toBe(200);
   expect((await api.call("/api/secrets/sync", "POST", {})).status).toBe(200);
   expect((await api.call("/api/secrets", "PUT", { name: "no", value: "private" })).payload).toEqual({ name: "no", origin: "local" });

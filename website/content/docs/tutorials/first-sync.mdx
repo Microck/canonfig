@@ -272,18 +272,18 @@ scp /etc/ssh/ssh_host_ed25519_key.pub b.example:source-host-key.pub
 
 ## 8. Enroll machine B
 
-On B, start the tunnel to A. Skip this command if A and B are the same host, or
-if both use a tailnet and you followed
+On B, configure the on-demand SSH tunnel to A. Skip this command if A and B are
+the same host, or if both use a tailnet and you followed
 [Connect over a tailnet](/docs/how-to/connect-over-tailnet).
 
 ```bash
-canonfig tunnel start --invitation ./canonfig-invite --ssh-host a.example --ssh-user maria --ssh-host-key-file ./source-host-key.pub
+canonfig tunnel configure --invitation ./canonfig-invite --ssh-host a.example --ssh-user maria --ssh-host-key-file ./source-host-key.pub
 ```
 
-The tunnel forwards B's `127.0.0.1:17342` to A over SSH, and checks A's SSH
-host key, TLS certificate, and signing key against the values you supplied.
-Canonfig records the tunnel, so later you restart it with
-`canonfig tunnel start` alone.
+Canonfig opens a temporary SSH forward to verify A's SSH host key, TLS
+certificate, and signing key, closes it, and records the tunnel config. Every
+later enrollment, sync, or status check opens an ephemeral SSH tunnel on demand
+and tears it down when finished.
 
 Enroll B, then delete the invitation. The invitation goes through a pipe,
 never as an argument:
@@ -411,8 +411,8 @@ projections. To add something to B only, use its local folder; see
 | "This invitation has expired. Create a new invitation on the Source and try again." (exit 5) | B used the invitation after its `--expires` time. | Run `canonfig source invite` on A again, copy the file, and enroll with it. |
 | "This invitation has already been used. Create a new invitation on the Source and try again." (exit 5) | Each invitation enrolls one machine once. | Issue another invitation on A. |
 | "The Source's certificate fingerprint does not match this invitation." | B reached a server whose TLS certificate is not the one in the invitation: another Source Machine on the same port, or an invitation from an earlier setup. | On A, run `canonfig source service status` to confirm which Source Machine is serving, then issue an invitation from it. Do not enroll until the fingerprints match. |
-| "SSH host identity for a.example did not match its pin" (`tunnel start`) | The host key file does not belong to the host you connected to. | Copy `/etc/ssh/ssh_host_ed25519_key.pub` from A again, reading it on A itself, and check that `--ssh-host` names A. |
-| "nothing answered at the Source endpoint" (exit 6) | Nothing listens on `127.0.0.1:17342`: A is not serving, or the tunnel is down. | On A, run `canonfig source service status` and expect `running`. On B, run `canonfig tunnel status`, then `canonfig tunnel start`. If A serves on another port, use that port in `--endpoint` and in `tunnel start --local-port`. |
+| "SSH host identity for a.example did not match its pin" (`tunnel configure`) | The host key file does not belong to the host you connected to. | Copy `/etc/ssh/ssh_host_ed25519_key.pub` from A again, reading it on A itself, and check that `--ssh-host` names A. |
+| "nothing answered at the Source endpoint" (exit 6) | Nothing listens on `127.0.0.1:17342`: A is not serving, or SSH forwarding failed. | On A, run `canonfig source service status` and expect `running`. On B, run `canonfig tunnel status` or reconfigure with `canonfig tunnel configure`. |
 | "source/follower version mismatch" (exit 2) | A and B run different `major.minor` releases. The message names both. | Install the same release on both machines, as in step 1. |
 | "the follower identity is already enrolled" | A Follower Machine named `laptop` is already enrolled. | Pick another `--name`, or revoke the old one on A first with `canonfig source revoke`. |
 

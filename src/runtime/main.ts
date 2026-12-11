@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
 import { fileURLToPath } from "node:url";
-import { exitForReplacement, managedCommandLease, type ManagedCommandLease } from "./self-update/coordination.ts";
 
 import type * as EffectModule from "effect";
 
@@ -55,24 +54,8 @@ const toolCommand = arguments_[0] === "tool";
 const toolSeparator = toolCommand ? arguments_.indexOf("--") : -1;
 const canonfigArguments = toolSeparator < 0 ? arguments_ : arguments_.slice(0, toolSeparator);
 const format = canonfigArguments.includes("--json") ? "json" : "human";
-const selfUpdateCommand = arguments_.filter((arg) => arg !== "--json")[0] === "self-update";
+const updateCommand = arguments_.filter((arg) => arg !== "--json")[0] === "update";
 const installedRoot = fileURLToPath(new URL("../../", import.meta.url));
-let lease: ManagedCommandLease | undefined;
-// Supported installed commands hold a lease before loading a command graph,
-// even with standalone updates off. Long-lived workers defer fleet activation.
-if (!selfUpdateCommand) {
-  try {
-    lease = managedCommandLease(installedRoot);
-    process.once("exit", lease.close);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const {renderCliResult}=await import("../cli/render.ts");
-    process.stderr.write(renderCliResult({
-      command: "runtime", message, exitCode: CliExitCode.usageOrConfiguration,
-    }, format));
-    process.exit(2);
-  }
-}
 // Capture only the original non-secret command line, before reading stdin.
 installCommandLog(canonfigArguments);
 
@@ -140,7 +123,7 @@ const writeUsageFailure = async (message: string): Promise<void> => {
 // invitation is refused below even when --help accompanies it.
 const explicitHelp = groupHelpRequested(canonfigArguments);
 const globalVersion = !explicitHelp && (canonfigArguments.includes("--version") || canonfigArguments.includes("-V"));
-const separateDispatcher = selfUpdateCommand || isSecretsCommand(arguments_)
+const separateDispatcher = updateCommand || isSecretsCommand(arguments_)
   || isSkillsCommand(arguments_);
 const early = isPublicEnrollmentCommand(arguments_) || (separateDispatcher && !globalVersion && !(explicitHelp && format === "json"))
   ? undefined
@@ -174,12 +157,12 @@ if (early !== undefined) {
   await runMain(() => runCancellablePromise((signal) =>
     runReportIssueCli(arguments_, nodeCliIo, process.stdin, format, signal)
   ), "report-issue");
-} else if (selfUpdateCommand) {
-  const [{ runSelfUpdateCli }, { runCancellablePromise }] = await Promise.all([
-    import("./self-update/cli.ts"), import("./cancellable-promise.ts"),
+} else if (updateCommand) {
+  const [{ runUpdateCli }, { runCancellablePromise }] = await Promise.all([
+    import("./update/cli.ts"), import("./cancellable-promise.ts"),
   ]);
-  const index = arguments_.indexOf("self-update");
-  await runMain(() => runCancellablePromise((signal) => runSelfUpdateCli(arguments_.filter((_, i) => i !== index), installedRoot, nodeCliIo, signal)), "self-update");
+  const index = arguments_.indexOf("update");
+  await runMain(() => runCancellablePromise((signal) => runUpdateCli(arguments_.filter((_, i) => i !== index), installedRoot, nodeCliIo, signal)), "update");
 } else if (isSecretsCommand(arguments_)) {
   const secretsArgv = secretsArguments(arguments_);
   const secrets = await import("../secrets/cli.ts");
@@ -200,15 +183,14 @@ if (early !== undefined) {
 } else if (isSkillsCommand(arguments_)) {
   const argv = skillsArguments(arguments_);
   const { runSkillsCli } = await import("../skills/cli.ts");
-  await runMain((effect) => effect.Effect.promise((signal) => runSkillsCli(argv, nodeCliIo, signal, lease)), `skills.${argv.filter((value) => value !== "--json")[0] ?? "help"}`);
+  await runMain((effect) => effect.Effect.promise((signal) => runSkillsCli(argv, nodeCliIo, signal)), `skills.${argv.filter((value) => value !== "--json")[0] ?? "help"}`);
 } else if (arguments_[0] === "mcp" && arguments_[1] === "proxy") {
   const [{ runMcpProxy }, { runtimeMachineLayer }] = await Promise.all([
     import("./mcp-proxy.ts"), import("./layers.ts"),
   ]);
   await runMain(({ Effect }) => runMcpProxy(arguments_.slice(1), (message) => {
-    lease?.becomeResident(exitForReplacement(nodeCliIo.writeStderr));
     nodeCliIo.writeStdout(message);
-  }, lease?.hold).pipe(
+  }).pipe(
     Effect.provide(runtimeMachineLayer()),
     Effect.catch((error) => Effect.sync(() => {
       nodeCliIo.writeStderr(`${error.message}\n`);
@@ -220,12 +202,12 @@ if (early !== undefined) {
   const { runMcpCli } = await import("./mcp-run.ts");
   process.removeListener("SIGINT", exitBeforeRuntime);
   process.removeListener("SIGTERM", exitBeforeRuntime);
-  nodeCliIo.setExitCode(await runMcpCli(arguments_.slice(1), lease?.close));
+  nodeCliIo.setExitCode(await runMcpCli(arguments_.slice(1)));
 } else if (toolCommand) {
   const { runToolCli } = await import("./tool-run.ts");
   process.removeListener("SIGINT", exitBeforeRuntime);
   process.removeListener("SIGTERM", exitBeforeRuntime);
-  nodeCliIo.setExitCode(await runToolCli(arguments_.slice(1), lease?.close));
+  nodeCliIo.setExitCode(await runToolCli(arguments_.slice(1)));
 // Exposure refusal precedes private dispatch: a positional token is already
 // exposed through argv even when `--stdin` or `--help` accompany it.
 } else if (isPublicEnrollmentCommand(arguments_)) {
@@ -290,7 +272,7 @@ if (early !== undefined) {
     await runMain((effect) =>
       effect.Effect.promise(() => import("./layers.ts")).pipe(
         effect.Effect.flatMap(({ runtimeLayer }) =>
-          runCli(originalArguments, nodeCliIo, lease).pipe(
+          runCli(originalArguments, nodeCliIo, { fleetUpdate: true }).pipe(
             // `source serve` is the one command that outlives its own effect:
             // it returns once the loopback server is listening and the process
             // must then stay up to serve. Waiting on the exit code rather than

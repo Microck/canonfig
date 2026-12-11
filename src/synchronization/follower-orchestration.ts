@@ -175,8 +175,9 @@ export const loadFollowerSynchronizationConfiguration = Effect.fn(
 const transportInput = (
   configuration: FollowerSynchronizationConfiguration,
   signal?: AbortSignal,
+  endpointOverride?: string,
 ) => ({
-  endpoint: configuration.source.endpoint,
+  endpoint: endpointOverride ?? configuration.source.endpoint,
   tlsFingerprint: configuration.source.tlsFingerprint,
   credentialReference: configuration.credentialReference,
   sourceFingerprint: configuration.source.signingFingerprint,
@@ -190,8 +191,9 @@ const selectedRevision = Effect.fn(
   configuration: FollowerSynchronizationConfiguration,
   requestedRevision?: string,
   signal?: AbortSignal,
+  endpointOverride?: string,
 ) {
-  const revisions = yield* listRevisions(transportInput(configuration, signal));
+  const revisions = yield* listRevisions(transportInput(configuration, signal, endpointOverride));
   const matching = revisions.revisions
     .filter((revision) => revision.profileId === configuration.profile)
     .sort((left, right) => right.sequence - left.sequence);
@@ -915,6 +917,7 @@ export const synchronizeFollower = Effect.fn(
   projection: LocalSyncOptions,
   signal?: AbortSignal,
   scheduled = false,
+  endpointOverride?: string,
 ) {
   const repository = yield* StateRepository;
   const machine = yield* MachineState;
@@ -927,9 +930,9 @@ export const synchronizeFollower = Effect.fn(
   const configuration = yield* loadFollowerSynchronizationConfiguration(
     stateLocation,
   );
-  const selected = yield* selectedRevision(configuration, undefined, signal);
+  const selected = yield* selectedRevision(configuration, undefined, signal, endpointOverride);
   const fetched = yield* fetchRevision({
-    ...transportInput(configuration, signal),
+    ...transportInput(configuration, signal, endpointOverride),
     revisionId: selected.id,
     cacheDirectory: configuration.cacheDirectory,
     maximumMetadataBytes:

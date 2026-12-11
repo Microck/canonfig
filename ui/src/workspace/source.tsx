@@ -497,7 +497,7 @@ export function WorkspaceEvidence() {
         </section>
         <Button variant="outline" size="sm" onClick={() => setView("sync")}>Open synchronization details</Button>
         {/* A follower that joined without a tunnel has nothing to show here. */}
-        {(tunnel as { lifecycle?: unknown } | null)?.lifecycle !== "not-configured" && <section><SectionLabel>SSH tunnel</SectionLabel><TunnelEvidence report={tunnel} /></section>}
+        {(tunnel as { configured?: unknown } | null)?.configured === true && <section><SectionLabel>SSH tunnel</SectionLabel><TunnelEvidence report={tunnel} /></section>}
       </>}
     </>
   );

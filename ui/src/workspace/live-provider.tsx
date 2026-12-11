@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import type { InstalledUpdate } from "./live/self-update";
+import type { InstalledUpdate } from "./live/update";
 import type { GuiSession, WorkspaceBackend } from "../gui-client";
 import { ScreenContext } from "./screen-context";
 import { SharedStateProvider, WorkspaceContext } from "./store";
@@ -34,7 +34,7 @@ export function livePageResources(session: GuiSession, route: WorkspaceRoute): r
     tunnel: ["/api/tunnel", "/api/enrollment"],
     machine: ["/api/enrollment", "/api/tunnel", "/api/local/items"],
     agent: ["/api/agent/policy", "/api/agent/harness"],
-    version: session.role === "source" ? ["/api/self-update", "/api/fleet-update", "/api/machines"] : ["/api/self-update"],
+    version: session.role === "source" ? ["/api/update", "/api/fleet-update", "/api/machines"] : ["/api/update"],
     setup: ["/api/setup"],
   };
   return [...shared, ...(pages[route.view] ?? [])];

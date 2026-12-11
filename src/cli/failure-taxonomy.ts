@@ -227,18 +227,9 @@ export const failureTaxonomy = {
     "conflict-or-drift",
     () => "text ownership changed; replan and review synchronization",
   ),
-  LeaseTransitionError: declared(
-    "conflict-or-drift",
-    () => "this command is already stopping or performing a self-update operation",
-  ),
-  // A resident server found its package replaced while idle; it exits to restart on the new release.
-  ResidentReplacedError: declared(
-    "human-action-required",
-    () => "Canonfig was updated while this server was idle; it is restarting on the new release",
-  ),
   UpdateTransitionError: declared(
     "internal",
-    () => "the self-update transaction cannot make that state transition",
+    () => "the update transaction cannot make that state transition",
   ),
 
   // Authored profile validation. The operator wrote something Canonfig cannot
@@ -515,7 +506,7 @@ export const failureTaxonomy = {
   ),
   TunnelHostKeyBypassError: declared(
     "usage-or-configuration",
-    (error) => `SSH option ${text(error.flag)} is not allowed for a managed tunnel`,
+    (error) => `SSH option ${text(error.flag)} is not allowed for an SSH tunnel`,
   ),
   TunnelHostKeyError: declared(
     "authentication-or-revocation",
@@ -523,16 +514,11 @@ export const failureTaxonomy = {
   ),
   TunnelReadinessError: declared(
     "transport",
-    (error) => `the managed tunnel endpoint ${text(error.endpoint)} did not become ready`,
+    (error) => `the ephemeral SSH tunnel for ${text(error.endpoint)} did not become ready`,
   ),
   TunnelProcessError: declared(
     "transport",
-    (error) => `${text(error.operation)} could not manage the SSH tunnel process`,
-  ),
-  TunnelDownError: declared(
-    "transport",
-    (error) =>
-      `the managed tunnel ${text(error.endpoint)} is down; run \`canonfig tunnel start\``,
+    (error) => `${text(error.operation)} could not manage the ephemeral SSH tunnel process`,
   ),
   NativeServiceConfigurationError: declared(
     "usage-or-configuration",

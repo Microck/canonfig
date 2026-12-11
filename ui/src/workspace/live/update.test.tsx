@@ -15,12 +15,12 @@ after(async () => { await GlobalRegistrator.unregister(); });
 const session = { role: "follower" as const, machineName: "test", folderPath: "/tmp/test", version: "7.1.0" };
 let version: AdministrationSlice["version"];
 function Probe({ backend }: { backend: WorkspaceBackend }) {
-  const next = useLiveAdministration(backend, session, ["/api/self-update"], () => assert.fail("Unexpected installation")).version;
+  const next = useLiveAdministration(backend, session, ["/api/update"], () => assert.fail("Unexpected installation")).version;
   useLayoutEffect(() => { version = next; }, [next]);
   return null;
 }
 async function fixture() {
-  let enabled = true;
+  let supported = true;
   let pollingFailed = false;
   const backend: WorkspaceBackend = {
     session: async () => session,
@@ -31,26 +31,26 @@ async function fixture() {
       return { id, state: "running", journal: { phase: "staging", candidate: "7.1.1" } };
     },
     request: async (path, schema) => {
-      const body = path === "/api/self-update/check" ? { current: "7.1.0", candidate: "7.1.1", status: "available", detail: "Patch available" }
-        : path === "/api/self-update/apply" ? { id: "update-ticket" }
-          : { platform: "linux", enabled, pending: false, settings: enabled ? { npmCli: "/npm/bin/npm-cli.js" } : null };
+      const body = path === "/api/update/check" ? { current: "7.1.0", candidate: "7.1.1", status: "available", detail: "Patch available" }
+        : path === "/api/update/apply" ? { id: "update-ticket" }
+          : { platform: "linux", supported, pending: false, version: "7.1.0", detail: supported ? "Ready" : "Unsupported install layout" };
       return Schema.decodeUnknownSync(schema)(body);
     },
   };
   const container = document.createElement("div"); document.body.append(container);
   const root = createRoot(container);
   await act(async () => root.render(<Probe backend={backend} />));
-  return { disable() { enabled = false; }, async close() { await act(async () => root.unmount()); container.remove(); } };
+  return { markUnsupported() { supported = false; }, async close() { await act(async () => root.unmount()); container.remove(); } };
 }
-it("status reload invalidates an earlier available check when disabled", async () => {
+it("status reload invalidates an earlier available check when unsupported", async () => {
   const app = await fixture();
   try {
     await act(async () => { version.check(); });
     assert.equal(version.checked?.status, "available");
-    app.disable();
+    app.markUnsupported();
     await act(async () => { version.reload(); });
-    assert.equal(version.data?.enabled, false);
-    assert.equal(version.checked, null, "Disabled settings cannot retain install authorization");
+    assert.equal(version.data?.supported, false);
+    assert.equal(version.checked, null, "Unsupported status cannot retain install authorization");
   } finally { await app.close(); }
 });
 it("poll failure retains a resumable ticket, not a running progress claim", async () => {

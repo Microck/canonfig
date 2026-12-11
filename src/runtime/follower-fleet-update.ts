@@ -1,199 +1,317 @@
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+
 import { Effect, Schema } from "effect";
-import { CliCommandFailure } from "../cli/source-commands.ts";
+
 import { describeRuntimeError } from "../cli/failure-taxonomy.ts";
-import { FleetReport, SignedFleetDirective } from "../domain/fleet-update.ts";
+import { CliCommandFailure } from "../cli/source-commands.ts";
 import { ProfileRevisionId } from "../domain/brand.ts";
+import { FleetReport, FollowerFleetRecord } from "../domain/fleet-update.ts";
+import type { FollowerTransportInput } from "../enrollment/enrollment.types.ts";
 import { verifyFleetDirective, writeFleetRecord } from "../enrollment/fleet-update.ts";
 import { requestFleetUpdate } from "../enrollment/follower-client.ts";
-import type { FollowerTransportInput } from "../enrollment/enrollment.types.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
-import { stateFormatVersion } from "../state/state-schema.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { buildIdentity } from "./build-identity.ts";
-import { downloadFleetRelease, verifyFleetRelease, type FleetReleaseVerifier } from "./fleet-release.ts";
-import { regular, updateDirectory, type ManagedCommandLease } from "./self-update/coordination.ts";
-import { assertNoUnfinishedRun, update } from "./self-update/core.ts";
+import {
+  downloadFleetRelease,
+  verifyFleetRelease,
+  type FleetReleaseVerifier,
+} from "./fleet-release.ts";
+import {
+  assertNoUnfinishedRun,
+  parseVersion,
+  regular,
+  update,
+  type UpdateOptions,
+} from "./update/core.ts";
 
-const FollowerFleetRecord = Schema.Struct({
-  signed: SignedFleetDirective, startedAt: Schema.String,
-  report: Schema.NullOr(FleetReport), reported: Schema.Boolean,
-});
-const AppliedRevisionOrigin = Schema.fromJsonString(Schema.Struct({ sourceRevision: ProfileRevisionId }));
-type FollowerFleetRecord = typeof FollowerFleetRecord.Type;
-export const followerFleetPath = (state: string) => `${state}.fleet-follower.json`;
+const AppliedRevisionOrigin = Schema.fromJsonString(
+  Schema.Struct({ sourceRevision: ProfileRevisionId }),
+);
+
+export const followerFleetPath = (state: string): string => `${state}.fleet-follower.json`;
+
 export function readFollowerFleet(state: string): FollowerFleetRecord | null {
   const path = followerFleetPath(state);
   regular(path);
-  return existsSync(path) ? Schema.decodeUnknownSync(Schema.fromJsonString(FollowerFleetRecord), { onExcessProperty: "error" })(readFileSync(path, "utf8")) : null;
+  return existsSync(path)
+    ? Schema.decodeUnknownSync(Schema.fromJsonString(FollowerFleetRecord), { onExcessProperty: "error" })(
+      readFileSync(path, "utf8"),
+    )
+    : null;
 }
+
 const fleetFailure = (cause: unknown): CliCommandFailure => {
   if (cause instanceof CliCommandFailure) return cause;
   return new CliCommandFailure({
-    category: "human-action-required", message: cause instanceof Error ? cause.message : String(cause),
+    category: "human-action-required",
+    message: cause instanceof Error ? cause.message : String(cause),
   });
 };
 
-/**
- * What a sync's Fleet Update preflight did: `restart` when it activated a new release, and the `startedAt` of the
- * record it wrote (null when it wrote none). finishFleetSync reports health only for that record, so an overlapping
- * sync that writes its own record never has its start time judged against another sync's receipt.
- * A deferred check keeps the Source's failure separate from a successful poll with no directive.
- */
+const isNewer = (candidate: string, current: string): boolean => {
+  const a = parseVersion(candidate);
+  const b = parseVersion(current);
+  return a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && a[2] > b[2])));
+};
+
 export interface FleetSyncStart {
   readonly restart: boolean;
   readonly startedAt: string | null;
   readonly deferredCheck?: string;
 }
+
 const noFleetRecord: FleetSyncStart = { restart: false, startedAt: null };
 
-/** Runs only at a mutating CLI sync boundary, never in a resident follower worker. */
+export interface PrepareFleetSyncOptions {
+  readonly endpointOverride?: string | undefined;
+  readonly release?: FleetReleaseVerifier | undefined;
+  readonly download?: typeof downloadFleetRelease | undefined;
+  readonly updateOptions?: UpdateOptions | undefined;
+}
+
+/** Runs at a mutating CLI sync boundary, reusing the active transport endpoint (direct or ephemeral SSH tunnel). */
 export const prepareFleetSync = Effect.fn("Fleet.prepareSync")(function*(
-  root: string, lease: ManagedCommandLease,
-  release: FleetReleaseVerifier = verifyFleetRelease,
-  download: typeof downloadFleetRelease = downloadFleetRelease,
+  root: string,
+  options: PrepareFleetSyncOptions = {},
 ) {
+  const verifyRelease = options.release ?? verifyFleetRelease;
+  const download = options.download ?? downloadFleetRelease;
   const repository = yield* StateRepository;
   const machine = yield* MachineState;
   const configuration = yield* repository.getFollowerSynchronizationConfiguration().pipe(Effect.mapError(fleetFailure));
   if (configuration === undefined || configuration.lifecycle._tag !== "Active") return noFleetRecord;
-  const directory = updateDirectory(root);
   const state = configuration.stateLocation;
+  const endpoint = options.endpointOverride ?? configuration.source.endpoint;
   const transport: FollowerTransportInput = {
-    endpoint: configuration.source.endpoint, tlsFingerprint: configuration.source.tlsFingerprint,
-    sourceFingerprint: configuration.source.signingFingerprint, credentialReference: configuration.credentialReference,
+    endpoint,
+    tlsFingerprint: configuration.source.tlsFingerprint,
+    sourceFingerprint: configuration.source.signingFingerprint,
+    credentialReference: configuration.credentialReference,
     timeoutMilliseconds: configuration.scheduledInvocation.timeoutMilliseconds,
   };
-  const fleetRequest = (report?: FleetReport) => requestFleetUpdate(transport, report).pipe(
-    Effect.mapError((cause) => new CliCommandFailure(describeRuntimeError(cause))),
-    Effect.provideService(MachineState, machine),
-  );
-  const request = (report?: FleetReport) => Effect.runPromise(fleetRequest(report));
-  const polled = yield* fleetRequest().pipe(Effect.result);
-  if (polled._tag === "Failure") {
-    const deferredCheck = polled.failure.category === "authentication-or-revocation"
-      ? "The Source did not authorize this follower's Fleet Update request"
-      : "The Source could not complete the Fleet Update request";
-    return { ...noFleetRecord, deferredCheck };
-  }
-  if (polled.success.directive === null) return noFleetRecord;
-  const signed = polled.success.directive;
-  const directive = yield* Effect.try({
-    try: () => verifyFleetDirective(signed, configuration.follower.id, configuration.source.signingFingerprint), catch: fleetFailure,
-  });
-  const report = (status: FleetReport["status"], detail: string): FleetReport => ({
-    rollout: directive.rollout, attempt: directive.attempt, version: buildIdentity.packageVersion,
-    status, detail: detail.slice(0, 1024), health: null,
-  });
-  return yield* withRunLock(state, "activate Fleet Update", Effect.tryPromise({
-    try: async (signal): Promise<FleetSyncStart> => {
-      const previous = readFollowerFleet(state);
-      if (previous?.signed.directive.source === directive.source) {
-        const earlier = previous.signed.directive;
-        if (directive.sequence < earlier.sequence || (directive.sequence === earlier.sequence
-          && (directive.rollout !== earlier.rollout || directive.version !== earlier.version || directive.integrity !== earlier.integrity))) {
-          throw new Error("Fleet Update replay or changed immutable release refused");
+  const fleetRequest = (report?: FleetReport) =>
+    requestFleetUpdate(transport, report).pipe(
+      Effect.provideService(MachineState, machine),
+      Effect.mapError((cause) => new CliCommandFailure(describeRuntimeError(cause))),
+    );
+
+  return yield* withRunLock(
+    followerFleetPath(state),
+    "follower fleet update",
+    Effect.gen(function*() {
+      const existing = yield* Effect.try({ try: () => readFollowerFleet(state), catch: fleetFailure });
+      if (existing !== null && !existing.reported) {
+        if (existing.report !== null) {
+          yield* fleetRequest(existing.report);
+          yield* Effect.try({
+            try: () => writeFleetRecord(followerFleetPath(state), { ...existing, reported: true }),
+            catch: fleetFailure,
+          });
+        } else if (existing.signed.directive.version === buildIdentity.packageVersion) {
+          // We restarted onto the target release; let this sync converge and finishFleetSync report health.
+          return { restart: false, startedAt: existing.startedAt };
         }
-        if (earlier.rollout === directive.rollout && previous.report !== null && previous.report.status !== "deferred") {
-          if (!previous.reported) {
-            await request(previous.report);
-            writeFleetRecord(followerFleetPath(state), { ...previous, reported: true });
+      }
+
+      const polled = yield* fleetRequest().pipe(Effect.result);
+      if (polled._tag === "Failure") {
+        // Non-fatal: sanitize Source/transport error text so untrusted strings never enter receipts.
+        return {
+          restart: false,
+          startedAt: null,
+          deferredCheck: "The Source could not complete the Fleet Update request",
+        };
+      }
+      const signed = polled.success.directive;
+      if (signed === null) return noFleetRecord;
+
+      const directive = yield* Effect.try({
+        try: () => verifyFleetDirective(signed, configuration.source.signingFingerprint, configuration.follower.id),
+        catch: fleetFailure,
+      });
+
+      const startedAt = new Date().toISOString();
+      const record: FollowerFleetRecord = { signed, startedAt, report: null, reported: false };
+
+      if (directive.version === buildIdentity.packageVersion) {
+        // Already running the target release — record so finishFleetSync reports Convergence after sync.
+        yield* Effect.try({
+          try: () => writeFleetRecord(followerFleetPath(state), record),
+          catch: fleetFailure,
+        });
+        return { restart: false, startedAt };
+      }
+
+      if (!isNewer(directive.version, buildIdentity.packageVersion)) {
+        const report: FleetReport = {
+          rollout: directive.rollout,
+          attempt: directive.attempt,
+          status: "failed",
+          version: buildIdentity.packageVersion,
+          detail: `Refused downgrade from ${buildIdentity.packageVersion} to ${directive.version}`,
+          health: null,
+        };
+        yield* fleetRequest(report).pipe(Effect.catch(() => Effect.void));
+        return yield* fleetFailure(report.detail);
+      }
+
+      yield* Effect.try({ try: () => assertNoUnfinishedRun(state), catch: fleetFailure });
+
+      const activated = yield* Effect.tryPromise({
+        try: async (signal) => {
+          const verified = await verifyRelease(directive.version, signal);
+          if (verified.integrity !== directive.integrity) {
+            throw new Error("Official npm release integrity does not match Source directive");
           }
-          return noFleetRecord;
-        }
+          return await update(
+            root,
+            true,
+            {
+              version: directive.version,
+              stateFormat: directive.stateFormat,
+              prepare: (directory, prepareSignal) => download(verified, directory, prepareSignal),
+            },
+            { ...options.updateOptions, signal },
+          );
+        },
+        catch: fleetFailure,
+      }).pipe(Effect.result);
+
+      if (activated._tag === "Failure") {
+        const report: FleetReport = {
+          rollout: directive.rollout,
+          attempt: directive.attempt,
+          status: "failed",
+          version: buildIdentity.packageVersion,
+          detail: activated.failure.message.slice(0, 1024),
+          health: null,
+        };
+        yield* Effect.try({
+          try: () => writeFleetRecord(followerFleetPath(state), { ...record, report, reported: false }),
+          catch: fleetFailure,
+        });
+        yield* fleetRequest(report).pipe(
+          Effect.andThen(
+            Effect.try({
+              try: () => writeFleetRecord(followerFleetPath(state), { ...record, report, reported: true }),
+              catch: fleetFailure,
+            }),
+          ),
+          Effect.catch(() => Effect.void),
+        );
+        return yield* Effect.fail(activated.failure);
       }
-      const record: FollowerFleetRecord = { signed, startedAt: new Date().toISOString(), report: null, reported: false };
-      const persistReport = async (value: FleetReport) => {
-        writeFleetRecord(followerFleetPath(state), { ...record, report: value });
-        await request(value);
-        writeFleetRecord(followerFleetPath(state), { ...record, report: value, reported: true });
-      };
-      try { assertNoUnfinishedRun(state); }
-      catch (cause) {
-        const deferred = report("deferred", `Finish or abandon the active Synchronization Run before updating: ${String(cause)}`);
-        await persistReport(deferred);
-        throw new Error(deferred.detail);
-      }
-      writeFleetRecord(followerFleetPath(state), record);
-      try {
-        if (directive.stateFormat !== stateFormatVersion) throw new Error("Fleet Update requires the same state format; use the documented manual recovery procedure");
-        if (directive.version === buildIdentity.packageVersion) return { restart: false, startedAt: record.startedAt };
-        const result = await lease.selfUpdate(() => update(root, true, {
-          version: directive.version, stateFormat: directive.stateFormat,
-          prepare: async (stage, abort) => {
-            const verified = await release(directive.version, join(directory, "provenance"), abort);
-            if (verified.version !== directive.version || verified.integrity !== directive.integrity) throw new Error("Source release integrity does not match the independently verified official package");
-            return download(verified, stage, abort);
-          },
-          confirmAdmission: async () => {
-            const current = (await request()).directive;
-            if (current === null) throw new Error("The Source stopped this Fleet Update before activation");
-            const admission = verifyFleetDirective(current, configuration.follower.id, configuration.source.signingFingerprint);
-            if (admission.rollout !== directive.rollout || admission.attempt !== directive.attempt
-              || admission.version !== directive.version || admission.integrity !== directive.integrity) throw new Error("Fleet Update admission changed during staging");
-          },
-        }, undefined, signal), (result) => result.status !== "updated");
-        if (result.status === "deferred") {
-          await persistReport(report("deferred", result.detail));
-          return noFleetRecord;
-        }
-        return { restart: result.status === "updated", startedAt: record.startedAt };
-      } catch (cause) {
-        await persistReport(report("failed", String(cause)));
-        throw cause;
-      }
-    }, catch: fleetFailure,
-  })).pipe(Effect.catchTag("RunLockHeldError", (error) => Effect.tryPromise({
-    try: async () => { await request(report("deferred", error.message)); throw new Error("Fleet Update deferred: another Synchronization Run is active"); },
-    catch: fleetFailure,
-  })), Effect.mapError(fleetFailure));
+
+      yield* Effect.try({
+        try: () => writeFleetRecord(followerFleetPath(state), record),
+        catch: fleetFailure,
+      });
+      return { restart: activated.success.status === "updated", startedAt };
+    }),
+  ).pipe(Effect.mapError(fleetFailure));
 });
 
-/** Only a fresh receipt from this exact package can advance the Source's rollout, judged for this sync's own record. */
-export const finishFleetSync = Effect.fn("Fleet.finishSync")(function*(succeeded: boolean, startedAt: string | null) {
+export const finishFleetSync = Effect.fn("Fleet.finishSync")(function*(
+  succeeded: boolean,
+  startedAt: string | null,
+  endpointOverride?: string,
+) {
   if (startedAt === null) return;
   const repository = yield* StateRepository;
   const machine = yield* MachineState;
   const state = yield* repository.databaseFile().pipe(Effect.mapError(fleetFailure));
   const record = yield* Effect.try({ try: () => readFollowerFleet(state), catch: fleetFailure });
-  // A later sync replaced the record with its own attempt; that sync reports it.
   if (record === null || record.report !== null || record.startedAt !== startedAt) return;
   const configuration = yield* repository.getFollowerSynchronizationConfiguration().pipe(Effect.mapError(fleetFailure));
-  if (configuration === undefined || configuration.source.signingFingerprint !== record.signed.directive.source) return;
+  if (
+    configuration === undefined
+    || configuration.source.signingFingerprint !== record.signed.directive.source
+  ) {
+    return;
+  }
   const receipt = yield* repository.latestDeploymentReceipt(configuration.follower.id).pipe(Effect.mapError(fleetFailure));
-  // Projection receipts name a follower-specific view. Its stored lineage names
-  // the publication the Source can validate, without guessing from the view ID.
-  const applied = receipt === undefined ? undefined : yield* repository.findRevision(receipt.revision).pipe(Effect.mapError(fleetFailure));
-  const origin = applied === undefined ? undefined : yield* Effect.try({
-    try: () => Schema.decodeUnknownSync(AppliedRevisionOrigin)(applied.canonicalBytes), catch: fleetFailure,
-  });
+  const applied = receipt === undefined
+    ? undefined
+    : yield* repository.findRevision(receipt.revision).pipe(Effect.mapError(fleetFailure));
+  const origin = applied === undefined
+    ? undefined
+    : yield* Effect.try({
+      try: () => Schema.decodeUnknownSync(AppliedRevisionOrigin)(applied.canonicalBytes),
+      catch: fleetFailure,
+    });
   const directive = record.signed.directive;
-  const healthy = succeeded && receipt !== undefined && origin !== undefined && receipt.outcome === "Converged"
-    && receipt.packageVersion === directive.version && receipt.stateFormat === directive.stateFormat
+  const healthy = succeeded
+    && receipt !== undefined
+    && origin !== undefined
+    && receipt.outcome === "Converged"
+    && receipt.packageVersion === directive.version
+    && receipt.stateFormat === directive.stateFormat
     && Date.parse(receipt.recordedAt) >= Date.parse(record.startedAt);
+
   const report: FleetReport = {
-    rollout: directive.rollout, attempt: directive.attempt, version: buildIdentity.packageVersion,
-    status: healthy ? "healthy" : "failed", detail: healthy ? "Exact release activated and a fresh Synchronization Run Converged" : "Post-update Synchronization Run did not prove Convergence; rollout halted. Inspect status before manual rollback.",
-    health: healthy ? { run: receipt.run, revision: origin.sourceRevision, version: receipt.packageVersion, outcome: "Converged", recordedAt: receipt.recordedAt } : null,
+    rollout: directive.rollout,
+    attempt: directive.attempt,
+    version: buildIdentity.packageVersion,
+    status: healthy ? "healthy" : "failed",
+    detail: healthy
+      ? "Target release activated and a fresh Synchronization Run Converged"
+      : "Post-update Synchronization Run did not prove Convergence; inspect status before manual rollback.",
+    health: healthy
+      ? {
+        run: receipt.run,
+        revision: origin.sourceRevision,
+        version: receipt.packageVersion,
+        outcome: "Converged",
+        recordedAt: receipt.recordedAt,
+      }
+      : null,
   };
-  yield* Effect.try({ try: () => writeFleetRecord(followerFleetPath(state), { ...record, report }), catch: fleetFailure });
-  yield* requestFleetUpdate({
-    endpoint: configuration.source.endpoint, tlsFingerprint: configuration.source.tlsFingerprint,
-    sourceFingerprint: configuration.source.signingFingerprint, credentialReference: configuration.credentialReference,
-    timeoutMilliseconds: configuration.scheduledInvocation.timeoutMilliseconds,
-  }, report).pipe(Effect.provideService(MachineState, machine), Effect.mapError((cause) => new CliCommandFailure(describeRuntimeError(cause))));
-  yield* Effect.try({ try: () => writeFleetRecord(followerFleetPath(state), { ...record, report, reported: true }), catch: fleetFailure });
-  if (!healthy && succeeded) return yield* fleetFailure("Fleet Update health failed: no fresh Converged receipt from the target release");
+  yield* Effect.try({
+    try: () => writeFleetRecord(followerFleetPath(state), { ...record, report }),
+    catch: fleetFailure,
+  });
+  yield* requestFleetUpdate(
+    {
+      endpoint: endpointOverride ?? configuration.source.endpoint,
+      tlsFingerprint: configuration.source.tlsFingerprint,
+      sourceFingerprint: configuration.source.signingFingerprint,
+      credentialReference: configuration.credentialReference,
+      timeoutMilliseconds: configuration.scheduledInvocation.timeoutMilliseconds,
+    },
+    report,
+  ).pipe(
+    Effect.provideService(MachineState, machine),
+    Effect.mapError((cause) => new CliCommandFailure(describeRuntimeError(cause))),
+  );
+  yield* Effect.try({
+    try: () => writeFleetRecord(followerFleetPath(state), { ...record, report, reported: true }),
+    catch: fleetFailure,
+  });
+  if (!healthy && succeeded) {
+    return yield* fleetFailure(
+      "Follower update health failed: no fresh Converged receipt from the target release",
+    );
+  }
 });
 
 /** Reload the activated tree, preserving the original sync's IO, arguments and exit status. */
-export const restartFleetSync = (root: string, args: readonly string[]) => Effect.tryPromise({
-  try: (signal) => new Promise<number>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(root, "dist/runtime/main.js"), ...args], { stdio: "inherit", signal, windowsHide: true });
-    child.once("error", reject);
-    child.once("exit", (code, termination) => resolve(code ?? (termination === "SIGINT" ? 130 : 143)));
-  }), catch: fleetFailure,
-});
+export const restartFleetSync = (root: string, args: readonly string[]) =>
+  Effect.tryPromise({
+    try: (signal) =>
+      new Promise<number>((resolve, reject) => {
+        const child = spawn(process.execPath, [join(root, "dist/runtime/main.js"), ...args], {
+          stdio: "inherit",
+          signal,
+          windowsHide: true,
+        });
+        child.once("error", reject);
+        child.once("exit", (code, termination) =>
+          resolve(code ?? (termination === "SIGINT" ? 130 : 143))
+        );
+      }),
+    catch: fleetFailure,
+  });

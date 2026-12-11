@@ -1,13 +1,12 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { APP_VERSION, DEMO } from "../shared/metadata";
-import { LATEST_PATCH, agentPolicy, doctor, selfUpdateSeed } from "../shared/data";
+import { LATEST_PATCH, agentPolicy, doctor } from "../shared/data";
 import { sharedKey, useSharedReader, useSharedState } from "./store";
-import { serviceInstalledKey, serviceSinceKey, skillBusyKey } from "./shared-keys";
+import { serviceInstalledKey, serviceSinceKey } from "./shared-keys";
 import type { Workspace } from "./workspace-types";
 import type { AdministrationSlice, DoctorCheck, SavedPolicy, SetupJournal } from "./administration-types";
-import { updateGate } from "./update-gate";
-import { transitionUpdate, type UpdateEvent, type UpdateLifecycle } from "./live/self-update";
+import { transitionUpdate, type UpdateEvent, type UpdateLifecycle } from "./live/update";
 import { TransitionError } from "../lib/state-machine";
 
 const IN_DEMO = DEMO ? " in this demo workspace" : "";
@@ -37,7 +36,7 @@ const journalKey = sharedKey(JOURNAL_SEED);
 
 const updateLifecycleKey = (role: "source" | "follower") => sharedKey<UpdateLifecycle>({
   kind: "ready",
-  status: { enabled: selfUpdateSeed[role].npmCli !== null, pending: false, platform: role === "source" ? "linux" : "darwin", settings: { npmCli: selfUpdateSeed[role].npmCli } },
+  status: { supported: true, pending: false, version: APP_VERSION, platform: role === "source" ? "linux" : "darwin", detail: "User-owned global npm installation is ready for updates." },
   checked: null,
 });
 export const updateLifecycleKeys = { source: updateLifecycleKey("source"), follower: updateLifecycleKey("follower") };
@@ -49,7 +48,7 @@ export function serviceStartedNow() {
 export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): AdministrationSlice {
   if (ws.role === "unconfigured") throw new Error("The demo requires a Source or Follower workspace.");
   const [, setInstalled] = useSharedState(serviceInstalledKey);
-  const { serviceInstalled: installed, tunnelUp } = ws;
+  const { serviceInstalled: installed } = ws;
   const [serviceAction, setServiceAction] = useSharedState(serviceActionKey);
   const readServiceAction = useSharedReader(serviceActionKey);
   const [since, setSince] = useSharedState(serviceSinceKey);
@@ -66,10 +65,6 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
   };
   const updateStatus = "status" in version ? version.status : null;
   const checkedVersion = "checked" in version ? version.checked : null;
-  const settings = updateStatus?.settings;
-  const settingsRecord = settings !== null && typeof settings === "object" && !Array.isArray(settings) ? Object.fromEntries(Object.entries(settings)) : null;
-  const npmCli = typeof settingsRecord?.npmCli === "string" ? settingsRecord.npmCli : null;
-  const [skillBusy] = useSharedState(skillBusyKey);
   const [doctorRunning, setDoctorRunning] = useState(false);
   const [doctorProgress, setDoctorProgress] = useState(100);
   const [savedMessage, setSavedMessage] = useState("");
@@ -94,18 +89,15 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
     "Configuration Agent": agent, Harnesses: harnessCheck,
   } : {
     "Credential storage": { detail: "Private credential files ready" }, "Native scheduler": { detail: "launchd user agent" },
-    "Source service": !ws.tunnelConfigured ? { check: "SSH tunnel", detail: "Not set up" }
-      : tunnelUp ? { check: "SSH tunnel", detail: "Connected to atlas" } : {
-        check: "SSH tunnel", result: "warn", detail: "Stopped: updates fail until you start it",
-        fix: { why: "Start it so this machine can fetch updates from atlas.", command: "canonfig tunnel start" },
-      },
+    "Source service": !ws.tunnelConfigured
+      ? { check: "SSH tunnel", detail: "Not set up (direct connection)" }
+      : { check: "SSH tunnel", detail: "On-demand over SSH to atlas (opens during sync)" },
     Linger: { result: "ok", detail: "Not used on macOS" }, "Package managers": { detail: "brew and npm found" },
     "Configuration Agent": agent, Harnesses: harnessCheck,
   };
   const checks = doctor.map((check) => ({ ...check, ...overrides[check.check] })).filter((check) => ws.role !== "source" || installed || check.check !== "Linger");
   useLayoutEffect(() => { latestChecks.current = checks; }, [checks]);
-  const gate = updateGate({ role: ws.role, serviceInstalled: installed, serviceBusy: serviceAction !== null, setupApplying: journal.phase === "applying",
-    publishing: ws.publishing, syncRunning: ws.phase === "running", skillBusy: skillBusy !== null });
+
   const changeService = (action: "install" | "remove" | "restart") => {
     if (readServiceAction()) return;
     setServiceAction(action);
@@ -162,7 +154,7 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
     },
     version: {
       lifecycle: version, data: updateStatus,
-      current: APP_VERSION, npmCli, latest: checkedVersion?.candidate ?? null, loading: false,
+      current: APP_VERSION, latest: checkedVersion?.candidate ?? null, loading: false,
       busy: version.kind === "changing", error: null, checked: checkedVersion,
       checking: version.kind === "changing" && version.action === "check", unfinished: false, progress: null,
       resume: () => { throw new TransitionError("Demo update", version.kind, "resume"); },
@@ -172,26 +164,14 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
       },
       check: () => {
         sendVersion({ kind: "start", action: "check" });
-        ws.later(() => sendVersion({ kind: "checked", checked: { current: APP_VERSION, candidate: LATEST_PATCH, status: LATEST_PATCH === APP_VERSION ? "current" : "available", detail: "Manual updates install the newest stable release in the current major, never a newer major." } }), 900);
-      },
-      enable: (npmCli, confirmIdle) => {
-        if (!confirmIdle) throw new TransitionError("Demo update", version.kind, "enable without idle confirmation");
-        sendVersion({ kind: "start", action: "enable" });
-        sendVersion({ kind: "status", status: { enabled: true, pending: false, platform: ws.role === "source" ? "linux" : "darwin", settings: { npmCli } } });
-        toast.success("Updates turned on");
-      },
-      disable: () => {
-        if (gate.busyWith) { toast.error("Updates are still on", { description: "Stop running Canonfig commands before turning updates off." }); return; }
-        sendVersion({ kind: "start", action: "disable" });
-        sendVersion({ kind: "status", status: { enabled: false, pending: false, platform: ws.role === "source" ? "linux" : "darwin", settings: null } });
-        toast("Updates turned off");
+        ws.later(() => sendVersion({ kind: "checked", checked: { current: APP_VERSION, candidate: LATEST_PATCH, status: LATEST_PATCH === APP_VERSION ? "current" : "available", detail: "Installs the newest stable release in the current major, never a newer major." } }), 900);
       },
       apply: () => {
         const candidate = checkedVersion?.candidate ?? APP_VERSION;
         sendVersion({ kind: "start", action: "apply" });
         sendVersion({ kind: "ticket", ticket: "demo-update" });
-        sendVersion({ kind: "checked", checked: { current: APP_VERSION, candidate, status: gate.busyWith ? "deferred" : candidate === APP_VERSION ? "current" : "updated",
-          detail: gate.busyWith ? "Another Canonfig operation is running. Stop running commands before installing." : "The demo simulated this update. No package was installed." } });
+        sendVersion({ kind: "checked", checked: { current: APP_VERSION, candidate, status: candidate === APP_VERSION ? "current" : "updated",
+          detail: "The demo simulated this update. No package was installed." } });
       },
     },
     setup: {

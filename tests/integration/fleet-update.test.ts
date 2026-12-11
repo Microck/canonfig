@@ -3,27 +3,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Layer, ManagedRuntime, Schema } from "effect";
 import { expect, it } from "vitest";
-import { fakeSsh, freePort, stopFakeSsh } from "../fixtures/tunnel-forwarder.ts";
+import { fakeSsh, stopFakeSsh } from "../fixtures/tunnel-forwarder.ts";
 import { runCli } from "../../src/cli/cli.ts";
 import { SourceCommands } from "../../src/cli/source-commands.ts";
 import { FollowerCommands } from "../../src/cli/follower-commands.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
 import { requestFleetUpdate } from "../../src/enrollment/follower-client.ts";
-import { fleetPath, writeFleetRecord } from "../../src/enrollment/fleet-update.ts";
+import { fleetPath, fleetSource, verifyFleetDirective, writeFleetRecord } from "../../src/enrollment/fleet-update.ts";
 import { finishFleetSync, followerFleetPath, prepareFleetSync } from "../../src/runtime/follower-fleet-update.ts";
 import { SignedFleetDirective, type FleetReport } from "../../src/domain/fleet-update.ts";
 import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
 import { Tunnel } from "../../src/enrollment/tunnel.service.ts";
 import { TunnelLive } from "../../src/enrollment/tunnel.layer.ts";
 import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
-import { fleetSource, verifyFleetDirective } from "../../src/enrollment/fleet-update.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
 import { runtimeLayer } from "../../src/runtime/layers.ts";
 import { buildIdentity } from "../../src/runtime/build-identity.ts";
-import { managedCommandLease } from "../../src/runtime/self-update/coordination.ts";
 
-it("binds admissions to the enrolled identity, advances only on fresh target-version health, and halts at the first failure", async () => {
+it("admits all active enrolled followers immediately, binds directives to each identity, and halts on failure", async () => {
   const home = mkdtempSync(join(tmpdir(), "canonfig-fleet-control-"));
   const folder = join(home, ".canonfig");
   mkdirSync(folder);
@@ -37,19 +35,23 @@ it("binds admissions to the enrolled identity, advances only on fresh target-ver
     await runtime.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.initialize()));
     writeFileSync(join(folder, "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "fleet", name: "Fleet" }, harnesses: [] }));
     await runtime.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.publish({ reviewer: "fleet-test" })));
-    let releaseGate: { readonly entered: () => void; readonly done: Promise<void> } | undefined;
     const { enrollment, controller, revision } = await runtime.runPromise(Effect.gen(function*() {
       const enrollment = yield* Enrollment;
       const repository = yield* StateRepository;
-      return { enrollment, revision: (yield* repository.listRevisions())[0]!, controller: fleetSource({
-        repository, credentials: enrollment.sourceCredentials, authenticate: enrollment.authenticate,
-        release: async (version) => {
-          const gate = releaseGate;
-          gate?.entered();
-          await gate?.done;
-          return { version, integrity: `sha512-${Buffer.alloc(64, 1).toString("base64")}`, tarball: "fixture-only" };
-        },
-      }) };
+      return {
+        enrollment,
+        revision: (yield* repository.listRevisions())[0]!,
+        controller: fleetSource({
+          repository,
+          credentials: enrollment.sourceCredentials,
+          authenticate: enrollment.authenticate,
+          release: async (version) => ({
+            version,
+            integrity: `sha512-${Buffer.alloc(64, 1).toString("base64")}`,
+            tarball: "fixture-only",
+          }),
+        }),
+      };
     }));
     const enroll = async (name: string) => {
       const invitation = await runtime.runPromise(enrollment.createInvitation({ endpoint: "https://127.0.0.1:17342", expiresInMilliseconds: 60_000, groups: [] }));
@@ -57,111 +59,77 @@ it("binds admissions to the enrolled identity, advances only on fresh target-ver
       await runtime.runPromise(enrollment.finalizeFollower(follower.credential));
       return follower;
     };
-    const revoked = await enroll("revoked before rollout");
-    const verifying = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    releaseGate = { entered: verifying.resolve, done: release.promise };
-    const startWhileVerifying = runtime.runPromise(Effect.result(controller.startFleetUpdate({ canary: revoked.follower.id, apply: true })));
-    try {
-      await verifying.promise;
-      await runtime.runPromise(enrollment.revokeFollower(revoked.follower.id));
-    } finally {
-      release.resolve();
-      releaseGate = undefined;
-    }
-    expect(await startWhileVerifying).toMatchObject({
-      _tag: "Failure", failure: { message: "Choose an active enrolled follower as the canary" },
-    });
+
+    // Starting with no active enrolled followers fails
+    expect((await runtime.runPromise(Effect.result(controller.startFleetUpdate({ apply: true }))))._tag).toBe("Failure");
     expect(await runtime.runPromise(controller.fleetStatus())).toBeNull();
 
-    const canary = await enroll("canary");
+    const first = await enroll("first");
     const second = await enroll("second");
-    await runtime.runPromise(controller.startFleetUpdate({ canary: canary.follower.id, apply: false }));
+    // Preview leaves no stored rollout
+    await runtime.runPromise(controller.startFleetUpdate({ apply: false }));
     expect(await runtime.runPromise(controller.fleetStatus())).toBeNull();
-    const started = await runtime.runPromise(controller.startFleetUpdate({ canary: canary.follower.id, apply: true }));
-    expect((await runtime.runPromise(controller.pollFleetUpdate(second.credential))).directive).toBeNull();
-    const signed = (await runtime.runPromise(controller.pollFleetUpdate(canary.credential))).directive!;
-    const fingerprint = canary.source.publicKeyFingerprint;
-    expect(verifyFleetDirective(signed, canary.follower.id, fingerprint).version).toBe(buildIdentity.packageVersion);
-    expect(() => verifyFleetDirective({ ...signed, directive: { ...signed.directive, version: "99.0.0" } }, canary.follower.id, fingerprint)).toThrow("signature");
-    expect(() => verifyFleetDirective(signed, second.follower.id, fingerprint)).toThrow("identity");
-    expect(() => verifyFleetDirective(signed, canary.follower.id, fingerprint, Date.parse(signed.directive.expiresAt))).toThrow("expired");
-    // A follower whose clock runs behind the Source still accepts the directive the Source just admitted.
-    const admittedAtSource = Date.parse(signed.directive.expiresAt) - 60 * 60 * 1000;
-    expect(verifyFleetDirective(signed, canary.follower.id, fingerprint, admittedAtSource - 100_000).attempt).toBe(signed.directive.attempt);
-    expect(() => verifyFleetDirective(signed, canary.follower.id, fingerprint, admittedAtSource - 6 * 60 * 1000)).toThrow("invalid lifetime");
-    expect(() => Schema.decodeUnknownSync(SignedFleetDirective)({ directive: signed.directive, publicKey: signed.publicKey })).toThrow();
-    const healthy: FleetReport = { rollout: started.id, attempt: signed.directive.attempt, version: started.version, status: "healthy", detail: "Converged", health: {
-      run: "run-canary", revision: revision.id, version: started.version, outcome: "Converged", recordedAt: new Date().toISOString(),
-    } };
-    const stale = { ...healthy, health: { ...healthy.health!, recordedAt: "2000-01-01T00:00:00.000Z" } };
-    expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(canary.credential, stale))))._tag).toBe("Failure");
-    expect((await runtime.runPromise(controller.pollFleetUpdate(second.credential))).directive).toBeNull();
-    await runtime.runPromise(controller.reportFleetUpdate(canary.credential, healthy));
-    const next = (await runtime.runPromise(controller.pollFleetUpdate(second.credential))).directive!;
-    expect(next.directive.follower).toBe(second.follower.id);
-    await runtime.runPromise(controller.reportFleetUpdate(second.credential, {
-      rollout: started.id, attempt: next.directive.attempt, version: started.version, status: "failed", detail: "Verification failed", health: null,
-    }));
-    expect((await runtime.runPromise(controller.fleetStatus()))?.status).toBe("halted");
-    expect((await runtime.runPromise(controller.pollFleetUpdate(canary.credential))).directive).toBeNull();
-    const retry = await runtime.runPromise(controller.startFleetUpdate({ canary: canary.follower.id, apply: true }));
-    expect(retry.sequence).toBe(started.sequence + 1);
-    expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(canary.credential, healthy))))._tag).toBe("Failure");
-    await runtime.runPromise(controller.stopFleetUpdate(true));
-    expect((await runtime.runPromise(controller.pollFleetUpdate(canary.credential))).directive).toBeNull();
 
-    // A canary that goes offline after admission halts the rollout at its deadline without polling again.
-    const offline = await runtime.runPromise(controller.startFleetUpdate({ canary: canary.follower.id, apply: true }));
-    const admitted = (await runtime.runPromise(controller.pollFleetUpdate(canary.credential))).directive!;
-    const rolloutPath = fleetPath(join(folder, "state.sqlite"));
-    const admitAgo = (minutes: number) => {
-      const recorded = JSON.parse(readFileSync(rolloutPath, "utf8"));
-      writeFleetRecord(rolloutPath, { ...recorded, followers: recorded.followers.map((follower: { id: string }) => follower.id === canary.follower.id
-        ? { ...follower, admittedAt: new Date(Date.now() - minutes * 60 * 1000).toISOString() } : follower) });
+    // Starting rollout makes ALL active followers immediately eligible (no canary queue)
+    const started = await runtime.runPromise(controller.startFleetUpdate({ apply: true }));
+    const firstDirective = (await runtime.runPromise(controller.pollFleetUpdate(first.credential))).directive!;
+    const secondDirective = (await runtime.runPromise(controller.pollFleetUpdate(second.credential))).directive!;
+    expect(firstDirective.directive.follower).toBe(first.follower.id);
+    expect(secondDirective.directive.follower).toBe(second.follower.id);
+
+    // Signature and follower identity binding are enforced
+    const fingerprint = first.source.publicKeyFingerprint;
+    expect(verifyFleetDirective(firstDirective, fingerprint, first.follower.id).version).toBe(buildIdentity.packageVersion);
+    expect(() => verifyFleetDirective({ ...firstDirective, directive: { ...firstDirective.directive, version: "99.0.0" } }, fingerprint, first.follower.id)).toThrow("signature");
+    expect(() => verifyFleetDirective(firstDirective, fingerprint, second.follower.id)).toThrow("identity");
+    expect(() => Schema.decodeUnknownSync(SignedFleetDirective)({ directive: firstDirective.directive, publicKey: firstDirective.publicKey })).toThrow();
+
+    // Stale health receipt is rejected; fresh health receipt marks follower healthy
+    const healthy: FleetReport = {
+      rollout: started.id,
+      attempt: firstDirective.directive.attempt,
+      version: started.version,
+      status: "healthy",
+      detail: "Converged",
+      health: {
+        run: "run-first",
+        revision: revision.id,
+        version: started.version,
+        outcome: "Converged",
+        recordedAt: new Date().toISOString(),
+      },
     };
-    const recordedStatus = () => JSON.parse(readFileSync(rolloutPath, "utf8")).status;
-    admitAgo(59);
-    expect((await runtime.runPromise(controller.fleetStatus()))?.status).toBe("running");
-    expect((await runtime.runPromise(controller.pollFleetUpdate(second.credential))).directive).toBeNull();
-    await runtime.runPromise(controller.reportFleetUpdate(canary.credential, {
-      ...healthy, rollout: offline.id, attempt: admitted.directive.attempt, status: "deferred", detail: "Busy", health: null,
-    }));
-    const beforeRetry = JSON.parse(readFileSync(rolloutPath, "utf8")).followers[0].admittedAt;
-    const retryDirective = (await runtime.runPromise(controller.pollFleetUpdate(canary.credential))).directive!;
-    expect(Date.parse(retryDirective.directive.expiresAt)).toBe(Date.parse(beforeRetry) + 60 * 60 * 1000);
-    await runtime.runPromise(controller.reportFleetUpdate(canary.credential, {
-      ...healthy, rollout: offline.id, attempt: admitted.directive.attempt, status: "deferred", detail: "Busy", health: null,
-    }));
-    admitAgo(61);
-    expect(await runtime.runPromise(controller.fleetStatus())).toMatchObject({ id: offline.id, status: "halted", followers: [
-      { id: canary.follower.id, status: "failed", detail: expect.stringContaining("within one hour") }, { id: second.follower.id, status: "queued" },
-    ] });
-    const overdue = readFileSync(rolloutPath, "utf8");
-    expect((await runtime.runPromise(controller.startFleetUpdate({ canary: canary.follower.id, apply: false }))).sequence).toBe(offline.sequence + 1);
-    expect((await runtime.runPromise(controller.stopFleetUpdate(false)))?.status).toBe("halted");
-    expect(readFileSync(rolloutPath, "utf8")).toBe(overdue);
+    const stale = { ...healthy, health: { ...healthy.health!, recordedAt: "2000-01-01T00:00:00.000Z" } };
+    expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(first.credential, stale))))._tag).toBe("Failure");
+    await runtime.runPromise(controller.reportFleetUpdate(first.credential, healthy));
 
-    // Expiry can expand the diagnostic on a record at the read limit.
-    const atLimit = JSON.parse(overdue);
-    atLimit.followers[1].name += "x".repeat(1_048_576 - Buffer.byteLength(overdue));
-    writeFleetRecord(rolloutPath, atLimit);
-    expect(recordedStatus()).toBe("running");
-    expect((await runtime.runPromise(controller.pollFleetUpdate(second.credential))).directive).toBeNull();
-    expect(recordedStatus()).toBe("halted");
+    // A failure from the second follower halts the rollout
+    await runtime.runPromise(controller.reportFleetUpdate(second.credential, {
+      rollout: started.id,
+      attempt: secondDirective.directive.attempt,
+      version: started.version,
+      status: "failed",
+      detail: "Verification failed",
+      health: null,
+    }));
     expect((await runtime.runPromise(controller.fleetStatus()))?.status).toBe("halted");
-    expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(canary.credential, {
-      ...healthy, rollout: offline.id, attempt: admitted.directive.attempt,
-      health: { ...healthy.health!, recordedAt: new Date().toISOString() },
-    }))))._tag).toBe("Failure");
-    expect((await runtime.runPromise(controller.startFleetUpdate({ canary: canary.follower.id, apply: true }))).sequence).toBe(offline.sequence + 1);
+    expect((await runtime.runPromise(controller.pollFleetUpdate(first.credential))).directive).toBeNull();
+
+    // Starting a new rollout increments sequence and rejects reports from the previous rollout
+    const retry = await runtime.runPromise(controller.startFleetUpdate({ apply: true }));
+    expect(retry.sequence).toBe(started.sequence + 1);
+    expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(first.credential, healthy))))._tag).toBe("Failure");
+
+    // Stopping rollout stops further directives
+    await runtime.runPromise(controller.stopFleetUpdate(true));
+    expect((await runtime.runPromise(controller.pollFleetUpdate(first.credential))).directive).toBeNull();
   } finally {
     await runtime.dispose();
     rmSync(home, { recursive: true, force: true });
   }
 });
 
-it("reports the published Source revision after a real follower projection converges", async () => {
+it("reports the published Source revision after a real follower projection converges over an on-demand tunnel", async () => {
   const home = mkdtempSync(join(tmpdir(), "canonfig-fleet-health-"));
   const machineRuntime = (name: string) => {
     const directory = join(home, name);
@@ -178,14 +146,17 @@ it("reports the published Source revision after a real follower projection conve
   mkdirSync(follower.directory);
   let close: (() => Promise<void>) | undefined;
   const tunnelDirectory = join(follower.directory, ".canonfig", "tunnel");
-  const lease = managedCommandLease(follower.directory, home);
   const syncFromCli = async (scheduled = false) => {
     let output = "";
-    const exitCode = await follower.runtime.runPromise(runCli(["sync", "--apply", "--no-input", "--json", ...(scheduled ? ["--scheduled"] : [])], {
-      writeStdout: (text) => { output += text; },
-      writeStderr: (text) => { output += text; },
-      setExitCode: () => undefined,
-    }, lease));
+    const exitCode = await follower.runtime.runPromise(runCli(
+      ["sync", "--apply", "--no-input", "--json", ...(scheduled ? ["--scheduled"] : [])],
+      {
+        writeStdout: (text) => { output += text; },
+        writeStderr: (text) => { output += text; },
+        setExitCode: () => undefined,
+      },
+      { fleetUpdate: true },
+    ));
     return { exitCode, output };
   };
   try {
@@ -196,32 +167,46 @@ it("reports the published Source revision after a real follower projection conve
     const control = await source.runtime.runPromise(Effect.gen(function*() {
       const enrollment = yield* Enrollment;
       const repository = yield* StateRepository;
-      const controller = fleetSource({ repository, credentials: enrollment.sourceCredentials, authenticate: enrollment.authenticate,
-        release: async (version) => ({ version, integrity: `sha512-${Buffer.alloc(64, 1).toString("base64")}`, tarball: "fixture-only" }) });
+      const controller = fleetSource({
+        repository,
+        credentials: enrollment.sourceCredentials,
+        authenticate: enrollment.authenticate,
+        release: async (version) => ({
+          version,
+          integrity: `sha512-${Buffer.alloc(64, 1).toString("base64")}`,
+          tarball: "fixture-only",
+        }),
+      });
       const server = yield* startSourceServer({ hostname: "127.0.0.1" }).pipe(Effect.provideService(Enrollment, { ...enrollment, ...controller }));
       close = server.close;
       const credentials = yield* enrollment.sourceCredentials();
-      const endpoint = process.platform === "win32" ? server.endpoint : yield* Effect.gen(function*() {
-        const tunnel = yield* Tunnel;
-        const localPort = yield* Effect.promise(freePort);
-        const sshExecutable = yield* Effect.promise(() => fakeSsh(follower.directory));
-        const running = yield* tunnel.startTunnel({
-          sshHost: "source.example", sshPort: 22, sshUser: "operator",
-          sshHostKey: `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`,
-          localHost: "127.0.0.1", localPort, remoteHost: "127.0.0.1", remotePort: Number(new URL(server.endpoint).port),
-          tlsFingerprint: credentials.material.tlsFingerprint,
-          sourceFingerprint: credentials.material.source.publicKeyFingerprint,
-          stateDirectory: tunnelDirectory, sshExecutable,
-        });
-        return running.endpoint!;
-      }).pipe(Effect.provide(TunnelLive));
-      const invitation = yield* enrollment.createInvitation({ endpoint, expiresInMilliseconds: 60_000 });
+      if (process.platform !== "win32") {
+        yield* Effect.gen(function*() {
+          const tunnel = yield* Tunnel;
+          const sshExecutable = yield* Effect.promise(() => fakeSsh(follower.directory));
+          yield* tunnel.configureTunnel({
+            sshHost: "source.example",
+            sshPort: 22,
+            sshUser: "operator",
+            sshHostKey: `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`,
+            remoteHost: "127.0.0.1",
+            remotePort: Number(new URL(server.endpoint).port),
+            tlsFingerprint: credentials.material.tlsFingerprint,
+            sourceFingerprint: credentials.material.source.publicKeyFingerprint,
+            stateDirectory: tunnelDirectory,
+            sshExecutable,
+          });
+        }).pipe(Effect.provide(TunnelLive));
+      }
+      const invitation = yield* enrollment.createInvitation({ endpoint: server.endpoint, expiresInMilliseconds: 60_000 });
       return { controller, server, invitation, revision: (yield* repository.listRevisions())[0]! };
     }));
+
     await follower.runtime.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.enroll({ invitation: control.invitation, followerName: "health", replace: false })));
     const configuration = await follower.runtime.runPromise(Effect.flatMap(StateRepository, (repository) => repository.getFollowerSynchronizationConfiguration()));
     if (configuration === undefined) throw new Error("Follower enrollment missing");
-    // A broken Fleet Update record makes just the fleet endpoint fail.
+
+    // A broken Fleet Update record makes just the fleet endpoint fail without breaking sync.
     const rolloutPath = fleetPath(source.state);
     const sourceErrorText = "source-supplied-error-text";
     writeFileSync(rolloutPath, JSON.stringify(sourceErrorText));
@@ -229,27 +214,30 @@ it("reports the published Source revision after a real follower projection conve
     expect(deferred.exitCode).toBe(0);
     expect(deferred.output).not.toContain(sourceErrorText);
     expect(JSON.parse(deferred.output)).toMatchObject({
-      status: "success", message: expect.stringContaining("Fleet Update check deferred"),
+      status: "success",
+      message: expect.stringContaining("Fleet Update check deferred"),
       data: { outcome: { outcome: "Converged" } },
     });
     const invocations = await follower.runtime.runPromise(Effect.flatMap(StateRepository, (repository) => repository.listScheduledInvocations()));
     expect(JSON.stringify(invocations)).not.toContain(sourceErrorText);
     expect(invocations).toMatchObject([{
-      _tag: "Completed", outcome: { outcome: "Converged" }, deferredFleetCheck: "The Source could not complete the Fleet Update request",
+      _tag: "Completed",
+      outcome: { outcome: "Converged" },
+      deferredFleetCheck: "The Source could not complete the Fleet Update request",
     }]);
     unlinkSync(rolloutPath);
     const noDirective = await syncFromCli();
     expect(noDirective.exitCode).toBe(0);
     expect(noDirective.output).not.toContain("Fleet Update check deferred");
 
-    await source.runtime.runPromise(control.controller.startFleetUpdate({ canary: configuration.follower.id, apply: true }));
+    await source.runtime.runPromise(control.controller.startFleetUpdate({ apply: true }));
     const { directive } = await follower.runtime.runPromise(requestFleetUpdate({
-      endpoint: configuration.source.endpoint, tlsFingerprint: configuration.source.tlsFingerprint,
-      sourceFingerprint: configuration.source.signingFingerprint, credentialReference: configuration.credentialReference,
+      endpoint: configuration.source.endpoint,
+      tlsFingerprint: configuration.source.tlsFingerprint,
+      sourceFingerprint: configuration.source.signingFingerprint,
+      credentialReference: configuration.credentialReference,
     }));
-    // Two syncs overlap: the first wrote its record and converged, then the second replaced the record with a later
-    // start before the first reported. The first must leave that record alone (its receipt predates the second's
-    // start, so judging it would halt a healthy rollout); the second's own sync and receipt report health.
+    // Overlapping syncs: older finish must not overwrite a newer rollout attempt record.
     const first = new Date().toISOString();
     writeFleetRecord(followerFleetPath(follower.state), { signed: directive, startedAt: first, report: null, reported: false });
     const sync = () => follower.runtime.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode: "apply", noInput: true })));
@@ -260,45 +248,25 @@ it("reports the published Source revision after a real follower projection conve
     expect(JSON.parse(readFileSync(followerFleetPath(follower.state), "utf8"))).toMatchObject({ startedAt: second, report: null });
     await sync();
     const receipt = await follower.runtime.runPromise(Effect.flatMap(StateRepository, (repository) => repository.latestDeploymentReceipt(configuration.follower.id)));
-    expect(receipt?.revision).not.toBe(control.revision.id);
     await follower.runtime.runPromise(finishFleetSync(true, second));
     const rollout = await source.runtime.runPromise(control.controller.fleetStatus());
     expect(rollout).toMatchObject({ status: "complete", followers: [{ status: "healthy", health: { revision: control.revision.id, run: receipt?.run } }] });
-    if (process.platform !== "win32") {
-      const oldPid = Number(readFileSync(join(follower.directory, "ssh.pid"), "utf8"));
-      await stopFakeSsh(follower.directory);
-      await source.runtime.runPromise(control.controller.startFleetUpdate({ canary: configuration.follower.id, apply: true }));
-      const restarted = await syncFromCli(true);
-      expect(restarted.exitCode).toBe(0);
-      expect(restarted.output).not.toContain("Fleet Update check deferred");
-      expect(Number(readFileSync(join(follower.directory, "ssh.pid"), "utf8"))).not.toBe(oldPid);
-      expect(await source.runtime.runPromise(control.controller.fleetStatus())).toMatchObject({
-        status: "complete", followers: [{ status: "healthy" }],
-      });
-    }
-    // An unreachable Source defers the fleet check and retains the transport diagnostic.
+
+    // An unreachable Source defers the fleet check cleanly.
     await control.server.close();
     close = undefined;
-    expect(await follower.runtime.runPromise(prepareFleetSync(follower.directory, lease))).toEqual({
-      restart: false, startedAt: null, deferredCheck: "The Source could not complete the Fleet Update request",
+    expect(await follower.runtime.runPromise(prepareFleetSync(follower.directory))).toEqual({
+      restart: false,
+      startedAt: null,
+      deferredCheck: "The Source could not complete the Fleet Update request",
     });
   } finally {
     try {
-      lease.close();
       await close?.();
       await follower.runtime.dispose();
       await source.runtime.dispose();
     } finally {
-      try {
-        if (process.platform !== "win32") await stopFakeSsh(follower.directory);
-      } finally {
-        if (process.platform !== "win32") await Effect.runPromise(Effect.gen(function*() {
-          const tunnel = yield* Tunnel;
-          yield* tunnel.stopTunnel({ stateDirectory: tunnelDirectory, forget: true });
-          const status = yield* tunnel.tunnelStatus({ stateDirectory: tunnelDirectory });
-          expect(status.lifecycle).toBe("not-configured");
-        }).pipe(Effect.provide(TunnelLive)));
-      }
+      if (process.platform !== "win32") await stopFakeSsh(follower.directory);
       rmSync(home, { recursive: true, force: true });
     }
   }

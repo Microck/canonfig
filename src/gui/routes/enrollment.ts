@@ -1,6 +1,6 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Effect, Schema } from "effect";
 import { FollowerCommands } from "../../cli/follower-commands.ts";
 import { SetupCommands } from "../../cli/setup-commands.ts";
@@ -18,6 +18,8 @@ import { commandFailure, mutationRoute, queryRoute } from "../routing.ts";
 import { fetchSourceLook } from "../../enrollment/follower-client.ts";
 import { readSourceLook, writeSourceLook } from "../../enrollment/source-look.ts";
 import { readMachineHealth } from "../../enrollment/fleet-update.ts";
+import { TunnelLive } from "../../enrollment/tunnel.layer.ts";
+import { Tunnel } from "../../enrollment/tunnel.service.ts";
 import { MachineState } from "../../machine/machine-state.service.ts";
 
 const json = (value: CliPayload | GuiMachines) => Schema.decodeUnknownEffect(Schema.Json)(value).pipe(
@@ -107,7 +109,7 @@ export const enrollmentRoutes = Effect.gen(function*() {
       yield* requireRole(["unconfigured", "follower"]);
       yield* decodeEnvelope(input.envelope);
       return yield* operations.start(withInvitationFile((path) => io(() => writeFile(path, input.envelope, { mode: 0o600 })).pipe(
-        Effect.andThen(follower.startTunnel({ invitationPath: path, sshHost: input.sshHost, sshUser: input.sshUser, sshPort: input.sshPort, sshHostKeyPath: input.sshHostKeyPath, localHost: input.localHost, localPort: input.localPort, sshArguments: [], timeoutMilliseconds: input.timeoutMilliseconds })),
+        Effect.andThen(follower.configureTunnel({ invitationPath: path, sshHost: input.sshHost, sshUser: input.sshUser, sshPort: input.sshPort, sshHostKeyPath: input.sshHostKeyPath, sshArguments: [], timeoutMilliseconds: input.timeoutMilliseconds })),
         Effect.flatMap(json),
       )), () => Effect.succeed(null));
     }), 202),
@@ -118,11 +120,23 @@ export const enrollmentRoutes = Effect.gen(function*() {
       if (session.role !== "follower") return { look: null };
       const configuration = yield* repository.getFollowerSynchronizationConfiguration().pipe(Effect.mapError(commandFailure));
       if (configuration === undefined) return { look: null };
-      const look = yield* fetchSourceLook({
-        endpoint: configuration.source.endpoint,
-        tlsFingerprint: configuration.source.tlsFingerprint,
-        credentialReference: configuration.credentialReference,
-      }).pipe(Effect.provideService(MachineState, machine), Effect.orElseSucceed(() => undefined));
+      const stateFile = yield* repository.databaseFile().pipe(Effect.mapError(commandFailure));
+      const look = yield* Effect.flatMap(Tunnel, (tunnel) =>
+        tunnel.withTunnel(
+          {
+            stateDirectory: join(dirname(stateFile), "tunnel"),
+            sourceEndpoint: configuration.source.endpoint,
+            tlsFingerprint: configuration.source.tlsFingerprint,
+            sourceFingerprint: configuration.source.signingFingerprint,
+          },
+          (endpoint) =>
+            fetchSourceLook({
+              endpoint,
+              tlsFingerprint: configuration.source.tlsFingerprint,
+              credentialReference: configuration.credentialReference,
+            }).pipe(Effect.provideService(MachineState, machine)),
+        )
+      ).pipe(Effect.provide(TunnelLive), Effect.orElseSucceed(() => undefined));
       return { look: look ?? null };
     })),
     mutationRoute("PUT", "/api/source-look", GuiSourceLook, (input) => Effect.gen(function*() {

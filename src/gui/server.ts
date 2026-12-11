@@ -18,7 +18,6 @@ import { profileRoutes } from "./routes/profile.ts";
 import { enrollmentRoutes } from "./routes/enrollment.ts";
 import { synchronizationRoutes } from "./routes/synchronization.ts";
 import { administrationRoutes } from "./routes/administration.ts";
-import { exitForReplacement, managedCommandLease, type ManagedCommandLease } from "../runtime/self-update/coordination.ts";
 import { detectTailnet, isTailnetAddress, tailnetBinding } from "../enrollment/tailnet.ts";
 
 export interface GuiOptions {
@@ -160,10 +159,8 @@ const serveAsset = async (root: string, pathname: string, request: IncomingMessa
   response.end(body);
 };
 
-/** The HTTP scope owns sockets and requests; interruption finishes them before the command lease exits. */
-export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: CliIo, commandLease?: ManagedCommandLease) {
-  const lease = commandLease ?? managedCommandLease(fileURLToPath(new URL("../../", import.meta.url)));
-  yield* Effect.addFinalizer(() => Effect.sync(lease.close));
+/** The HTTP scope owns sockets and requests. */
+export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: CliIo) {
   const tailnet = options.host === "tailnet"
     ? yield* detectTailnet().pipe(Effect.flatMap((report) => Effect.try({
       try: () => {
@@ -176,15 +173,22 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
   const host = tailnet?.address ?? options.host;
   const stopped = yield* Deferred.make<void>();
   let updating = false;
-  const updateSettled = () => { if (!lease.suspended) updating = false; };
-  const operations = yield* makeGuiOperations(lease.hold);
+  let installedRestartRequired = false;
+  const updateSettled = () => { if (!installedRestartRequired) updating = false; };
+  const operations = yield* makeGuiOperations();
   // Area registration is complete here. Area owners only fill their own modules.
   const routes = (yield* Effect.all([
     sessionRoutes,
     profileRoutes,
     enrollmentRoutes,
     synchronizationRoutes,
-    administrationRoutes(lease, () => { Effect.runSync(Deferred.succeed(stopped, undefined)); }, updateSettled),
+    administrationRoutes(
+      () => {
+        installedRestartRequired = true;
+        Effect.runSync(Deferred.succeed(stopped, undefined));
+      },
+      updateSettled,
+    ),
   ]).pipe(Effect.provideService(GuiOperations, operations))).flat();
   routes.push(operations.route);
   const root = yield* Effect.tryPromise({
@@ -257,14 +261,13 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
     }
     const operationPoll = request.method === "GET" && /^\/api\/operations\/[^/]+$/u.test(url.pathname);
     if (updating && !operationPoll) {
-      json(response, 409, failureBody("human-action-required", "A self-update operation is in progress. Wait for its result before running another GUI operation."));
+      json(response, 409, failureBody("human-action-required", "An update operation is in progress. Wait for its result before running another GUI operation."));
       return;
     }
-    const selfUpdateMutation = request.method === "POST"
-      && ["/api/self-update/enable", "/api/self-update/disable", "/api/self-update/apply"].includes(url.pathname);
-    if (selfUpdateMutation) {
+    const updateMutation = request.method === "POST" && url.pathname === "/api/update/apply";
+    if (updateMutation) {
       if (operations.running() || pending.size > 1) {
-        json(response, 409, failureBody("human-action-required", "Another GUI operation is active. Wait for it to finish before changing self-updates."));
+        json(response, 409, failureBody("human-action-required", "Another GUI operation is active. Wait for it to finish before installing an update."));
         return;
       }
       updating = true;
@@ -282,7 +285,7 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
       } finally {
         // Body parsing owns the reservation too. A detached apply releases it
         // through its own finalizer, not when its ticket response is sent.
-        if (selfUpdateMutation && !operations.running()) updateSettled();
+        if (updateMutation && !operations.running()) updateSettled();
       }
       return;
     }
@@ -298,16 +301,6 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
   };
 
   const server = createServer((request, response) => {
-    // Every request, assets included, reads this release's files. Operation
-    // polls only read results this process already holds, and must stay
-    // reachable while a failed update's journal refuses other work.
-    const operationPoll = request.method === "GET" && /^\/api\/operations\/[^/]+$/u.test(new URL(request.url ?? "/", "http://canonfig.invalid").pathname);
-    let release: () => void;
-    try { release = operationPoll ? () => undefined : lease.hold(); }
-    catch (error) {
-      json(response, 503, failureBody("human-action-required", error instanceof Error ? error.message : "Canonfig is updating. Retry shortly."));
-      return;
-    }
     const controller = new AbortController();
     pending.add(controller);
     response.once("close", () => controller.abort());
@@ -315,7 +308,7 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
       if (!response.destroyed && !response.headersSent) {
         json(response, 500, failureBody("internal", "The browser request failed. Check canonfig status in a terminal."));
       } else response.destroy();
-    }).finally(() => { pending.delete(controller); release(); });
+    }).finally(() => { pending.delete(controller); });
   });
   if (tailnet !== undefined) server.on("connection", (socket) => {
     if (!isTailnetAddress(socket.remoteAddress ?? "")) socket.destroy();
@@ -352,9 +345,6 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
   io.writeStdout(`${url}\n`);
   io.writeStderr("Canonfig browser interface is running. Press Ctrl-C to stop.\n");
   if (options.open) openBrowser(url, io);
-  // Startup has loaded the server; from here it holds the lease only per
-  // request or operation, so an update can proceed while the GUI sits idle.
-  lease.becomeResident(exitForReplacement(io.writeStderr));
   yield* Deferred.await(stopped);
   return { stopped: true };
 }, Effect.scoped);

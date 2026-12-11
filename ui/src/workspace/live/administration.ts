@@ -8,7 +8,7 @@ import {
 import type { GuiSession } from "../../../../src/gui/contract/session";
 import { GuiRequestError, type WorkspaceBackend } from "../../gui-client";
 import { failingItems, probeResult, type AdministrationSlice, type HarnessDraft, type PolicySave, type SavedPolicy } from "../administration-types";
-import { useLiveSelfUpdate, type InstalledUpdate } from "./self-update";
+import { useLiveUpdate, type InstalledUpdate } from "./update";
 import { LiveResourcesContext } from "./resource";
 
 function requestError(cause: unknown): GuiRequestError {
@@ -101,7 +101,7 @@ export function useLiveAdministration(backend: WorkspaceBackend, session: GuiSes
   const policy = useAdministrationResource(follower ? policyLoad : null, paths.includes("/api/agent/policy"));
   const harness = useAdministrationResource(follower ? harnessLoad : null, paths.includes("/api/agent/harness"));
   const doctor = useAdministrationResource<typeof GuiDoctorReport.Type>(null);
-  const version = useLiveSelfUpdate(backend, configured && paths.includes("/api/self-update"), onInstalled);
+  const version = useLiveUpdate(backend, configured && paths.includes("/api/update"), onInstalled);
   const [serviceAction, setServiceAction] = useState<"install" | "remove" | null>(null);
   const [saveState, setSaveState] = useState<PolicySave>({ kind: "Idle" });
   const saveStateRef = useRef(saveState);
@@ -193,24 +193,16 @@ export function useLiveAdministration(backend: WorkspaceBackend, session: GuiSes
     // A Source records its own report for the Machines page, so that page's cached copy is now old.
     if (!signal.aborted && report.sourceReport?.status === "recorded") resources?.cache.invalidate(["/api/machines"]);
   }); };
-  const settings = version.data?.settings;
-  const updateSettings = settings !== null && typeof settings === "object" && !Array.isArray(settings)
-    ? Object.fromEntries(Object.entries(settings))
-    : null;
-  const npmCli = typeof updateSettings?.npmCli === "string" ? updateSettings.npmCli : null;
-
-
   return {
     fleet: session.role === "source" ? {
       ...fleet,
-      // Refresh both the rollout state and the machine inventory that populates the canary selector.
       reload: () => {
         if (fleet.busy) return;
         fleet.reload();
         resources?.cache.invalidate(["/api/machines"]);
       },
-      start: (canary) => { void fleet.run(async (signal) => {
-        const updated = await backend.request("/api/fleet-update", FleetUpdate, signal, { method: "POST", body: { canary, apply: true } });
+      start: () => { void fleet.run(async (signal) => {
+        const updated = await backend.request("/api/fleet-update", FleetUpdate, signal, { method: "POST", body: { apply: true } });
         if (!signal.aborted) fleet.setData(updated);
       }); },
       stop: () => { void fleet.run(async (signal) => {
@@ -243,7 +235,7 @@ export function useLiveAdministration(backend: WorkspaceBackend, session: GuiSes
     },
     version: {
       ...version,
-      current: session.version, npmCli, latest: version.checked?.candidate ?? null,
+      current: session.version, latest: version.checked?.candidate ?? null,
       unfinished: version.data?.pending ?? false,
     },
     setup: null,

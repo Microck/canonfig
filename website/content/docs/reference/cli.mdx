@@ -191,12 +191,9 @@ mode. Check existing proxy settings first; Canonfig does not configure or
 remove them. See [Connect over Tailscale or Headscale](/docs/how-to/connect-over-tailnet).
 
 Keep the terminal open while using the interface. Ctrl-C stops it with
-exit 130; SIGTERM stops it with exit 143. The command holds a self-update
-lease. The Version page in Settings can enable, disable and apply updates by
-releasing only its own lease. Other running Canonfig processes still block
-activation and disable. After a successful update, the server exits cleanly;
-run `canonfig ui` again and open its new launch URL. Stop the interface first
-if you apply an update from a separate terminal.
+exit 130; SIGTERM stops it with exit 143. The Version page in Settings can
+check for and apply updates; after a successful update, the server exits cleanly,
+so run `canonfig ui` again and open its new launch URL.
 Running bare `canonfig` still prints help.
 
 If the browser does not open, open the printed URL yourself. If its token
@@ -212,49 +209,34 @@ Empty sections are hidden. Source technical details show public fingerprints.
 On a Source, select a follower in **Machines** to see its enrollment date,
 credential lifecycle and any revocation, pending enrollment or missing credentials.
 
-## Self-update
+## Update
 
 ```bash
-canonfig self-update status
-canonfig self-update check
-canonfig self-update enable --apply --confirm-idle --npm-cli /home/operator/.npm-global/lib/node_modules/npm/bin/npm-cli.js
-canonfig self-update apply --apply
-canonfig self-update auto --apply --once
-canonfig self-update disable --apply
+canonfig update status
+canonfig update check
+canonfig update apply --apply
 ```
 
-Opt-in stable updates support global npm installations under your home directory.
-Manual checks and applies offer the newest stable release in the installed major.
-Automatic updates take the newest stable patch in the current `major.minor` line,
-or the newest stable release overall when a newer major exists. They never take
-an in-major minor upgrade. Prereleases are excluded.
+Stable updates support global npm installations under your home directory.
+Checks and applies offer the newest stable release in the installed major.
+Prereleases are excluded.
 
-Manual checks report newer majors without selecting them. A newer major installs
-automatically if auto updates are on, or with
-`npm install --global @microck/canonfig@<version>`.
+Checks report newer majors without selecting them. Install a newer major
+explicitly with `npm install --global @microck/canonfig@<version>`.
 Source and Followers only pair on the same `major.minor`, so update every machine
-after a minor or major change. A new major may refuse older state: follow its
-startup refusal's recovery steps, finishing or recovering work with the old build
-first.
+after a minor or major change.
 
 | Command | Options |
 | --- | --- |
-| `enable` | `--apply`, `--confirm-idle`, and `--npm-cli <absolute path to npm-cli.js>`, all required. Configures standalone self-updates only. Stop every Canonfig process and schedule first. |
-| `disable` | `--apply` required. Disables standalone self-updates, not Source-driven Fleet Updates. |
-| `status` | Prints settings and any interrupted update. Read-only. |
+| `status` | Prints whether this installation supports in-place updates and whether an interrupted update is pending. Read-only. |
 | `check` | Asks the official npm registry for the newest stable release in this major. Reports newer majors without selecting them. Read-only. |
-| `apply` | `--apply` required. Installs, verifies, and activates that same-major release only when Canonfig is idle. |
-| `auto` | Installs current-line stable patches or the newest stable release of a newer major, never an in-major minor. Without `--apply`, previews once. `--apply` keeps running in the foreground and checks every `--interval <seconds>` (default 86400, from 60 to 604800). `--once` runs one pass, for an external scheduler. |
-| `preflight` | Reports the executable's exact version and state format without opening machine state. Used to verify staged Fleet Update candidates. |
+| `apply` | `--apply` required to mutate. Downloads, verifies SHA-512 integrity, stages, and swaps the same-major release while keeping a backup of the previous install. |
+| `preflight` | Reports the executable's exact version and state format without opening machine state. Used to verify staged candidates. |
 
-A running command or an unfinished sync blocks activation. The browser's
-Version page in Settings supports the same operations, with the npm CLI path
-and an explicit idle confirmation for first enable. Leave only that GUI
-running when you confirm. A deferred apply shows the CLI detail with exit
-code 0 and leaves the GUI open; updater failures retain Human Action Required
-exit code 3. After activation, `auto` or the GUI exits; restart it under the
-activated version. See the
-[self-update guide](https://github.com/Microck/canonfig/blob/main/docs/self-update.md).
+An incomplete sync blocks activation. The browser's Version page in Settings
+exposes the same status, check, and apply controls; after activation, restart
+`canonfig ui`. See the
+[update guide](https://github.com/Microck/canonfig/blob/main/docs/self-update.md).
 
 ## Source Machine
 
@@ -397,36 +379,32 @@ Revokes one Follower Identity. Its next request fails with exit 5.
 ### `source update`
 
 ```bash
-canonfig source update --canary laptop-dana
-canonfig source update --canary laptop-dana --apply
+canonfig source update
+canonfig source update --apply
 canonfig source update status --json
 canonfig source update stop --apply
 ```
 
-Rolls out the Source's exact stable Canonfig release to its enrolled followers.
-The canary goes first. Every enrolled follower accepts Fleet Updates automatically
-and checks on its next CLI `sync --apply`, including native schedules. No local
-enablement, follower daemon or immediate push is required.
-Start and stop preview unless you pass `--apply`. Plan-only and browser
-syncs do not install releases. A scheduled run restarts a managed tunnel
-that went down before checking for a Fleet Update. A tunnel you explicitly
-stopped stays stopped until you start it again.
+Rolls out the Source's exact stable Canonfig release to all active enrolled
+followers. Every active enrolled follower accepts updates automatically on its
+next CLI `sync --apply`, including native schedules. Start and stop preview
+unless you pass `--apply`. Plan-only and browser syncs do not install releases.
 
 If the Source cannot complete the fleet check, the CLI reports
 `Fleet Update check deferred` and continues with configuration sync.
 `canonfig schedule status` shows a deferred fleet check from the most recent
 unattended invocation.
 
-Every follower verifies the Source signature and the official package's publisher
-provenance and integrity. Active commands or unfinished runs defer activation.
-The new executable must complete a fresh Converged run before the next follower
-is admitted. The first failed health check halts the rollout. Offline followers
-stay queued. Downgrades and state-format changes need manual recovery.
+Every follower verifies the Source signature on the directive and the official
+npm package's SHA-512 integrity, swaps the installation, and runs the requested
+sync under the newly installed executable. Incomplete sync runs defer
+activation. A failed health check halts the rollout. Downgrades and
+state-format changes need manual recovery.
 
-The Source's Settings > Version page exposes the same canary, rollout and status
-controls. Stop prevents further admission, but cannot undo an activation already
-in progress. Rollback is manual because restoring code does not reverse applied
-configuration. See the [fleet and recovery guide](https://github.com/Microck/canonfig/blob/main/docs/self-update.md#roll-out-the-sources-release).
+The Source's Settings > Version page exposes the same start, stop, and status
+controls. Stop prevents further directives while leaving installed releases and
+applied configuration in place. See the
+[fleet and recovery guide](https://github.com/Microck/canonfig/blob/main/docs/self-update.md#roll-out-the-sources-release).
 
 
 ## Machine-local preservation
@@ -516,7 +494,7 @@ with `source init`; its folder still holds the last mirror.
 
 ```bash
 canonfig schedule remove
-canonfig tunnel stop --forget
+canonfig tunnel remove
 ```
 
 ## Synchronization
@@ -598,9 +576,8 @@ When a Follower download is interrupted, the next sync can reuse verified
 files and resume a partial file from the same Source and Profile Revision.
 Canonfig checks the expected length and digest before using the complete file.
 
-A scheduled run restarts a managed tunnel that is down, once, before fetching.
-If the Source Machine is still unreachable, the run exits 6 and says to run
-`canonfig tunnel start`.
+When a tunnel is configured, each scheduled run opens an ephemeral SSH tunnel
+on demand before fetching and closes it when finished.
 
 ## Restore
 
@@ -847,56 +824,42 @@ Runs independent checks of this machine and its connection to the Source
 Machine. `--timeout-ms` limits each check (default 5000, at most 300000). See
 [Doctor probes and exit codes](/docs/reference/diagnostics).
 
-## Managed SSH tunnel
+## On-demand SSH tunnel
 
 ```bash
-canonfig tunnel start --invitation ./canonfig-invite --ssh-host source.example.net --ssh-user dana --ssh-host-key-file ./source-host-key.pub
-canonfig tunnel start
+canonfig tunnel configure --invitation ./canonfig-invite --ssh-host source.example.net --ssh-user dana --ssh-host-key-file ./source-host-key.pub
 canonfig tunnel status
-canonfig tunnel stop
-canonfig tunnel stop --forget
+canonfig tunnel remove
 ```
 
-Start the Source Machine's endpoint first, then the tunnel.
+Start the Source Machine's endpoint first, then configure the tunnel on the
+Follower Machine.
 
-| `tunnel start` option | Value |
+| `tunnel configure` option | Value |
 | --- | --- |
-| `--invitation <path>` | Required on first start. |
+| `--invitation <path>` | Required. Pins the Source endpoint, TLS fingerprint, and signing key. |
 | `--ssh-host <host>` | Required. Hostname, IPv4, or IPv6 address without brackets. |
 | `--ssh-user <user>` | Required. |
 | `--ssh-host-key-file <path>` | Required. The verified SSH public key of the Source Machine's host. |
 | `--ssh-port <port>` | Default 22. |
-| `--local-host <host>` | `127.0.0.1` (default) or `::1`. |
-| `--local-port <port>` | Default 17342. |
 | `--ssh-executable <path>` | OpenSSH client to run. |
 | `--ssh-argument <arg>` | One extra OpenSSH argument; repeat for each. Options that disable host key checks or add forwards are refused. |
 | `--timeout-ms <ms>` | Default 30000, at most 300000. |
 
-The first start saves everything needed to restart in
-`~/.canonfig/tunnel/tunnel.json` (mode `0600`), so you need not keep the
-invitation. `tunnel start` without `--invitation` restarts from that record and
-accepts only `--timeout-ms`; without a record it exits 2 and names the
-first-start command. To use a specific SSH key, add
-`--ssh-argument -i --ssh-argument ~/.ssh/source_ed25519` to the first start.
+`tunnel configure` opens a one-shot ephemeral SSH tunnel on a free loopback
+port, verifies the SSH host key, TLS certificate, and Source signing key,
+tears down the temporary process, and saves the configuration in
+`~/.canonfig/tunnel/tunnel.json` (mode `0600`). Every later command that talks
+to the Source (`enroll`, `sync`, `status`, `doctor`, `secrets sync`, `unenroll`)
+opens a fresh ephemeral tunnel automatically and closes it before exiting. To
+use a specific SSH key, pass `--ssh-argument -i --ssh-argument ~/.ssh/source_ed25519`.
 
-`tunnel status` reports `running`, `down`, `stopped`, or `not-configured`, and
-the command to run. When the tunnel does not come up, the error says which of
-three things happened: SSH exited, SSH never opened the forward, or SSH
-connected but the Source Machine is not answering.
+`tunnel status` reports whether a tunnel is configured and shows its pinned
+identities. `tunnel remove` deletes the saved configuration so future commands
+connect directly.
 
-`tunnel stop` records stopped intent before it tears down the process, so
-unattended sync cannot restart an intentional stop. `tunnel stop --forget`
-forgets the restart configuration only after cleanup succeeds. Failed cleanup
-keeps the process identity and pinned host key for inspection; finish it with
-`tunnel stop` before starting again. Concurrent start and stop operations refuse
-to overlap.
-
-In the browser, Follower **Settings > SSH tunnel** can configure or change a
-tunnel independently of enrollment. Paste and inspect an invitation, verify the
-Source/TLS fingerprints and SSH public host key, then configure and start.
-Advanced controls select IPv4 or IPv6 loopback, ports, the public-key file on
-the GUI host, and a 1000 to 300000 ms start timeout (default 30000). Saved starts
-offer the same timeout. **Stop and forget tunnel** requires confirmation.
+In the browser, Follower **Settings > SSH tunnel** configures, replaces, or
+removes the saved tunnel independently of enrollment.
 These actions do not change enrollment or its Source endpoint. Match the local
 loopback address and port to that endpoint when carrying its sync traffic.
 Custom SSH executables and extra arguments remain CLI-only.

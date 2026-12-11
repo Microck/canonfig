@@ -86,23 +86,22 @@ export const prepareMcpRun = (name: string, environment: NodeJS.ProcessEnv = pro
   });
 
 export const launchMcp = (
-  invocation: InteractiveInvocation, platform: NodeJS.Platform = process.platform, onSpawn?: () => void,
+  invocation: InteractiveInvocation, platform: NodeJS.Platform = process.platform,
 ): Promise<number> => launchInteractiveProcess(invocation, {
   platform,
-  onSpawn,
   failure: (reason) => new ProcessLaunchError(reason === "batch"
     ? "Windows MCP batch commands (.cmd/.bat) are not supported without a shell. Configure the native executable instead; for JavaScript servers, use node.exe with the server's JavaScript entrypoint as the first argument."
     : "MCP child could not start. Check the server command and working directory.", LAUNCH_EXIT.launch),
 });
 
-export const runMcpCli = async (args: ReadonlyArray<string>, releaseCommandLease?: () => void): Promise<number> => {
+export const runMcpCli = async (args: ReadonlyArray<string>): Promise<number> => {
   if (!validMcpRunArguments(args)) {
     process.stderr.write("Usage: canonfig mcp run <name>\n");
     return LAUNCH_EXIT.configuration;
   }
   return runPreparedLaunch(
     () => prepareMcpRun(args[1]!).pipe(Effect.provide(runtimeMachineLayer())),
-    (invocation) => launchMcp(invocation, process.platform, releaseCommandLease),
+    (invocation) => launchMcp(invocation, process.platform),
     "MCP launcher failed. Check the applied folder and credential-store availability in this session.",
   );
 };

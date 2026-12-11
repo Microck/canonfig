@@ -36,12 +36,6 @@ export interface SynchronizeInput {
 }
 
 export interface WatchInput {
-  /**
-   * Take the self-update lease for one pass and return its release. Between
-   * passes the watcher holds none, so an update is never deferred by an idle
-   * watcher.
-   */
-  readonly hold: () => () => void;
   /** Called after each pass with what it did. */
   readonly report: (pass: WatchPass) => void;
 }
@@ -49,6 +43,7 @@ export interface WatchInput {
 /** CLI-specific work runs inside the same invocation boundary as synchronization. */
 export type SynchronizationExecution<Requirements = never> = (
   synchronize: Effect.Effect<CliPayload, CliCommandFailure>,
+  endpointOverride?: string | undefined,
 ) => Effect.Effect<{
   readonly payload: CliPayload;
   readonly deferredFleetCheck?: string | undefined;
@@ -101,14 +96,12 @@ export type ScheduleInput =
   /** `schedule set --default`: follow the selected profile's scheduleDefault. */
   | { readonly profileDefault: true };
 
-export interface TunnelStartCommandInput {
+export interface TunnelConfigureCommandInput {
   readonly invitationPath: string;
   readonly sshHost: string;
   readonly sshPort: number;
   readonly sshUser: string;
   readonly sshHostKeyPath: string;
-  readonly localHost: "127.0.0.1" | "::1";
-  readonly localPort: number;
   readonly sshExecutable?: string | undefined;
   readonly sshArguments: ReadonlyArray<string>;
   readonly timeoutMilliseconds: number;
@@ -184,17 +177,11 @@ export interface FollowerCommandsService {
   readonly doctor: (
     input: DoctorCommandInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
-  readonly startTunnel: (
-    input: TunnelStartCommandInput,
-  ) => Effect.Effect<CliPayload, CliCommandFailure>;
-  /** Restart from the recorded tunnel configuration; no invitation needed. */
-  readonly restartTunnel: (
-    input: { readonly timeoutMilliseconds?: number | undefined },
+  readonly configureTunnel: (
+    input: TunnelConfigureCommandInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly tunnelStatus: () => Effect.Effect<CliPayload, CliCommandFailure>;
-  readonly stopTunnel: (
-    input: { readonly forget: boolean },
-  ) => Effect.Effect<CliPayload, CliCommandFailure>;
+  readonly removeTunnel: () => Effect.Effect<CliPayload, CliCommandFailure>;
 }
 
 export class FollowerCommands extends Context.Service<

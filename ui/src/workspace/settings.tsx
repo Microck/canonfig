@@ -1,6 +1,6 @@
 // Settings shared by both machine roles where the feature exists on both.
 import { useEffect, useRef, useState } from "react";
-import { Check, Circle, HourglassMedium, Warning, WarningCircle, X } from "@/components/icons";
+import { Check, Circle, HourglassMedium, Warning, X } from "@/components/icons";
 import { cn, removeKeepingFocus } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -868,7 +868,7 @@ export function DoctorView() {
 /** The machine menu reads the same last check as this screen. */
 export function useSelfUpdate() {
   const version = useWorkspace().admin.version;
-  return [{ npmCli: version.npmCli, latest: version.latest }] as const;
+  return [{ latest: version.latest }] as const;
 }
 
 const RESTART_COMMAND = "canonfig ui";
@@ -876,17 +876,15 @@ const RESTART_COMMAND = "canonfig ui";
 export function VersionView() {
   const ws = useWorkspace();
   const version = ws.admin.version;
-  const [confirmation, setConfirmation] = useState<{ kind: "none" | "enable" | "disable" } | { kind: "install"; candidate: string }>({ kind: "none" });
+  const [confirmation, setConfirmation] = useState<{ kind: "none" } | { kind: "install"; candidate: string }>({ kind: "none" });
   const closeConfirmation = (open: boolean) => { if (!open) setConfirmation({ kind: "none" }); };
-  const enableFocus = useDialogReturnFocus(focusPageHeading);
-  const on = version.data?.enabled;
-  const available = !!on && version.checked?.status === "available";
+  const supported = version.data?.supported ?? false;
+  const available = supported && version.checked?.status === "available";
   const updated = version.checked?.status === "updated";
   return <>
     <PageHeader crumbs={["Settings", "Version"]} actions={<>
       <Button size="sm" variant="outline" disabled={version.busy || updated || version.lifecycle.kind === "observation-lost"} onClick={version.reload}>Reload status</Button>
-      {!on ? <Button size="sm" variant="primary" disabled={version.busy || updated || !version.data} onClick={() => setConfirmation({ kind: "enable" })}>Turn on updates…</Button>
-        : <Button size="sm" variant="primary" disabled={version.busy || updated || version.lifecycle.kind === "observation-lost"} onClick={version.check}>{version.checking ? "Checking…" : "Check for updates"}</Button>}
+      <Button size="sm" variant="primary" disabled={version.busy || updated || !supported || version.lifecycle.kind === "observation-lost"} onClick={version.check}>{version.checking ? "Checking…" : "Check for updates"}</Button>
     </>} />
     <Body reloading={version.loading}>
       <Column>
@@ -895,11 +893,10 @@ export function VersionView() {
         <SectionLabel>This machine</SectionLabel>
         <div className={cn("mt-1", settingsGroup)}>
           <SettingRow title="Version"><Mono className="text-foreground">{version.current}</Mono></SettingRow>
-          <SettingRow title="Self-updates">
-            <span className="inline-flex items-center gap-1.5 text-base"><StatusMark kind={on ? "ok" : "off"} />{version.data ? on ? "On" : "Off" : "Not loaded"}</span>
+          <SettingRow title="In-place updates" description={version.data?.detail}>
+            <span className="inline-flex items-center gap-1.5 text-base"><StatusMark kind={supported ? "ok" : "off"} />{version.data ? supported ? "Ready" : "Manual only" : "Not loaded"}</span>
           </SettingRow>
-          {version.npmCli && <SettingRow title="npm" description={<><Mono className="break-all">{version.npmCli}</Mono></>} />}
-          {(on || version.checked) && <SettingRow title="Newest same-major release">
+          {(supported || version.checked) && <SettingRow title="Newest same-major release">
             <span className="inline-flex items-center gap-1.5 text-base" aria-live="polite">
               <StatusMark kind={available ? "warn" : version.checked?.status === "current" || updated ? "ok" : "off"} />
               {version.checking ? "Checking…" : version.checked ? `${version.checked.candidate}: ${version.checked.status}` : "Not checked yet"}
@@ -909,175 +906,53 @@ export function VersionView() {
         {version.progress && <p role="status" className="mt-4 text-base capitalize">{version.progress.phase}{version.progress.candidate ? ` ${version.progress.candidate}` : ""}</p>}
         {version.checked && <p role="status" className="mt-4 text-sm text-pretty">{updated ? <>Canonfig {version.checked.candidate} is installed. Start <Mono>{RESTART_COMMAND}</Mono> again.</> : version.checked.detail}</p>}
         {updated && <p className="mt-2 text-sm">{version.checked?.detail}</p>}
-        {version.checked?.status === "deferred" && <p className="mt-2 text-sm">Exit code 0</p>}
         {updated && <CommandBox>{RESTART_COMMAND}</CommandBox>}
         {available && <Button size="sm" variant="primary" className="mt-5" disabled={version.busy} onClick={() => setConfirmation({ kind: "install", candidate: version.latest! })}>Install {version.latest}…</Button>}
-        {version.unfinished && <p className="mt-5 text-base text-warn">An interrupted operation needs attention before updates can proceed.</p>}
-        {!on && version.unfinished && <Button size="sm" variant="outline" className="mt-2" disabled={version.busy || updated} onClick={() => ws.setView("sync")}>Open Sync</Button>}
-        {on && <Button variant="destructive" size="sm" className="mt-6" disabled={version.busy || updated || version.lifecycle.kind === "observation-lost"} onClick={() => setConfirmation({ kind: "disable" })}>Turn off updates…</Button>}
+        {version.unfinished && <p className="mt-5 text-base text-warn">An interrupted update needs attention before updating again.</p>}
         {ws.role === "source" && ws.admin.fleet !== null && <FleetUpdates />}
       </Column>
     </Body>
-    <Dialog open={confirmation.kind === "enable"} onOpenChange={closeConfirmation}>
-      <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-md" {...enableFocus}>
-        <EnableUpdatesForm unfinished={version.unfinished} onCancel={() => setConfirmation({ kind: "none" })} onEnable={(npmCli, confirmIdle) => { version.enable(npmCli, confirmIdle); setConfirmation({ kind: "none" }); }} />
-      </DialogContent>
-    </Dialog>
-    <ConfirmDialog open={confirmation.kind === "disable"} onOpenChange={closeConfirmation} title="Turn off Canonfig updates?"
-      body="Manual and periodic self-updates stop on this machine. Source-driven Fleet Updates remain automatic. Backups and update records stay."
-      confirm="Turn off updates" onConfirm={version.disable} />
     <ConfirmDialog open={confirmation.kind === "install"} onOpenChange={closeConfirmation} title={`Install Canonfig ${confirmation.kind === "install" ? confirmation.candidate : ""}?`}
-      body="Stop every other Canonfig process and pause its schedules first. After installation, this GUI stops. Start canonfig ui again to use the installed version. Canonfig restarts nothing."
+      body="After installation, this GUI stops. Start canonfig ui again to use the installed version."
       confirm="Install update" onConfirm={version.apply} />
   </>;
-}
-
-/** An npm-cli.js path, as `self-update enable --npm-cli` takes it: absolute, ending in npm's bin/npm-cli.js. */
-const NPM_CLI_SHAPE = /^(?:\/|[A-Za-z]:[\\/]|\\\\)[\s\S]*[\\/]npm-cli\.js$/;
-
-/**
- * The standalone opt-in form (`self-update enable --apply --confirm-idle --npm-cli <path>`).
- * Closing the dialog resets it. Older builds may lack command leases, so the person
- * confirms other processes are stopped; unfinished syncs still block enablement.
- */
-function EnableUpdatesForm({ unfinished, onCancel, onEnable }: { unfinished: boolean; onCancel: () => void; onEnable: (npmCli: string, confirmIdle: boolean) => void }) {
-  const ws = useWorkspace();
-  const [path, setPath] = useState("");
-  const [idle, setIdle] = useState(false);
-  const [tried, setTried] = useState(false);
-  const example = ws.admin.version.data?.platform === "win32"
-    ? "C:\\Users\\you\\npm\\node_modules\\npm\\bin\\npm-cli.js"
-    : `${ws.role === "source" ? "/home/you" : "/Users/you"}/.npm-global/lib/node_modules/npm/bin/npm-cli.js`;
-  const pathError = tried && !NPM_CLI_SHAPE.test(path.trim()) ? "Enter the absolute path to npm's npm-cli.js file." : null;
-  const idleError = tried && !idle ? "Tick this once every other Canonfig process is stopped and its schedules are paused." : null;
-  const refusal = tried && !pathError && !idleError && unfinished ? "A pending update transaction needs attention before turning updates on." : null;
-  return (
-    <form
-      className="contents"
-      noValidate
-      onSubmit={(e) => {
-        e.preventDefault();
-        setTried(true);
-        if (!NPM_CLI_SHAPE.test(path.trim())) return e.currentTarget.querySelector<HTMLElement>("#npm-cli")?.focus();
-        if (!idle) return e.currentTarget.querySelector<HTMLElement>("#npm-idle")?.focus();
-        if (!unfinished) onEnable(path.trim(), idle);
-      }}
-    >
-      <DialogHeader>
-        <DialogTitle>Turn on Canonfig updates</DialogTitle>
-        <DialogDescription className="text-base text-pretty">
-          Canonfig updates itself with the npm you name here, in a global npm folder inside your home. Stop every other Canonfig process and pause its schedules first.
-        </DialogDescription>
-      </DialogHeader>
-      <div className="grid gap-4">
-        <Field label="npm's npm-cli.js" htmlFor="npm-cli" error={pathError} description={`The file itself, not an npm shortcut, like ${example}.`}>
-          <Input
-            id="npm-cli"
-            value={path}
-            onChange={(e) => setPath(e.target.value)}
-            placeholder={example}
-            aria-invalid={!!pathError}
-            aria-describedby="npm-cli-note"
-            autoComplete="off"
-            spellCheck={false}
-            className="font-mono text-sm"
-          />
-        </Field>
-        <div className="grid gap-1.5">
-          <Label htmlFor="npm-idle" className="flex cursor-pointer items-start gap-2.5 text-base font-normal">
-            <Checkbox id="npm-idle" checked={idle} onCheckedChange={(c) => setIdle(c === true)} aria-invalid={!!idleError} aria-describedby={idleError ? "npm-idle-note" : undefined} className="mt-0.5" />
-            I stopped every other Canonfig process and paused its schedules.
-          </Label>
-          {idleError && (
-            <p id="npm-idle-note" role="alert" className="flex items-start gap-1.5 text-sm text-bad">
-              <WarningCircle className="mt-0.5 size-3.5 shrink-0" />
-              {idleError}
-            </p>
-          )}
-        </div>
-        {refusal && (
-          <p role="alert" className="flex items-start gap-1.5 text-sm text-pretty text-bad">
-            <StatusMark kind="bad" className="mt-0.5" />
-            {refusal}
-          </p>
-        )}
-      </div>
-      <DialogFooter>
-        <Button type="button" variant="ghost" onClick={onCancel}>
-          Cancel
-        </Button>
-        <Button type="submit" variant="primary">
-          Turn on updates
-        </Button>
-      </DialogFooter>
-    </form>
-  );
 }
 
 function FleetUpdates() {
   const ws = useWorkspace();
   const fleet = ws.admin.fleet;
-  const [canary, setCanary] = useState("");
-  const [confirmation, setConfirmation] = useState<{ kind: "start"; canaryId: string } | { kind: "stop" } | null>(null);
+  const [confirmation, setConfirmation] = useState<"start" | "stop" | null>(null);
   if (fleet === null) return null;
   const inventory = ws.machineStates.inventory;
   const inventoryLoaded = ws.enrollmentFollowers !== undefined;
   const enrollmentFollowers = ws.enrollmentFollowers ?? [];
-  // Match the Source's Fleet Update admission roster: only active enrolled followers can run as canary.
-  const eligibleCanaries = enrollmentFollowers.filter((follower) => !follower.revoked && !follower.pending);
+  const activeFollowers = enrollmentFollowers.filter((follower) => !follower.revoked && !follower.pending);
   const running = fleet.data?.status === "running";
   const busy = fleet.busy || fleet.loading || inventory.loading;
-  const canChoose = !running && !busy && inventory.error === null;
-  const selected = eligibleCanaries.find((follower) => follower.id === canary);
-  // Drop a chosen canary as soon as refreshed inventory marks it pending, revoked, or absent.
-  if (inventoryLoaded && canary !== "" && selected === undefined) {
-    setCanary("");
-  }
-  const confirmStart = confirmation?.kind === "start" && !running
-    ? eligibleCanaries.find((follower) => follower.id === confirmation.canaryId)
-    : undefined;
-  if (inventoryLoaded && confirmation?.kind === "start" && confirmStart === undefined) {
-    setConfirmation(null);
-  }
-  const selectedId = selected?.id ?? "";
-  return <section className="mt-10" aria-label="Fleet Update">
+  const canStart = !running && !busy && inventory.error === null && activeFollowers.length > 0;
+  return <section className="mt-10" aria-label="Follower updates">
     <SectionLabel>Follower releases</SectionLabel>
     {fleet.error && <ErrorNotice error={fleet.error} />}
     {inventory.error && <ErrorNotice error={inventory.error} />}
-    <p className="mt-2 text-sm">Roll out this Source's {ws.admin.version.current} release. Followers update on their next sync, one at a time, after the canary proves Convergence.</p>
-    <form className="mt-4 flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); if (selected && canChoose) setConfirmation({ kind: "start", canaryId: selected.id }); }}>
-      <Field label="Canary follower" htmlFor="fleet-canary">
-        <Select
-          value={selectedId}
-          onValueChange={(value) => {
-            if (value === "" || eligibleCanaries.some((follower) => follower.id === value)) {
-              setCanary(value);
-              setConfirmation((current) => current?.kind === "start" ? null : current);
-            }
-          }}
-          disabled={!canChoose || eligibleCanaries.length === 0}
-        >
-          <SelectTrigger id="fleet-canary" className="min-w-52"><SelectValue placeholder="Choose a follower" /></SelectTrigger>
-          <SelectContent>{eligibleCanaries.map((follower) => <SelectItem key={follower.id} value={follower.id}>{follower.name}</SelectItem>)}</SelectContent>
-        </Select>
-      </Field>
-      <Button type="submit" variant="outline" disabled={!selected || !canChoose}>Start Fleet Update…</Button>
+    <p className="mt-2 text-sm">Roll out this Source's {ws.admin.version.current} release to active enrolled followers on their next sync.</p>
+    <div className="mt-4 flex flex-wrap items-center gap-3">
+      <Button type="button" variant="outline" disabled={!canStart} onClick={() => setConfirmation("start")}>Update followers…</Button>
       <Button type="button" variant="outline" disabled={busy} onClick={fleet.reload}>Refresh followers</Button>
-      {running && <Button type="button" variant="destructive" disabled={fleet.busy} onClick={() => setConfirmation({ kind: "stop" })}>Stop rollout…</Button>}
-    </form>
-    {inventoryLoaded && enrollmentFollowers.length === 0 && <p className="mt-3 text-sm">Enroll a follower before starting a Fleet Update.</p>}
-    {inventoryLoaded && enrollmentFollowers.length > 0 && eligibleCanaries.length === 0 && <p className="mt-3 text-sm">No active enrolled followers are available for a Fleet Update. Pending and revoked followers can't be chosen as a canary.</p>}
+      {running && <Button type="button" variant="destructive" disabled={fleet.busy} onClick={() => setConfirmation("stop")}>Stop rollout…</Button>}
+    </div>
+    {inventoryLoaded && enrollmentFollowers.length === 0 && <p className="mt-3 text-sm">Enroll a follower before updating followers.</p>}
+    {inventoryLoaded && enrollmentFollowers.length > 0 && activeFollowers.length === 0 && <p className="mt-3 text-sm">No active enrolled followers are available to update.</p>}
     {fleet.data && <div className="mt-4" aria-live="polite">
       <p className="text-sm">{fleet.data.version}: {fleet.data.status}</p>
       <div className={cn("mt-2", settingsGroup)}>{fleet.data.followers.map((follower) => <SettingRow key={follower.id} title={follower.name} description={follower.detail}>
         <span className="text-sm">{follower.version ?? "Not reported"} · {follower.status}</span>
       </SettingRow>)}</div>
     </div>}
-    <ConfirmDialog open={confirmStart !== undefined} onOpenChange={(open) => { if (!open) setConfirmation(null); }} title={`Roll out Canonfig ${ws.admin.version.current}?`}
-      body={confirmStart ? `${confirmStart.name} updates first, then the other enrolled followers. A failed health check halts the rollout; rollback is manual.` : ""}
-      confirm="Start rollout" onConfirm={() => { if (confirmStart && canChoose) fleet.start(confirmStart.id); }} />
-    <ConfirmDialog open={confirmation?.kind === "stop"} onOpenChange={(open) => { if (!open) setConfirmation(null); }} title="Stop this rollout?"
-      body="No more followers will be admitted. A follower already activating may finish. Installed releases and applied configuration stay in place."
+    <ConfirmDialog open={confirmation === "start"} onOpenChange={(open) => { if (!open) setConfirmation(null); }} title={`Roll out Canonfig ${ws.admin.version.current}?`}
+      body={`All ${activeFollowers.length} active enrolled ${activeFollowers.length === 1 ? "follower" : "followers"} will update on their next sync.`}
+      confirm="Start rollout" onConfirm={() => { if (canStart) fleet.start(); }} />
+    <ConfirmDialog open={confirmation === "stop"} onOpenChange={(open) => { if (!open) setConfirmation(null); }} title="Stop this rollout?"
+      body="No more followers will receive directives. Installed releases and applied configuration stay in place."
       confirm="Stop rollout" onConfirm={fleet.stop} />
   </section>;
 }

@@ -36,11 +36,10 @@ the wrong role exits 2. Exit codes are in [SKILL.md](../SKILL.md), section 4.
 
 ## Follower Machine operations
 
-- **Tunnel:** `canonfig tunnel start` restarts a recorded tunnel;
-  `canonfig tunnel stop` keeps scheduled runs from restarting it;
-  `canonfig tunnel stop --forget` removes the record. Start the Source before
-  the tunnel, and remove any stale or duplicate manual reverse-tunnel unit
-  holding the same loopback port.
+- **Tunnel:** `canonfig tunnel configure` saves and verifies an on-demand SSH
+  tunnel (opened automatically during sync and closed when finished);
+  `canonfig tunnel status` shows the saved pins; `canonfig tunnel remove`
+  deletes the record.
 - **Schedules:** `canonfig schedule set daily@09:00 --timezone <IANA>`,
   `canonfig schedule set --default`, `canonfig schedule status`,
   `canonfig schedule remove`. Scheduled runs execute

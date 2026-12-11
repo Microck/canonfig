@@ -1,7 +1,7 @@
 import { failingDetailPrefix, warningDetailPrefix, type FleetUpdate } from "../../../src/domain/fleet-update";
 import type { Schema } from "effect";
-import type { UpdateLifecycle } from "./live/self-update";
-import type { GuiAgentHarness, GuiAgentPolicy, GuiSourceServiceStatus, GuiSelfUpdateCheck, GuiSelfUpdateStatus, GuiSelfUpdateProgress } from "../../../src/gui/contract/administration";
+import type { UpdateLifecycle } from "./live/update";
+import type { GuiAgentHarness, GuiAgentPolicy, GuiSourceServiceStatus, GuiUpdateCheck, GuiUpdateStatus, GuiUpdateProgress } from "../../../src/gui/contract/administration";
 import type { GuiRequestError } from "../gui-client";
 
 export interface AdministrationResource<T> {
@@ -84,7 +84,7 @@ export interface SetupJournal {
 }
 
 export interface AdministrationSlice {
-  fleet: (AdministrationResource<FleetUpdate> & { start: (canary: string) => void; stop: () => void }) | null;
+  fleet: (AdministrationResource<FleetUpdate> & { start: () => void; stop: () => void }) | null;
   service: AdministrationResource<typeof GuiSourceServiceStatus.Type> & {
     since?: string;
     lingerMarked?: boolean;
@@ -109,19 +109,16 @@ export interface AdministrationSlice {
     progress?: number;
     run: (timeoutMilliseconds?: number) => void;
   };
-  version: AdministrationResource<typeof GuiSelfUpdateStatus.Type> & {
+  version: AdministrationResource<typeof GuiUpdateStatus.Type> & {
     lifecycle: UpdateLifecycle;
     resume: () => void;
     current: string;
-    npmCli: string | null;
     latest: string | null;
-    checked: typeof GuiSelfUpdateCheck.Type | null;
+    checked: typeof GuiUpdateCheck.Type | null;
     checking: boolean;
     check: () => void;
-    enable: (npmCli: string, confirmIdle: boolean) => void;
-    disable: () => void;
     apply: () => void;
-    progress: typeof GuiSelfUpdateProgress.Type | null;
+    progress: typeof GuiUpdateProgress.Type | null;
     unfinished: boolean;
   };
   /** Demo setup presentation only; the live setup workflow belongs to enrollment. */

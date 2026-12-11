@@ -171,11 +171,9 @@ const validatePackageMetadata = (metadataPath: string): void => {
   const expectedRuntimeDependencies = [
     "@canonfig/effect-platform-node-shared",
     "@canonfig/effect-sql-sqlite-node",
-    "@sigstore/bundle",
     "effect",
     "jsonc-parser",
     "selfsigned",
-    "sigstore",
     "smol-toml",
     "yaml",
     "yauzl",

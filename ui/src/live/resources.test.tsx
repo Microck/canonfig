@@ -61,7 +61,7 @@ for (const role of ["source", "follower"] as const) {
       "/api/status": { machineRole: { role }, lifecycle: {}, tunnel: null },
       "/api/agent/policy": "deterministic-only",
       "/api/agent/harness": { configured: false },
-      "/api/self-update": { enabled: false, pending: false, platform: "linux", settings: { npmCli: null } },
+      "/api/update": { supported: true, pending: false, version: "7.1.0", platform: "linux", detail: "Ready" },
       "/api/fleet-update": { directive: null, releases: [] },
       "/api/machines": { followers: [] },
       "/api/setup": setup,
@@ -127,7 +127,7 @@ for (const role of ["source", "follower"] as const) {
       assert.deepEqual(requests, ["/api/session", "/api/status"]);
       await act(async () => { navigate(`/${role}/settings/version`); });
       await settle("Version");
-      assert.ok(requests.includes("/api/self-update"));
+      assert.ok(requests.includes("/api/update"));
       const beforeAgent = requests.length;
       // Only a Follower has an Agent policy page; on a Source the route does not exist and reads nothing.
       await act(async () => { navigate(`/${role}/settings/agent`); });
@@ -209,18 +209,18 @@ for (const role of ["source", "follower"] as const) {
   });
 }
 
-it("self-update offers a same-major minor, preserves major notices and pairing warnings, and stops requests after installation", async () => {
+it("update offers a same-major minor, preserves major notices and pairing warnings, and stops requests after installation", async () => {
   const requests: string[] = [];
   let operationReads = 0;
-  const detail = "Source and Followers only pair on the same major.minor, so update every machine. 8.0.0: a new major is available; it installs automatically if auto updates are on, or with npm install --global @microck/canonfig@8.0.0.";
+  const detail = "Source and Followers only pair on the same major.minor, so update every machine. 8.0.0: a new major is available; run npm install --global @microck/canonfig@8.0.0.";
   const responses: Record<string, unknown> = {
     "/api/session": { role: "source", machineName: "Update fixture", folderPath: "/tmp/update-fixture", version: "7.1.0" },
     "/api/status": { machineRole: { role: "source" }, lifecycle: {}, tunnel: null },
-    "/api/self-update": { enabled: true, pending: false, platform: "linux", settings: { npmCli: "/tmp/update-fixture/npm/bin/npm-cli.js" } },
+    "/api/update": { supported: true, pending: false, version: "7.1.0", platform: "linux", detail: "User-owned global npm installation is ready for updates." },
     "/api/fleet-update": null,
     "/api/machines": { followers: [], invitations: [], health: {} },
-    "/api/self-update/check": { current: "7.1.0", candidate: "7.1.0", status: "available", detail },
-    "/api/self-update/apply": { id: "update-operation" },
+    "/api/update/check": { current: "7.1.0", candidate: "7.1.0", status: "available", detail },
+    "/api/update/apply": { id: "update-operation" },
   };
   // This disposable HTTP fixture exercises the real browser transport and schemas,
   // but never invokes an installer or shuts down an operator's GUI.
@@ -239,7 +239,7 @@ it("self-update offers a same-major minor, preserves major notices and pairing w
         : { id: "update-operation", state: "succeeded", journal: { phase: "complete", candidate: "7.1.0" }, result: { current: "7.1.0", candidate: "7.1.0", status: "updated", detail: `Installed 7.1.0. Receipt unavailable; keep the update record for recovery. ${detail}` } }));
       return;
     }
-    outgoing.statusCode = path in responses ? path === "/api/self-update/apply" ? 202 : 200 : 404;
+    outgoing.statusCode = path in responses ? path === "/api/update/apply" ? 202 : 200 : 404;
     incoming.resume();
     outgoing.end(JSON.stringify(responses[path] ?? { message: `Unexpected request ${path}` }));
   });
@@ -273,7 +273,7 @@ it("self-update offers a same-major minor, preserves major notices and pairing w
   }
   try {
     await act(async () => { root.render(<LiveApp backend={backend} />); });
-    await settle("/tmp/update-fixture/npm/bin/npm-cli.js");
+    await settle("User-owned global npm installation is ready for updates.");
     await click("Check for updates");
     await settle(detail);
     await click("Install 7.1.0…");

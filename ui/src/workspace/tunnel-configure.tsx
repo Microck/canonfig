@@ -4,7 +4,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Mono } from "@/shared/shared";
-import { TunnelAdvancedFields, tunnelPortsError, tunnelTimeoutError, type TunnelAdvancedDraft } from "@/shared/tunnel-fields";
+import { TunnelAdvancedFields, tunnelPortError, tunnelTimeoutError, type TunnelAdvancedDraft } from "@/shared/tunnel-fields";
 import type { GuiInvitationInspection } from "../../../src/gui/contract/enrollment";
 import type { FollowerLive } from "./follower-types";
 import { Field, SectionLabel, SettingRow, settingsGroup } from "./kit";
@@ -27,7 +27,7 @@ interface TunnelConfigureForm {
 
 const emptyDraft: TunnelConfigureDraft = {
   envelope: "", inspection: null, sshHost: "", sshUser: "",
-  advanced: { hostKey: "./source-host-key.pub", sshPort: "22", localPort: "17342", localHost: "127.0.0.1", timeoutMilliseconds: "30000" },
+  advanced: { hostKey: "./source-host-key.pub", sshPort: "22", timeoutMilliseconds: "30000" },
   trusted: false, tried: false,
 };
 
@@ -43,17 +43,16 @@ export function TunnelConfigure({ live, configured, onCancel, form }: { live: Fo
   const { envelope, inspection, sshHost, sshUser, advanced: draft, trusted, tried } = state;
   const update = (patch: Partial<TunnelConfigureDraft>) => setState((current) => ({ ...current, ...patch }));
   const busy = live.action.loading;
-  const invalid = !inspection || !sshHost.trim() || !sshUser.trim() || !draft.hostKey.trim() || !trusted || tunnelPortsError(draft) || tunnelTimeoutError(draft.timeoutMilliseconds);
+  const invalid = !inspection || !sshHost.trim() || !sshUser.trim() || !draft.hostKey.trim() || !trusted || tunnelPortError(draft.sshPort) || tunnelTimeoutError(draft.timeoutMilliseconds);
   const inspect = async () => {
     const result = await live.inspectTunnelInvitation(envelope);
     if (!result) return;
-    const endpoint = new URL(result.endpoint);
-    setState((current) => ({ ...current, inspection: result, trusted: false, advanced: { ...current.advanced, localPort: endpoint.port || "443", localHost: endpoint.hostname === "[::1]" ? "::1" : "127.0.0.1" } }));
+    setState((current) => ({ ...current, inspection: result, trusted: false }));
   };
   return <form className="mt-6 grid max-w-2xl gap-4" onSubmit={(event) => {
     event.preventDefault(); update({ tried: true });
     if (invalid || busy) return;
-    live.configureTunnel({ envelope, sshHost, sshUser, sshPort: Number(draft.sshPort), sshHostKeyPath: draft.hostKey, localPort: Number(draft.localPort), localHost: draft.localHost, timeoutMilliseconds: Number(draft.timeoutMilliseconds), trustConfirmed: true });
+    live.configureTunnel({ envelope, sshHost, sshUser, sshPort: Number(draft.sshPort), sshHostKeyPath: draft.hostKey, timeoutMilliseconds: Number(draft.timeoutMilliseconds), trustConfirmed: true });
   }}>
     <SectionLabel>{configured ? "Change tunnel" : "Configure tunnel"}</SectionLabel>
     <fieldset disabled={busy} className="grid min-w-0 gap-4">
@@ -72,19 +71,16 @@ export function TunnelConfigure({ live, configured, onCancel, form }: { live: Fo
         <Field label="SSH address" htmlFor="tunnel-host"><Input id="tunnel-host" value={sshHost} onChange={(event) => update({ sshHost: event.target.value, trusted: false })} spellCheck={false} autoComplete="off" /></Field>
         <Field label="SSH username" htmlFor="tunnel-user"><Input id="tunnel-user" value={sshUser} onChange={(event) => update({ sshUser: event.target.value, trusted: false })} spellCheck={false} autoComplete="off" /></Field>
       </div>
-      <details open={tried && (!!tunnelPortsError(draft) || !!tunnelTimeoutError(draft.timeoutMilliseconds)) ? true : undefined}>
+      <details open={tried && (!!tunnelPortError(draft.sshPort) || !!tunnelTimeoutError(draft.timeoutMilliseconds)) ? true : undefined}>
         <summary className="cursor-pointer text-sm">Advanced</summary>
         <div className="mt-4"><TunnelAdvancedFields value={draft} showErrors={tried} onChange={(value) => update({ advanced: value, trusted: false })} /></div>
       </details>
       <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm"><Checkbox checked={trusted} onCheckedChange={(value) => update({ trusted: value === true })} />I independently verified the fingerprints and SSH host key.</label>
       {tried && invalid && <p role="alert" className="text-sm text-bad">Complete the fields and confirmation.</p>}
     </fieldset>
-    <div className="grid gap-2">
-      {configured && <p className="text-sm text-muted-foreground">A failed start can leave this machine disconnected.</p>}
-      <div className="flex justify-end gap-2">
-        <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button>
-        <Button type="submit" variant="primary" disabled={busy}>{busy ? "Working…" : configured ? "Replace and start tunnel" : "Configure and start tunnel"}</Button>
-      </div>
+    <div className="flex justify-end gap-2">
+      <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button>
+      <Button type="submit" variant="primary" disabled={busy}>{busy ? "Working…" : configured ? "Replace tunnel" : "Save tunnel"}</Button>
     </div>
   </form>;
 }

@@ -95,7 +95,7 @@ only after that succeeds.
 | fail, Human Action Required | `this machine's credential store could not return the follower credential, so no Source request was made: <detail>` | The store is locked or unreachable. The Follower Identity is not revoked. |
 | fail, Human Action Required | `this machine's private credential store did not return the follower credential within <ms> ms, so no Source request was made` | Reading the private credential file timed out. `details.stage` is `credential-load`. |
 | fail, transport | `configured source is unreachable` | No connection. |
-| fail, transport | `configured source is unreachable because the managed tunnel <endpoint> is down: <detail>` (or `stopped`) | The managed tunnel is not running. Run `canonfig tunnel start`. |
+| fail, transport | `SSH to <user@host> ...` | The ephemeral SSH tunnel could not connect or forward to the Source. Check SSH access and run `canonfig tunnel status`. |
 | fail, authentication | `source TLS pin validation failed` | The Source Machine's certificate differs from the pinned one. |
 | fail, authentication | `source authentication failed` | The Source Machine rejected the credential, for example because it revoked this Follower Machine. |
 | fail, configuration | `source probe configuration is invalid` | The recorded Source Machine endpoint cannot be used. |

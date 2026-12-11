@@ -14,8 +14,9 @@ const sshKeyPattern =
   /^(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa) ([A-Za-z0-9+/]+={0,2})(?:\s.*)?$/u;
 
 /**
- * Everything needed to restart the approved tunnel, retained in every
- * configured lifecycle state independently of observed process liveness.
+ * Approved SSH tunnel parameters opened on demand for Source-bound operations
+ * (sync, enroll, status, doctor, secrets, unenroll) and torn down as soon as
+ * the operation finishes.
  */
 const tunnelConfigurationFields = {
   sshHost: Schema.String.check(
@@ -42,11 +43,6 @@ const tunnelConfigurationFields = {
     Schema.isMaxLength(8_192),
     Schema.isPattern(sshKeyPattern),
   ),
-  localHost: TunnelLoopbackHost,
-  localPort: Schema.Int.check(
-    Schema.isGreaterThanOrEqualTo(1),
-    Schema.isLessThanOrEqualTo(65_535),
-  ),
   remoteHost: TunnelLoopbackHost,
   remotePort: Schema.Int.check(
     Schema.isGreaterThanOrEqualTo(1),
@@ -64,89 +60,22 @@ const tunnelConfigurationFields = {
   )),
 };
 
-export const TunnelStartInputSchema = Schema.Struct({
-  ...tunnelConfigurationFields,
-  /** Directory holding the canonical tunnel journal, pinned host key and log. */
-  stateDirectory: Schema.NonEmptyString,
-});
-
-export type TunnelStartInput = typeof TunnelStartInputSchema.Type;
-
 export const TunnelConfigurationSchema = Schema.Struct(tunnelConfigurationFields);
 export type TunnelConfiguration = typeof TunnelConfigurationSchema.Type;
 
-/** Identity and pins retained even if spawning or recording a PID is interrupted. */
-export const TunnelLaunchSchema = Schema.Struct({
-  processArgumentFingerprint: Schema.NonEmptyString,
-  systemdUnit: Schema.optionalKey(Schema.String.check(
-    Schema.isPattern(/^canonfig-tunnel-[a-f0-9]{64}-[a-f0-9]{32}\.service$/u),
-  )),
-  logPath: Schema.NonEmptyString,
-  knownHostsPath: Schema.NonEmptyString,
+export const TunnelConfigureInputSchema = Schema.Struct({
+  ...tunnelConfigurationFields,
+  /** Directory holding the saved tunnel configuration (`tunnel.json`). */
+  stateDirectory: Schema.NonEmptyString,
 });
-export type TunnelLaunch = typeof TunnelLaunchSchema.Type;
+export type TunnelConfigureInput = typeof TunnelConfigureInputSchema.Type;
 
-export const TunnelProcessSchema = Schema.Struct({
-  ...TunnelLaunchSchema.fields,
-  ssh: Schema.Struct({
-    host: Schema.NonEmptyString,
-    port: Schema.Int,
-    user: Schema.NonEmptyString,
-    hostKeyType: Schema.NonEmptyString,
-    hostKeyFingerprint: Schema.NonEmptyString,
-  }),
-  local: Schema.Struct({ host: TunnelLoopbackHost, port: Schema.Int }),
-  remote: Schema.Struct({ host: TunnelLoopbackHost, port: Schema.Int }),
-  tlsFingerprint: CertificateFingerprint,
-  sourceFingerprint: CertificateFingerprint,
-  pid: Schema.Int.check(Schema.isGreaterThan(0)),
-  startedAt: Schema.NonEmptyString,
+/** Persisted on-demand tunnel configuration. No process PID or daemon state is kept. */
+export const TunnelRecordSchema = Schema.Struct({
+  version: Schema.Literal(3),
+  config: TunnelConfigurationSchema,
 });
-
-export type TunnelProcess = typeof TunnelProcessSchema.Type;
-
-export const TunnelState = Schema.TaggedUnion({
-  Unconfigured: {},
-  Stopped: { config: TunnelConfigurationSchema },
-  Starting: {
-    opId: Schema.NonEmptyString,
-    config: TunnelConfigurationSchema,
-    launch: TunnelLaunchSchema,
-    ownedProcess: Schema.optionalKey(TunnelProcessSchema),
-  },
-  Running: { config: TunnelConfigurationSchema, process: TunnelProcessSchema },
-  Down: {
-    config: TunnelConfigurationSchema,
-    previous: Schema.optionalKey(TunnelProcessSchema),
-  },
-  Stopping: {
-    config: TunnelConfigurationSchema,
-    process: Schema.optionalKey(TunnelProcessSchema),
-    launch: Schema.optionalKey(TunnelLaunchSchema),
-  },
-  RecoveryRequired: {
-    config: TunnelConfigurationSchema,
-    process: Schema.optionalKey(TunnelProcessSchema),
-    launch: Schema.optionalKey(TunnelLaunchSchema),
-    intent: Schema.Literals(["running", "stopped"]),
-    failedStep: Schema.NonEmptyString,
-  },
-});
-export type TunnelState = typeof TunnelState.Type;
-
-/** The sole authoritative record. Released v1 split records are read only. */
-export const TunnelJournalSchema = Schema.Struct({
-  version: Schema.Literal(2),
-  state: TunnelState,
-});
-export type TunnelJournal = typeof TunnelJournalSchema.Type;
-
-/**
- * `down`: the tunnel should be running but is not (its process died, or SSH is
- * up while the Source behind it does not answer). `stopped`: an operator ran
- * `tunnel stop`; nothing restarts it automatically.
- */
-export type TunnelLifecycle = "running" | "down" | "stopped" | "not-configured";
+export type TunnelRecord = typeof TunnelRecordSchema.Type;
 
 export interface TunnelIdentityEvidence {
   /** OpenSSH-style `SHA256:` fingerprint of the pinned SSH host key. */
@@ -160,17 +89,14 @@ export interface TunnelIdentityEvidence {
 }
 
 export interface TunnelStatusReport {
-  readonly lifecycle: TunnelLifecycle;
-  readonly pid?: number | undefined;
-  readonly startedAt?: string | undefined;
+  readonly configured: boolean;
+  readonly mode: "on-demand" | "direct";
   readonly endpoint?: string | undefined;
-  readonly reconnected?: boolean | undefined;
+  readonly sshHost?: string | undefined;
+  readonly sshPort?: number | undefined;
+  readonly sshUser?: string | undefined;
   readonly identity: TunnelIdentityEvidence | undefined;
   readonly detail: string;
-  /** A restart configuration is recorded, so `tunnel start` needs no invitation. */
-  readonly restartable?: boolean | undefined;
-  /** The command that brings this tunnel back, when it is not running. */
-  readonly recovery?: string | undefined;
 }
 
 /** OpenSSH-style fingerprint for a pinned `type base64` host key. */
@@ -188,4 +114,33 @@ export const sshHostKeyType = (hostKey: string): string => {
   const match = sshKeyPattern.exec(hostKey.trim());
   if (match?.[1] === undefined) throw new Error("invalid SSH host key");
   return match[1];
+};
+
+export const remoteSourceEndpoint = (
+  host: TunnelLoopbackHost,
+  port: number,
+): string => `https://${host === "::1" ? "[::1]" : host}:${port}`;
+
+/**
+ * Whether a saved SSH tunnel configuration carries traffic for `sourceEndpoint`
+ * (and, when supplied, matches the expected Source TLS / signing pins).
+ */
+export const tunnelMatchesEndpoint = (
+  config: TunnelConfiguration,
+  sourceEndpoint: string | undefined,
+  tlsFingerprint?: string | undefined,
+  sourceFingerprint?: string | undefined,
+): boolean => {
+  if (sourceEndpoint === undefined) return false;
+  if (tlsFingerprint !== undefined && config.tlsFingerprint !== tlsFingerprint) return false;
+  if (sourceFingerprint !== undefined && config.sourceFingerprint !== sourceFingerprint) return false;
+  try {
+    const url = new URL(sourceEndpoint);
+    if (url.protocol !== "https:") return false;
+    const host = url.hostname.replace(/^\[|\]$/gu, "");
+    const port = Number(url.port || "443");
+    return host === config.remoteHost && port === config.remotePort;
+  } catch {
+    return false;
+  }
 };

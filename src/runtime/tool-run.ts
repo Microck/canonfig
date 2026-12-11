@@ -42,7 +42,7 @@ export const prepareToolRun = (id: string, args: ReadonlyArray<string>, environm
     return { ...invocation, env: withProcessEnvironment(environment, fields, windows ? "win32" : process.platform) };
   });
 
-export const runToolCli = async (args: ReadonlyArray<string>, releaseCommandLease?: () => void): Promise<number> => {
+export const runToolCli = async (args: ReadonlyArray<string>): Promise<number> => {
   const [action, id, separator, ...forwarded] = args;
   if (action !== "run" || id === undefined || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(id)
     || (separator !== undefined && separator !== "--")) {
@@ -53,7 +53,6 @@ export const runToolCli = async (args: ReadonlyArray<string>, releaseCommandLeas
     () => prepareToolRun(id, forwarded).pipe(Effect.provide(runtimeMachineLayer())),
     (invocation) => launchInteractiveProcess(invocation, {
       platform: process.platform,
-      onSpawn: releaseCommandLease,
       failure: (reason) => new ProcessLaunchError(reason === "batch"
         ? "Cannot launch this Windows batch file without a shell. Declare the native executable instead."
         : "Tool could not start. Check the declared executable and working directory.", LAUNCH_EXIT.launch),

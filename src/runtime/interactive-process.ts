@@ -84,9 +84,8 @@ export interface InteractiveInvocation {
 /** Inherit the terminal or protocol descriptors without capturing the child output. */
 export const launchInteractiveProcess = (
   invocation: InteractiveInvocation,
-  { platform, onSpawn, failure }: {
+  { platform, failure }: {
     readonly platform: NodeJS.Platform;
-    readonly onSpawn?: (() => void) | undefined;
     readonly failure: (reason: "batch" | "spawn") => Error;
   },
 ): Promise<number> => new Promise((resolve, reject) => {
@@ -99,8 +98,6 @@ export const launchInteractiveProcess = (
   const child = spawn(invocation.command, invocation.args, {
     env: invocation.env, cwd: invocation.cwd, stdio: "inherit", windowsHide: true,
   });
-  // After spawn, only the already-loaded signal and exit handlers run.
-  if (onSpawn !== undefined) child.once("spawn", onSpawn);
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   const handlers = signals.map((signal) => {
     const handler = () => { child.kill(signal); };

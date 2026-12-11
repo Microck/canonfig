@@ -20,7 +20,6 @@ import { ScheduleManager } from "../../src/schedule/schedule-manager.service.ts"
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
 import type { ScheduledInvocation } from "../../src/state/state-repository.types.ts";
-import type { ManagedCommandLease } from "../../src/runtime/self-update/coordination.ts";
 import { defaultScheduledInvocation, FollowerSynchronizationConfiguration } from "../../src/synchronization/follower-sync-config.ts";
 
 const roots: Array<string> = [];
@@ -246,34 +245,6 @@ describe("schedule run CLI through the real runtime and SQLite", () => {
       expect(yield* Effect.flip(commands.runSchedule({ timeoutMilliseconds: 10_000 }))).toMatchObject({
         category: "human-action-required", message: expect.stringContaining("unlock the credential store"),
       });
-    }).pipe(Effect.provide(runtimeLayer({ statePath: host.statePath }, host.machine)));
-  });
-
-  it.effect("holds no command lease while the job runs, so a Fleet Update can activate", () => {
-    const host = fixture();
-    // Same state transitions as the real lease, without reader files.
-    let suspended = false;
-    const lease: ManagedCommandLease = {
-      get suspended() { return suspended; },
-      close: () => undefined,
-      selfUpdate: async (operation, keepsRunning) => {
-        suspended = true;
-        try { const result = await operation(); suspended = !keepsRunning(result); return result; }
-        catch (error) { suspended = false; throw error; }
-      },
-    };
-    const suspendedDuringRun: Array<boolean> = [];
-    return Effect.gen(function*() {
-      const repository = yield* StateRepository;
-      yield* enroll(repository, host.statePath);
-      host.scheduler.onStart = Effect.gen(function*() {
-        suspendedDuringRun.push(lease.suspended);
-        yield* record(repository, "invocation", new Date(yield* Clock.currentTimeMillis).toISOString());
-      }).pipe(Effect.orDie);
-      const io: CliIo = { writeStdout: () => undefined, writeStderr: () => undefined, setExitCode: (code) => expect(code).toBe(0) };
-      yield* runCli(["schedule", "run"], io, lease);
-      expect(suspendedDuringRun).toEqual([true]);
-      expect(lease.suspended).toBe(false);
     }).pipe(Effect.provide(runtimeLayer({ statePath: host.statePath }, host.machine)));
   });
 
