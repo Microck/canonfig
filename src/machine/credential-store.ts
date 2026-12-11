@@ -30,6 +30,8 @@ export interface PrivateCredentialStoreOptions {
   readonly directory: string;
   /** Optional platform hook invoked once per directory creation (e.g. Windows icacls owner-only ACL). */
   readonly restrictDirectory?: (directory: string) => Effect.Effect<void, MachineStateError>;
+  /** Optional platform hook invoked on credential files before and after atomic rename. */
+  readonly restrictFile?: (file: string) => Effect.Effect<void, MachineStateError>;
   /** Optional test seam: when false, reports the store unavailable. */
   readonly available?: boolean | undefined;
   readonly unavailableRecovery?: string | undefined;
@@ -179,33 +181,70 @@ export const createPrivateCredentialStore = (
         yield* input.beforeStore(reference);
       }
       const temporary = api.join(root, temporaryEntryName());
-      yield* Effect.tryPromise({
-        try: async () => {
-          let handle: Awaited<ReturnType<typeof open>> | undefined;
-          try {
-            handle = await open(temporary, "wx", 0o600);
-            await handle.writeFile(bytes);
-            if (options.platform !== "windows") {
-              await handle.chmod(0o600);
+      const mapStorageError = (cause: unknown) =>
+        new CredentialStorageError({
+          operation: "store credential",
+          reference: String(reference),
+          message: errorMessage(cause),
+        });
+      const restrictFilePath = (path: string) =>
+        options.restrictFile === undefined
+          ? Effect.void
+          : options.restrictFile(path).pipe(
+            Effect.mapError((cause) =>
+              cause._tag === "CredentialStorageError" ? cause : mapStorageError(cause)
+            ),
+          );
+      yield* Effect.gen(function*() {
+        yield* Effect.tryPromise({
+          try: async () => {
+            let handle: Awaited<ReturnType<typeof open>> | undefined;
+            try {
+              handle = await open(temporary, "wx", 0o600);
+              await handle.writeFile(bytes);
+              if (options.platform !== "windows") {
+                await handle.chmod(0o600);
+              }
+              await handle.sync().catch((cause: NodeJS.ErrnoException) => {
+                if (cause.code === "EPERM" || cause.code === "EINVAL") return;
+                throw cause;
+              });
+              await handle.close();
+              handle = undefined;
+            } finally {
+              if (handle !== undefined) await handle.close().catch(() => undefined);
             }
-            await handle.close();
-            handle = undefined;
+          },
+          catch: mapStorageError,
+        });
+        yield* restrictFilePath(temporary);
+        yield* Effect.tryPromise({
+          try: async () => {
             await rename(temporary, target);
             if (options.platform !== "windows") {
               await chmod(target, 0o600);
+              let directoryHandle: Awaited<ReturnType<typeof open>> | undefined;
+              try {
+                directoryHandle = await open(root, "r");
+                await directoryHandle.sync();
+              } catch (cause) {
+                const code = errorCode(cause);
+                if (code !== "EINVAL" && code !== "EPERM" && code !== "EBADF" && code !== "EROFS") {
+                  throw cause;
+                }
+              } finally {
+                if (directoryHandle !== undefined) {
+                  await directoryHandle.close().catch(() => undefined);
+                }
+              }
             }
-          } finally {
-            if (handle !== undefined) await handle.close().catch(() => undefined);
-            await rm(temporary, { force: true }).catch(() => undefined);
-          }
-        },
-        catch: (cause) =>
-          new CredentialStorageError({
-            operation: "store credential",
-            reference: String(reference),
-            message: errorMessage(cause),
-          }),
-      });
+          },
+          catch: mapStorageError,
+        });
+        yield* restrictFilePath(target);
+      }).pipe(
+        Effect.ensuring(Effect.promise(() => rm(temporary, { force: true }).catch(() => undefined))),
+      );
       return reference;
     }),
 

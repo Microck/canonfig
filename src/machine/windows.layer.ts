@@ -664,11 +664,16 @@ export const windowsMachineStateLayer = (
               }))
           ),
         );
+      const usePrivateAcl = process.platform === "win32"
+        || environmentValue(environment, "CANONFIG_ICACLS") !== undefined;
       const credentials = createPrivateCredentialStore({
         platform: "windows",
         directory: credentialDirectory,
-        restrictDirectory: process.platform === "win32" || environmentValue(environment, "CANONFIG_ICACLS") !== undefined
+        restrictDirectory: usePrivateAcl
           ? (directory) => setPrivateAcl(directory, true)
+          : undefined,
+        restrictFile: usePrivateAcl
+          ? (file) => setPrivateAcl(file, false)
           : undefined,
         available: options.credentialAvailable,
         unavailableRecovery: `Ensure ${credentialDirectory} is writable by this account, then retry.`,
@@ -962,7 +967,17 @@ export const windowsMachineStateLayer = (
               message: `path is not a descendant of managed root ${root}`,
             });
           }
-          yield* validatePathWithinRoot(root, path);
+          yield* validatePathWithinRoot(root, path).pipe(
+            Effect.mapError((error) =>
+              error._tag === "MachineFilesystemError"
+                ? new MachineFilesystemError({
+                  operation: "mutate managed path",
+                  path: error.path,
+                  message: error.message,
+                })
+                : error
+            ),
+          );
           const rootStats = yield* mutationStep(path, () => lstat(root));
           if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
             return yield* filesystemFailure("mutate managed path", path, "managed root must be a real directory");
