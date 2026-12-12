@@ -14,7 +14,7 @@ const helpHeader = `${programDisplayName} ${programVersion}`;
 
 /**
  * One command group as it appears in help. `areas` are the first argv tokens
- * that select the group, so `canonfig abandon --help` finds the recovery
+ * that select the group, so `canonfig restore --help` finds the sync
  * group. Groups dispatched before `evaluateCli` (secrets, skills, installer)
  * print their own detailed help; the global listing still names them so no
  * group is discoverable only from the website.
@@ -181,17 +181,13 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     ],
   },
   {
-    title: "Recovery",
-    areas: ["recover", "abandon", "restore"],
+    title: "Restore",
+    areas: ["restore"],
     usage: [
-      "recover [--no-input]",
-      "abandon",
       "restore [<snapshot>]",
     ],
     notes: [
-      "recover resumes or rolls back the interrupted run from its journal.",
-      "abandon closes a run recover cannot resolve; it does not roll anything back.",
-      "restore writes a takeover snapshot back (the latest by default) as a journaled run,",
+      "restore writes a takeover snapshot back (the latest by default),",
       "releases those surfaces and excludes their harnesses (and resources) in",
       "~/.canonfig/local/local.jsonc. An append-local surface keeps this machine's content",
       "and loses only Canonfig's part. It refuses a surface that changed since Canonfig",

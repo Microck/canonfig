@@ -521,14 +521,8 @@ function followerChapters(): TourChapter[] {
         {
           target: ["follower-needs"],
           title: "Needs you",
-          body: "Anything that stops an update shows up here, like an interrupted update, a file you edited, or a sign-in only you can do.",
+          body: "Anything that stops an update shows up here, like a file you edited or a sign-in only you can do.",
           route: { view: "overview" },
-        },
-        {
-          target: ["sync-recover"],
-          title: "Interrupted updates",
-          body: "Recover finishes the steps that didn't run. Abandon closes the update and leaves the finished steps in place.",
-          route: { view: "sync" },
         },
         {
           target: ["doctor-results"],

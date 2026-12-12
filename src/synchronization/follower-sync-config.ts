@@ -108,7 +108,7 @@ export const FollowerConfigurationFields = Schema.Struct({
       Schema.isLessThanOrEqualTo(300_000),
     ),
     maximumMetadataBytes: Schema.Int.check(Schema.isGreaterThan(0)),
-    maximumBlobBytes: Schema.Int.check(Schema.isGreaterThan(0)),
+    maximumBundleBytes: Schema.Int.check(Schema.isGreaterThan(0)),
   }),
   /**
    * Bounds on work Canonfig runs on this machine: package manager installers
@@ -169,7 +169,7 @@ export const defaultScheduledInvocation = {
   noInput: true,
   timeoutMilliseconds: 10_000,
   maximumMetadataBytes: 1024 * 1024,
-  maximumBlobBytes: 8 * 1024 * 1024,
+  maximumBundleBytes: 64 * 1024 * 1024,
 } as const;
 
 export class FollowerSynchronizationConfigurationError extends

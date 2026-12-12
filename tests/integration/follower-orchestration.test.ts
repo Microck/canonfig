@@ -30,6 +30,7 @@ import { enrollFollower } from "../../src/enrollment/follower-client.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
 import type { FollowerEnrollment, SourceServerHandle } from "../../src/enrollment/enrollment.types.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
+import { MachineFilesystemError } from "../../src/machine/machine-state.errors.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
 import type { RenderedSchedulerJob, SchedulerBackend } from "../../src/machine/machine-state.types.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
@@ -46,13 +47,12 @@ import {
   FollowerSynchronizationConfiguration,
 } from "../../src/synchronization/follower-sync-config.ts";
 import {
-  abandonFollowerRun,
-  recoverFollower,
   resolveAgentTasks,
   synchronizeFollower,
 } from "../../src/synchronization/follower-orchestration.ts";
 import { parseConfigDocument } from "../../src/synchronization/config-codec.ts";
 import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
+import { followerConvergence } from "../../src/synchronization/run-status.ts";
 
 /**
  * Follower orchestration in process: a Source publishes a real
@@ -1006,10 +1006,10 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
       reusedBlobs: publicBlobCount,
       outcome: { outcome: "Converged" },
     });
-    expect(source.server.blobRequests()).toBe(publicBlobCount);
+    expect(source.server.revisionRequests()).toBeGreaterThanOrEqual(2);
 
-    // Joining `alpha` widens the view of the same revision: only the grouped
-    // blobs travel.
+    // Joining `alpha` widens the view of the same revision: only the new
+    // grouped blobs are written into the local cache.
     await source.run(Effect.flatMap(Enrollment, (enrollment) =>
       enrollment.updateFollowerGroups(follower.follower.id, [decode(GroupName)("alpha")])
     ));
@@ -1022,7 +1022,6 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     });
     expect(read(join(folder, "rules", "alpha-only.md"))).toBe("alpha-only content\n");
     expect(read(join(home, ".claude", "rules", "alpha-only.md"))).toContain("alpha-only content");
-    expect(source.server.blobRequests()).toBe(authorizedBlobCount);
 
     await source.run(Effect.flatMap(Enrollment, (enrollment) => enrollment.updateFollowerGroups(follower.follower.id, [])));
     const publicViewAgain = await follower.apply();
@@ -1037,23 +1036,6 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect((await follower.withRepository(Effect.flatMap(StateRepository, (repository) =>
       repository.getFollowerSynchronizationConfiguration()
     )))?.scheduleDefault).toEqual({ type: "daily", at: "00:00", timezone: "local" });
-    expect(source.server.blobRequests()).toBe(authorizedBlobCount);
-    // The grouped rule's mirror item was removed once, by a journaled action.
-    const database = new DatabaseSync(follower.state, { readOnly: true });
-    // SAFETY: COUNT(*) AS count always returns one numeric SQLite aggregate row.
-    const removalCount = database.prepare(`
-      SELECT COUNT(*) AS count
-      FROM action_journal
-      WHERE action_id LIKE 'action:rules:alpha-only:%:remove-resource'
-        AND state = 'succeeded'
-    `).get() as { count: number };
-    database.close();
-    expect(removalCount.count).toBe(1);
-
-    // The plan the orphaned run below claims. Recovering a run interrupted
-    // mid-apply needs the projection content that run stored, so it is
-    // exercised with a real interrupted run in tests/acceptance/cross-platform.test.ts.
-    const planned = await follower.plan();
 
     // The next revision drops a skill file, the grouped rule and its group,
     // and moves the schedule default.
@@ -1090,59 +1072,6 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(await follower.apply()).toMatchObject({ outcome: { outcome: "FollowerDrift" } });
     expect(read(join(folder, "AGENTS.md"))).toBe("local drift\n");
     expect(read(join(home, ".claude", "CLAUDE.md"))).toContain("canonical follower content");
-
-    // A run whose revision the Source no longer serves, such as one an
-    // earlier release left open, can only be closed. recover must say so
-    // instead of sending the operator into a recover/apply loop.
-    const orphan = {
-      ...revision,
-      id: decode(ProfileRevisionId)(`${revision.profileId}:${"f".repeat(64)}`),
-      sequence: 99,
-    };
-    const firstAction = planned.plan.actions[0]!.id;
-    await follower.withRepository(Effect.flatMap(StateRepository, (repository) =>
-      Effect.andThen(
-        repository.publishRevision({ revision: orphan }),
-        repository.startRun({
-          id: decode(RunId)("orphaned-revision-run"),
-          follower: follower.follower.id,
-          revision: orphan.id,
-          plan: { ...planned.plan, revision: orphan.id },
-          startedAt: "2026-11-03T02:00:00Z",
-          pendingRollbackReferences: new Map([[firstAction,
-            join(root, "old-cache", "canonfig", "rollback", "orphaned-revision-run", `${sha256Hex(firstAction)}.json`)]]),
-        }),
-      )
-    ));
-    const unrecoverable = await Effect.runPromise(Effect.flip(
-      recoverFollower(follower.state).pipe(Effect.provide(follower.application)),
-    ));
-    expect(unrecoverable).toMatchObject({
-      _tag: "FollowerSynchronizationConfigurationError",
-      message: expect.stringContaining(`run orphaned-revision-run cannot be recovered: its revision ${orphan.id} is not stored on this machine`),
-    });
-    expect(unrecoverable.message).toContain(
-      "run 'canonfig abandon' to close it without rollback, then 'canonfig sync --apply'",
-    );
-    const rollbackDirectories = await Effect.runPromise(Effect.flatMap(MachineState, (machine) =>
-      machine.userDirectories()).pipe(Effect.provide(follower.machine)));
-    const rollbackRoot = join(root, "old-cache", "canonfig", "rollback");
-    expect(rollbackRoot.startsWith(rollbackDirectories.cache.absolute)).toBe(false);
-    const abandonedSnapshots = join(rollbackRoot, "orphaned-revision-run");
-    const otherSnapshots = join(rollbackRoot, "another-run");
-    const actionHash = sha256Hex(firstAction);
-    await mkdir(abandonedSnapshots, { recursive: true });
-    await mkdir(otherSnapshots, { recursive: true });
-    await writeFile(join(abandonedSnapshots, `${actionHash}.json`), "{}", { mode: 0o600 });
-    await writeFile(join(abandonedSnapshots, `${actionHash}.json.${"b".repeat(64)}.bin`), "synthetic-private-preimage", { mode: 0o600 });
-    await writeFile(join(abandonedSnapshots, ".cf-123456789abc.tmp"), "partial", { mode: 0o600 });
-    await writeFile(join(otherSnapshots, "keep.bin"), "other run preimage", { mode: 0o600 });
-
-    await expect(Effect.runPromise(
-      abandonFollowerRun(follower.state).pipe(Effect.provide(follower.application)),
-    )).resolves.toMatchObject({ run: "orphaned-revision-run", abandoned: true });
-    await expect(stat(abandonedSnapshots)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(read(join(otherSnapshots, "keep.bin"))).toBe("other run preimage");
 
     await source.run(Effect.flatMap(Enrollment, (enrollment) => enrollment.revokeFollower(follower.follower.id)));
     const revoked = await Effect.runPromise(Effect.flip(
@@ -1274,61 +1203,64 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(existsSync(join(follower.home, ".claude.json"))).toBe(false);
   });
 
-  it("releases takeovers of surfaces an abandoned first run never applied", async () => {
-    const root = temporaryRoot("abandoned-takeover");
+  it("keeps applied takeovers and releases unapplied surfaces after a partial failure", async () => {
+    const root = temporaryRoot("partial-failure-takeover");
     const source = await startSource(root, (folder) => authorFolder(folder, { harnesses: ["amp", "claude-code", "qwen"] }, {
       "AGENTS.md": "Prefer small diffs.\n",
     }));
-    const follower = await enroll(root, source, { name: "Abandoned follower", harnesses: ["amp", "claude-code", "qwen"] });
+    const follower = await enroll(root, source, { name: "Partial failure follower", harnesses: ["amp", "claude-code", "qwen"] });
     const instructions = join(follower.home, ".claude", "CLAUDE.md");
     const qwen = join(follower.home, ".qwen", "QWEN.md");
     write(join(follower.home, ".config", "amp", "AGENTS.md"), "old amp\n");
     write(instructions, "old instructions\n");
     write(qwen, "old qwen\n");
-    // The run is killed while writing CLAUDE.md: amp sorts before it and is
-    // applied, qwen sorts after it and never runs. Only the first write is
-    // held; later ones restore the file.
-    const { promise: started, resolve: notify } = Promise.withResolvers<void>();
-    let held = false;
-    const holding = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+    // Writing CLAUDE.md fails: amp sorts before it and converges, qwen sorts
+    // after it and never runs. Unapplied takeovers are released automatically.
+    let failedOnce = false;
+    const failing = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
       ...service,
       atomicWrite: (input: Parameters<typeof service.atomicWrite>[0]) => {
-        if (held || input.path.absolute !== instructions) return service.atomicWrite(input);
-        held = true;
-        notify();
-        return Effect.never;
+        if (failedOnce || input.path.absolute !== instructions) return service.atomicWrite(input);
+        failedOnce = true;
+        return Effect.fail(new MachineFilesystemError({
+          operation: "atomicWrite",
+          path: instructions,
+          message: "EACCES: simulated write failure",
+        }));
       },
     }))).pipe(Layer.provide(follower.machine));
     const repository = stateRepositoryLayer(follower.state);
-    const fiber = Effect.runFork(synchronizeFollower(follower.state, "apply", { environment: () => undefined, noBackup: false }).pipe(
-      Effect.provide(Layer.mergeAll(
-        repository,
-        holding,
-        AgentResolutionLive,
-        SynchronizationLive.pipe(Layer.provide(Layer.merge(repository, holding))),
-      )),
-    ));
-    await started;
-    await Effect.runPromise(Fiber.interrupt(fiber));
-    await expect(Effect.runPromise(
-      abandonFollowerRun(follower.state).pipe(Effect.provide(follower.application)),
-    )).resolves.toMatchObject({ abandoned: true });
+    const failedRun = await Effect.runPromise(
+      synchronizeFollower(follower.state, "apply", { environment: () => undefined, noBackup: false }).pipe(
+        Effect.provide(Layer.mergeAll(
+          repository,
+          failing,
+          AgentResolutionLive,
+          SynchronizationLive.pipe(Layer.provide(Layer.merge(repository, failing))),
+        )),
+      ),
+    );
+    expect(failedRun.outcome).toMatchObject({ outcome: "Failed" });
     const database = new DatabaseSync(follower.state, { readOnly: true });
-    const rowsAfterAbandon = database.prepare("SELECT harness, surface FROM harness_takeovers").all();
+    const rowsAfterFailure = database.prepare("SELECT harness, surface FROM harness_takeovers").all();
     database.close();
+    expect(rowsAfterFailure.map((row) => row.harness)).toContain("amp");
+    expect(rowsAfterFailure.map((row) => row.harness)).not.toContain("qwen");
 
     const retried = await follower.apply();
     expect(retried.outcome).toMatchObject({ outcome: "Converged" });
     expect(read(instructions)).toContain("Prefer small diffs.");
     expect(read(qwen)).toContain("Prefer small diffs.");
     const backups = join(follower.folder, ".backups");
-    const retrySnapshot = join(backups, readdirSync(backups).sort().at(-1)!);
+    const allSnapshots = readdirSync(backups).sort();
+    expect(allSnapshots).toHaveLength(2);
+    const firstSnapshot = join(backups, allSnapshots[0]!);
+    const retrySnapshot = join(backups, allSnapshots[1]!);
+    // claude-code started mutating in run 1 so its original pre-Canonfig copy stays in run 1's snapshot;
+    // qwen never started so its takeover snapshot is captured cleanly on retry.
+    expect(read(join(firstSnapshot, "claude-code", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
     expect(read(join(retrySnapshot, "qwen", ".qwen", "QWEN.md"))).toBe("old qwen\n");
-    expect(read(join(retrySnapshot, "claude-code", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
-
-    expect(rowsAfterAbandon.map((row) => row.harness)).toContain("amp");
-    expect(rowsAfterAbandon.map((row) => row.harness)).not.toContain("qwen");
   });
 
   it("retains a removed hook script until its drifted plugin is updated", async () => {
@@ -1492,5 +1424,74 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     write(join(follower.folder, "AGENTS.md"), "Prefer small diffs.\n");
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
     expect(existsSync(projectedRule)).toBe(false);
+  });
+
+  it("never reports convergence for a partially applied or uncompleted revision", async () => {
+    const reportedA = { reached: true, detail: "applied revision prof:revA", revision: "prof:revA" };
+    const reportedB = { reached: true, detail: "applied revision prof:revB", revision: "prof:revB" };
+
+    // First-ever interrupted sync with no completed run.
+    expect(followerConvergence(reportedA, undefined, true).reached).toBe(false);
+    expect(followerConvergence(reportedA, undefined, false).reached).toBe(false);
+
+    // Revision A converged, then Revision B partially committed without completing.
+    const completedA = { revision: "prof:revA", outcome: "Converged" as const, completedAt: "2026-12-11T00:00:00.000Z" };
+    expect(followerConvergence(reportedB, completedA, true).reached).toBe(false);
+    expect(followerConvergence(reportedB, completedA, false).reached).toBe(false);
+
+    // Same revision with a subsequent incomplete resource commit.
+    expect(followerConvergence(reportedA, completedA, true).reached).toBe(false);
+    expect(followerConvergence(reportedA, completedA, false).reached).toBe(true);
+
+    // Verify StateRepository.hasIncompleteResourceCommits tracks uncommitted per-action runs.
+    const root = temporaryRoot("partial-convergence");
+    const source = await startSource(root, (folder) => authorFolder(folder, {}, {
+      "AGENTS.md": "Revision A\n",
+    }));
+    const follower = await enroll(root, source, { name: "Partial follower", harnesses: ["claude-code"] });
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    const repoLayer = stateRepositoryLayer(follower.state);
+    const applied = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.loadAppliedResources(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    );
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(false);
+
+    // Simulate a killed sync that committed one resource under a run id absent from synchronization_runs.
+    const interruptedRun = Schema.decodeUnknownSync(RunId)("run-killed-midway");
+    await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) =>
+        repo.recordAppliedResourceChange(follower.follower.id, interruptedRun, { kind: "applied", record: applied[0]! })
+      ).pipe(Effect.provide(repoLayer)),
+    );
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(true);
+
+    // A subsequent converged sync clears incomplete-commit tracking.
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(false);
+
+    // Removal-only partial commits (deleting an applied_resources row before run completion)
+    // must also mark the follower as having incomplete commits until a converged run reconciles it.
+    const interruptedRemovalRun = Schema.decodeUnknownSync(RunId)("run-killed-during-removal");
+    await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) =>
+        repo.recordAppliedResourceChange(follower.follower.id, interruptedRemovalRun, {
+          kind: "removed",
+          resource: applied[0]!.resource,
+        })
+      ).pipe(Effect.provide(repoLayer)),
+    );
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(true);
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(false);
   });
 });

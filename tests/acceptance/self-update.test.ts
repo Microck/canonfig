@@ -1,7 +1,6 @@
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, readdirSync, realpathSync, symlinkSync, lstatSync, chmodSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
-import { DatabaseSync } from "node:sqlite";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { promisify } from "node:util";
@@ -347,23 +346,13 @@ describe("self-update policy and package activation",()=>{
    await expect(lease.selfUpdate(async()=>undefined,()=>true)).rejects.toThrow("already stopping");
   } finally {lease.close();}
  });
- it("refuses unfinished and unreadable synchronization state without installing",async()=>{
+ it("refuses unreadable synchronization state without installing",async()=>{
   const f=fixture();await enable(f.root,f.npmCli,true,f.runner,f.home);
   const state=join(f.home,".canonfig","state.sqlite");mkdirSync(dirname(state),{recursive:true});
-  const db=new DatabaseSync(state);db.exec("CREATE TABLE synchronization_runs (id TEXT,phase TEXT); INSERT INTO synchronization_runs VALUES ('open','Interrupted')");db.close();
-  await expect(update(f.root, true, "manual", f.runner,undefined,f.home)).rejects.toThrow("unfinished");
+  writeFileSync(state,"not sqlite");
+  await expect(update(f.root, true, "manual", f.runner,undefined,f.home)).rejects.toThrow();
   expect(f.calls.some(args=>args[1]==="install")).toBe(false);
-  rmSync(state);writeFileSync(state,"not sqlite");expect(()=>assertNoUnfinishedRun(state)).toThrow();
- });
- it.each(["Preparing","Applying","Interrupted","Finalizing","Complete"])("reads canonical synchronization phase %s before updating",(phase)=>{
-  const f=fixture();const state=join(f.home,"state.sqlite");
-  const db=new DatabaseSync(state);
-  try {
-   db.exec("CREATE TABLE synchronization_runs (id TEXT, phase TEXT)");
-   db.prepare("INSERT INTO synchronization_runs VALUES (?, ?)").run("run",phase);
-  } finally {db.close();}
-  if(phase==="Complete")expect(()=>assertNoUnfinishedRun(state)).not.toThrow();
-  else expect(()=>assertNoUnfinishedRun(state)).toThrow("unfinished");
+  expect(()=>assertNoUnfinishedRun(state)).toThrow();
  });
  it("honors disable while a registry query is in flight",async()=>{
   const f=fixture();await enable(f.root,f.npmCli,true,f.runner,f.home);

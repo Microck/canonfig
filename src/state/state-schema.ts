@@ -7,7 +7,7 @@ import { SqlClient } from "effect/unstable/sql";
  * before any schema or data writes, rather than converted at startup.
  */
 export const stateSchemaMigrations = [
-  { id: 1, name: "state_format_8" },
+  { id: 1, name: "state_format_9" },
 ] as const;
 
 /**
@@ -15,7 +15,7 @@ export const stateSchemaMigrations = [
  * to the schema adds a migration after the last one, and to the list above.
  */
 export const stateMigrations = SqliteMigrator.fromRecord({
-  "0001_state_format_8": Effect.gen(function*() {
+  "0001_state_format_9": Effect.gen(function*() {
     const sql = yield* SqlClient.SqlClient;
 
     yield* sql`PRAGMA foreign_keys = ON`;
@@ -70,43 +70,9 @@ export const stateMigrations = SqliteMigrator.fromRecord({
     `;
 
     yield* sql`
-      CREATE TABLE run_actions (
-        run_id TEXT NOT NULL REFERENCES synchronization_runs(id) ON DELETE RESTRICT,
-        action_id TEXT NOT NULL,
-        plan_ordinal INTEGER NOT NULL,
-        PRIMARY KEY (run_id, action_id),
-        UNIQUE (run_id, plan_ordinal)
-      )
-    `;
-
-    yield* sql`
-      CREATE TABLE action_journal (
-        id INTEGER PRIMARY KEY,
-        run_id TEXT NOT NULL,
-        action_id TEXT NOT NULL,
-        sequence INTEGER NOT NULL,
-        state TEXT NOT NULL CHECK (
-          state IN ('pending', 'running', 'succeeded', 'failed', 'blocked', 'interrupted', 'rolled-back')
-        ),
-        recorded_at TEXT NOT NULL,
-        attempt INTEGER NOT NULL CHECK (attempt >= 0),
-        verification_json TEXT,
-        rollback_reference TEXT,
-        removed_resource_json TEXT,
-        FOREIGN KEY (run_id, action_id)
-          REFERENCES run_actions(run_id, action_id),
-        UNIQUE (run_id, sequence)
-      )
-    `;
-
-    yield* sql`
-      CREATE TABLE drift_records (
-        id INTEGER PRIMARY KEY,
-        run_id TEXT NOT NULL REFERENCES synchronization_runs(id),
-        sequence INTEGER NOT NULL,
-        conflict_json TEXT NOT NULL,
-        recorded_at TEXT NOT NULL,
-        UNIQUE (run_id, sequence)
+      CREATE TABLE revision_blobs (
+        blob_id TEXT PRIMARY KEY,
+        content BLOB NOT NULL
       )
     `;
 
@@ -163,17 +129,15 @@ export const stateMigrations = SqliteMigrator.fromRecord({
     `;
 
     yield* sql`
-      CREATE TABLE profile_revision_blobs (
-        blob_id TEXT NOT NULL,
-        revision_id TEXT NOT NULL REFERENCES profile_revisions(id) ON DELETE CASCADE,
-        resource_id TEXT NOT NULL,
-        PRIMARY KEY (blob_id, revision_id, resource_id)
+      CREATE TABLE synchronization_runs (
+        id TEXT PRIMARY KEY,
+        follower_id TEXT NOT NULL,
+        revision_id TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        completed_at TEXT NOT NULL,
+        outcome_json TEXT NOT NULL,
+        evidence_json TEXT NOT NULL
       )
-    `;
-
-    yield* sql`
-      CREATE INDEX profile_revision_blobs_by_blob
-      ON profile_revision_blobs(blob_id, revision_id, resource_id)
     `;
 
     yield* sql`
@@ -200,54 +164,6 @@ export const stateMigrations = SqliteMigrator.fromRecord({
     `;
 
     yield* sql`
-      CREATE TABLE resource_blob_manifests (
-        id TEXT PRIMARY KEY,
-        total_bytes INTEGER NOT NULL CHECK (total_bytes >= 0),
-        chunk_bytes INTEGER NOT NULL CHECK (chunk_bytes > 0)
-      )
-    `;
-
-    yield* sql`
-      CREATE TABLE resource_blob_chunks (
-        blob_id TEXT NOT NULL REFERENCES resource_blob_manifests(id),
-        chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
-        content BLOB NOT NULL,
-        PRIMARY KEY (blob_id, chunk_index)
-      )
-    `;
-
-    yield* sql`
-      CREATE TABLE synchronization_runs (
-        id TEXT PRIMARY KEY,
-        follower_id TEXT NOT NULL,
-        revision_id TEXT NOT NULL,
-        phase TEXT NOT NULL CHECK (
-          phase IN ('Preparing', 'Applying', 'Interrupted', 'Finalizing', 'Abandoning', 'Complete')
-        ),
-        plan_json TEXT NOT NULL,
-        started_at TEXT NOT NULL,
-        completed_at TEXT,
-        outcome_json TEXT,
-        creating_version TEXT NOT NULL,
-        creating_identity TEXT NOT NULL,
-        state_format INTEGER NOT NULL
-      )
-    `;
-
-    yield* sql`
-      CREATE UNIQUE INDEX one_open_run_per_follower
-      ON synchronization_runs(follower_id)
-      WHERE phase != 'Complete'
-    `;
-
-    yield* sql`
-      CREATE INDEX recoverable_runs_by_follower
-      ON synchronization_runs(follower_id, phase)
-      WHERE phase != 'Complete'
-    `;
-
-
-    yield* sql`
       CREATE TABLE applied_resources (
         follower_id TEXT NOT NULL,
         resource_id TEXT NOT NULL,
@@ -256,6 +172,14 @@ export const stateMigrations = SqliteMigrator.fromRecord({
         applied_at TEXT NOT NULL,
         record_json TEXT NOT NULL,
         PRIMARY KEY (follower_id, resource_id)
+      )
+    `;
+
+    yield* sql`
+      CREATE TABLE incomplete_runs (
+        follower_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        PRIMARY KEY (follower_id, run_id)
       )
     `;
 
@@ -282,7 +206,7 @@ export const stateMigrations = SqliteMigrator.fromRecord({
         surface TEXT NOT NULL,
         root TEXT NOT NULL,
         snapshot TEXT,
-        run_id TEXT NOT NULL REFERENCES synchronization_runs(id),
+        run_id TEXT NOT NULL,
         taken_over_at TEXT NOT NULL,
         phase TEXT NOT NULL CHECK (phase IN ('Reserved', 'Owned', 'Uncertain')),
         backup_mode TEXT NOT NULL CHECK (backup_mode IN ('Disabled', 'Snapshot', 'Pending')),
@@ -292,12 +216,14 @@ export const stateMigrations = SqliteMigrator.fromRecord({
         PRIMARY KEY (harness, surface)
       )
     `;
+
     yield* sql`
       CREATE TABLE enrollment_credential_retirements (
         reference TEXT PRIMARY KEY NOT NULL,
         state TEXT NOT NULL CHECK (state IN ('Staged', 'Retiring'))
       )
     `;
+
     yield* sql`
       CREATE TABLE scheduled_invocations (
         id TEXT PRIMARY KEY NOT NULL,
@@ -349,4 +275,4 @@ export const stateMigrations = SqliteMigrator.fromRecord({
 });
 
 /** Bumped by every change to what stored state means. */
-export const stateFormatVersion = 8;
+export const stateFormatVersion = 9;

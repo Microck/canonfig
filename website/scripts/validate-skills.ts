@@ -65,7 +65,6 @@ const contracts: ReadonlyArray<SkillContract> = [
       "canonfig sync --apply",
       "canonfig local mcp preserve",
       "canonfig restore",
-      "canonfig recover",
       "canonfig report-issue",
       "canonfig source publish",
       "canonfig source invite",

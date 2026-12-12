@@ -88,7 +88,7 @@ export interface StartSourceServerInput {
   readonly port?: number | undefined;
   /** Source limit must be a safe integer >= the 1 MiB publication limit. */
   readonly maximumMetadataBytes?: number | undefined;
-  readonly maximumBlobBytes?: number | undefined;
+  readonly maximumBundleBytes?: number | undefined;
   /** Takes the command lease for one request and returns its release (see ManagedCommandLease.hold). */
   readonly hold?: (() => () => void) | undefined;
 }
@@ -96,7 +96,7 @@ export interface StartSourceServerInput {
 export interface SourceServerHandle {
   readonly endpoint: string;
   readonly fingerprint: typeof CertificateFingerprint.Type;
-  readonly blobRequests: () => number;
+  readonly revisionRequests: () => number;
   readonly close: () => Promise<void>;
 }
 
@@ -133,39 +133,20 @@ export interface FollowerTransportInput extends FollowerAuthenticationInput {
   readonly signal?: AbortSignal | undefined;
 }
 
+export interface RevisionBundle {
+  readonly metadata: RevisionMetadata;
+  readonly blobs: Readonly<Record<string, string>>;
+}
+
 export interface RevisionMetadataInput extends FollowerTransportInput {
   readonly revisionId: string;
   readonly maximumMetadataBytes?: number | undefined;
-}
-
-export interface BlobRetrievalInput extends FollowerTransportInput {
-  readonly revisionId?: string | undefined;
-  readonly blobId: typeof BlobId.Type;
-  readonly blobBytes?: number | undefined;
-  /** Maximum bytes accepted in any one HTTP range response. */
-  readonly maximumBlobBytes?: number | undefined;
-  /** Called after each verified range with the bytes of this blob received so far. */
-  readonly onProgress?: ((receivedBytes: number) => void) | undefined;
-}
-
-export interface AuthorizedBlobRangeInput {
-  readonly revisionId: string;
-  readonly blobId: typeof BlobId.Type;
-  readonly offset: number;
-  readonly maximumBytes: number;
-}
-
-export interface AuthorizedBlobRange {
-  /** The range's bytes in order, written to the response one by one. */
-  readonly chunks: ReadonlyArray<Uint8Array>;
-  readonly byteLength: number;
-  readonly totalBytes: number;
+  readonly maximumBundleBytes?: number | undefined;
 }
 
 export interface FetchRevisionInput extends RevisionMetadataInput {
   readonly revisionId: string;
   readonly cacheDirectory: string;
-  readonly maximumBlobBytes?: number | undefined;
 }
 
 export interface CachedBlob {
@@ -264,6 +245,11 @@ export const RevisionMetadataSchema = Schema.Struct({
   signingPublicKey: Schema.NonEmptyString,
   sourceSignature: Schema.NonEmptyString,
   signature: Schema.NonEmptyString,
+});
+
+export const RevisionBundleSchema = Schema.Struct({
+  metadata: RevisionMetadataSchema,
+  blobs: Schema.Record(BlobId, Schema.String),
 });
 
 export const WireEnrollmentErrorSchema = Schema.Struct({

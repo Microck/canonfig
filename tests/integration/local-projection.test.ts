@@ -16,10 +16,8 @@ import { loadCanonicalFolder } from "../../src/projection/folder.ts";
 import { TARGET_IDS, type TargetId } from "../../src/projection/model.ts";
 import { planFolder, rootContext } from "../../src/projection/plan.ts";
 import {
-  abandonLocal,
   harnessesLocal,
   overlaysLocal,
-  recoverLocal,
   restoreLocal,
   synchronizeLocal,
   writeAdoptionReviews,
@@ -279,62 +277,6 @@ describe("local projection", () => {
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
     expect(readFileSync(config, "utf8")).toBe(edited);
     expect(readFileSync(join(opencode, "agents", "reviewer.md"), "utf8")).toContain("docs_*: deny");
-  });
-
-  it("recovers a takeover captured before the engine starts without adopting untouched bytes", async () => {
-    const value = fixture(["codex"], { surfaces: { codex: ["instructions"] } });
-    const target = join(value.home, ".codex", "AGENTS.md");
-    write(target, "original instructions\n");
-    const captured = Effect.runSync(Deferred.make<void>());
-    const pausedMachine = Layer.effect(MachineState, Effect.gen(function*() {
-      const service = yield* MachineState;
-      return MachineState.of({
-        ...service,
-        ensureDirectory: (input) => input.path.absolute.includes("/canonfig/projection/")
-          ? Deferred.succeed(captured, undefined).pipe(Effect.andThen(Effect.never))
-          : service.ensureDirectory(input),
-      });
-    })).pipe(Layer.provide(machineLayer(value)));
-    const fiber = Effect.runFork(synchronizeLocal(value.statePath, "apply", {
-      noBackup: false, environment: environmentOf(value),
-    }).pipe(Effect.provide(layer(value, pausedMachine))));
-    await Effect.runPromise(Deferred.await(captured));
-    await Effect.runPromise(Fiber.interrupt(fiber));
-    const recovery = await Effect.runPromise(Effect.gen(function*() {
-      const repository = yield* StateRepository;
-      const open = yield* repository.loadRecovery(localProjectionFollower);
-      expect((yield* repository.loadHarnessTakeovers()).every((entry) => entry._tag === "Reserved")).toBe(true);
-      return open;
-    }).pipe(Effect.provide(stateRepositoryLayer(value.statePath))));
-    expect(recovery?.run.lifecycle._tag).toBe("Preparing");
-    expect(readFileSync(target, "utf8")).toBe("original instructions\n");
-    expect(snapshots(value)).toHaveLength(1);
-    const recovered = await Effect.runPromise(recoverLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    expect(recovered.outcome.outcome).toBe("Failed");
-    expect(takeoverRows(value)).toEqual([]);
-    expect(snapshots(value)).toEqual([]);
-    expect((await sync(value, "apply")).outcome?.outcome).toBe("Converged");
-  });
-
-  it("recovers restore finalization before allowing another takeover", async () => {
-    const value = fixture(["codex"], { surfaces: { codex: ["instructions"] } });
-    const target = join(value.home, ".codex", "AGENTS.md");
-    write(target, "original instructions\n");
-    expect((await sync(value, "apply")).outcome?.outcome).toBe("Converged");
-    const localConfig = join(value.folder, "local", "local.jsonc");
-    mkdirSync(localConfig, { recursive: true });
-    await expect(restore(value)).rejects.toBeDefined();
-    expect(readFileSync(target, "utf8")).toBe("original instructions\n");
-    const recovery = await Effect.runPromise(Effect.gen(function*() {
-      return yield* (yield* StateRepository).loadRecovery(localProjectionFollower);
-    }).pipe(Effect.provide(stateRepositoryLayer(value.statePath))));
-    expect(recovery).toBeDefined();
-    rmSync(localConfig, { recursive: true });
-    const recovered = await Effect.runPromise(recoverLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    expect(recovered.outcome.outcome).toBe("Converged");
-    expect(JSON.parse(readFileSync(localConfig, "utf8")).excludeHarnesses).toEqual(["codex"]);
-    expect((await sync(value, "apply")).outcome?.outcome).toBe("Converged");
-    expect(readFileSync(target, "utf8")).toBe("original instructions\n");
   });
 
   it("keeps the old registry usable while a renamed hook's consumer is drifted", async () => {
@@ -896,129 +838,21 @@ describe("local projection", () => {
     expect(harnessesOf(kept[4]!)).toContain("cursor");
   }, 120_000);
 
-  it("rolls back every surface and deletes the snapshot when a run fails", async () => {
-    const value = fixture(["claude-code", "qwen"], { settings: { qwen: { "general.vimMode": true } } });
-    write(join(value.home, ".claude", "CLAUDE.md"), "old instructions\n");
-    write(join(value.home, ".qwen", "settings.json"), "{ \"general\": \"not an object\" }\n");
-    const claudeBefore = tree(join(value.home, ".claude"));
-    const result = await sync(value, "apply");
-    expect(result.outcome).toMatchObject({ outcome: "Failed" });
-    expect(tree(join(value.home, ".claude"))).toEqual(claudeBefore);
-    expect(existsSync(join(value.home, ".agents", "skills"))).toBe(false);
-    expect(existsSync(join(value.home, ".claude.json"))).toBe(false);
-    expect(readFileSync(join(value.home, ".qwen", "settings.json"), "utf8")).toBe("{ \"general\": \"not an object\" }\n");
-    expect(snapshots(value)).toEqual([]);
-    expect(takeoverRows(value)).toEqual([]);
-    expect(appliedCount(value)).toBe(0);
-  }, 60_000);
-
-  it("keeps the original takeover snapshot when rollback cannot restore a written surface", async () => {
+  it("keeps takeover snapshots for applied surfaces and releases unapplied ones when a run fails partway", async () => {
     const value = fixture(["claude-code", "qwen"], { settings: { qwen: { "general.vimMode": true } } });
     const instructions = join(value.home, ".claude", "CLAUDE.md");
-    write(instructions, "original instructions\n");
+    write(instructions, "old instructions\n");
     write(join(value.home, ".qwen", "settings.json"), "{ \"general\": \"not an object\" }\n");
-    let writes = 0;
-    const failingRollback = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
-      ...service,
-      atomicWrite: (input: Parameters<typeof service.atomicWrite>[0]) => {
-        if (input.path.absolute === instructions && ++writes > 1) {
-          return Effect.fail(new MachineFilesystemError({
-            operation: "restore instructions", path: instructions, message: "fixture rollback write refused",
-          }));
-        }
-        return service.atomicWrite(input);
-      },
-    }))).pipe(Layer.provide(machineLayer(value)));
-    const result = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
-      noBackup: false, environment: environmentOf(value),
-    }).pipe(Effect.provide(layer(value, failingRollback))));
-    expect(result.outcome).toMatchObject({ outcome: "Failed", rollbackIncomplete: true });
-    expect(readFileSync(instructions, "utf8")).toContain("Prefer small diffs.");
+    const result = await sync(value, "apply");
+    expect(result.outcome).toMatchObject({ outcome: "Failed" });
+    expect(readFileSync(join(value.home, ".qwen", "settings.json"), "utf8")).toBe("{ \"general\": \"not an object\" }\n");
+    expect(takeoverRows(value).some((row) => row.harness === "qwen" && row.surface === "settings")).toBe(false);
     expect(snapshots(value)).toHaveLength(1);
     const snapshot = snapshots(value)[0]!;
     expect(readFileSync(join(value.folder, ".backups", snapshot, "claude-code", ".claude", "CLAUDE.md"), "utf8"))
-      .toBe("original instructions\n");
-    expect(takeoverRows(value).some((row) => row.harness === "claude-code" && row.snapshot === snapshot)).toBe(true);
-    await expect(restore(value, snapshot)).rejects.toMatchObject({ _tag: "ActiveRunExistsError" });
-    const recovered = await Effect.runPromise(recoverLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    expect(recovered.outcome).toMatchObject({ outcome: "Failed", rollbackIncomplete: false });
-    expect(readFileSync(instructions, "utf8")).toBe("original instructions\n");
-  }, 60_000);
-
-  it("keeps a restored surface's original takeover backup when another rollback fails and recovery replays it", async () => {
-    const value = fixture(["claude-code", "codex"], {
-      surfaces: { "claude-code": ["instructions"], codex: ["instructions"] },
-      mcp: {}, hooks: [],
-    });
-    const restoredTarget = join(value.home, ".claude", "CLAUDE.md");
-    const blockedTarget = join(value.home, ".codex", "AGENTS.md");
-    write(restoredTarget, "Original Claude instructions before Canonfig.\n");
-    write(blockedTarget, "Original Codex instructions before Canonfig.\n");
-    let blockedWrites = 0;
-    const partialRollback = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
-      ...service,
-      atomicWrite: (input: Parameters<typeof service.atomicWrite>[0]) => {
-        if (input.path.absolute !== blockedTarget) return service.atomicWrite(input);
-        blockedWrites += 1;
-        const failure = new MachineFilesystemError({
-          operation: blockedWrites === 1 ? "apply after publication" : "restore instructions",
-          path: blockedTarget, message: "fixture target unavailable until recovery",
-        });
-        return blockedWrites === 1
-          ? service.atomicWrite(input).pipe(Effect.andThen(Effect.fail(failure)))
-          : Effect.fail(failure);
-      },
-    }))).pipe(Layer.provide(machineLayer(value)));
-    const failed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
-      noBackup: false, environment: environmentOf(value),
-    }).pipe(Effect.provide(layer(value, partialRollback))));
-    expect(failed.outcome).toMatchObject({ outcome: "Failed", rollbackIncomplete: true });
-    expect(readFileSync(restoredTarget, "utf8")).toBe("Original Claude instructions before Canonfig.\n");
-    expect(readFileSync(blockedTarget, "utf8")).toContain("Prefer small diffs.");
-    const snapshot = snapshots(value)[0];
-    if (snapshot === undefined) throw new Error("first-takeover snapshot is missing");
-
-    const recovered = await Effect.runPromise(recoverLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    expect(recovered.outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(restoredTarget, "utf8")).toContain("Prefer small diffs.");
-    expect(readFileSync(blockedTarget, "utf8")).toContain("Prefer small diffs.");
+      .toBe("old instructions\n");
     expect((await restore(value, snapshot)).outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(restoredTarget, "utf8")).toBe("Original Claude instructions before Canonfig.\n");
-    expect(readFileSync(blockedTarget, "utf8")).toBe("Original Codex instructions before Canonfig.\n");
-  }, 60_000);
-
-  it("recovers an interrupted run through recover", async () => {
-    const value = fixture(["claude-code"]);
-    const blocked = join(value.home, ".claude", "CLAUDE.md");
-    const { promise: started, resolve: notify } = Promise.withResolvers<void>();
-    const holding = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
-      ...service,
-      atomicWrite: (input: Parameters<typeof service.atomicWrite>[0]) => {
-        if (input.path.absolute !== blocked) return service.atomicWrite(input);
-        notify();
-        return Effect.never;
-      },
-    }))).pipe(Layer.provide(machineLayer(value)));
-    const fiber = Effect.runFork(synchronizeLocal(value.statePath, "apply", { noBackup: false, environment: environmentOf(value) }).pipe(
-      Effect.provide(layer(value, holding)),
-    ));
-    await started;
-    await Effect.runPromise(Fiber.interrupt(fiber));
-    const database = new DatabaseSync(value.statePath, { readOnly: true });
-    const row = database.prepare("SELECT phase FROM synchronization_runs").get();
-    database.close();
-    expect(row?.phase).toBe("Interrupted");
-    expect(snapshots(value)).toHaveLength(1);
-
-    const blockedRun = await syncFailure(value);
-    expect(blockedRun._tag).toBe("ActiveRunExistsError");
-
-    const recovered = await Effect.runPromise(recoverLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    expect(recovered.outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(blocked, "utf8")).toContain("Prefer small diffs.");
-    expect(snapshots(value)).toHaveLength(1);
-    expect(takeoverRows(value).length).toBeGreaterThan(0);
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(instructions, "utf8")).toBe("old instructions\n");
   }, 60_000);
 
   it.each([false, true])("updates skills with generated Python caches (append-local: %s)", async (appendLocal) => {
@@ -1263,80 +1097,6 @@ describe("local projection", () => {
     expect(takeoverRows(value).map((row) => row.harness)).not.toContain("opencode");
   }, 60_000);
 
-  it.each([
-    ["before its write lands", false],
-    ["after its write lands, as a killed process leaves it", true],
-  ] as const)("releases takeovers an abandoned first run never applied, stopped at CLAUDE.md %s", async (_, landed) => {
-    const value = fixture(["amp", "claude-code", "qwen"]);
-    const instructions = join(value.home, ".claude", "CLAUDE.md");
-    write(join(value.home, ".config", "amp", "AGENTS.md"), "old amp\n");
-    write(instructions, "old instructions\n");
-    write(join(value.home, ".qwen", "QWEN.md"), "old qwen\n");
-    // The run is interrupted at CLAUDE.md: amp (and the shared skills) sort
-    // before it and are applied, qwen sorts after it and never starts. With
-    // `landed` the write goes through and the rollback the interruption runs
-    // fails, so the file keeps Canonfig's content and its action stays
-    // journaled running, as after a kill. Otherwise the first write is held
-    // and the rollback restores the file.
-    const { promise: started, resolve: notify } = Promise.withResolvers<void>();
-    let writes = 0;
-    const holding = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
-      ...service,
-      atomicWrite: (input: Parameters<typeof service.atomicWrite>[0]) => {
-        if (input.path.absolute !== instructions) return service.atomicWrite(input);
-        writes += 1;
-        if (writes === 1) {
-          const hold = Effect.sync(notify).pipe(Effect.andThen(Effect.never));
-          return landed ? service.atomicWrite(input).pipe(Effect.andThen(hold)) : hold;
-        }
-        return landed
-          ? Effect.fail(new MachineFilesystemError({ operation: "write", path: input.path.absolute, message: "the process was killed" }))
-          : service.atomicWrite(input);
-      },
-    }))).pipe(Layer.provide(machineLayer(value)));
-    const fiber = Effect.runFork(synchronizeLocal(value.statePath, "apply", { noBackup: false, environment: environmentOf(value) }).pipe(
-      Effect.provide(layer(value, holding)),
-    ));
-    await started;
-    await Effect.runPromise(Fiber.interrupt(fiber));
-    const database = new DatabaseSync(value.statePath, { readOnly: true });
-    const run = database.prepare("SELECT phase FROM synchronization_runs").get();
-    const lastAction = database.prepare("SELECT state FROM action_journal ORDER BY sequence DESC LIMIT 1").get();
-    database.close();
-    expect(run?.phase).toBe("Interrupted");
-    expect(lastAction?.state).toBe(landed ? "running" : "interrupted");
-    const interruptedInstructions = readFileSync(instructions, "utf8");
-    if (landed) expect(interruptedInstructions).toContain("Prefer small diffs.");
-    else expect(interruptedInstructions).toBe("old instructions\n");
-    const [interruptedSnapshot] = snapshots(value);
-
-    await Effect.runPromise(abandonLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    const rowsAfterAbandon = takeoverRows(value);
-    const kept = join(value.folder, ".backups", interruptedSnapshot!);
-    const keptTree = tree(kept);
-
-    const retried = await sync(value, "apply");
-    expect(retried.outcome).toMatchObject({ outcome: "Converged" });
-    expect(retried.takeovers.map((entry) => entry.harness)).toEqual(expect.arrayContaining(["claude-code", "qwen"]));
-    expect(readFileSync(instructions, "utf8")).toContain("Prefer small diffs.");
-    expect(readFileSync(join(value.home, ".qwen", "QWEN.md"), "utf8")).toContain("Prefer small diffs.");
-    const retrySnapshot = join(value.folder, ".backups", snapshots(value).at(-1)!);
-    expect(retrySnapshot).not.toBe(kept);
-    expect(readFileSync(join(retrySnapshot, "qwen", ".qwen", "QWEN.md"), "utf8")).toBe("old qwen\n");
-    expect(readFileSync(join(retrySnapshot, "claude-code", ".claude", "CLAUDE.md"), "utf8")).toBe(interruptedInstructions);
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-
-    expect(rowsAfterAbandon.map((row) => row.harness)).toContain("amp");
-    expect(rowsAfterAbandon.map((row) => row.harness)).not.toContain("qwen");
-    expect(rowsAfterAbandon.some((row) => row.harness === "claude-code" && row.surface === "instructions")).toBe(false);
-    expect([...keptTree.keys()].some((path) => path.startsWith("qwen/"))).toBe(false);
-    expect(keptTree.get("amp/.config/amp/AGENTS.md")).toBe("old amp\n");
-    // CLAUDE.md's action started, so the abandoned run's snapshot keeps the
-    // only copy of its original content, even after the retry took it over.
-    expect(keptTree.get("claude-code/.claude/CLAUDE.md")).toBe("old instructions\n");
-    expect(readFileSync(join(kept, "claude-code", ".claude", "CLAUDE.md"), "utf8")).toBe("old instructions\n");
-  }, 120_000);
-
   it("refuses overlay and harness exclusion edits while the run lock is held", async () => {
     const value = fixture(["codex"]);
     const localPath = join(value.folder, "local", "local.jsonc");
@@ -1471,5 +1231,240 @@ describe("takeover snapshots", () => {
 
     expect((await restore(value)).outcome).toMatchObject({ outcome: "Converged" });
     expect(JSON.parse(readFileSync(claudeJsonPath, "utf8"))).toEqual({ mcpServers: null, theme: "dark" });
+  }, 60_000);
+
+  it("preserves original takeover snapshot when a multi-file first takeover fails partway and reuses it on retry", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "canonical notes\n");
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    write(join(targetDir, "SKILL.md"), "original pre-canonfig skill\n");
+    write(join(targetDir, "zeta.md"), "original pre-canonfig notes\n");
+    let failSecond = true;
+    const partialFailMachine = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) => {
+        if (failSecond && input.path.absolute.endsWith("zeta.md") && input.mutation.kind === "write") {
+          return Effect.fail(new MachineFilesystemError({
+            operation: "write skill file",
+            path: input.path.absolute,
+            message: "fixture file locked",
+          }));
+        }
+        return service.mutateWithinRoot(input);
+      },
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const first = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, partialFailMachine))));
+    expect(first.outcome).toMatchObject({ outcome: "Failed" });
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("original pre-canonfig notes\n");
+    expect(snapshots(value)).toHaveLength(1);
+    const [originalSnapshot] = snapshots(value);
+    expect(readFileSync(join(value.folder, ".backups", originalSnapshot!, "claude-code", ".claude", "skills", "deploy", "SKILL.md"), "utf8"))
+      .toBe("original pre-canonfig skill\n");
+    expect(takeoverRows(value)).toEqual([
+      expect.objectContaining({ harness: "claude-code", surface: "skills", snapshot: originalSnapshot, phase: "Reserved" }),
+    ]);
+
+    // Retrying finishes the takeover without capturing a second corrupted snapshot.
+    failSecond = false;
+    const retried = await sync(value, "apply");
+    expect(retried.outcome).toMatchObject({ outcome: "Converged" });
+    expect(snapshots(value)).toEqual([originalSnapshot]);
+    expect(takeoverRows(value)).toEqual([
+      expect.objectContaining({ harness: "claude-code", surface: "skills", snapshot: originalSnapshot, phase: "Owned" }),
+    ]);
+    expect((await restore(value, originalSnapshot)).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toBe("original pre-canonfig skill\n");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("original pre-canonfig notes\n");
+  }, 60_000);
+
+  it("resumes an interrupted directory update from partial per-entry progress without disabling drift detection", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v1\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    // Update two files in the already-owned skill directory, failing on the second.
+    write(join(value.folder, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy v2\n---\nDeploy v2.\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v2\n");
+    let failSecond = true;
+    const partialUpdateMachine = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) => {
+        if (failSecond && input.path.absolute.endsWith("zeta.md") && input.mutation.kind === "write") {
+          return Effect.fail(new MachineFilesystemError({
+            operation: "write skill file",
+            path: input.path.absolute,
+            message: "fixture partial failure",
+          }));
+        }
+        return service.mutateWithinRoot(input);
+      },
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const failed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, partialUpdateMachine))));
+    expect(failed.outcome).toMatchObject({ outcome: "Failed" });
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy v2.");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v1\n");
+
+    // Retrying converges cleanly from the partial state instead of reporting drift.
+    failSecond = false;
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v2\n");
+
+    // Genuine user edits are still caught as FollowerDrift.
+    write(join(targetDir, "zeta.md"), "user local edit\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v3\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+  }, 60_000);
+
+  it("resumes cleanly when killed after a directory file replacement lands but before its progress commit", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v1\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    // Publish v2 touching both SKILL.md and zeta.md. Allow SKILL.md to land on
+    // disk AFTER pendingEntry is persisted, then abort BEFORE the post-write
+    // progress commit runs.
+    write(join(value.folder, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy v2\n---\nDeploy v2.\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v2\n");
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    const abortAfterDiskWrite = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) =>
+        input.path.absolute.endsWith("SKILL.md") && input.mutation.kind === "write"
+          ? service.mutateWithinRoot(input).pipe(
+            Effect.andThen(Effect.fail(new MachineFilesystemError({
+              operation: "simulated kill after disk write before commit",
+              path: input.path.absolute,
+              message: "killed before progress commit",
+            }))),
+          )
+          : service.mutateWithinRoot(input),
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const killed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, abortAfterDiskWrite))));
+    expect(killed.outcome).toMatchObject({ outcome: "Failed" });
+    // SKILL.md already landed as v2 on disk while applied_resources still holds v1 + pendingEntry(SKILL.md -> v2).
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy v2.");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v1\n");
+
+    // Even if Source advances to v3 before retry, pendingEntry lets retry converge cleanly.
+    write(join(value.folder, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy v3\n---\nDeploy v3.\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v3\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy v3.");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v3\n");
+  }, 60_000);
+
+  it("resumes cleanly when killed after creating intermediate parent directories for a pending nested file", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    // Add a nested file docs/readme.md; simulate being killed after mkdir(docs)
+    // and before docs/readme.md lands on disk.
+    write(join(value.folder, "skills", "deploy", "docs", "readme.md"), "nested docs\n");
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    const abortAfterParentMkdir = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) =>
+        input.path.absolute.endsWith("readme.md") && input.mutation.kind === "write"
+          ? Effect.sync(() => {
+            mkdirSync(dirname(input.path.absolute), { recursive: true });
+          }).pipe(
+            Effect.andThen(Effect.fail(new MachineFilesystemError({
+              operation: "simulated kill after parent directory creation",
+              path: input.path.absolute,
+              message: "killed before nested leaf landed",
+            }))),
+          )
+          : service.mutateWithinRoot(input),
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const killed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, abortAfterParentMkdir))));
+    expect(killed.outcome).toMatchObject({ outcome: "Failed" });
+    expect(existsSync(join(targetDir, "docs"))).toBe(true);
+    expect(existsSync(join(targetDir, "docs", "readme.md"))).toBe(false);
+
+    // An extra user file inside docs/ still triggers FollowerDrift.
+    write(join(targetDir, "docs", "local.md"), "user file\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    rmSync(join(targetDir, "docs", "local.md"));
+
+    // Even if Source adds a shallower file (notes.md) before retry and that
+    // retry fails after writing notes.md and before reaching docs/readme.md,
+    // reconciled ownership of docs/ is retained so the next retry converges.
+    write(join(value.folder, "skills", "deploy", "notes.md"), "top-level notes\n");
+    const failBeforeNested = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) =>
+        input.path.absolute.endsWith("readme.md") && input.mutation.kind === "write"
+          ? Effect.fail(new MachineFilesystemError({
+            operation: "simulated kill before nested write after shallower write",
+            path: input.path.absolute,
+            message: "killed after notes.md landed",
+          }))
+          : service.mutateWithinRoot(input),
+    }))).pipe(Layer.provide(machineLayer(value)));
+    const secondInterrupted = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, failBeforeNested))));
+    expect(secondInterrupted.outcome).toMatchObject({ outcome: "Failed" });
+    expect(readFileSync(join(targetDir, "notes.md"), "utf8")).toBe("top-level notes\n");
+    expect(existsSync(join(targetDir, "docs", "readme.md"))).toBe(false);
+
+    // Without foreign files, the final retry finishes creating docs/readme.md cleanly.
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "notes.md"), "utf8")).toBe("top-level notes\n");
+    expect(readFileSync(join(targetDir, "docs", "readme.md"), "utf8")).toBe("nested docs\n");
+  }, 60_000);
+
+  it("cleans abandoned staging files inside managed directories on retry instead of reporting drift", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const strayStaging = join(value.home, ".claude", "skills", "deploy", ".cf-0123456789ab.tmp");
+    write(strayStaging, "abandoned staged write\n");
+
+    const planned = await sync(value, "plan");
+    expect(planned.plan?.actions.some((action) => action.kind === "drift-conflict")).toBe(false);
+    expect(existsSync(strayStaging)).toBe(true);
+
+    const applied = await sync(value, "apply");
+    expect(applied.outcome).toMatchObject({ outcome: "Converged" });
+    expect(existsSync(strayStaging)).toBe(false);
   }, 60_000);
 });

@@ -27,7 +27,7 @@ import {
   normalizeRelative,
   targetPath,
   type ResourceExecutionContext,
-} from "./resource-rollback.ts";
+} from "./resource-helpers.ts";
 import {
   InvalidArtifactError,
   InvalidExecutionPlanError,

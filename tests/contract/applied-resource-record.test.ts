@@ -10,14 +10,14 @@ import {
 import { removedResourceState, removedResourceVerification } from "../../src/synchronization/observation.ts";
 import { planRemoved } from "../../src/synchronization/resource-plans.ts";
 import type { DesiredResource } from "../../src/synchronization/synchronization.types.ts";
-import { actionProgressOutcome, blockedByPrerequisite, blockRunRollback, reduceActionResult, restoreAction, startActionProgress, withRollbackOutcome, type ActionResult } from "../../src/synchronization/executor.ts";
+import { actionProgressOutcome, blockedByPrerequisite, reduceActionResult, startActionProgress, type ActionResult } from "../../src/synchronization/executor.ts";
 
 describe("Action result transitions", () => {
   const run = Schema.decodeUnknownSync(RunId)("action-result-contract");
   const resource = Schema.decodeUnknownSync(ResourceId)("action-resource");
   it.each([
     [{ kind: "drift", drift: { resource, target: "/disposable/target", desiredDigest: "a".repeat(64), observedDigest: "b".repeat(64), lastAppliedDigest: "c".repeat(64) } }, "FollowerDrift"],
-    [{ kind: "failed", reason: "write failed", rollbackState: { _tag: "NotRequired" } }, "Failed"],
+    [{ kind: "failed", reason: "write failed" }, "Failed"],
   ] satisfies ReadonlyArray<readonly [ActionResult, string]>)("stops and never reports convergence after %j", (result, outcome) => {
     const progress = Effect.runSync(reduceActionResult(startActionProgress(new Set()), result));
     expect(actionProgressOutcome(run, progress).outcome).toBe(outcome);
@@ -50,30 +50,6 @@ describe("Action result transitions", () => {
     let progress = Effect.runSync(reduceActionResult(startActionProgress(new Set()), { kind: "verified" }));
     progress = Effect.runSync(reduceActionResult(progress, { kind: "verified", resource }));
     expect(actionProgressOutcome(run, progress)).toEqual({ outcome: "Converged", run, verified: [resource] });
-  });
-});
-
-describe("rollback completion", () => {
-  const run = Schema.decodeUnknownSync(RunId)("rollback-contract");
-  const action = Schema.decodeUnknownSync(ActionId)("inverse");
-  const resource = Schema.decodeUnknownSync(ResourceId)("owned-resource");
-  it.each(["physical", "ownership"] as const)("keeps %s failures incomplete at the public boundary", (phase) => {
-    const blocked = Effect.runSync(restoreAction(
-      phase === "physical" ? Effect.fail("inverse refused") : Effect.void,
-      phase === "ownership" ? Effect.fail("journal refused") : Effect.die("ownership must not run before the inverse"),
-    ));
-    expect(blocked).toMatchObject({ _tag: "Blocked", phase });
-    const rollback = blockRunRollback({ _tag: "Complete" }, {
-      action, resource,
-      state: { _tag: "Blocked", phase, reference: "/disposable/inverse" },
-    });
-    expect(withRollbackOutcome({ outcome: "Failed", run, reason: "stopped" }, rollback))
-      .toMatchObject({ rollbackIncomplete: true, failedRollbackResources: [resource] });
-  });
-  it("reports a completed inverse only after ownership commits", () => {
-    expect(Effect.runSync(restoreAction(Effect.void, Effect.void))).toEqual({ _tag: "Restored" });
-    expect(withRollbackOutcome({ outcome: "Failed", run, reason: "stopped" }, { _tag: "Complete" }))
-      .toMatchObject({ rollbackIncomplete: false, failedRollbackResources: [] });
   });
 });
 

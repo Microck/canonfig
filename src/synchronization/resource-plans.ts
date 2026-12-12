@@ -32,8 +32,8 @@ import type {
 import { binaryRecipeProblem } from "./binary-artifact.ts";
 
 export interface ResourceActionDraft {
-  readonly kind: Exclude<PlannedActionKind, "transfer-blob">;
-  readonly detail: Exclude<ActionDetail, { readonly kind: "transfer-blob" }>;
+  readonly kind: PlannedActionKind;
+  readonly detail: ActionDetail;
   readonly task?: Omit<PlannedAgentTask, "id"> | undefined;
 }
 
@@ -104,7 +104,7 @@ export const relativePathAncestors = (
   return ancestors;
 };
 
-const directoryDigest = sha256Hex("canonfig:directory");
+export const directoryDigest = sha256Hex("canonfig:directory");
 
 export const desiredDirectoryEntries = (
   desired: Extract<DesiredResource, { readonly kind: "directory" | "skill" }>,
@@ -1205,9 +1205,104 @@ const planRequireLocal = (context: ResourcePlanningContext): ReadonlyArray<Resou
   }];
 };
 
-const planRemovedResource = (
+const reconcilePendingDirectoryApplied = (
   context: ResourcePlanningContext,
+): ResourcePlanningContext => {
+  const applied = context.applied;
+  if (
+    applied?.ownership !== "DirectoryEntries"
+    || applied.pendingEntry === undefined
+    || context.observed.state !== "directory"
+  ) {
+    return context;
+  }
+  const pending = applied.pendingEntry;
+  const nextMode = pending.kind === "root-mode" ? pending.mode : applied.mode;
+  const entries = new Map(applied.ownedFiles.map((entry) => [entry.path, entry]));
+  if (pending.kind === "entry") {
+    if (pending.next === undefined) {
+      const prefix = `${pending.path}/`;
+      for (const key of entries.keys()) {
+        if (key === pending.path || key.startsWith(prefix)) entries.delete(key);
+      }
+    } else {
+      entries.set(pending.path, pending.next);
+    }
+  }
+  const nextOwnedFiles = [...entries.values()].sort((left, right) => compareText(left.path, right.path));
+  const nextDigest = directoryEntriesDigest(nextOwnedFiles);
+  const observed = context.resource.policy === "append-local"
+    ? (() => {
+      const claimed = new Set(
+        [...applied.ownedFiles, ...nextOwnedFiles].map((entry) => topLevelEntry(entry.path)),
+      );
+      return {
+        ...context.observed,
+        files: context.observed.files.filter((file) => claimed.has(topLevelEntry(file.path))),
+      };
+    })()
+    : context.observed;
+  if (
+    observed.mode === nextMode
+    && observedDirectoryDigest(observed, nextOwnedFiles) === nextDigest
+  ) {
+    return {
+      ...context,
+      applied: {
+        ...applied,
+        mode: nextMode,
+        digest: nextDigest,
+        ownedFiles: nextOwnedFiles,
+        pendingEntry: undefined,
+      },
+    };
+  }
+  // A nested write creates missing intermediate parent directories before
+  // publishing the leaf (and a nested removal deletes the leaf before pruning
+  // empty parents). Reconcile only empty ancestor directories of pending.path
+  // so an interruption between those steps resumes cleanly while any extra
+  // file inside them still triggers FollowerDrift.
+  if (pending.kind === "entry" && observed.mode === applied.mode) {
+    const baseFiles = pending.next === undefined ? nextOwnedFiles : applied.ownedFiles;
+    const pendingAncestors = relativePathAncestors([pending.path]);
+    const basePaths = new Set(baseFiles.map((entry) => entry.path));
+    const emptyPendingAncestors = presentObservedFiles(observed.files).filter((file) =>
+      file.objectKind === "directory"
+      && pendingAncestors.has(file.path)
+      && !basePaths.has(file.path)
+    );
+    if (emptyPendingAncestors.length > 0) {
+      const reconciledFiles = [
+        ...baseFiles,
+        ...emptyPendingAncestors.map((file) => ({
+          path: file.path,
+          digest: Schema.decodeUnknownSync(ContentDigestSchema)(file.digest),
+          executable: file.executable ?? true,
+          mode: file.mode ?? 0o700,
+          objectKind: "directory" as const,
+        })),
+      ].sort((left, right) => compareText(left.path, right.path));
+      const reconciledDigest = directoryEntriesDigest(reconciledFiles);
+      if (observedDirectoryDigest(observed, reconciledFiles) === reconciledDigest) {
+        return {
+          ...context,
+          applied: {
+            ...applied,
+            digest: reconciledDigest,
+            ownedFiles: reconciledFiles,
+            pendingEntry: undefined,
+          },
+        };
+      }
+    }
+  }
+  return context;
+};
+
+const planRemovedResource = (
+  rawContext: ResourcePlanningContext,
 ): ReadonlyArray<ResourceActionDraft> => {
+  const context = reconcilePendingDirectoryApplied(rawContext);
   const applied = context.applied;
   if (
     applied === undefined
@@ -1378,8 +1473,9 @@ const planLeaveAppendLocal = (
 
 /** Exhaustive Apply Policy dispatch. Transfer planning is intentionally absent. */
 export const planResource = (
-  context: ResourcePlanningContext,
+  rawContext: ResourcePlanningContext,
 ): ReadonlyArray<ResourceActionDraft> => {
+  const context = reconcilePendingDirectoryApplied(rawContext);
   const rootConflict = directoryRootConflict(context);
   if (rootConflict !== undefined) return [rootConflict];
   const memberConflict = directoryMemberConflict(context);

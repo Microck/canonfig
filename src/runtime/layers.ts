@@ -84,10 +84,7 @@ import { StateRepository } from "../state/state-repository.service.ts";
 import { SynchronizationLive } from "../synchronization/synchronization.layer.ts";
 import { Synchronization } from "../synchronization/synchronization.service.ts";
 import { runLockHolder, withRunLock } from "../synchronization/run-lock.ts";
-import {
-  followerConvergence,
-  openRunReport,
-} from "../synchronization/run-status.ts";
+import { followerConvergence } from "../synchronization/run-status.ts";
 import {
   defaultScheduledInvocation,
   FollowerConfigurationFields,
@@ -98,18 +95,12 @@ import {
   appliedFileChanges,
   clientReviewSteps,
 } from "../synchronization/client-review.ts";
+import { synchronizeFollower } from "../synchronization/follower-orchestration.ts";
 import {
-  abandonFollowerRunUnderLock,
-  recoverFollowerUnderLock,
-  synchronizeFollower,
-} from "../synchronization/follower-orchestration.ts";
-import {
-  abandonLocalUnderLock,
   folderOf,
   harnessesLocal,
   importLocal,
   overlaysLocal,
-  recoverLocalUnderLock,
   restoreLocal,
   synchronizeLocal,
 } from "../projection/sync.ts";
@@ -868,7 +859,7 @@ const followerCommandsLayer = (
             allVerificationsPassed,
             runEvidence === undefined
               ? "completed-run verification evidence is unavailable"
-              : `${runEvidence.passedVerifications}/${runEvidence.verifiedActions} journaled verifications passed`,
+              : `${runEvidence.passedVerifications}/${runEvidence.verifiedActions} verifications passed`,
           ),
           secondRunNoOp: runEvidence?.mutatingActions === 0,
           build: {
@@ -879,29 +870,6 @@ const followerCommandsLayer = (
         };
       });
 
-    // Select the journal owner under the same lock as the recovery operation.
-    const recoveryFollower = Effect.gen(function*() {
-      const open = yield* repository.listOpenRunFollowers();
-      if (open.includes(localProjectionFollower)) return localProjectionFollower;
-      const configuration = yield* repository.getFollowerSynchronizationConfiguration();
-      const current = configuration?.follower.id;
-      if (current !== undefined && open.includes(current)) return current;
-      if (open.length > 1) return yield* new CliCommandFailure({
-        category: "conflict-or-drift", message: "multiple interrupted Follower runs exist and none belongs to this enrollment",
-      });
-      return open[0] ?? current ?? localProjectionFollower;
-    });
-
-    const requireNoFollowerRun = (follower: FollowerSynchronizationConfiguration["follower"]["id"]) =>
-      Effect.gen(function*() {
-        if ((yield* mapFailure(repository.loadOpenRunIdentity(follower))) !== undefined) {
-          return yield* new CliCommandFailure({
-            category: "conflict-or-drift",
-            message: "this Follower has an interrupted sync; run 'canonfig recover' or 'canonfig abandon' before changing enrollment",
-          });
-        }
-      });
-
     const service: FollowerCommandsService = {
       enroll: (input) =>
         Effect.gen(function*() {
@@ -909,19 +877,9 @@ const followerCommandsLayer = (
             // would turn it into another Source's mirror. Checked before the
             // invitation is used, so it stays valid for another machine.
             yield* mapFailure(refuseOnSource(repository, "enroll as a Follower", dirname(statePath)));
-            // This machine's own projection becomes the follower's at
-            // enrollment (adoptLocalProjection below), so an unfinished
-            // local run has to be resolved first.
-            if ((yield* mapFailure(repository.loadOpenRunIdentity(localProjectionFollower))) !== undefined) {
-              return yield* new CliCommandFailure({
-                category: "conflict-or-drift",
-                message: "this machine has an unfinished local sync; run 'canonfig recover' or 'canonfig abandon', then enroll",
-              });
-            }
             let existing = yield* mapFailure(
               repository.getFollowerSynchronizationConfiguration(),
             );
-            if (existing !== undefined) yield* requireNoFollowerRun(existing.follower.id);
             yield* recoverStagedCredentials;
             if (existing !== undefined && existing.lifecycle._tag !== "Active") {
               const finished = yield* finishEnrollment(existing);
@@ -1154,7 +1112,6 @@ const followerCommandsLayer = (
               detail: "this machine is not enrolled; nothing was removed",
             });
           }
-          yield* requireNoFollowerRun(configuration.follower.id);
           yield* recoverStagedCredentials;
           if (configuration.lifecycle._tag !== "Unenrolling") {
             const state = yield* mapFailure(repository.loadState(configuration.follower.id));
@@ -1340,28 +1297,7 @@ const followerCommandsLayer = (
           })));
         }));
       },
-      abandon: () =>
-        mapFailure(withRunLock(statePath, "abandon", Effect.gen(function*() {
-          const follower = yield* recoveryFollower;
-          return follower === localProjectionFollower
-            ? yield* abandonLocalUnderLock(statePath)
-            : yield* abandonFollowerRunUnderLock(statePath, follower);
-        }).pipe(
-          Effect.provideService(StateRepository, repository),
-          Effect.provideService(MachineState, machine),
-        ))).pipe(Effect.map(payload)),
-      recover: () =>
-        mapFailure(withRunLock(statePath, "recover", Effect.gen(function*() {
-          const follower = yield* recoveryFollower;
-          return follower === localProjectionFollower
-            ? yield* recoverLocalUnderLock(statePath)
-            : yield* recoverFollowerUnderLock(statePath, follower);
-        }).pipe(
-          Effect.provideService(StateRepository, repository),
-          Effect.provideService(MachineState, machine),
-          Effect.provideService(Synchronization, synchronization),
-          Effect.provideService(ScheduleManager, schedules),
-        ))).pipe(Effect.flatMap(outcomePayload)),
+
       // A restore belongs to whoever projected the surfaces: the follower
       // identity once enrolled (enrollment re-keys local records), else this
       // machine's local projection.
@@ -1429,8 +1365,7 @@ const followerCommandsLayer = (
                   stateDirectory: join(dirname(statePath), "tunnel"),
                 }));
                 if (configuration === undefined) {
-                  const [recovery, lastRun, watcher] = yield* mapFailure(Effect.all([
-                    repository.loadRecovery(localProjectionFollower),
+                  const [lastRun, watcher] = yield* mapFailure(Effect.all([
                     repository.latestCompletedRun(localProjectionFollower),
                     runLockHolder(watcherLease),
                   ]));
@@ -1440,7 +1375,6 @@ const followerCommandsLayer = (
                   });
                   return {
                     machineRole,
-                    activeRecovery: recovery === undefined ? null : openRunReport(recovery, yield* runLockHolder(statePath)),
                     lastRun: lastRun ?? null,
                     watch: { state: watcher === undefined ? "not-running" : "running" },
                     fleetUpdate: yield* Effect.try({ try: () => readFleetUpdate(statePath), catch: (cause) => new CliCommandFailure({ category: "human-action-required", message: String(cause) }) }),
@@ -1454,10 +1388,11 @@ const followerCommandsLayer = (
                     tunnel: tunnelReport,
                   };
                 }
-                const [state, appliedResources, lastRun] = yield* Effect.all([
+                const [state, appliedResources, lastRun, hasIncompleteCommits] = yield* Effect.all([
                   mapFailure(repository.loadState(configuration.follower.id)),
                   mapFailure(repository.loadAppliedResources(configuration.follower.id)),
                   mapFailure(repository.latestCompletedRun(configuration.follower.id)),
+                  mapFailure(repository.hasIncompleteResourceCommits(configuration.follower.id)),
                 ]);
                 const revisions = [...new Set(
                   appliedResources.map((resource) => resource.revision),
@@ -1473,9 +1408,6 @@ const followerCommandsLayer = (
                   appliedRevisions: revisions,
                 }).pipe(Effect.provideService(MachineState, machine));
                 const receipt = yield* completionReceipt(configuration);
-                const openRun = state.activeRecovery === undefined
-                  ? undefined
-                  : openRunReport(state.activeRecovery, yield* runLockHolder(statePath));
                 return {
                   machineRole: {
                     role: "follower" as const,
@@ -1487,7 +1419,6 @@ const followerCommandsLayer = (
                   fleetUpdate: yield* Effect.try({ try: () => readFollowerFleet(statePath), catch: (cause) => new CliCommandFailure({ category: "human-action-required", message: String(cause) }) }),
                   enrollmentLifecycle: configuration.lifecycle._tag,
                   enrollmentRecovery: configuration.lifecycle._tag === "RollbackPending" ? rollbackRecoveryDetail : undefined,
-                  activeRecovery: openRun ?? null,
                   lastRun: lastRun ?? null,
                   lifecycle: {
                     ...lifecycle,
@@ -1495,8 +1426,14 @@ const followerCommandsLayer = (
                       ? { reached: false, detail: rollbackRecoveryDetail } : lifecycle.enrolled,
                     converged: followerConvergence(
                       lifecycle.converged,
-                      openRun,
-                      lastRun?.outcome.outcome,
+                      lastRun === undefined
+                        ? undefined
+                        : {
+                          revision: lastRun.revision,
+                          outcome: lastRun.outcome.outcome,
+                          completedAt: lastRun.completedAt,
+                        },
+                      hasIncompleteCommits,
                     ),
                   },
                   tunnel: tunnelReport,
@@ -1517,9 +1454,6 @@ const followerCommandsLayer = (
                     const base = {
                       ...state,
                       lastRun: (yield* mapFailure(repository.latestCompletedRun(follower))) ?? null,
-                      activeRecovery: state.activeRecovery === undefined
-                        ? null
-                        : openRunReport(state.activeRecovery, yield* runLockHolder(statePath)),
                     };
                     return receipt === undefined
                       ? base

@@ -2,7 +2,6 @@ import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -52,7 +51,7 @@ const folderHome = (): string => {
 };
 
 describe("local projection CLI", () => {
-  it("plans, applies, and restores a takeover with no recovery needed afterward", () => {
+  it("plans, applies, and restores a takeover cleanly", () => {
     const home = folderHome();
     const plan = invoke(home, ["--json", "sync", "--plan"]);
     expect(plan.status, plan.stdout + plan.stderr).toBe(0);
@@ -76,69 +75,7 @@ describe("local projection CLI", () => {
     expect(readFileSync(join(home, ".codex", "AGENTS.md"), "utf8")).toBe("my old codex instructions\n");
     expect(readFileSync(join(home, ".codex", "auth.json"), "utf8")).toBe("{\"token\":\"never touch\"}\n");
     expect(readFileSync(join(home, ".canonfig", "local", "local.jsonc"), "utf8")).toContain("codex");
-
-    for (const [command, message] of [
-      ["recover", "no interrupted local run is waiting for recovery"],
-      ["abandon", "no interrupted local run is open"],
-    ] as const) {
-      const result = invoke(home, ["--json", command]);
-      expect(result.status, result.stdout + result.stderr).toBe(2);
-      expect(json(result).message).toContain(message);
-    }
   }, 120_000);
-
-  it("finds an interrupted Follower run after enrollment is gone", () => {
-    const home = folderHome();
-    const applied = invoke(home, ["--json", "sync", "--apply"]);
-    expect(applied.status, applied.stdout + applied.stderr).toBe(0);
-
-    const database = new DatabaseSync(join(home, ".canonfig", "state.sqlite"));
-    try {
-      database.prepare("DELETE FROM deployment_receipts").run();
-      database.prepare(`
-        UPDATE synchronization_runs
-        SET follower_id = 'retired-follower', phase = 'Applying', outcome_json = NULL, completed_at = NULL
-      `).run();
-      const recover = invoke(home, ["--json", "recover"]);
-      expect(recover.status).not.toBe(0);
-      expect(json(recover).message).toContain("cannot be resumed");
-      expect(json(recover).message).toContain("Run 'canonfig abandon'");
-      expect(database.prepare("SELECT phase FROM synchronization_runs").get()).toMatchObject({ phase: "Applying" });
-
-      const abandon = invoke(home, ["--json", "abandon"]);
-      expect(abandon.status, abandon.stdout + abandon.stderr).toBe(0);
-      expect(database.prepare("SELECT phase FROM synchronization_runs").get()).toMatchObject({ phase: "Complete" });
-    } finally {
-      database.close();
-    }
-  });
-
-  it("reports the creating build before decoding a foreign local run", () => {
-    const home = folderHome();
-    const applied = invoke(home, ["--json", "sync", "--apply"]);
-    expect(applied.status, applied.stdout + applied.stderr).toBe(0);
-
-    const database = new DatabaseSync(join(home, ".canonfig", "state.sqlite"));
-    try {
-      database.prepare(`
-        UPDATE synchronization_runs
-        SET phase = 'Interrupted', creating_version = '7.1.6', plan_json = 'foreign plan'
-      `).run();
-      const staging = join(home, ".codex", ".cf-0123456789ab.tmp");
-      writeFileSync(staging, "unfinished staging");
-      for (const command of ["recover", "abandon"]) {
-        const refused = invoke(home, ["--json", command]);
-        expect(refused.status, refused.stdout + refused.stderr).toBe(4);
-        expect(json(refused).message).toContain("was created by canonfig 7.1.6");
-        expect(json(refused).message).toContain("run 'canonfig recover' with the creating build");
-      }
-      expect(readFileSync(staging, "utf8")).toBe("unfinished staging");
-      expect(database.prepare("SELECT phase, plan_json FROM synchronization_runs").get())
-        .toMatchObject({ phase: "Interrupted", plan_json: "foreign plan" });
-    } finally {
-      database.close();
-    }
-  });
 
   it("exits with Human Action Required when CODEX_HOME moved after takeover", () => {
     const home = folderHome();

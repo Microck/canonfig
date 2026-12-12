@@ -253,7 +253,7 @@ describe("canonfig export and import", () => {
     expect(readFileSync(archive)).toEqual(original);
   }, 60_000);
 
-  it("reconciles only the failed archive run's staging after cleanup was blocked", () => {
+  it("refuses replacement import cleanly when taking the backup snapshot is blocked and succeeds once unblocked", () => {
     const home = newHome();
     const folder = join(home, ".canonfig");
     const backupRoot = join(folder, ".backups");
@@ -266,26 +266,12 @@ describe("canonfig export and import", () => {
     const failed = invoke(home, ["import", "setup.tar.gz", "--replace"]);
     expect(failed.status, failed.stdout + failed.stderr).toBe(7);
     expect(failed.envelope.message).toContain("cannot take a takeover snapshot");
-    expect(failed.envelope.message).toContain("Run 'canonfig recover'");
     expect(readFileSync(join(folder, "AGENTS.md"), "utf8")).toBe("keep current contents\n");
 
-    const database = new DatabaseSync(join(folder, "state.sqlite"));
-    try {
-      const run = database.prepare("SELECT id, phase FROM synchronization_runs").get();
-      expect(run).toMatchObject({ phase: "Finalizing", id: expect.any(String) });
-      const ownStage = join(backupRoot, `.tmp-${sha256(Buffer.from(String(run?.id)))}`);
-      const otherStage = join(backupRoot, `.tmp-${sha256(Buffer.from("other-run"))}`);
-      rmSync(backupRoot);
-      write(join(ownStage, "partial"), "discard after preparation failure");
-      write(join(otherStage, "partial"), "another run's backup");
-      invoke(home, ["recover"]);
-      expect(database.prepare("SELECT phase FROM synchronization_runs").get()).toMatchObject({ phase: "Complete" });
-      expect(existsSync(ownStage)).toBe(false);
-      expect(readFileSync(join(otherStage, "partial"), "utf8")).toBe("another run's backup");
-      expect(readFileSync(join(folder, "AGENTS.md"), "utf8")).toBe("keep current contents\n");
-    } finally {
-      database.close();
-    }
+    rmSync(backupRoot);
+    const retried = invoke(home, ["import", "setup.tar.gz", "--replace"]);
+    expect(retried.status, retried.stdout + retried.stderr).toBe(0);
+    expect(readFileSync(join(folder, "AGENTS.md"), "utf8")).toBe("before export\n");
   }, 60_000);
 
   it("refuses an existing output without --force and an output outside home", () => {

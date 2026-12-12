@@ -3,7 +3,7 @@ import { Schema } from "effect";
 import { GuiArchiveDownload, GuiBackups, GuiHarnessReport, GuiLocalItems, GuiScheduleStatus, GuiSecrets, GuiSecretSummary, GuiSecretRemoval, GuiSecretSync, GuiSynchronizationResult, GuiWatchStatus } from "../../../../src/gui/contract/synchronization";
 import { GuiEnrollment, GuiInvitationInspection } from "../../../../src/gui/contract/enrollment";
 import { GuiOperationTicket, type GuiOperation } from "../../../../src/gui/contract/operations";
-import { GuiRequestError, type GuiSession, type GuiStatus, type WorkspaceBackend } from "../../gui-client";
+import { GuiRequestError, type GuiSession, type WorkspaceBackend } from "../../gui-client";
 import { LOCAL_CATEGORIES, type LocalItem } from "../../shared/metadata";
 import type { FollowerSlice } from "../workspace-types";
 import type { FollowerCommand, FollowerCommandState, FollowerLive } from "../follower-types";
@@ -66,7 +66,7 @@ function commandTransition(state: FollowerCommandState, event: CommandEvent): Fo
   throw new GuiRequestError({ category: "usage-or-configuration", exitCode: 2, message: `Cannot ${event.kind.toLowerCase()} while the follower command is ${state.kind}. Resume observation before starting another command.` });
 }
 
-export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, status: GuiStatus | undefined, reload: () => void): FollowerSlice {
+export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, reload: () => void): FollowerSlice {
   const follower = session.role === "follower";
   const harnesses = useLiveResource(backend, "/api/harnesses", GuiHarnessReport, session.role !== "unconfigured");
   const local = useLiveResource(backend, "/api/local/items", GuiLocalItems, session.role !== "unconfigured");
@@ -103,8 +103,6 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
   const excluded = [...(harnesses.data?.excluded ?? [])];
   const overlayItems = strings(config.overlays);
   const items = localItems(local.data);
-  const recovery = status?.activeRecovery;
-  const interrupted = recovery !== undefined && recovery !== null;
   const run = async (action: (signal: AbortSignal) => Promise<unknown>) => {
     let succeeded = false;
     await actions.run(async (signal) => {
@@ -214,8 +212,7 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
     tunnelUp: tunnel.data?.lifecycle === "running", secretsRefresh: { busy: actions.state.loading, updated: secretMessage },
     serviceInstalled: false, tunnelConfigured: tunnel.data !== null && tunnel.data.lifecycle !== "not-configured",
     plan: [], targetRevision: undefined, phase: uncertain ? "running" : command.kind === "Completed" && command.command === "apply" ? "done" : "plan", progress: undefined,
-    applyPlan: () => start("/api/sync/apply", "apply", "Apply changes", { planDigest }), driftOpen: false, interrupted,
-    recover: () => start("/api/recovery", "recover", "Recover update"), abandon: () => start("/api/recovery/abandon", "abandon", "Abandon update"),
+    applyPlan: () => start("/api/sync/apply", "apply", "Apply changes", { planDigest }), driftOpen: false,
     runs: [], humanAction: actions.state.error?.failure.category === "human-action-required", setHumanAction: check, appliedRevision: undefined,
     excluded, setExcluded: (update) => { const next = typeof update === "function" ? update(excluded) : update; void run(async (signal) => {
       for (const harness of new Set([...excluded, ...next])) {

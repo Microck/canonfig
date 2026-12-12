@@ -1,20 +1,23 @@
-import { Effect, Schema } from "effect";
-import { dirname, win32 } from "node:path";
+import { Clock, Effect, Schema } from "effect";
+import { dirname, posix, win32 } from "node:path";
 
 import { ToolRecipeRef } from "../domain/resource.ts";
-import type { PlannedAction } from "../domain/synchronization.ts";
+import {
+  createAppliedResourceRecord,
+  type AppliedDirectoryEntry,
+  type PlannedAction,
+} from "../domain/synchronization.ts";
 import type { MachineStateError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { FileIdentity, MachinePath } from "../machine/machine-state.types.ts";
+import { directoryEntriesDigest, sha256BytesHex } from "../profile/profile-codec.ts";
 import { installBinaryArtifact } from "./binary-artifact.ts";
 import { secretConfigMode } from "./config-codec.ts";
-import { relativePathAncestors } from "./resource-plans.ts";
+import { directoryDigest, relativePathAncestors } from "./resource-plans.ts";
 import {
   appendLocalOutput,
   artifact,
   authoredTargetGuard,
-  captureRollback,
-  captureStoredFile,
   configMergeContent,
   configRemovalContent,
   deepestPathFirst,
@@ -22,16 +25,12 @@ import {
   machinePathKey,
   normalizeRelative,
   readIfPresent,
-  rollbackPathSet,
-  sameTextSnapshot,
   targetPath,
-  textSnapshot,
   type PreparedResourceAction,
   type ResourceExecutionContext,
-} from "./resource-rollback.ts";
+} from "./resource-helpers.ts";
 import {
   ActionExecutionError,
-  InvalidArtifactError,
   InvalidExecutionPlanError,
   type SynchronizationExecutionInputError,
 } from "./synchronization.errors.ts";
@@ -41,49 +40,64 @@ export {
   assertAuthoredTargetPath,
   configMergeContent,
   configRemovalContent,
-  inspectRollbackTargets,
   machinePathKey,
-  restoreRollbackReference,
-  rollbackPreimages,
   type PreparedResourceAction,
   type ResourceExecutionContext,
-  type RollbackProjection,
-} from "./resource-rollback.ts";
+} from "./resource-helpers.ts";
 export { verifyResource, type ResourceVerification } from "./resource-verification.ts";
+
+const uniqueAncestorDirectories = (
+  paths: ReadonlyArray<MachinePath>,
+  root: MachinePath,
+): Effect.Effect<ReadonlyArray<MachinePath>, MachineStateError, MachineState> =>
+  Effect.gen(function*() {
+    const machine = yield* MachineState;
+    const pathLib = root.platform === "windows" ? win32 : posix;
+    const collected = new Map<string, MachinePath>([[machinePathKey(root), root]]);
+    const rootKey = machinePathKey(root);
+    for (const candidate of paths) {
+      let current = candidate;
+      for (;;) {
+        const key = machinePathKey(current);
+        collected.set(key, current);
+        if (key === rootKey) break;
+        const parentAbsolute = pathLib.dirname(current.absolute);
+        if (parentAbsolute === current.absolute) break;
+        const parent = yield* machine.normalizePath({ path: parentAbsolute });
+        if (machinePathKey(parent) === key) break;
+        current = parent;
+      }
+    }
+    return [...collected.values()];
+  });
 
 const prepareAppendLocal = (context: ResourceExecutionContext, target: string) =>
   Effect.gen(function*() {
+    const machine = yield* MachineState;
     const path = yield* targetPath(target);
-    yield* inspectTextTarget(path);
-    const rollback = yield* captureRollback(context, [path]);
-    const before = yield* textSnapshot(rollback.stored);
-    const { content, mode } = yield* appendLocalOutput(context, before, rollback.reference);
-    const execute = Effect.gen(function*() {
+    const compute = Effect.gen(function*() {
       yield* inspectTextTarget(path);
-      const current = yield* captureStoredFile(path, context.limits.maximumFileBytes);
-      if (!sameTextSnapshot(current, before)) {
-        return yield* new InvalidExecutionPlanError({ message: `append-local target changed while preparing: ${target}. Replan synchronization.` });
-      }
-      const machine = yield* MachineState;
+      const currentBytes = yield* readIfPresent(path, context.limits.maximumFileBytes);
+      const existingMode = currentBytes === undefined
+        ? undefined
+        : (yield* machine.permissions(path)).mode;
+      const output = yield* appendLocalOutput(context, path, currentBytes, existingMode);
+      return { currentBytes, ...output };
+    });
+    yield* compute;
+    const execute = Effect.gen(function*() {
+      const { currentBytes, content, mode } = yield* compute;
       if (content === undefined) {
-        if (current.state !== "absent") yield* machine.removeFile({ path});
+        if (currentBytes !== undefined) yield* machine.removeFile({ path });
         return;
       }
       yield* machine.atomicWrite({ path, content, mode });
     });
-    return { rollbackReference: rollback.reference, execute, rollback: rollback.restore };
+    return { execute } satisfies PreparedResourceAction;
   });
 
 type WriteFileDetail = Extract<PlannedAction["detail"], { readonly kind: "write-file" }>;
 
-/**
- * Write one file. Its rollback touches the target only to undo what this
- * write did there, judged from the write's own result rather than from
- * whether it returned: a no-replace write that found the name taken
- * published nothing and leaves that file alone, and a target that was absent
- * is removed only while the name still refers to the file this write
- * published, so a file another process put there is never deleted.
- */
 const prepareWrite = (
   context: ResourceExecutionContext,
   detail: WriteFileDetail,
@@ -96,12 +110,7 @@ const prepareWrite = (
     }
     if (transition.kind !== "whole-file") return yield* prepareAppendLocal(context, detail.target);
     const path = yield* targetPath(detail.target);
-    const rollback = yield* captureRollback(context, [path]);
     const symlinkTo = context.desired.kind === "file" ? context.desired.symlinkTo : undefined;
-    // The file this write put at `path`: atomicWrite's result, or the file
-    // named by an error raised after publication. Undefined while nothing
-    // was published.
-    let published: FileIdentity | undefined;
     const execute = Effect.gen(function*() {
       const machine = yield* MachineState;
       if (symlinkTo !== undefined) {
@@ -109,43 +118,16 @@ const prepareWrite = (
         return;
       }
       const content = yield* artifact(context.artifacts, detail.digest);
-      published = yield* machine.atomicWrite({
+      yield* machine.atomicWrite({
         path,
         content,
         mode: context.desired.kind === "file"
           ? context.desired.mode ?? (context.desired.executable ? 0o700 : 0o600)
           : undefined,
         noReplace: detail.noReplace,
-      }).pipe(
-        Effect.tapErrorTag("UnconfirmedPublicationError", (error) =>
-          Effect.sync(() => {
-            published = error.published;
-          })
-        ),
-      );
+      });
     });
-    const undo = Effect.suspend(() => {
-      // A symlink write reports no identity, so it is undone as captured.
-      if (symlinkTo !== undefined) return rollback.restore;
-      const written = published;
-      if (rollback.stored[0]?.state === "absent") {
-        const removeWritten = written === undefined
-          ? Effect.void
-          : Effect.gen(function*() {
-            const machine = yield* MachineState;
-            yield* machine.removeFile({ path, identity: written });
-          });
-        return removeWritten.pipe(Effect.andThen(rollback.removeCreatedParents));
-      }
-      // A no-replace write never touches the target before it publishes.
-      if (detail.noReplace === true && written === undefined) return rollback.removeCreatedParents;
-      return rollback.restore;
-    });
-    return {
-      rollbackReference: rollback.reference,
-      execute,
-      rollback: undo,
-    };
+    return { execute };
   });
 
 const prepareConfig = (
@@ -163,7 +145,6 @@ const prepareConfig = (
     const path = yield* targetPath(target);
     const currentBytes = yield* readIfPresent(path, context.limits.maximumFileBytes);
     const content = yield* configMergeContent(context, context.desired, target, keys, removes, currentBytes);
-    const rollback = yield* captureRollback(context, [path]);
     // A config write always replaces the file with a private one (0600, a
     // private ACL on Windows); a file holding secrets names that mode itself
     // rather than leaning on the default.
@@ -172,11 +153,7 @@ const prepareConfig = (
       const machine = yield* MachineState;
       yield* machine.atomicWrite({ path, content, mode });
     });
-    return {
-      rollbackReference: rollback.reference,
-      execute,
-      rollback: rollback.restore,
-    };
+    return { execute };
   });
 
 const prepareMirror = (
@@ -228,11 +205,108 @@ const prepareMirror = (
         );
       }
     }
-    const rollback = yield* captureRollback(context, [root, ...paths], root);
     const execute = Effect.gen(function*() {
       const activeMachine = yield* MachineState;
       const rootMode = desired.mode ?? 0o700;
       const traversableRootMode = rootMode | 0o700;
+      const priorApplied = context.applied?.ownership === "DirectoryEntries"
+        ? context.applied
+        : undefined;
+      const currentEntries = priorApplied === undefined || context.onPartialApplied === undefined
+        ? undefined
+        : new Map<string, AppliedDirectoryEntry>(
+          priorApplied.ownedFiles.map((entry) => [entry.path, entry]),
+        );
+      let currentRootMode = priorApplied?.mode;
+      type PendingEntry = Parameters<typeof createAppliedResourceRecord>[0]["pendingEntry"];
+      const persistProgress = (pendingEntry?: PendingEntry) => {
+        if (currentEntries === undefined || priorApplied === undefined || context.onPartialApplied === undefined) {
+          return Effect.void;
+        }
+        const entries = [...currentEntries.values()].sort((left, right) => left.path.localeCompare(right.path));
+        const digest = directoryEntriesDigest(entries);
+        return Clock.currentTimeMillis.pipe(
+          Effect.flatMap((milliseconds) => {
+            const record = createAppliedResourceRecord({
+              resource: context.resource,
+              revision: priorApplied.revision,
+              digest,
+              appliedAt: new Date(milliseconds).toISOString(),
+              desired: currentRootMode === undefined ? desired : { ...desired, mode: currentRootMode },
+              ownedFiles: entries,
+              pendingEntry,
+            });
+            return record === undefined ? Effect.void : context.onPartialApplied!(record);
+          }),
+        );
+      };
+      // If a previous run was killed after publishing a pending entry and
+      // before its post-mutation commit, reconcile that single entry into
+      // currentEntries before persisting further partial progress.
+      if (currentEntries !== undefined && priorApplied?.pendingEntry !== undefined) {
+        const pending = priorApplied.pendingEntry;
+        if (pending.kind === "root-mode") {
+          const observedRootMode = yield* activeMachine.permissions(root).pipe(
+            Effect.map((perm) => perm.mode),
+            Effect.catchTag("MachineFilesystemError", () => Effect.succeed(undefined)),
+          );
+          if (observedRootMode === pending.mode) currentRootMode = pending.mode;
+        } else {
+          const pendingPath = yield* normalizeRelative(root, pending.path);
+          const inspected = yield* activeMachine.inspectPath(pendingPath).pipe(
+            Effect.catchTag("MachineFilesystemError", (error) =>
+              error.message.includes("ENOENT") ? Effect.succeed(undefined) : Effect.fail(error)),
+          );
+          if (pending.next === undefined) {
+            if (inspected === undefined) {
+              const prefix = `${pending.path}/`;
+              for (const key of currentEntries.keys()) {
+                if (key === pending.path || key.startsWith(prefix)) currentEntries.delete(key);
+              }
+            }
+          } else if (inspected !== undefined && inspected.kind === pending.next.objectKind) {
+            if (pending.next.objectKind === "directory") {
+              const mode = (yield* activeMachine.permissions(pendingPath)).mode;
+              if (mode === pending.next.mode) currentEntries.set(pending.path, pending.next);
+            } else if (pending.next.objectKind === "symlink") {
+              const target = yield* activeMachine.readSymlink(pendingPath).pipe(
+                Effect.catchTag("MachineFilesystemError", () => Effect.succeed(undefined)),
+              );
+              if (target === pending.next.symlinkTo) currentEntries.set(pending.path, pending.next);
+            } else {
+              const bytes = yield* readIfPresent(pendingPath, context.limits.maximumFileBytes);
+              const mode = (yield* activeMachine.permissions(pendingPath)).mode;
+              if (bytes !== undefined && sha256BytesHex(bytes) === pending.next.digest && mode === pending.next.mode) {
+                currentEntries.set(pending.path, pending.next);
+              }
+            }
+          }
+          // Retain ownership of any intermediate parent directories created
+          // for pending.path (or left behind before pruning) so a retry that
+          // writes a shallower file first cannot drop them if interrupted again.
+          if (pending.next === undefined || !currentEntries.has(pending.path)) {
+            for (const ancestor of relativePathAncestors([pending.path])) {
+              if (currentEntries.has(ancestor)) continue;
+              const ancestorPath = yield* normalizeRelative(root, ancestor);
+              const ancestorKind = yield* activeMachine.inspectPath(ancestorPath).pipe(
+                Effect.catchTag("MachineFilesystemError", (error) =>
+                  error.message.includes("ENOENT") ? Effect.succeed(undefined) : Effect.fail(error)),
+              );
+              if (ancestorKind?.kind === "directory") {
+                const permissions = yield* activeMachine.permissions(ancestorPath);
+                currentEntries.set(ancestor, {
+                  path: ancestor,
+                  digest: directoryDigest,
+                  executable: permissions.executableByOwner,
+                  mode: permissions.mode,
+                  objectKind: "directory",
+                });
+              }
+            }
+          }
+        }
+        yield* persistProgress();
+      }
       const rootKind = yield* activeMachine.inspectPath(root).pipe(
         Effect.catchTag("MachineFilesystemError", (error) =>
           error.message.includes("ENOENT") ? Effect.succeed(undefined) : Effect.fail(error)),
@@ -240,8 +314,15 @@ const prepareMirror = (
       if (rootKind !== undefined && rootKind.kind !== "directory") {
         yield* activeMachine.removeFile({ path: root });
       }
+      if (currentRootMode !== undefined && currentRootMode !== traversableRootMode) {
+        yield* persistProgress({ kind: "root-mode", mode: traversableRootMode });
+      }
       yield* activeMachine.ensureDirectory({ path: root, mode: traversableRootMode });
       yield* activeMachine.setPermissions({ path: root, mode: traversableRootMode });
+      if (currentRootMode !== undefined && currentRootMode !== traversableRootMode) {
+        currentRootMode = traversableRootMode;
+        yield* persistProgress();
+      }
       const rootIdentity = (yield* activeMachine.inspectPath(root)).identity;
       const orderedDirectories = [...desiredDirectories.values()].sort((left, right) =>
         left.path.split("/").length - right.path.split("/").length
@@ -266,16 +347,24 @@ const prepareMirror = (
         if (current?.kind === "directory") {
           if (current.identity !== undefined) directoryIdentities.set(relative, current.identity);
           const permissions = yield* activeMachine.permissions(path);
-          // Only surviving implicit directories keep their previous mode. A
-          // desired file or symlink at this path replaces the directory below;
-          // chmod after replacement would overwrite file intent or follow a link.
           if (!desiredDirectories.has(relative) && !removedPaths.has(relative)
             && !desiredByPath.has(relative)) {
             preservedAncestorModes.set(relative, permissions.mode);
           }
           const writableMode = permissions.mode | 0o700;
           if (writableMode !== permissions.mode) {
+            const existing = currentEntries?.get(relative);
+            const nextEntry = existing !== undefined && existing.objectKind === "directory"
+              ? { ...existing, executable: true, mode: writableMode }
+              : undefined;
+            if (nextEntry !== undefined) {
+              yield* persistProgress({ kind: "entry", path: relative, next: nextEntry });
+            }
             yield* activeMachine.setPermissions({ path, identity: current.identity, mode: writableMode });
+            if (nextEntry !== undefined) {
+              currentEntries!.set(relative, nextEntry);
+              yield* persistProgress();
+            }
           }
         }
       }
@@ -283,19 +372,44 @@ const prepareMirror = (
         right.split("/").length - left.split("/").length
       );
       for (const relative of orderedRemoves) {
+        if (currentEntries !== undefined) {
+          yield* persistProgress({ kind: "entry", path: relative });
+        }
         yield* activeMachine.mutateWithinRoot({
           root,
           path: byRelative.get(relative)!,
           mutation: { kind: "remove" },
         });
+        if (currentEntries !== undefined) {
+          const prefix = `${relative}/`;
+          for (const key of currentEntries.keys()) {
+            if (key === relative || key.startsWith(prefix)) currentEntries.delete(key);
+          }
+          yield* persistProgress();
+        }
       }
       for (const directory of orderedDirectories) {
+        const widenedMode = directory.mode | 0o700;
+        const nextDirEntry: AppliedDirectoryEntry = {
+          path: directory.path,
+          digest: directoryDigest,
+          executable: true,
+          mode: widenedMode,
+          objectKind: "directory",
+        };
+        if (currentEntries !== undefined) {
+          yield* persistProgress({ kind: "entry", path: directory.path, next: nextDirEntry });
+        }
         const prepared = yield* activeMachine.mutateWithinRoot({
           root,
           path: byRelative.get(directory.path)!,
-          mutation: { kind: "directory", mode: directory.mode | 0o700 },
+          mutation: { kind: "directory", mode: widenedMode },
         });
         if (prepared) directoryIdentities.set(directory.path, prepared);
+        if (currentEntries !== undefined) {
+          currentEntries.set(directory.path, nextDirEntry);
+          yield* persistProgress();
+        }
       }
       const orderedAdds = adds
         .filter((relative) => !desiredDirectories.has(relative))
@@ -305,6 +419,17 @@ const prepareMirror = (
         );
       for (const relative of orderedAdds) {
         const desiredFile = desiredByPath.get(relative)!;
+        const nextFileEntry: AppliedDirectoryEntry = {
+          path: relative,
+          digest: desiredFile.digest,
+          executable: desiredFile.executable,
+          mode: desiredFile.mode,
+          objectKind: desiredFile.symlinkTo === undefined ? "regular" : "symlink",
+          symlinkTo: desiredFile.symlinkTo,
+        };
+        if (currentEntries !== undefined) {
+          yield* persistProgress({ kind: "entry", path: relative, next: nextFileEntry });
+        }
         yield* activeMachine.mutateWithinRoot({
           root,
           path: byRelative.get(relative)!,
@@ -316,6 +441,10 @@ const prepareMirror = (
             }
             : { kind: "symlink", target: desiredFile.symlinkTo },
         });
+        if (currentEntries !== undefined) {
+          currentEntries.set(relative, nextFileEntry);
+          yield* persistProgress();
+        }
       }
       const finalDirectoryModes = deepestPathFirst(
         [
@@ -325,19 +454,37 @@ const prepareMirror = (
         (directory) => directory.path,
       );
       for (const directory of finalDirectoryModes) {
+        const existing = currentEntries?.get(directory.path);
+        const nextEntry = existing !== undefined && existing.objectKind === "directory"
+          ? {
+            ...existing,
+            executable: (directory.mode & 0o100) !== 0,
+            mode: directory.mode,
+          }
+          : undefined;
+        if (nextEntry !== undefined) {
+          yield* persistProgress({ kind: "entry", path: directory.path, next: nextEntry });
+        }
         yield* activeMachine.setPermissions({
           path: byRelative.get(directory.path)!,
           identity: directoryIdentities.get(directory.path),
           mode: directory.mode,
         });
+        if (nextEntry !== undefined) {
+          currentEntries!.set(directory.path, nextEntry);
+          yield* persistProgress();
+        }
+      }
+      if (currentRootMode !== undefined && currentRootMode !== rootMode) {
+        yield* persistProgress({ kind: "root-mode", mode: rootMode });
       }
       yield* activeMachine.setPermissions({ path: root, identity: rootIdentity, mode: rootMode });
+      if (currentRootMode !== undefined && currentRootMode !== rootMode) {
+        currentRootMode = rootMode;
+        yield* persistProgress();
+      }
     });
-    return {
-      rollbackReference: rollback.reference,
-      execute,
-      rollback: rollback.restore,
-    };
+    return { execute };
   });
 
 const prepareRemoval = (
@@ -349,34 +496,28 @@ const prepareRemoval = (
       case "file": {
         if (context.resource.policy === "append-local") return yield* prepareAppendLocal(context, detail.target);
         const path = yield* targetPath(detail.target);
-        const rollback = yield* captureRollback(context, [path]);
         const execute = Effect.gen(function*() {
           const machine = yield* MachineState;
-          yield* machine.removeFile({ path}).pipe(
+          yield* machine.removeFile({ path }).pipe(
             Effect.catchTag("MachineFilesystemError", (error) =>
               error.message.includes("ENOENT") ? Effect.void : Effect.fail(error)
             ),
           );
         });
-        return { rollbackReference: rollback.reference, execute, rollback: rollback.restore };
+        return { execute };
       }
       case "config": {
         if (context.resource.policy === "replace") {
           const path = yield* targetPath(detail.target);
-          const rollback = yield* captureRollback(context, [path]);
           const execute = Effect.gen(function*() {
             const machine = yield* MachineState;
-            yield* machine.removeFile({ path}).pipe(
+            yield* machine.removeFile({ path }).pipe(
               Effect.catchTag("MachineFilesystemError", (error) =>
                 error.message.includes("ENOENT") ? Effect.void : Effect.fail(error)
               ),
             );
           });
-          return {
-            rollbackReference: rollback.reference,
-            execute,
-            rollback: rollback.restore,
-          };
+          return { execute };
         }
         if (context.desired.kind !== "config") {
           return yield* new InvalidExecutionPlanError({
@@ -385,7 +526,6 @@ const prepareRemoval = (
         }
         const config = context.desired;
         const path = yield* targetPath(detail.target);
-        const rollback = yield* captureRollback(context, [path]);
         const execute = Effect.gen(function*() {
           const currentBytes = yield* readIfPresent(
             path,
@@ -402,7 +542,7 @@ const prepareRemoval = (
           const machine = yield* MachineState;
           yield* machine.atomicWrite({ path, content });
         });
-        return { rollbackReference: rollback.reference, execute, rollback: rollback.restore };
+        return { execute };
       }
       case "directory":
       case "skill": {
@@ -416,10 +556,9 @@ const prepareRemoval = (
           detail.paths,
           (path) => normalizeRelative(root, path),
         );
-        const rollback = yield* captureRollback(context, [root, ...paths], root);
         const execute = Effect.gen(function*() {
           const machine = yield* MachineState;
-          const parentPaths = yield* rollbackPathSet(
+          const parentPaths = yield* uniqueAncestorDirectories(
             paths.map((path): MachinePath => ({
               platform: path.platform,
               absolute: path.platform === "windows"
@@ -492,19 +631,13 @@ const prepareRemoval = (
           if (restorationResult._tag === "Failure") {
             return yield* Effect.fail(restorationResult.failure);
           }
-          // The root is the resource's target, so once its owned paths are
-          // gone an empty root goes too. Leaving it made a later
-          // resource at the same target observe an empty directory it had no
-          // record of, which planned as Follower Drift. A root that still
-          // holds entries holds someone else's files and stays. Rollback
-          // captured the root, so it recreates it.
-          yield* machine.removeEmptyDirectory({ path: root}).pipe(
+          yield* machine.removeEmptyDirectory({ path: root }).pipe(
             Effect.catchTag("MachineFilesystemError", (error) =>
               /\b(?:ENOTEMPTY|EEXIST|ENOENT)\b/u.test(error.message) ? Effect.void : Effect.fail(error)
             ),
           );
         });
-        return { rollbackReference: rollback.reference, execute, rollback: rollback.restore };
+        return { execute };
       }
       case "tool":
       case "credential":
@@ -514,7 +647,7 @@ const prepareRemoval = (
     }
   });
 
-/** Prepare deterministic work. Preparation stores rollback material before owned-file mutation. */
+/** Prepare deterministic work. Authored targets are verified against home containment before mutation. */
 export const prepareResourceAction = (
   context: ResourceExecutionContext,
 ): Effect.Effect<PreparedResourceAction, SynchronizationExecutionInputError | MachineStateError, MachineState> => {
@@ -522,25 +655,9 @@ export const prepareResourceAction = (
   if (guard === undefined) return prepareAction(context);
   return guard.pipe(
     Effect.flatMap(() => prepareAction(context)),
-    Effect.map((prepared) => {
-      let changedTarget: string | undefined;
-      const execute = guard.pipe(
-        Effect.andThen(prepared.execute),
-        Effect.tapError((error) => Effect.sync(() => {
-          if (error._tag === "UnconfirmedPublicationError" && error.state === "replaced") {
-            changedTarget = error.path;
-          }
-        })),
-      );
-      const undo = prepared.rollback;
-      const rollback = undo === undefined ? undefined : Effect.suspend(() =>
-        changedTarget === undefined
-          ? guard.pipe(Effect.andThen(undo))
-          : Effect.fail(new InvalidExecutionPlanError({
-            message: `Refused to overwrite a replacement at ${changedTarget}. Inspect the retained rollback snapshot before recovering.`,
-          })));
-      return { ...prepared, execute, rollback };
-    }),
+    Effect.map((prepared) => ({
+      execute: guard.pipe(Effect.andThen(prepared.execute)),
+    })),
   );
 };
 
@@ -583,17 +700,6 @@ const prepareAction = (
           detail.replaces,
         ).pipe(Effect.andThen(confirmInstalledVersion(context, detail))),
       });
-    case "transfer-blob":
-      return artifact(context.artifacts, detail.blob).pipe(
-        Effect.flatMap((content) =>
-          content.byteLength === detail.bytes
-            ? Effect.succeed({ execute: Effect.void })
-            : Effect.fail(new InvalidArtifactError({
-              digest: detail.blob,
-              message: `artifact size was ${content.byteLength}, expected ${detail.bytes}`,
-            }))
-        ),
-      );
     case "no-op":
     case "verify-only":
       return Effect.succeed({ execute: Effect.void });

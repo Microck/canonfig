@@ -285,15 +285,8 @@ export interface SynchronizationRunInput {
    */
   readonly agent?: SynchronizationAgentConfiguration | undefined;
   readonly agentResolution?: AgentResolution["Service"] | undefined;
+  /** Called immediately before an action begins mutating disk for a resource. */
+  readonly onMutationStarted?: ((resource: ResourceId) => void) | undefined;
 }
 
-/** Hydrated immutable inputs needed to resume one persisted follower run. */
-export interface SynchronizationRecoveryInput {
-  readonly follower: FollowerId;
-  readonly revision: PlanningRevision;
-  readonly artifacts: ReadonlyArray<SynchronizationArtifact>;
-  readonly knownSecrets?: ReadonlyArray<string> | undefined;
-  readonly limits?: Partial<SynchronizationExecutionLimits> | undefined;
-  readonly agent?: SynchronizationAgentConfiguration | undefined;
-  readonly agentResolution?: AgentResolution["Service"] | undefined;
-}
+

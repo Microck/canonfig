@@ -162,7 +162,6 @@ export interface PlannedAction {
 
 export type PlannedActionKind =
   | "no-op"
-  | "transfer-blob"
   | "write-file"
   | "write-config"
   | "mirror-directory"
@@ -183,7 +182,6 @@ export type ActionDetail =
      */
     readonly versionNotice?: string | undefined;
   }
-  | { readonly kind: "transfer-blob"; readonly blob: string; readonly bytes: number }
   | {
     readonly kind: "write-file";
     readonly target: string;
@@ -297,8 +295,6 @@ export type SynchronizationOutcome =
     readonly outcome: "Failed";
     readonly run: RunId;
     readonly reason: string;
-    readonly rollbackIncomplete?: boolean;
-    readonly failedRollbackResources?: ReadonlyArray<ResourceId>;
     /**
      * A no-replace write found this target taken by a file that appeared
      * after planning; that write published nothing and left the file alone.
@@ -390,7 +386,6 @@ export interface AppliedDirectoryEntry {
 
 export const PlannedActionKindSchema = Schema.Literals([
   "no-op",
-  "transfer-blob",
   "write-file",
   "write-config",
   "mirror-directory",
@@ -440,11 +435,6 @@ export const ActionDetailSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("no-op"),
         versionNotice: Schema.optional(Schema.NonEmptyString),
-  }),
-  Schema.Struct({
-    kind: Schema.Literal("transfer-blob"),
-    blob: BlobId,
-    bytes: Schema.Natural,
   }),
   Schema.Struct({
     kind: Schema.Literal("write-file"),
@@ -592,8 +582,6 @@ export const SynchronizationOutcomeSchema = Schema.Union([
     outcome: Schema.Literal("Failed"),
     run: RunId,
     reason: Schema.NonEmptyString,
-    rollbackIncomplete: Schema.optional(Schema.Boolean),
-    failedRollbackResources: Schema.optional(Schema.Array(ResourceIdSchema)),
     occupiedTarget: Schema.optional(Schema.NonEmptyString),
   }),
   Schema.Struct({
@@ -704,6 +692,29 @@ export const AppliedResourceRecordSchema = Schema.Union([
         ? { path: ["symlinkTo"], issue: "only a symlink entry must name its target" }
         : undefined
     ))),
+    /** Single in-flight directory mutation persisted before disk publication so a crash before commit reconciles without weakening drift checks. */
+    pendingEntry: Schema.optional(Schema.Union([
+      Schema.Struct({
+        kind: Schema.Literal("entry"),
+        path: Schema.NonEmptyString,
+        next: Schema.optional(Schema.Struct({
+          path: Schema.NonEmptyString,
+          digest: ContentDigest,
+          executable: Schema.Boolean,
+          mode: Schema.Int,
+          objectKind: Schema.Literals(["regular", "directory", "symlink"]),
+          symlinkTo: Schema.optional(Schema.NonEmptyString),
+        }).check(Schema.makeFilter((entry) =>
+          (entry.objectKind === "symlink") !== (entry.symlinkTo !== undefined)
+            ? { path: ["symlinkTo"], issue: "only a symlink entry must name its target" }
+            : undefined
+        ))),
+      }),
+      Schema.Struct({
+        kind: Schema.Literal("root-mode"),
+        mode: Schema.Int,
+      }),
+    ])),
   }).check(Schema.makeFilter((record) =>
     record.kind === "skill" && record.policy !== "replace" && record.policy !== "replace-if-unmodified"
       ? { path: ["policy"], issue: "skill ownership requires replace or replace-if-unmodified" }
@@ -735,6 +746,10 @@ export const createAppliedResourceRecord = (input: {
   readonly appliedAt: string;
   readonly desired: DesiredResource;
   readonly ownedFiles?: ReadonlyArray<AppliedDirectoryEntry> | undefined;
+  readonly pendingEntry?:
+    | { readonly kind: "entry"; readonly path: string; readonly next?: AppliedDirectoryEntry | undefined }
+    | { readonly kind: "root-mode"; readonly mode: number }
+    | undefined;
   readonly ownedKeys?: ReadonlyArray<string> | undefined;
 }): AppliedResourceRecord | undefined => {
   const { desired, resource } = input;
@@ -762,8 +777,17 @@ export const createAppliedResourceRecord = (input: {
           mode: desired.mode,
         });
     case "directory":
-    case "skill":
-      return decodeAppliedResourceRecord({ ...common, ownership: "DirectoryEntries", mode: desired.mode, ownedFiles: input.ownedFiles });
+    case "skill": {
+      const base = {
+        ...common,
+        ownership: "DirectoryEntries" as const,
+        mode: desired.mode,
+        ownedFiles: input.ownedFiles,
+      };
+      return decodeAppliedResourceRecord(
+        input.pendingEntry === undefined ? base : { ...base, pendingEntry: input.pendingEntry },
+      );
+    }
     case "config":
       return decodeAppliedResourceRecord({
         ...common, ownership: "ConfigKeys", ownedKeys: input.ownedKeys, configFormat: desired.format, holdsSecrets: desired.holdsSecrets,

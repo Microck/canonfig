@@ -1,16 +1,12 @@
-import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import {
   chmodSync,
-  closeSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -148,7 +144,7 @@ const persisted = (database: string) => {
     return connection.prepare(`
       SELECT
         (SELECT COUNT(*) FROM profile_revisions) AS revisions,
-        (SELECT COUNT(*) FROM resource_blob_manifests) AS blobs,
+        (SELECT COUNT(*) FROM revision_blobs) AS blobs,
         (SELECT COUNT(*) FROM revision_approvals) AS approvals
     `).get();
   } finally {
@@ -497,68 +493,4 @@ describe("publishing the Canonical Folder", () => {
     expect(persisted(fixture.database)).toEqual({ revisions: 0, blobs: 0, approvals: 0 });
   }, 60_000);
 
-  it("hashes, validates and stores folder files without memory that grows with their size", () => {
-    const directory = mkdtempSync(join(tmpdir(), "canonfig-publication-large-"));
-    temporaryDirectories.push(directory);
-    const mebibyte = 1024 * 1024;
-    // A cheap deterministic pattern, distinct per mebibyte so every chunk differs.
-    const block = Buffer.alloc(mebibyte);
-    for (let index = 0; index < block.length; index += 1) block[index] = (index * 31) & 0xff;
-    // Each size gets its own folder whose one skill holds the large file, and
-    // whose append-local file resource holds as much text, which publication
-    // checks for UTF-8 and reserved markers before it hashes and stores it.
-    const text = Buffer.alloc(mebibyte, "Team notes.\n");
-    const writePattern = (name: string, mebibytes: number) => {
-      const folder = join(directory, name);
-      write(join(folder, "canonfig.jsonc"), JSON.stringify({
-        version: 1,
-        profile: { id: "large-profile", name: "Large" },
-        harnesses: [],
-        resources: { notes: { kind: "file", target: "~/notes.md", source: "files/notes.md", policy: "append-local" } },
-      }));
-      write(join(folder, "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: Large file\n---\n`);
-      const hash = createHash("sha256");
-      const descriptor = openSync(join(folder, "skills", name, "data.bin"), "w");
-      mkdirSync(join(folder, "files"));
-      const notes = openSync(join(folder, "files", "notes.md"), "w");
-      for (let index = 0; index < mebibytes; index += 1) {
-        block.writeUInt32BE(index, 0);
-        block.write(name, 4);
-        hash.update(block);
-        writeSync(descriptor, block);
-        writeSync(notes, text);
-      }
-      closeSync(descriptor);
-      closeSync(notes);
-      return hash.digest("hex");
-    };
-    writePattern("warm", 32);
-    writePattern("medium", 32);
-    const largeDigest = writePattern("large", 160);
-    const script = join(import.meta.dirname, "fixtures", "publication", "publish-large-source.mts");
-    const output = join(directory, "result.json");
-    const child = spawnSync(
-      process.execPath,
-      ["--import", "tsx", "--expose-gc", script, join(directory, "state.sqlite"), directory, output],
-      { cwd: process.cwd(), encoding: "utf8", timeout: 120_000 },
-    );
-    expect(child.status, child.stderr).toBe(0);
-    // SAFETY: the child writes exactly this JSON shape.
-    const result = JSON.parse(readFileSync(output, "utf8")) as {
-      readonly mediumGrowthKiB: number;
-      readonly largeGrowthKiB: number;
-      readonly digest: string;
-      readonly blobBytes: number;
-      readonly rangeBytes: number;
-      readonly rangeChunks: number;
-    };
-    expect(result.digest).toBe(largeDigest);
-    expect(result.blobBytes).toBe(160 * mebibyte);
-    expect(result.rangeBytes).toBe(8 * mebibyte);
-    expect(result.rangeChunks).toBe(8);
-    // The large file is 128 MiB bigger than the medium one. Holding a file
-    // whole adds at least one copy of it. Streaming adds a bounded amount of
-    // collectable garbage that does not track file size.
-    expect(result.largeGrowthKiB - result.mediumGrowthKiB).toBeLessThan(64 * 1024);
-  }, 180_000);
 });

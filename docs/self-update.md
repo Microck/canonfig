@@ -12,7 +12,7 @@ Follow its startup refusal's recovery instructions, using the old build to finis
 or recover unfinished work first. Self-updates are independent of skill and
 configuration sync.
 
-This build uses state format 8 and does not convert earlier Canonfig databases.
+This build uses state format 9 and does not convert earlier Canonfig databases.
 If startup says the state came from an earlier version, move
 `~/.canonfig/state.sqlite` aside and set the machine up again. Finish or recover
 unfinished work with the build that created it before replacing that build.

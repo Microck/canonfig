@@ -105,7 +105,7 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
   const checks = doctor.map((check) => ({ ...check, ...overrides[check.check] })).filter((check) => ws.role !== "source" || installed || check.check !== "Linger");
   useLayoutEffect(() => { latestChecks.current = checks; }, [checks]);
   const gate = updateGate({ role: ws.role, serviceInstalled: installed, serviceBusy: serviceAction !== null, setupApplying: journal.phase === "applying",
-    publishing: ws.publishing, syncRunning: ws.phase === "running", syncInterrupted: ws.interrupted, skillBusy: skillBusy !== null });
+    publishing: ws.publishing, syncRunning: ws.phase === "running", skillBusy: skillBusy !== null });
   const changeService = (action: "install" | "remove" | "restart") => {
     if (readServiceAction()) return;
     setServiceAction(action);
@@ -164,7 +164,7 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
       lifecycle: version, data: updateStatus,
       current: APP_VERSION, npmCli, latest: checkedVersion?.candidate ?? null, loading: false,
       busy: version.kind === "changing", error: null, checked: checkedVersion,
-      checking: version.kind === "changing" && version.action === "check", unfinished: gate.unfinished, progress: null,
+      checking: version.kind === "changing" && version.action === "check", unfinished: false, progress: null,
       resume: () => { throw new TransitionError("Demo update", version.kind, "resume"); },
       reload: () => {
         const loading = sendVersion({ kind: "load" });
@@ -175,7 +175,7 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
         ws.later(() => sendVersion({ kind: "checked", checked: { current: APP_VERSION, candidate: LATEST_PATCH, status: LATEST_PATCH === APP_VERSION ? "current" : "available", detail: "Manual updates install the newest stable release in the current major, never a newer major." } }), 900);
       },
       enable: (npmCli, confirmIdle) => {
-        if (!confirmIdle || gate.unfinished) throw new TransitionError("Demo update", version.kind, "enable without idle confirmation");
+        if (!confirmIdle) throw new TransitionError("Demo update", version.kind, "enable without idle confirmation");
         sendVersion({ kind: "start", action: "enable" });
         sendVersion({ kind: "status", status: { enabled: true, pending: false, platform: ws.role === "source" ? "linux" : "darwin", settings: { npmCli } } });
         toast.success("Updates turned on");
@@ -190,8 +190,8 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
         const candidate = checkedVersion?.candidate ?? APP_VERSION;
         sendVersion({ kind: "start", action: "apply" });
         sendVersion({ kind: "ticket", ticket: "demo-update" });
-        sendVersion({ kind: "checked", checked: { current: APP_VERSION, candidate, status: gate.busyWith || gate.unfinished ? "deferred" : candidate === APP_VERSION ? "current" : "updated",
-          detail: gate.busyWith || gate.unfinished ? "Another Canonfig operation needs attention. Stop running commands and recover any interrupted sync before installing." : "The demo simulated this update. No package was installed." } });
+        sendVersion({ kind: "checked", checked: { current: APP_VERSION, candidate, status: gate.busyWith ? "deferred" : candidate === APP_VERSION ? "current" : "updated",
+          detail: gate.busyWith ? "Another Canonfig operation is running. Stop running commands before installing." : "The demo simulated this update. No package was installed." } });
       },
     },
     setup: {

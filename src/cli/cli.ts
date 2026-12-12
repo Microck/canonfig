@@ -4,7 +4,6 @@ import { Effect, Match } from "effect";
 
 import type { FollowerId, GroupName, ProfileRevisionId } from "../domain/brand.ts";
 import type { AgentPolicy } from "../domain/identity.ts";
-import { BlobTransferProgress } from "../enrollment/blob-transfer-progress.ts";
 import type { EnrollmentInvitationGrant } from "../enrollment/enrollment.types.ts";
 import type { GuiQueries } from "../gui/queries.ts";
 import { runGui } from "../gui/server.ts";
@@ -44,7 +43,6 @@ import {
   SourceCommands,
   type CliPayload,
 } from "./source-commands.ts";
-import { humanTransferProgress } from "./transfer-progress.ts";
 
 export type CliCommand =
   | { readonly _tag: "Ui"; readonly port: number; readonly open: boolean; readonly host: string; readonly origin: string | undefined }
@@ -128,8 +126,6 @@ export type CliCommand =
     readonly change?: { readonly action: "set" | "remove"; readonly item: string } | undefined;
   }
   | { readonly _tag: "LocalPreservation"; readonly change?: LocalPreservationChange }
-  | { readonly _tag: "Recover"; readonly noInput: boolean }
-  | { readonly _tag: "Abandon" }
   | { readonly _tag: "Status"; readonly follower?: typeof FollowerId.Type | undefined }
   | {
     readonly _tag: "Doctor";
@@ -252,8 +248,6 @@ const staticCommandNames = {
   LocalPreservation: "local.preservation",
   Restore: "restore",
   Export: "export",
-  Recover: "recover",
-  Abandon: "abandon",
   Status: "status",
   Doctor: "doctor",
   ProfileList: "profile.list",
@@ -331,8 +325,6 @@ const executeCommand = Effect.fn("Cli.executeCommand")(function*(
     Import: ({ archive, dryRun, replace, expectKey }) =>
       follower.importArchive({ archive, dryRun, replace, expectKey }),
     Harnesses: ({ change }) => follower.harnesses({ change }),
-    Recover: ({ noInput }) => follower.recover({ noInput }),
-    Abandon: () => follower.abandon(),
     Status: ({ follower: followerId }) => follower.status(followerId),
     Doctor: ({ noInput, timeoutMilliseconds }) => follower.doctor({ noInput, timeoutMilliseconds }),
     TunnelStart: (tunnel) => follower.startTunnel(tunnel),
@@ -384,11 +376,7 @@ export const runCli = Effect.fn("runCli")(function*(
     return outcome.exitCode;
   }
   const name = commandName(outcome.command);
-  // A person running a human-mode sync or recover sees a long blob download
-  // advance on stderr. A scheduled run has nobody watching and stays quiet.
-  const showsTransferProgress = outcome.format === "human"
-    && (outcome.command._tag === "Recover"
-      || (outcome.command._tag === "Synchronize" && outcome.command.scheduled !== true));
+
   let fleetSync: FleetSyncStart | undefined;
   const withFleetCheck = (message: string, deferredFleetCheck?: string) => deferredFleetCheck === undefined
     ? message
@@ -457,11 +445,7 @@ export const runCli = Effect.fn("runCli")(function*(
       }));
     }));
   });
-  const result = yield* (showsTransferProgress
-    ? execution.pipe(
-      Effect.provideService(BlobTransferProgress, humanTransferProgress(io.writeStderr)),
-    )
-    : execution).pipe(
+  const result = yield* execution.pipe(
     Effect.match({
       onFailure: (failure) => ({
         command: name,

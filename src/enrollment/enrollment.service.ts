@@ -6,10 +6,8 @@ import type { FollowerIdentity } from "../domain/identity.ts";
 import type { EnrollmentError } from "./enrollment.errors.ts";
 import type {
   AuthenticatedFollower,
-  AuthorizedBlobRange,
-  AuthorizedBlobRangeInput,
+  RevisionBundle,
   RevisionList,
-  RevisionMetadata,
   CreateInvitationInput,
   EnrollFollowerRequest,
   EnrollFollowerResponse,
@@ -58,11 +56,11 @@ export class Enrollment extends Context.Service<Enrollment, FleetSource & {
   readonly getAuthorizedRevision: (
     credential: string,
     revisionId: string,
-  ) => Effect.Effect<RevisionMetadata, EnrollmentError>;
-  readonly getAuthorizedBlobRange: (
-    credential: string,
-    input: AuthorizedBlobRangeInput,
-  ) => Effect.Effect<AuthorizedBlobRange, EnrollmentError>;
+    limits?: {
+      readonly maximumMetadataBytes?: number | undefined;
+      readonly maximumBundleBytes?: number | undefined;
+    },
+  ) => Effect.Effect<RevisionBundle, EnrollmentError>;
   readonly revokeFollower: (
     follower: FollowerId,
   ) => Effect.Effect<void, EnrollmentError>;

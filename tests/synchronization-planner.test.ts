@@ -1186,7 +1186,6 @@ describe("transfer and apply separation", () => {
     ];
     const plan = runPlan(plannerInput(resources));
     expect(plan.requiredBlobs).toEqual([blobA, blobB]);
-    expect(plan.actions.filter((action) => action.kind === "transfer-blob")).toHaveLength(2);
     expect(plan.actions.filter((action) => action.kind === "write-file")).toHaveLength(2);
   });
 
@@ -1246,10 +1245,9 @@ describe("transfer and apply separation", () => {
       },
     }));
 
-    // The shared blob transfers once and both files are written from it, which
-    // is the point of addressing a blob by its content.
+    // Both files share one required blob and write directly from the revision bundle.
+    expect(planned.requiredBlobs).toEqual([blobA]);
     expect(planned.actions.map((action) => `${action.resource}:${action.kind}`)).toEqual([
-      "a-file:transfer-blob",
       "a-file:write-file",
       "c-file:write-file",
     ]);
@@ -1286,17 +1284,14 @@ describe("transfer and apply separation", () => {
     expect(plan.actions.map((action) => action.kind)).toEqual(["no-op"]);
   });
 
-  it("still transfers a missing blob when apply is a no-op", () => {
+  it("lists a missing blob in requiredBlobs even when apply is a no-op", () => {
     const subject = resource("file", "file", "replace", [], [blobA]);
     const plan = runPlan(plannerInput(
       [subject],
       { observed: [{ state: "present", objectKind: "regular", digest: digestA, executable: false }] },
     ));
-    expect(plan.actions.map((action) => action.kind)).toEqual([
-      "transfer-blob",
-      "no-op",
-    ]);
-    expect(plan.actions[1]?.before).toEqual([`transfer:${blobA}`]);
+    expect(plan.requiredBlobs).toEqual([blobA]);
+    expect(plan.actions.map((action) => action.kind)).toEqual(["no-op"]);
   });
 
   it.each([
@@ -1350,7 +1345,7 @@ describe("transfer and apply separation", () => {
     };
     const linuxInput = plannerInput([subject], { desired: [desired] });
     expect(runPlan(linuxInput).actions.map((action) => action.kind))
-      .toEqual(["transfer-blob", "mirror-directory"]);
+      .toEqual(["mirror-directory"]);
     const windowsInput = {
       ...linuxInput,
       observedState: { ...linuxInput.observedState, platform: "windows" as const },

@@ -22,7 +22,7 @@ import { HumanActionRequiredError, type MachineStateError } from "../machine/mac
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { InstallDestinationHint, MachinePath } from "../machine/machine-state.types.ts";
 import { installedToolVersion, installedVersionMatches } from "./installed-tool-version.ts";
-import type { ResourceExecutionContext } from "./resource-rollback.ts";
+import type { ResourceExecutionContext } from "./resource-helpers.ts";
 import { ActionExecutionError, InvalidExecutionPlanError } from "./synchronization.errors.ts";
 
 const decoder = new TextDecoder();

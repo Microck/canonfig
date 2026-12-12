@@ -35,18 +35,11 @@ import {
   type SynchronizationPlan,
 } from "../src/domain/synchronization.ts";
 import {
-  ActiveRunExistsError,
   EarlierStateFormatError,
-  InvalidRunTransitionError,
   MachineRoleConflictError,
-  RepositoryDecodeError,
-  RepositorySqlError,
   RevisionImmutableError,
 } from "../src/state/state-repository.errors.ts";
-import {
-  resourceBlobChunkBytes,
-  stateRepositoryLayer,
-} from "../src/state/state-repository.layer.ts";
+import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
 import { sha256BytesHex } from "../src/profile/profile-codec.ts";
 import { StateRepository } from "../src/state/state-repository.service.ts";
 import { runtimeStateLayer } from "../src/runtime/state-layer.ts";
@@ -143,20 +136,6 @@ const seed = (
     });
   });
 
-const start = (
-  repository: StateRepository["Service"],
-  run: string,
-  followerId: FollowerId,
-  revisionId: ProfileRevisionId,
-  runPlan = plan(followerId, revisionId),
-) =>
-  repository.startRun({
-    id: asRunId(run),
-    follower: followerId,
-    revision: revisionId,
-    plan: runPlan,
-    startedAt: "2026-08-15T12:01:00Z",
-  });
 
 const followerConfigurationFixture = (path: string) => decode(FollowerSynchronizationConfiguration)({
   schemaVersion: 1, lifecycle: { _tag: "Active" },
@@ -169,56 +148,6 @@ const followerConfigurationFixture = (path: string) => decode(FollowerSynchroniz
 });
 
 describe("StateRepository SQLite adapter", () => {
-  it("refuses illegal action transitions before appending durable evidence", async () => {
-    const path = databasePath();
-    await runWithRepository(path, Effect.gen(function*() {
-      yield* seed();
-      const repository = yield* StateRepository;
-      yield* start(repository, "run-transitions", follower().id, revision().id);
-      const event = {
-        run: asRunId("run-transitions"), action: asActionId("action-1"),
-        attempt: 1, recordedAt: "2026-08-15T12:01:01Z",
-      };
-      expect(yield* Effect.flip(repository.journalAction({
-        ...event, state: "succeeded", verification: { status: "passed", method: "digest" },
-      }))).toBeInstanceOf(InvalidRunTransitionError);
-      yield* repository.journalAction({ ...event, state: "running" });
-      expect(yield* Effect.flip(repository.journalAction({
-        ...event, state: "succeeded", verification: { status: "failed", method: "digest" },
-      }))).toBeInstanceOf(InvalidRunTransitionError);
-      yield* repository.journalAction({ ...event, state: "succeeded", verification: { status: "passed", method: "digest" } });
-      expect(yield* Effect.flip(repository.journalAction({ ...event, state: "running" }))).toBeInstanceOf(InvalidRunTransitionError);
-      const recovery = yield* repository.loadRecovery(follower().id);
-      expect(recovery?.actions.filter((entry) => entry.action === event.action).map((entry) => entry.state))
-        .toEqual(["pending", "running", "succeeded"]);
-    }));
-  });
-
-  it("refuses applying a reservation before its backup choice is durable", async () => {
-    const path = databasePath();
-    await runWithRepository(path, Effect.gen(function*() {
-      yield* seed();
-      const repository = yield* StateRepository;
-      const run = asRunId("preparing-takeover");
-      yield* repository.startRun({ id: run, follower: follower().id, revision: revision().id,
-        plan: plan(), startedAt: "2026-08-15T12:01:00Z", preparing: true });
-      const reservation = { _tag: "Reserved" as const, harness: "codex", surface: "instructions",
-        root: "/disposable/home/.codex", run, takenOverAt: "2026-08-15T12:01:00Z" };
-      yield* repository.recordHarnessTakeovers([{ ...reservation, backup: { _tag: "Pending" } }]);
-      expect(yield* Effect.flip(repository.beginRun(run))).toBeInstanceOf(InvalidRunTransitionError);
-      expect((yield* repository.loadRecovery(follower().id))?.run.lifecycle._tag).toBe("Preparing");
-      yield* repository.recordHarnessTakeovers([{ ...reservation, backup: { _tag: "Snapshot", id: "captured" } }]);
-      expect(yield* Effect.flip(repository.recordHarnessTakeovers([{ ...reservation, backup: { _tag: "Disabled" } }]))).toBeInstanceOf(InvalidRunTransitionError);
-      const reference = "/disposable/cache/rollback/action-1.json";
-      yield* repository.beginRun(run, new Map([[asActionId("action-1"), reference]]));
-      const recovery = yield* repository.loadRecovery(follower().id);
-      expect(recovery?.run.lifecycle._tag).toBe("Applying");
-      expect(recovery?.actions).toContainEqual(expect.objectContaining({
-        action: asActionId("action-1"), state: "pending", rollbackReference: reference,
-      }));
-    }));
-  });
-
   it("runs idempotent migrations and persists identities as references", async () => {
     const path = databasePath();
     const program = Effect.gen(function*() {
@@ -566,14 +495,27 @@ describe("StateRepository SQLite adapter", () => {
     const latest = await runWithRepository(path, Effect.gen(function*() {
       yield* seed();
       const repository = yield* StateRepository;
-      yield* start(repository, "run-sync", follower().id, revision().id);
-      yield* repository.completeRun({
-        run: asRunId("run-sync"),
+      yield* repository.recordCompletedRun({
+        id: asRunId("run-sync"),
+        follower: follower().id,
+        revision: revision().id,
+        startedAt: "2026-08-15T12:01:00Z",
         completedAt: "2026-08-15T12:03:00Z",
         outcome: decode(SynchronizationOutcomeSchema)({ outcome: "Converged", run: "run-sync", verified: [] }),
+        evidence: {
+          run: asRunId("run-sync"),
+          revision: revision().id,
+          outcome: "Converged",
+          completedAt: "2026-08-15T12:03:00Z",
+          totalActions: 0,
+          mutatingActions: 0,
+          verifiedActions: 0,
+          passedVerifications: 0,
+          passedVerificationMethods: [],
+        },
         appliedResources: [],
+        recordDeploymentReceipt: true,
       });
-      yield* repository.finalizeRun(asRunId("run-sync"), "2026-08-15T12:03:01Z");
       yield* repository.recordArchiveEvent({
         occurredAt: "2026-08-15T12:04:00Z",
         command: "export",
@@ -630,18 +572,17 @@ describe("StateRepository SQLite adapter", () => {
     database.close();
   });
 
-  it("stores blobs as fixed-size chunks and serves ranges without joining them", async () => {
+  it("stores revision blobs whole and reads them back by digest", async () => {
     const path = databasePath();
-    const chunk = resourceBlobChunkBytes;
-    const large = randomBytes(chunk * 2 + 17);
+    const large = randomBytes(128 * 1024 + 17);
     const largePath = join(dirname(path), "large.bin");
     writeFileSync(largePath, large);
-    const onDisk = randomBytes(chunk + 5);
+    const onDisk = randomBytes(4096 + 5);
     const filePath = join(dirname(path), "source.bin");
     writeFileSync(filePath, onDisk);
     const largeId = decode(BlobId)(sha256BytesHex(large));
     const fileId = decode(BlobId)(sha256BytesHex(onDisk));
-    const ranges = await runWithRepository(
+    const stored = await runWithRepository(
       path,
       Effect.gen(function*() {
         const repository = yield* StateRepository;
@@ -650,44 +591,20 @@ describe("StateRepository SQLite adapter", () => {
           { id: fileId, bytes: onDisk.byteLength, path: filePath },
         ];
         yield* repository.publishRevision({ revision: revision(), blobs });
-        // Republishing verifies the stored chunks instead of writing again.
         yield* repository.publishRevision({ revision: revision(), blobs });
-        return {
-          spanning: yield* repository.readResourceBlobRange({
-            blob: largeId,
-            offset: chunk - 3,
-            maximumBytes: chunk + 10,
-          }),
-          tail: yield* repository.readResourceBlobRange({
-            blob: fileId,
-            offset: chunk,
-            maximumBytes: chunk,
-          }),
-          whole: yield* repository.readResourceBlobRange({
-            blob: fileId,
-            offset: 0,
-            maximumBytes: chunk * 4,
-          }),
-        };
+        return yield* repository.readRevisionBlobs([largeId, fileId]);
       }),
     );
-    expect(ranges.spanning?.chunks.length).toBe(3);
-    expect(ranges.spanning?.byteLength).toBe(chunk + 10);
-    expect(ranges.spanning?.totalBytes).toBe(large.byteLength);
-    expect(Buffer.concat(ranges.spanning!.chunks))
-      .toEqual(large.subarray(chunk - 3, chunk * 2 + 7));
-    expect(Buffer.concat(ranges.tail!.chunks)).toEqual(onDisk.subarray(chunk));
-    expect(ranges.whole?.chunks.length).toBe(2);
-    expect(Buffer.concat(ranges.whole!.chunks)).toEqual(onDisk);
+    expect(Buffer.from(stored.get(largeId)!)).toEqual(large);
+    expect(Buffer.from(stored.get(fileId)!)).toEqual(onDisk);
 
     const database = new DatabaseSync(path);
     try {
       expect(database.prepare(`
-        SELECT blob_id, count(*) AS chunks, max(length(content)) AS largest, sum(length(content)) AS bytes
-        FROM resource_blob_chunks GROUP BY blob_id ORDER BY bytes
+        SELECT blob_id, length(content) AS bytes FROM revision_blobs ORDER BY bytes
       `).all().map((row) => ({ ...row }))).toEqual([
-        { blob_id: fileId, chunks: 2, largest: chunk, bytes: onDisk.byteLength },
-        { blob_id: largeId, chunks: 3, largest: chunk, bytes: large.byteLength },
+        { blob_id: fileId, bytes: onDisk.byteLength },
+        { blob_id: largeId, bytes: large.byteLength },
       ]);
     } finally {
       database.close();
@@ -697,7 +614,7 @@ describe("StateRepository SQLite adapter", () => {
   it("refuses a source file that changed after it was hashed and stores nothing", async () => {
     const path = databasePath();
     const filePath = join(dirname(path), "source.bin");
-    const hashed = randomBytes(resourceBlobChunkBytes + 3);
+    const hashed = randomBytes(4096 + 3);
     const changed = Buffer.from(hashed);
     changed[10] = changed[10]! ^ 0xff;
     writeFileSync(filePath, changed);
@@ -721,10 +638,9 @@ describe("StateRepository SQLite adapter", () => {
     try {
       expect(database.prepare(`
         SELECT
-          (SELECT count(*) FROM resource_blob_manifests) AS manifests,
-          (SELECT count(*) FROM resource_blob_chunks) AS chunks,
+          (SELECT count(*) FROM revision_blobs) AS blobs,
           (SELECT count(*) FROM profile_revisions) AS revisions
-      `).get()).toEqual({ manifests: 0, chunks: 0, revisions: 0 });
+      `).get()).toEqual({ blobs: 0, revisions: 0 });
     } finally {
       database.close();
     }
@@ -790,342 +706,35 @@ describe("StateRepository SQLite adapter", () => {
     expect(rolledBack.stored).toBeUndefined();
   });
 
-  it("rolls back a failed run-start transaction", async () => {
-    const path = databasePath();
-    const duplicatePlan = plan(
-      "follower-1",
-      "revision-1",
-      ["duplicate", "duplicate"],
-    );
-    const result = await runWithRepository(
-      path,
-      Effect.gen(function*() {
-        yield* seed();
-        const repository = yield* StateRepository;
-        const failed = yield* Effect.flip(start(
-          repository,
-          "run-rollback",
-          follower().id,
-          revision().id,
-          duplicatePlan,
-        ));
-        yield* start(
-          repository,
-          "run-rollback",
-          follower().id,
-          revision().id,
-          plan(),
-        );
-        const recovery = yield* repository.loadRecovery(follower().id);
-        return { failed, recovery };
-      }),
-    );
-
-    expect(result.failed).toBeInstanceOf(RepositorySqlError);
-    expect(result.recovery?.run.id).toBe("run-rollback");
-    expect(result.recovery?.actions).toHaveLength(2);
-  });
-
-  it("enforces one active applying run per follower with a database constraint", async () => {
+  it("completes runs transactionally and persists applied resources and evidence", async () => {
     const path = databasePath();
     const result = await runWithRepository(
       path,
       Effect.gen(function*() {
         yield* seed();
         const repository = yield* StateRepository;
-        yield* start(
-          repository,
-          "run-active",
-          follower().id,
-          revision().id,
-        );
-        const duplicate = yield* Effect.flip(start(
-          repository,
-          "run-blocked",
-          follower().id,
-          revision().id,
-        ));
-        const outcome = decode(SynchronizationOutcomeSchema)({
-          outcome: "Interrupted",
-          run: "run-active",
-          completedActions: [],
-        }) satisfies SynchronizationOutcome;
-        yield* repository.completeRun({
-          run: asRunId("run-active"),
-          completedAt: "2026-08-15T12:02:00Z",
-          outcome,
-          appliedResources: [],
-        });
-        const blockedDuringRecovery = yield* Effect.flip(start(
-          repository,
-          "run-after-interruption",
-          follower().id,
-          revision().id,
-        ));
-        // Explicitly abandon the interrupted run before allowing a new run.
-        yield* repository.completeRun({
-          run: asRunId("run-active"),
-          completedAt: "2026-08-15T12:03:00Z",
-          outcome: {
-            outcome: "Failed",
-            run: asRunId("run-active"),
-            reason: "test abandonment",
-          },
-          appliedResources: [],
-        });
-        yield* repository.finalizeRun(asRunId("run-active"), "2026-08-15T12:03:01Z");
-        yield* start(
-          repository,
-          "run-after-completion",
-          follower().id,
-          revision().id,
-        );
-        return { duplicate, blockedDuringRecovery };
-      }),
-    );
-
-    expect(result.duplicate).toBeInstanceOf(ActiveRunExistsError);
-    expect(result.blockedDuringRecovery).toBeInstanceOf(ActiveRunExistsError);
-
-    const database = new DatabaseSync(path, { readOnly: true });
-    const indexes = database.prepare(
-      "SELECT sql FROM sqlite_master WHERE name = ?",
-    ).get("one_open_run_per_follower");
-    database.close();
-    expect(String(indexes?.sql)).toContain("WHERE phase != 'Complete'");
-  });
-
-  it("blocks a new run after restart until interrupted recovery is terminal", async () => {
-    const path = databasePath();
-    await runWithRepository(
-      path,
-      Effect.gen(function*() {
-        yield* seed();
-        const repository = yield* StateRepository;
-        yield* start(repository, "run-restart", follower().id, revision().id);
-        yield* repository.completeRun({
-          run: asRunId("run-restart"),
-          completedAt: "2026-08-15T12:02:00Z",
-          outcome: decode(SynchronizationOutcomeSchema)({
-            outcome: "Interrupted",
-            run: "run-restart",
-            completedActions: [],
-          }),
-          appliedResources: [],
-        });
-      }),
-    );
-
-    const blocked = await runWithRepository(
-      path,
-      Effect.gen(function*() {
-        const repository = yield* StateRepository;
-        return yield* Effect.flip(start(
-          repository,
-          "run-after-restart",
-          follower().id,
-          revision().id,
-        ));
-      }),
-    );
-    expect(blocked).toBeInstanceOf(ActiveRunExistsError);
-
-    const state = await runWithRepository(
-      path,
-      Effect.flatMap(StateRepository, (repository) =>
-        repository.loadState(follower().id)
-      ),
-    );
-    expect(state.activeRecovery?.run.id).toBe("run-restart");
-  });
-
-  it("maps malformed persisted plan JSON into a contextual decoding error", async () => {
-    const path = databasePath();
-    await runWithRepository(
-      path,
-      Effect.gen(function*() {
-        yield* seed();
-        const repository = yield* StateRepository;
-        yield* start(
-          repository,
-          "run-malformed",
-          follower().id,
-          revision().id,
-        );
-      }),
-    );
-
-    const database = new DatabaseSync(path);
-    database.prepare(
-      "UPDATE synchronization_runs SET plan_json = ? WHERE id = ?",
-    ).run('{"actions":', "run-malformed");
-    database.close();
-
-    const error = await runWithRepository(
-      path,
-      Effect.gen(function*() {
-        const repository = yield* StateRepository;
-        return yield* Effect.flip(repository.loadRecovery(follower().id));
-      }),
-    );
-    expect(error).toBeInstanceOf(RepositoryDecodeError);
-    if (error instanceof RepositoryDecodeError) {
-      expect(error.entity).toBe("synchronization plan");
-      expect(error.id).toBe("run-malformed");
-    }
-  });
-
-  it("loads interruption recovery with ordered action journal and drift", async () => {
-    const path = databasePath();
-    const recovery = await runWithRepository(
-      path,
-      Effect.gen(function*() {
-        yield* seed();
-        const repository = yield* StateRepository;
-        yield* start(
-          repository,
-          "run-interrupted",
-          follower().id,
-          revision().id,
-        );
-        yield* repository.journalAction({
-          run: asRunId("run-interrupted"),
-          action: asActionId("action-1"),
-          state: "running",
-          recordedAt: "2026-08-15T12:01:01Z",
-          attempt: 1,
-          rollbackReference: "rollback://run-interrupted/action-1",
-        });
-        yield* repository.journalAction({
-          run: asRunId("run-interrupted"),
-          action: asActionId("action-1"),
-          state: "succeeded",
-          recordedAt: "2026-08-15T12:01:02Z",
-          attempt: 1,
-          verification: {
-            status: "passed",
-            method: "digest",
-            observedDigest: digestA,
-          },
-        });
-        yield* repository.recordDrift({
-          run: asRunId("run-interrupted"),
-          recordedAt: "2026-08-15T12:01:03Z",
-          conflict: {
-            resource: asResourceId("resource-action-2"),
-            target: "~/.canonfig/skill",
-            desiredDigest: digestA,
-            observedDigest: digestB,
-            lastAppliedDigest: digestC,
-          },
-        });
-        return yield* repository.loadRecovery(follower().id);
-      }),
-    );
-
-    expect(recovery?.run.id).toBe("run-interrupted");
-    expect(recovery?.actions.map((event) => [
-      event.ordinal,
-      event.action,
-      event.state,
-    ])).toEqual([
-      [0, "action-1", "pending"],
-      [1, "action-2", "pending"],
-      [2, "action-1", "running"],
-      [3, "action-1", "succeeded"],
-    ]);
-    expect(recovery?.actions[3]?.verification?.status).toBe("passed");
-    expect(recovery?.drift[0]?.conflict.observedDigest).toBe(digestB);
-  });
-
-  it("retains removed ownership metadata in the recovery journal", async () => {
-    const path = databasePath();
-    const removed = {
-      resource: asResourceId("resource-action-1"),
-      revision: revision().id,
-      digest: digestA,
-      appliedAt: "2026-08-15T12:00:59Z",
-      kind: "file" as const,
-      ownership: "WholeFile" as const,
-      policy: "replace" as const,
-      target: "~/.canonfig/removed",
-      executable: false,
-      mode: 0o600,
-    };
-    const recovery = await runWithRepository(
-      path,
-      Effect.gen(function*() {
-        yield* seed();
-        const repository = yield* StateRepository;
-        yield* start(
-          repository,
-          "run-removed-resource",
-          follower().id,
-          revision().id,
-        );
-        const database = new DatabaseSync(path);
-        database.prepare("INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json) VALUES (?, ?, ?, ?, ?, ?)").run(follower().id, removed.resource, removed.revision, removed.digest, removed.appliedAt, JSON.stringify(removed));
-        database.close();
-        yield* repository.journalAction({
-          run: asRunId("run-removed-resource"), action: asActionId("action-1"),
-          state: "running", attempt: 1, recordedAt: "2026-08-15T12:01:00Z",
-        });
-        yield* repository.journalAction({
-          run: asRunId("run-removed-resource"),
-          action: asActionId("action-1"),
-          state: "succeeded",
-          recordedAt: "2026-08-15T12:01:01Z",
-          attempt: 1,
-          verification: {
-            status: "passed",
-            method: "owned-resource-removed",
-          },
-          removedResource: removed.resource,
-          removedResourceRecord: removed,
-        });
-        return yield* repository.loadRecovery(follower().id);
-      }),
-    );
-
-    expect(recovery?.appliedResources).toEqual([]);
-    expect(recovery?.removedResources).toEqual([removed]);
-    expect(recovery?.actions.at(-1)?.removedResource).toEqual(removed);
-    const database = new DatabaseSync(path, { readOnly: true });
-    // SAFETY: The SELECT projects exactly one nullable removed_resource_json column.
-    const row = database.prepare(`
-      SELECT removed_resource_json
-      FROM action_journal
-      WHERE run_id = ? AND action_id = ?
-      ORDER BY sequence DESC
-      LIMIT 1
-    `).get("run-removed-resource", "action-1") as {
-      removed_resource_json: string | null;
-    };
-    database.close();
-    expect(row.removed_resource_json).toContain("\"target\":\"~/.canonfig/removed\"");
-  });
-
-  it("completes runs transactionally and exposes applied records to later recovery", async () => {
-    const path = databasePath();
-    const result = await runWithRepository(
-      path,
-      Effect.gen(function*() {
-        yield* seed();
-        const repository = yield* StateRepository;
-        yield* start(
-          repository,
-          "run-complete",
-          follower().id,
-          revision().id,
-        );
-        yield* repository.completeRun({
-          run: asRunId("run-complete"),
+        yield* repository.recordCompletedRun({
+          id: asRunId("run-complete"),
+          follower: follower().id,
+          revision: revision().id,
+          startedAt: "2026-08-15T12:01:00Z",
           completedAt: "2026-08-15T12:03:00Z",
           outcome: decode(SynchronizationOutcomeSchema)({
             outcome: "Converged",
             run: "run-complete",
             verified: ["resource-action-1"],
           }),
+          evidence: {
+            run: asRunId("run-complete"),
+            revision: revision().id,
+            outcome: "Converged",
+            completedAt: "2026-08-15T12:03:00Z",
+            totalActions: 2,
+            mutatingActions: 1,
+            verifiedActions: 2,
+            passedVerifications: 2,
+            passedVerificationMethods: ["client-load:codex", "sha256"],
+          },
           appliedResources: [{
             resource: asResourceId("resource-action-1"),
             revision: revision().id,
@@ -1144,26 +753,44 @@ describe("StateRepository SQLite adapter", () => {
               objectKind: "regular",
             }],
           }],
+          recordDeploymentReceipt: true,
         });
-        const finalizing = yield* repository.loadRecovery(follower().id);
-        expect(finalizing?.run.lifecycle._tag).toBe("Finalizing");
-        expect(yield* repository.loadDeploymentReceipt(asRunId("run-complete"))).toBeUndefined();
-        expect(yield* Effect.flip(start(repository, "blocked", follower().id, revision().id))).toBeInstanceOf(ActiveRunExistsError);
-        yield* repository.finalizeRun(asRunId("run-complete"), "2026-08-15T12:03:01Z");
-        const completedRecovery = yield* repository.loadRecovery(follower().id);
-        yield* start(
-          repository,
-          "run-next",
-          follower().id,
-          revision().id,
-        );
-        const nextRecovery = yield* repository.loadRecovery(follower().id);
-        return { completedRecovery, nextRecovery };
+        const firstReceipt = yield* repository.loadDeploymentReceipt(asRunId("run-complete"));
+        const firstEvidence = yield* repository.loadRunEvidence(asRunId("run-complete"));
+        const applied = yield* repository.loadAppliedResources(follower().id);
+
+        yield* repository.recordCompletedRun({
+          id: asRunId("run-noop"),
+          follower: follower().id,
+          revision: revision().id,
+          startedAt: "2026-08-15T12:04:00Z",
+          completedAt: "2026-08-15T12:05:00Z",
+          outcome: decode(SynchronizationOutcomeSchema)({
+            outcome: "Converged",
+            run: "run-noop",
+            verified: ["resource-action-1"],
+          }),
+          evidence: {
+            run: asRunId("run-noop"),
+            revision: revision().id,
+            outcome: "Converged",
+            completedAt: "2026-08-15T12:05:00Z",
+            totalActions: 1,
+            mutatingActions: 0,
+            verifiedActions: 1,
+            passedVerifications: 1,
+            passedVerificationMethods: ["sha256"],
+          },
+          appliedResources: [],
+          recordDeploymentReceipt: true,
+        });
+        const latestReceipt = yield* repository.latestDeploymentReceipt(follower().id);
+        const secondEvidence = yield* repository.loadRunEvidence(asRunId("run-noop"));
+        return { firstReceipt, firstEvidence, applied, latestReceipt, secondEvidence };
       }),
     );
 
-    expect(result.completedRecovery).toBeUndefined();
-    expect(result.nextRecovery?.appliedResources).toEqual([{
+    expect(result.applied).toEqual([{
       resource: "resource-action-1",
       revision: "revision-1",
       digest: digestA,
@@ -1181,159 +808,18 @@ describe("StateRepository SQLite adapter", () => {
         objectKind: "regular",
       }],
     }]);
-  });
-
-  it("records deployment, verification, client-load, and no-op evidence separately", async () => {
-    const path = databasePath();
-    const result = await runWithRepository(
-      path,
-      Effect.gen(function*() {
-        yield* seed();
-        const repository = yield* StateRepository;
-        const firstPlan = decode(SynchronizationPlanSchema)({
-          follower: "follower-1",
-          revision: "revision-1",
-          encoded: "first-run",
-          actions: [
-            {
-              id: "write",
-              resource: "resource-write",
-              kind: "write-file",
-              detail: {
-                kind: "write-file",
-                target: "~/.config/client",
-                digest: digestA,
-                textTransition: { kind: "whole-file" },
-              },
-              before: [],
-            },
-            {
-              id: "load",
-              resource: "resource-load",
-              kind: "verify-only",
-              detail: { kind: "verify-only", method: "command" },
-              before: ["write"],
-            },
-            {
-              id: "transfer",
-              resource: "resource-transfer",
-              kind: "transfer-blob",
-              detail: { kind: "transfer-blob", blob: digestA, bytes: 1 },
-              before: [],
-            },
-          ],
-        });
-        yield* start(
-          repository,
-          "run-evidence",
-          follower().id,
-          revision().id,
-          firstPlan,
-        );
-        for (const [action, method] of [
-          ["write", "sha256"],
-          ["load", "client-load:codex"],
-          ["transfer", "sha256-and-size"],
-        ] as const) {
-          yield* repository.journalAction({
-            run: asRunId("run-evidence"), action: asActionId(action),
-            state: "running", attempt: 1, recordedAt: "2026-08-15T12:01:59Z",
-          });
-          yield* repository.journalAction({
-            run: asRunId("run-evidence"),
-            action: asActionId(action),
-            state: "succeeded",
-            recordedAt: "2026-08-15T12:02:00Z",
-            attempt: 1,
-            verification: { status: "passed", method },
-          });
-        }
-        yield* repository.completeRun({
-          run: asRunId("run-evidence"),
-          completedAt: "2026-08-15T12:03:00Z",
-          outcome: decode(SynchronizationOutcomeSchema)({
-            outcome: "Converged",
-            run: "run-evidence",
-            verified: ["resource-write", "resource-load"],
-          }),
-          appliedResources: [],
-        });
-        yield* repository.finalizeRun(asRunId("run-evidence"), "2026-08-15T12:03:01Z");
-        const firstReceipt = yield* repository.loadDeploymentReceipt(
-          asRunId("run-evidence"),
-        );
-        const firstEvidence = yield* repository.loadRunEvidence(
-          asRunId("run-evidence"),
-        );
-
-        const secondPlan = decode(SynchronizationPlanSchema)({
-          follower: "follower-1",
-          revision: "revision-1",
-          encoded: "second-run",
-          actions: [{
-            id: "noop",
-            resource: "resource-write",
-            kind: "no-op",
-            detail: { kind: "no-op" },
-            before: [],
-          }],
-        });
-        yield* start(
-          repository,
-          "run-noop",
-          follower().id,
-          revision().id,
-          secondPlan,
-        );
-        yield* repository.journalAction({
-          run: asRunId("run-noop"), action: asActionId("noop"),
-          state: "running", attempt: 1, recordedAt: "2026-08-15T12:03:59Z",
-        });
-        yield* repository.journalAction({
-          run: asRunId("run-noop"),
-          action: asActionId("noop"),
-          state: "succeeded",
-          recordedAt: "2026-08-15T12:04:00Z",
-          attempt: 1,
-          verification: { status: "passed", method: "sha256" },
-        });
-        yield* repository.completeRun({
-          run: asRunId("run-noop"),
-          completedAt: "2026-08-15T12:05:00Z",
-          outcome: decode(SynchronizationOutcomeSchema)({
-            outcome: "Converged",
-            run: "run-noop",
-            verified: ["resource-write"],
-          }),
-          appliedResources: [],
-        });
-        yield* repository.finalizeRun(asRunId("run-noop"), "2026-08-15T12:05:01Z");
-        const latestReceipt = yield* repository.latestDeploymentReceipt(
-          follower().id,
-        );
-        const secondEvidence = yield* repository.loadRunEvidence(
-          asRunId("run-noop"),
-        );
-        return { firstReceipt, firstEvidence, latestReceipt, secondEvidence };
-      }),
-    );
-
     expect(result.firstReceipt).toMatchObject({
-      run: "run-evidence",
+      run: "run-complete",
       follower: "follower-1",
       revision: "revision-1",
       outcome: "Converged",
     });
     expect(result.firstEvidence).toMatchObject({
-      totalActions: 3,
+      totalActions: 2,
       mutatingActions: 1,
-      verifiedActions: 3,
-      passedVerifications: 3,
-      passedVerificationMethods: [
-        "client-load:codex",
-        "sha256",
-        "sha256-and-size",
-      ],
+      verifiedActions: 2,
+      passedVerifications: 2,
+      passedVerificationMethods: ["client-load:codex", "sha256"],
     });
     expect(result.latestReceipt?.run).toBe("run-noop");
     expect(result.secondEvidence).toMatchObject({
@@ -1342,35 +828,5 @@ describe("StateRepository SQLite adapter", () => {
       verifiedActions: 1,
       passedVerifications: 1,
     });
-  });
-  it("returns safe enrollment summaries without local projection or bearer material", async () => {
-    const rows = await runWithRepository(databasePath(), Effect.gen(function*() {
-      const repository = yield* StateRepository;
-      yield* repository.registerFollower({ follower: follower("local") });
-      yield* repository.registerFollower({ follower: follower() });
-      yield* repository.createEnrollmentInvitation({
-        codeDigest: digestA, nonceDigest: digestB,
-        intendedSourceFingerprint: decode(CertificateFingerprint)("sha256:" + "a".repeat(64)),
-        tlsFingerprint: decode(CertificateFingerprint)("sha256:" + "b".repeat(64)),
-        endpoint: "https://127.0.0.1:7341", groups: [],
-        expiresAt: "2030-01-01T00:00:00Z",
-      });
-      yield* repository.revokeFollower(follower().id);
-      return {
-        followers: yield* repository.listEnrollmentFollowers(),
-        invitations: yield* repository.listEnrollmentInvitations(),
-      };
-    }));
-    expect(rows.followers).toEqual([{
-      id: "follower-1", name: "Follower follower-1", groups: ["base"],
-      enrolledAt: "2026-08-15T12:00:00Z", revoked: true,
-      pending: false, credentialPresent: false,
-      credentialLifecycle: { _tag: "Retiring" },
-    }]);
-    expect(rows.invitations).toEqual([{
-      endpoint: "https://127.0.0.1:7341", groups: [],
-      expiresAt: "2030-01-01T00:00:00Z", consumed: false,
-    }]);
-    expect(JSON.stringify(rows)).not.toMatch(/credentialReference|codeDigest|nonce|keyId/);
   });
 });

@@ -52,9 +52,6 @@ import {
   type BuiltResource,
 } from "../projection/plan.ts";
 import {
-  finishProjectionRun,
-  finishAbandonedProjection,
-  loadRunArtifacts,
   runProjection,
   writeAdoptionReviews,
   type LocalSyncOptions,
@@ -82,12 +79,12 @@ import {
   type FollowerAgentHarnessConfiguration,
 } from "./follower-sync-config.ts";
 import {
+  cleanupAbandonedStagingEntries,
   preflightPathLengths,
 } from "./executor.ts";
 import { withRunLock } from "./run-lock.ts";
 import { synchronizationReviewDigest } from "./planner.ts";
 import { SynchronizationPlanChangedError } from "./synchronization.errors.ts";
-import { assertUpgradeGate } from "./upgrade-gate.ts";
 import { clientReviewSteps, plannedFileChanges } from "./client-review.ts";
 import type {
   DesiredResource,
@@ -930,9 +927,6 @@ export const synchronizeFollower = Effect.fn(
   const configuration = yield* loadFollowerSynchronizationConfiguration(
     stateLocation,
   );
-  if (mode === "apply") {
-    yield* assertUpgradeGate(configuration.follower.id);
-  }
   const selected = yield* selectedRevision(configuration, undefined, signal);
   const fetched = yield* fetchRevision({
     ...transportInput(configuration, signal),
@@ -940,11 +934,18 @@ export const synchronizeFollower = Effect.fn(
     cacheDirectory: configuration.cacheDirectory,
     maximumMetadataBytes:
       configuration.scheduledInvocation.maximumMetadataBytes,
-    maximumBlobBytes: configuration.scheduledInvocation.maximumBlobBytes,
+    maximumBundleBytes: configuration.scheduledInvocation.maximumBundleBytes,
   }).pipe(Effect.provideService(MachineState, machine));
   const appliedResources = yield* repository.loadAppliedResources(
     configuration.follower.id,
   );
+  if (mode === "apply") {
+    const takeovers = yield* repository.loadHarnessTakeovers();
+    yield* cleanupAbandonedStagingEntries(appliedResources, [
+      dirname(stateLocation),
+      ...takeovers.map((entry) => entry.root),
+    ]).pipe(Effect.provideService(MachineState, machine));
+  }
   const followerPlan = yield* planFollowerRun(fetched, configuration, appliedResources, projection.environment);
   // `sync --plan` must not accept a target this machine cannot write; the
   // apply repeats the check before it records the run.
@@ -1064,105 +1065,3 @@ export const synchronizeFollower = Effect.fn(
   };
 }, (effect, ...args) =>
   args[1] === "plan" ? effect : withRunLock(args[0], "sync --apply", effect));
-
-/**
- * Closes an interrupted run without recovering it.
- *
- * `recover` needs the run's stored revision, so a follower whose state lost
- * it could not close its run at all: `recover` failed and `sync --apply` was
- * refused with `ActiveRunExistsError` on every attempt, with no way out short
- * of editing the database.
- *
- * This is deliberately not a rollback. Whatever the interrupted run had already
- * applied stays applied, and the next run reconciles it like any other
- * follower state. Abandoning only stops the open run from blocking that, and
- * releases takeovers of surfaces the run never applied, as after an early stop.
- */
-export const abandonFollowerRunUnderLock = Effect.fn(
-  "FollowerOrchestration.abandon",
-)(function*(stateLocation: string, follower: FollowerId) {
-  const repository = yield* StateRepository;
-  yield* assertUpgradeGate(follower);
-  const recovery = yield* repository.loadRecovery(follower);
-  if (recovery === undefined) {
-    return yield* configurationError(
-      "stale",
-      "no durable interrupted synchronization run is available",
-    );
-  }
-  yield* finishAbandonedProjection(stateLocation, recovery);
-  return {
-    run: recovery.run.id,
-    revision: recovery.run.revision,
-    abandoned: true as const,
-  };
-});
-
-export const abandonFollowerRun = (stateLocation: string) =>
-  withRunLock(stateLocation, "abandon", Effect.gen(function*() {
-    const configuration = yield* loadFollowerSynchronizationConfiguration(stateLocation);
-    return yield* abandonFollowerRunUnderLock(stateLocation, configuration.follower.id);
-  }));
-
-/**
- * `canonfig recover` on a follower: resume the interrupted run from the
- * revision and content it stored when it started, so recovery needs neither
- * the Source nor the run's original environment.
- */
-export const recoverFollowerUnderLock = Effect.fn(
-  "FollowerOrchestration.recover",
-)(function*(stateLocation: string, follower: FollowerId, signal?: AbortSignal) {
-  const repository = yield* StateRepository;
-  const synchronization = yield* Synchronization;
-  const agentResolution = Option.getOrUndefined(
-    yield* Effect.serviceOption(AgentResolution),
-  );
-  yield* assertUpgradeGate(follower);
-  const recovery = yield* repository.loadRecovery(follower);
-  if (recovery === undefined) {
-    return yield* configurationError(
-      "stale",
-      "no durable interrupted synchronization run is available",
-    );
-  }
-  if (recovery.run.lifecycle._tag === "Abandoning") {
-    yield* finishAbandonedProjection(stateLocation, recovery);
-    return { revision: recovery.run.revision, outcome: recovery.run.lifecycle.outcome };
-  }
-  const configuration = yield* loadFollowerSynchronizationConfiguration(stateLocation).pipe(
-    Effect.filterOrFail((value) => value.follower.id === follower, () => configurationError("stale", "the open run belongs to a different Follower")),
-    Effect.mapError((error) => configurationError("stale", `run ${recovery.run.id} cannot be resumed: ${error.message}. Run 'canonfig abandon' to close it without rollback.`)),
-  );
-  // A run whose revision cannot be read back can only be closed. Saying so
-  // ends the loop where recover failed and sync --apply sent the operator
-  // back to recover.
-  const revision = yield* repository.getLocalRevision(recovery.run.revision).pipe(
-    Effect.mapError(() => configurationError(
-      "stale",
-      `run ${recovery.run.id} cannot be recovered: its revision ${recovery.run.revision} is not stored on this machine. run 'canonfig abandon' to close it without rollback, then 'canonfig sync --apply'`,
-    )),
-  );
-  const artifacts = yield* loadRunArtifacts(recovery.run.id, revision);
-  const outcome = yield* synchronization.recover({
-    follower: configuration.follower.id,
-    revision,
-    artifacts,
-    agent: agentConfigurationFor(configuration, false, signal),
-    agentResolution,
-    limits: {
-      processTimeoutMilliseconds: localProcessTimeout(configuration),
-    },
-  });
-  yield* finishProjectionRun(stateLocation, configuration.follower.id, recovery.run.id, outcome, revision);
-  if (outcome.outcome === "Converged") {
-    const published = yield* repository.findRevision(recovery.run.revision);
-    yield* persistProfileScheduleDefault(configuration, published?.scheduleDefault);
-  }
-  return { revision: recovery.run.revision, outcome };
-});
-
-export const recoverFollower = (stateLocation: string, signal?: AbortSignal) =>
-  withRunLock(stateLocation, "recover", Effect.gen(function*() {
-    const configuration = yield* loadFollowerSynchronizationConfiguration(stateLocation);
-    return yield* recoverFollowerUnderLock(stateLocation, configuration.follower.id, signal);
-  }));

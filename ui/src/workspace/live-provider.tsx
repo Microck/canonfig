@@ -71,7 +71,7 @@ function LiveWorkspace({ backend, session, route, cache, paths, onInstalled, chi
   const overview = useLiveOverview(backend, session, route, reload);
   const profile = useLiveProfile(backend, session, invalidate, reload);
   const machines = useLiveMachines(backend, session, invalidate);
-  const follower = useLiveFollower(backend, session, overview.status, invalidate);
+  const follower = useLiveFollower(backend, session, invalidate);
   const service = admin.service.data;
   const resources: Partial<Record<Workspace["view"], ResourceState>> = {
     overview: overview.overviewState,

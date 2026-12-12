@@ -295,7 +295,7 @@ describe.runIf(process.platform === "linux")("native config ownership transition
   it.each([
     { oldKey: "mcp.server.command", newKey: "mcp.server", newValue: mcp },
     { oldKey: "mcp.server", newKey: "mcp.server.command", newValue: "new-command" },
-  ])("prunes $oldKey before writing $newKey and preserves rollback", async ({ oldKey, newKey, newValue }) => {
+  ])("prunes $oldKey before writing $newKey idempotently", async ({ oldKey, newKey, newValue }) => {
     const root = mkdtempSync(join(tmpdir(), "canonfig-config-transition-"));
     roots.push(root);
     const home = join(root, "home");
@@ -329,12 +329,7 @@ describe.runIf(process.platform === "linux")("native config ownership transition
       const again = yield* prepareResourceAction({ ...context, run: decode(RunId)("config-transition-again"), action: { ...context.action, detail: { kind: "write-config", target, keys: [newKey] } } });
       yield* again.execute;
       expect(readFileSync(target, "utf8")).toBe(once);
-      // The second run has a distinct rollback snapshot. The first run must
-      // still restore the exact original file after that idempotent apply.
-      if (prepared.rollback === undefined) throw new Error("expected captured rollback");
-      yield* prepared.rollback;
     }).pipe(Effect.provide(layer)));
-    expect(readFileSync(target, "utf8")).toBe(original);
   });
 });
 

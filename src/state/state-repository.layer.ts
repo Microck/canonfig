@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { open, realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -9,8 +9,6 @@ import { SqlClient } from "effect/unstable/sql";
 import type { SqlError } from "effect/unstable/sql/SqlError";
 
 import {
-  ActionId,
-  BlobId,
   CertificateFingerprint,
   ContentDigest,
   CredentialReference,
@@ -21,7 +19,6 @@ import {
   ProfileRevisionId,
   ResourceId,
   RunId,
-  surfaceResourceId,
   type FollowerId as FollowerIdType,
   type ProfileRevisionId as ProfileRevisionIdType,
   type RunId as RunIdType,
@@ -30,22 +27,16 @@ import { FollowerIdentity, sourceCredentialRecovery, SourceCredentialMismatchErr
 import { ProfileRevision, ProfileRevisionSchema } from "../domain/profile.ts";
 import {
   AppliedResourceRecordSchema,
-  DriftConflictSchema,
   localProjectionFollower,
   PlanningLocalRevisionSchema,
-  SynchronizationPlanSchema,
   SynchronizationOutcomeSchema,
   type AppliedResourceRecord,
-  type DriftConflict,
   type SynchronizationOutcome,
-  type SynchronizationPlan,
 } from "../domain/synchronization.ts";
 import {
   FollowerSynchronizationConfiguration,
 } from "../synchronization/follower-sync-config.ts";
 import {
-  ActionNotInPlanError,
-  ActiveRunExistsError,
   EnrollmentStateConflictError,
   FollowerNotFoundError,
   InvalidRunTransitionError,
@@ -54,47 +45,36 @@ import {
   RepositorySqlError,
   RevisionImmutableError,
   RevisionNotFoundError,
-  RunNotFoundError,
   type StateRepositoryError,
 } from "./state-repository.errors.ts";
 import { followerRoleConflict, sourceRoleConflict } from "./machine-role.ts";
-import { actionLifecycle, transitionAction } from "./action-lifecycle.ts";
 import { StateRepository } from "./state-repository.service.ts";
-import type {
-  ActionJournalRecord,
-  CancelPendingEnrollmentInput,
-  CompleteRunInput,
-  ConsumeEnrollmentInvitationInput,
-  CreateEnrollmentInvitationInput,
-  DeploymentReceipt,
-  DriftRecord,
-  ArchiveEvent,
-  HarnessTakeover,
-  EnrollmentSourceRecord,
-  EnrollmentFollowerSummary,
-  EnrollmentInvitationSummary,
-  FinalizeEnrollmentInput,
-  FollowerCredentialRecord,
-  JournalActionInput,
-  PendingEnrollmentRecord,
-  PublishRevisionInput,
-  RecordDriftInput,
-  RecoveryState,
-  RunLifecycle,
-  RegisterFollowerInput,
-  RevisionApprovalRecord,
-  RevisionBlobCandidate,
-  ResourceBlobRange,
-  RunEvidenceSummary,
-  SaveFollowerSynchronizationConfigurationInput,
-  StartRunInput,
-  StateSnapshot,
-  StoredEnrollmentInvitation,
-  StoredResourceBlob,
-  VerificationEvidence,
+import {
+  RunEvidenceSummarySchema,
+  ScheduledInvocation,
+  type ArchiveEvent,
+  type CancelPendingEnrollmentInput,
+  type ConsumeEnrollmentInvitationInput,
+  type CreateEnrollmentInvitationInput,
+  type DeploymentReceipt,
+  type EnrollmentFollowerSummary,
+  type EnrollmentInvitationSummary,
+  type EnrollmentSourceRecord,
+  type FinalizeEnrollmentInput,
+  type FollowerCredentialRecord,
+  type HarnessTakeover,
+  type PendingEnrollmentRecord,
+  type PublishRevisionInput,
+  type RecordCompletedRunInput,
+  type RegisterFollowerInput,
+  type RevisionApprovalRecord,
+  type RunEvidenceSummary,
+  type SaveFollowerSynchronizationConfigurationInput,
+  type StateSnapshot,
+  type StoredEnrollmentInvitation,
+  type StoredResourceBlob,
 } from "./state-repository.types.ts";
 import { stateFormatVersion, stateMigrations, stateSchemaMigrations } from "./state-schema.ts";
-import { ScheduledInvocation } from "./state-repository.types.ts";
 import { buildIdentity } from "../runtime/build-identity.ts";
 import type {
   PlanningLocalRevision,
@@ -112,45 +92,11 @@ const HarnessTakeoverRow = Schema.Struct({
   phase: Schema.Literals(["Reserved", "Owned", "Uncertain"]),
 });
 const RevisionJsonRow = Schema.Struct({ revision_json: Schema.String });
-const RevisionBlobCandidateRow = Schema.Struct({
+const RevisionBlobRow = Schema.Struct({
   blob_id: ContentDigest,
-  revision_id: ProfileRevisionId,
-  resource_id: ResourceId,
-});
-const ResourceBlobManifestRow = Schema.Struct({
-  total_bytes: Schema.Number,
-  chunk_bytes: Schema.Number,
-});
-const MigrationRow = Schema.Struct({ migration_id: Schema.Number, name: Schema.String });
-const ResourceBlobChunkRow = Schema.Struct({
-  chunk_index: Schema.Number,
   content: Schema.Uint8Array,
 });
-
-/**
- * Bytes per resource_blob_chunks row. Storing, verifying, and serving a blob
- * holds at most a few chunks in memory, whatever the blob's size.
- */
-export const resourceBlobChunkBytes = 1024 * 1024;
-const RunStatusRow = Schema.Struct({
-  follower_id: Schema.String,
-  phase: Schema.Literals(["Preparing", "Applying", "Interrupted", "Finalizing", "Abandoning", "Complete"]),
-});
-const ActiveRunRow = Schema.Struct({
-  id: RunId,
-  follower_id: FollowerId,
-  revision_id: ProfileRevisionId,
-  plan_json: Schema.String,
-  started_at: Schema.String,
-  phase: Schema.Literals(["Preparing", "Applying", "Interrupted", "Finalizing", "Abandoning"]),
-  outcome_json: Schema.NullOr(Schema.String),
-});
-const OpenRunIdentityRow = Schema.Struct({
-  id: Schema.String,
-  creating_version: Schema.String,
-  creating_identity: Schema.String,
-  state_format: Schema.Number,
-});
+const MigrationRow = Schema.Struct({ migration_id: Schema.Number, name: Schema.String });
 const DeploymentReceiptRow = Schema.Struct({
   run_id: RunId,
   follower_id: FollowerId,
@@ -169,28 +115,7 @@ const RevisionApprovalRow = Schema.Struct({
   reviewed_at: Schema.String,
   recorded_at: Schema.String,
 });
-const CompletedRunRow = Schema.Struct({
-  id: RunId,
-  revision_id: ProfileRevisionId,
-  status: Schema.String,
-  completed_at: Schema.String,
-  plan_json: Schema.String,
-});
-const ActionJournalRow = Schema.Struct({
-  action_id: ActionId,
-  sequence: Schema.Number,
-  state: Schema.Literals(["pending", "running", "succeeded", "failed", "blocked", "interrupted", "rolled-back"]),
-  recorded_at: Schema.String,
-  attempt: Schema.Number,
-  verification_json: Schema.NullOr(Schema.String),
-  rollback_reference: Schema.NullOr(Schema.String),
-  removed_resource_json: Schema.NullOr(Schema.String),
-});
-const DriftRow = Schema.Struct({
-  sequence: Schema.Number,
-  conflict_json: Schema.String,
-  recorded_at: Schema.String,
-});
+
 const AppliedResourceRow = Schema.Struct({
   resource_id: ResourceId,
   record_json: Schema.String,
@@ -244,13 +169,6 @@ const PendingEnrollmentRow = Schema.Struct({
   follower_json: Schema.String,
 });
 
-const VerificationEvidenceSchema = Schema.Struct({
-  status: Schema.Literals(["passed", "failed", "not-run"]),
-  method: Schema.NonEmptyString,
-  observedDigest: Schema.optional(ContentDigest),
-  exitCode: Schema.optional(Schema.Int),
-});
-
 const sqlError = (operation: string) => (error: SqlError): RepositorySqlError =>
   new RepositorySqlError({ operation, message: String(error) });
 
@@ -295,10 +213,8 @@ const parseJson = <S extends Schema.Constraint>(
 type RepositoryJson =
   | ProfileRevision
   | PlanningLocalRevision
-  | SynchronizationPlan
   | SynchronizationOutcome
-  | DriftConflict
-  | VerificationEvidence
+  | RunEvidenceSummary
   | AppliedResourceRecord
   | ReadonlyArray<string>;
 
@@ -1408,106 +1324,43 @@ const makeRepository = Effect.gen(function*() {
     },
   );
 
-  /** SHA-256 of a chunked blob's stored bytes, read one chunk at a time. */
-  const storedChunkedBlobDigest = Effect.fn("StateRepository.storedChunkedBlobDigest")(
-    function*(blob: typeof ContentDigest.Type, totalBytes: number, chunkBytes: number) {
-      const hash = createHash("sha256");
-      let bytes = 0;
-      const chunks = Math.ceil(totalBytes / chunkBytes);
-      for (let index = 0; index < chunks; index += 1) {
-        const rows = yield* sql`
-          SELECT chunk_index, content
-          FROM resource_blob_chunks
-          WHERE blob_id = ${blob} AND chunk_index = ${index}
-        `;
-        const chunk = (yield* decodeRows(ResourceBlobChunkRow, rows, "resource blob chunk", blob))[0];
-        if (chunk === undefined) return undefined;
-        hash.update(chunk.content);
-        bytes += chunk.content.byteLength;
-      }
-      return bytes === totalBytes ? hash.digest("hex") : undefined;
-    },
-  );
-
-  /**
-   * Store one blob as fixed-size chunks, hashing as it writes, or verify the
-   * copy already stored. Only one chunk of the blob is in memory at a time:
-   * the source file is read from disk again, and a file that changed since
-   * it was hashed fails the publication instead of storing other bytes.
-   */
   const storeResourceBlob = Effect.fn("StateRepository.storeResourceBlob")(
     function*(revision: ProfileRevisionIdType, blob: StoredResourceBlob) {
-      const expectedBytes = blob.bytes;
       const differentContent = new RevisionImmutableError({
         revision,
         message: `resource blob ${blob.id} names different immutable content`,
       });
-      const manifestRows = yield* sql`
-        SELECT total_bytes, chunk_bytes
-        FROM resource_blob_manifests
-        WHERE id = ${blob.id}
+      const existingRows = yield* sql`
+        SELECT blob_id, content
+        FROM revision_blobs
+        WHERE blob_id = ${blob.id}
       `;
-      const manifest = (yield* decodeRows(
-        ResourceBlobManifestRow,
-        manifestRows,
-        "resource blob manifest",
-        blob.id,
-      ))[0];
-      if (manifest !== undefined) {
-        // Content addressing makes the stored digest the whole comparison.
-        const stored = manifest.total_bytes === expectedBytes
-          ? yield* storedChunkedBlobDigest(blob.id, manifest.total_bytes, manifest.chunk_bytes)
-          : undefined;
-        if (stored !== blob.id) return yield* differentContent;
+      const existing = (yield* decodeRows(RevisionBlobRow, existingRows, "revision blob", blob.id))[0];
+      if (existing !== undefined) {
+        const storedDigest = createHash("sha256").update(existing.content).digest("hex");
+        if (existing.content.byteLength !== blob.bytes || storedDigest !== blob.id) {
+          return yield* differentContent;
+        }
         return;
       }
-      yield* sql`
-        INSERT INTO resource_blob_manifests (id, total_bytes, chunk_bytes)
-        VALUES (${blob.id}, ${expectedBytes}, ${resourceBlobChunkBytes})
-      `;
-      const hash = createHash("sha256");
-      let written = 0;
-      const insertChunk = (index: number, content: Uint8Array) => {
-        hash.update(content);
-        written += content.byteLength;
-        return sql`
-          INSERT INTO resource_blob_chunks (blob_id, chunk_index, content)
-          VALUES (${blob.id}, ${index}, ${content})
-        `;
-      };
-      const unreadable = (cause: unknown) =>
-        new RevisionImmutableError({
-          revision,
-          message: `resource source ${blob.path} could not be read while publishing: ${String(cause)}`,
-        });
-      yield* Effect.acquireUseRelease(
-        Effect.tryPromise({ try: () => open(blob.path, "r"), catch: unreadable }),
-        (handle) =>
-          Effect.gen(function*() {
-            // SQLite copies a bound value, so one buffer serves every chunk.
-            const buffer = Buffer.allocUnsafe(resourceBlobChunkBytes);
-            for (let index = 0; ; index += 1) {
-              let filled = 0;
-              while (filled < buffer.byteLength) {
-                const { bytesRead } = yield* Effect.tryPromise({
-                  try: () => handle.read(buffer, filled, buffer.byteLength - filled, null),
-                  catch: unreadable,
-                });
-                if (bytesRead === 0) break;
-                filled += bytesRead;
-              }
-              if (filled > 0) yield* insertChunk(index, buffer.subarray(0, filled));
-              if (filled < buffer.byteLength || written > expectedBytes) return;
-            }
+      const bytes = yield* Effect.tryPromise({
+        try: () => readFile(blob.path),
+        catch: (cause) =>
+          new RevisionImmutableError({
+            revision,
+            message: `resource source ${blob.path} could not be read while publishing: ${String(cause)}`,
           }),
-        (handle) => Effect.promise(() => handle.close()),
-      );
-      if (written !== expectedBytes || hash.digest("hex") !== blob.id) {
+      });
+      if (bytes.byteLength !== blob.bytes || createHash("sha256").update(bytes).digest("hex") !== blob.id) {
         return yield* new RevisionImmutableError({
           revision,
           message: `resource source ${blob.path} changed while it was being published; publish again`,
         });
       }
+      yield* sql`
+        INSERT INTO revision_blobs (blob_id, content)
+        VALUES (${blob.id}, ${bytes})
+      `;
     },
   );
 
@@ -1565,21 +1418,6 @@ const makeRepository = Effect.gen(function*() {
               ${encoded}
             )
           `;
-          for (const resource of revision.resources) {
-            for (const blob of resource.blobs) {
-              yield* sql`
-                INSERT OR IGNORE INTO profile_revision_blobs (
-                  blob_id,
-                  revision_id,
-                  resource_id
-                ) VALUES (
-                  ${Schema.decodeUnknownSync(BlobId)(blob)},
-                  ${revision.id},
-                  ${resource.id}
-                )
-              `;
-            }
-          }
         }
         if (input.approval !== undefined) {
           yield* sql`
@@ -1715,100 +1553,26 @@ const makeRepository = Effect.gen(function*() {
     },
   );
 
-  const listRevisionBlobCandidates = Effect.fn(
-    "StateRepository.listRevisionBlobCandidates",
-  )(function*(
-    blob: typeof ContentDigest.Type,
-  ): Effect.fn.Return<ReadonlyArray<RevisionBlobCandidate>, StateRepositoryError> {
-    const rows = yield* sql`
-      SELECT
-        profile_revision_blobs.blob_id,
-        profile_revision_blobs.revision_id,
-        profile_revision_blobs.resource_id
-      FROM profile_revision_blobs
-      WHERE profile_revision_blobs.blob_id = ${blob}
-      ORDER BY profile_revision_blobs.revision_id, profile_revision_blobs.resource_id
-    `.pipe(Effect.mapError(sqlError("list profile revision blob candidates")));
-    const decoded = yield* decodeRows(
-      RevisionBlobCandidateRow,
-      rows,
-      "profile revision blob candidates",
-      blob,
-    );
-    return decoded.map((row) => ({
-      blob: row.blob_id,
-      revision: row.revision_id,
-      resource: row.resource_id,
-    }));
-  });
-
-  const readResourceBlobRange = Effect.fn(
-    "StateRepository.readResourceBlobRange",
-  )(function*(
-    input: {
-      readonly blob: typeof ContentDigest.Type;
-      readonly offset: number;
-      readonly maximumBytes: number;
+  const readRevisionBlobs = Effect.fn("StateRepository.readRevisionBlobs")(
+    function*(
+      blobs: ReadonlyArray<typeof ContentDigest.Type>,
+    ): Effect.fn.Return<ReadonlyMap<typeof ContentDigest.Type, Uint8Array>, StateRepositoryError> {
+      const unique = [...new Set(blobs)];
+      const result = new Map<typeof ContentDigest.Type, Uint8Array>();
+      for (const id of unique) {
+        const rows = yield* sql`
+          SELECT blob_id, content
+          FROM revision_blobs
+          WHERE blob_id = ${id}
+        `.pipe(Effect.mapError(sqlError("read revision blob")));
+        const row = (yield* decodeRows(RevisionBlobRow, rows, "revision blob", id))[0];
+        if (row !== undefined) {
+          result.set(row.blob_id, row.content);
+        }
+      }
+      return result;
     },
-  ): Effect.fn.Return<ResourceBlobRange | undefined, StateRepositoryError> {
-    if (
-      !Number.isSafeInteger(input.offset)
-      || input.offset < 0
-      || !Number.isSafeInteger(input.maximumBytes)
-      || input.maximumBytes <= 0
-    ) {
-      return yield* new RepositoryDecodeError({
-        entity: "resource blob range",
-        id: input.blob,
-        message: "range bounds must be positive safe integers",
-      });
-    }
-    const manifestRows = yield* sql`
-      SELECT total_bytes, chunk_bytes
-      FROM resource_blob_manifests
-      WHERE id = ${input.blob}
-    `.pipe(Effect.mapError(sqlError("read resource blob manifest")));
-    const manifest = (yield* decodeRows(
-      ResourceBlobManifestRow,
-      manifestRows,
-      "resource blob manifest",
-      input.blob,
-    ))[0];
-    if (manifest === undefined) return undefined;
-    const end = Math.min(manifest.total_bytes, input.offset + input.maximumBytes);
-    if (end <= input.offset) {
-      return { chunks: [], byteLength: 0, totalBytes: manifest.total_bytes };
-    }
-    const first = Math.floor(input.offset / manifest.chunk_bytes);
-    const last = Math.floor((end - 1) / manifest.chunk_bytes);
-    const rows = yield* sql`
-      SELECT chunk_index, content
-      FROM resource_blob_chunks
-      WHERE blob_id = ${input.blob} AND chunk_index BETWEEN ${first} AND ${last}
-      ORDER BY chunk_index
-    `.pipe(Effect.mapError(sqlError("read resource blob range")));
-    const stored = yield* decodeRows(ResourceBlobChunkRow, rows, "resource blob range", input.blob);
-    const chunks: Array<Uint8Array> = [];
-    let byteLength = 0;
-    for (const [position, row] of stored.entries()) {
-      const chunkStart = row.chunk_index * manifest.chunk_bytes;
-      if (row.chunk_index !== first + position || row.content.byteLength > manifest.chunk_bytes) break;
-      const piece = row.content.subarray(
-        Math.max(0, input.offset - chunkStart),
-        Math.min(row.content.byteLength, end - chunkStart),
-      );
-      chunks.push(piece);
-      byteLength += piece.byteLength;
-    }
-    if (byteLength !== end - input.offset) {
-      return yield* new RepositoryDecodeError({
-        entity: "resource blob range",
-        id: input.blob,
-        message: "stored blob chunks are missing or inconsistent with the blob length",
-      });
-    }
-    return { chunks, byteLength, totalBytes: manifest.total_bytes };
-  });
+  );
 
   const loadAppliedResources = Effect.fn(
     "StateRepository.loadAppliedResources",
@@ -1900,17 +1664,17 @@ const makeRepository = Effect.gen(function*() {
     function*(takeovers: ReadonlyArray<HarnessTakeover>): Effect.fn.Return<void, StateRepositoryError> {
       const transaction = Effect.gen(function*() {
         for (const takeover of takeovers) {
-          const run = yield* loadRunStatus(takeover.run);
-          if (run.phase !== "Preparing" || takeover._tag !== "Reserved") return yield* new InvalidRunTransitionError({
-            run: takeover.run, message: "takeover reservation requires a preparing run",
-          });
+          const snapshot = takeover.backup._tag === "Snapshot" ? takeover.backup.id : null;
           const written = yield* sql`
             INSERT INTO harness_takeovers (harness, surface, root, snapshot, backup_mode, run_id, taken_over_at, phase)
             VALUES (${takeover.harness}, ${takeover.surface}, ${takeover.root},
-              ${takeover.backup._tag === "Snapshot" ? takeover.backup.id : null}, ${takeover.backup._tag},
-              ${takeover.run}, ${takeover.takenOverAt}, 'Reserved')
-            ON CONFLICT(harness, surface) DO UPDATE SET snapshot = excluded.snapshot, backup_mode = excluded.backup_mode
-              WHERE harness_takeovers.phase = 'Reserved' AND harness_takeovers.run_id = excluded.run_id
+              ${snapshot}, ${takeover.backup._tag},
+              ${takeover.run}, ${takeover.takenOverAt}, ${takeover._tag})
+            ON CONFLICT(harness, surface) DO UPDATE SET
+              snapshot = excluded.snapshot,
+              backup_mode = excluded.backup_mode,
+              phase = excluded.phase
+              WHERE harness_takeovers.run_id = excluded.run_id
                 AND harness_takeovers.root = excluded.root
                 AND (harness_takeovers.backup_mode = 'Pending'
                   OR (harness_takeovers.backup_mode = excluded.backup_mode AND harness_takeovers.snapshot IS excluded.snapshot))
@@ -1961,38 +1725,9 @@ const makeRepository = Effect.gen(function*() {
     },
   );
 
-  const loadStartedResources = Effect.fn("StateRepository.loadStartedResources")(
-    function*(run: RunIdType): Effect.fn.Return<ReadonlyArray<ResourceId>, StateRepositoryError> {
-      const runRows = yield* sql`SELECT plan_json FROM synchronization_runs WHERE id = ${run}`.pipe(
-        Effect.mapError(sqlError("load synchronization run plan")),
-      );
-      const row = (yield* decodeRows(Schema.Struct({ plan_json: Schema.String }), runRows, "synchronization run plan", run))[0];
-      if (row === undefined) return [];
-      const plan = yield* parseJson(SynchronizationPlanSchema, row.plan_json, "synchronization plan", run);
-      const startedRows = yield* sql`
-        SELECT DISTINCT action_id FROM action_journal
-        WHERE run_id = ${run} AND state IN ('running', 'succeeded', 'failed')
-      `.pipe(Effect.mapError(sqlError("load started actions")));
-      const started = new Set(
-        (yield* decodeRows(Schema.Struct({ action_id: ActionId }), startedRows, "started actions", run)).map((entry) => entry.action_id),
-      );
-      return [...new Set(plan.actions.filter((action) => started.has(action.id)).map((action) => action.resource))];
-    },
-  );
-
   const adoptLocalProjection = Effect.fn("StateRepository.adoptLocalProjection")(
     function*(follower: FollowerIdType): Effect.fn.Return<number, StateRepositoryError> {
       const transaction = Effect.gen(function*() {
-        const open = yield* statusCount(
-          sql,
-          sql`
-            SELECT COUNT(*) AS count FROM synchronization_runs
-            WHERE follower_id = ${localProjectionFollower} AND phase != 'Complete'
-          `,
-          "open local runs",
-          localProjectionFollower,
-        );
-        if (open > 0) return yield* new ActiveRunExistsError({ follower: localProjectionFollower });
         const moved = yield* statusCount(
           sql,
           sql`SELECT COUNT(*) AS count FROM applied_resources WHERE follower_id = ${localProjectionFollower}`,
@@ -2017,8 +1752,55 @@ const makeRepository = Effect.gen(function*() {
     },
   );
 
-  const startRun = Effect.fn("StateRepository.startRun")(
-    function*(input: StartRunInput): Effect.fn.Return<void, StateRepositoryError> {
+  const recordAppliedResourceChange = Effect.fn("StateRepository.recordAppliedResourceChange")(
+    function*(
+      follower: FollowerIdType,
+      run: RunIdType,
+      change:
+        | { readonly kind: "applied"; readonly record: AppliedResourceRecord }
+        | { readonly kind: "removed"; readonly resource: typeof ResourceId.Type },
+    ): Effect.fn.Return<void, StateRepositoryError> {
+      const transaction = Effect.gen(function*() {
+        yield* sql`
+          INSERT OR IGNORE INTO incomplete_runs (follower_id, run_id)
+          VALUES (${follower}, ${run})
+        `;
+        if (change.kind === "removed") {
+          yield* sql`
+            DELETE FROM applied_resources
+            WHERE follower_id = ${follower}
+              AND resource_id = ${change.resource}
+          `;
+          return;
+        }
+        const record = change.record;
+        yield* sql`
+          INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json)
+          VALUES (${follower}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)})
+          ON CONFLICT(follower_id, resource_id) DO UPDATE SET
+            revision_id = excluded.revision_id, digest = excluded.digest,
+            applied_at = excluded.applied_at, record_json = excluded.record_json
+        `;
+        const projection = parseSurfaceResourceId(record.resource);
+        if (projection !== undefined) {
+          // Promote any Reserved takeover for this surface (including one
+          // captured by an earlier interrupted run) while preserving its
+          // original pre-Canonfig Takeover Snapshot reference.
+          yield* sql`
+            UPDATE harness_takeovers SET phase = 'Owned'
+            WHERE phase = 'Reserved' AND harness = ${projection.harness} AND
+              CASE WHEN instr(surface, '#') > 0 THEN substr(surface, 1, instr(surface, '#') - 1) ELSE surface END = ${projection.surface}
+          `;
+        }
+      });
+      yield* sql.withTransaction(transaction).pipe(
+        Effect.mapError(sqlError("record applied resource change")),
+      );
+    },
+  );
+
+  const recordCompletedRun = Effect.fn("StateRepository.recordCompletedRun")(
+    function*(input: RecordCompletedRunInput): Effect.fn.Return<void, StateRepositoryError> {
       const transaction = Effect.gen(function*() {
         const followerCount = yield* statusCount(
           sql,
@@ -2043,380 +1825,92 @@ const makeRepository = Effect.gen(function*() {
         if (revisionCount === 0) {
           return yield* new RevisionNotFoundError({ revision: input.revision });
         }
-        const recoverableRunCount = yield* statusCount(
-          sql,
-          sql`
-            SELECT COUNT(*) AS count
-            FROM synchronization_runs
-            WHERE follower_id = ${input.follower}
-              AND phase != 'Complete'
-          `,
-          "recoverable synchronization run",
-          input.follower,
-        );
-        if (recoverableRunCount > 0) {
-          return yield* new ActiveRunExistsError({ follower: input.follower });
+        if (input.outcome.run !== input.id) {
+          return yield* new InvalidRunTransitionError({
+            run: input.id,
+            message: `outcome belongs to run ${input.outcome.run}`,
+          });
         }
         yield* sql`
           INSERT INTO synchronization_runs (
             id,
             follower_id,
             revision_id,
-            phase,
-            plan_json,
             started_at,
-            creating_version,
-            creating_identity,
-            state_format
+            completed_at,
+            outcome_json,
+            evidence_json
           ) VALUES (
             ${input.id},
             ${input.follower},
             ${input.revision},
-            ${input.preparing === true ? "Preparing" : "Applying"},
-            ${encodeJson(input.plan)},
             ${input.startedAt},
-            ${buildIdentity.packageVersion},
-            ${buildIdentity.sourceDigest},
-            ${stateFormatVersion}
+            ${input.completedAt},
+            ${encodeJson(input.outcome)},
+            ${encodeJson(input.evidence)}
           )
-        `;
-        for (let ordinal = 0; ordinal < input.plan.actions.length; ordinal += 1) {
-          const action = input.plan.actions[ordinal]!;
-          yield* sql`
-            INSERT INTO run_actions (run_id, action_id, plan_ordinal)
-            VALUES (${input.id}, ${action.id}, ${ordinal})
-          `;
-          yield* sql`
-            INSERT INTO action_journal (
-              run_id,
-              action_id,
-              sequence,
-              state,
-              recorded_at,
-              attempt,
-              rollback_reference
-            ) VALUES (
-              ${input.id},
-              ${action.id},
-              ${ordinal},
-              'pending',
-              ${input.startedAt},
-              0,
-              ${input.pendingRollbackReferences?.get(action.id) ?? null}
-            )
-          `;
-        }
-      });
-      yield* sql.withTransaction(transaction).pipe(
-        Effect.catchTag(
-          "SqlError",
-          (error): Effect.Effect<
-            never,
-            ActiveRunExistsError | RepositorySqlError
-          > => {
-          if (
-            error.reason._tag === "UniqueViolation"
-            && error.reason.constraint.includes("synchronization_runs.follower_id")
-          ) {
-            return Effect.fail(new ActiveRunExistsError({ follower: input.follower }));
-          }
-          return Effect.fail(sqlError("start synchronization run")(error));
-          },
-        ),
-      );
-    },
-  );
-
-  const loadRunStatus = Effect.fn("StateRepository.loadRunStatus")(
-    function*(run: RunIdType): Effect.fn.Return<Schema.Schema.Type<typeof RunStatusRow>, StateRepositoryError> {
-      const rows = yield* sql`
-        SELECT follower_id, phase
-        FROM synchronization_runs
-        WHERE id = ${run}
-      `.pipe(Effect.mapError(sqlError("load synchronization run")));
-      const decoded = yield* decodeRows(RunStatusRow, rows, "synchronization run", run);
-      const row = decoded[0];
-      if (row === undefined) return yield* new RunNotFoundError({ run });
-      return row;
-    },
-  );
-  const beginRun = Effect.fn("StateRepository.beginRun")(function*(
-    id: RunIdType,
-    pendingRollbackReferences?: StartRunInput["pendingRollbackReferences"],
-  ): Effect.fn.Return<void, StateRepositoryError> {
-    yield* sql.withTransaction(Effect.gen(function*() {
-      const run = yield* loadRunStatus(id);
-      const pending = yield* sql`SELECT harness FROM harness_takeovers WHERE run_id = ${id} AND backup_mode = 'Pending' LIMIT 1`;
-      if (pending.length > 0) return yield* new InvalidRunTransitionError({
-        run: id, message: "takeover snapshot capture must finish before applying",
-      });
-      if (run.phase !== "Preparing" && run.phase !== "Finalizing") return yield* new InvalidRunTransitionError({ run: id, message: `cannot begin a ${run.phase} run` });
-      if (run.phase === "Finalizing") {
-        const rows = yield* sql`SELECT outcome_json FROM synchronization_runs WHERE id = ${id}`;
-        const row = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ outcome_json: Schema.String })))(rows)[0];
-        const outcome = yield* parseJson(SynchronizationOutcomeSchema, row?.outcome_json ?? "null", "run outcome", id);
-        if (outcome.outcome !== "Failed" || outcome.rollbackIncomplete !== true) return yield* new InvalidRunTransitionError({ run: id, message: "only incomplete rollback can resume execution" });
-      }
-      // Persist paths before any pending action can try to write its rollback snapshot.
-      for (const [action, reference] of pendingRollbackReferences ?? []) {
-        yield* sql`UPDATE action_journal SET rollback_reference = ${reference}
-          WHERE run_id = ${id} AND action_id = ${action} AND state = 'pending' AND attempt = 0`;
-      }
-      yield* sql`UPDATE synchronization_runs SET phase = 'Applying' WHERE id = ${id} AND phase = ${run.phase}`;
-    })).pipe(Effect.mapError((error) => error._tag === "SqlError" ? sqlError("begin synchronization run")(error) : error));
-  });
-
-  const abandonRun = Effect.fn("StateRepository.abandonRun")(function*(id: RunIdType): Effect.fn.Return<void, StateRepositoryError> {
-    yield* sql.withTransaction(Effect.gen(function*() {
-      const run = yield* loadRunStatus(id);
-      if (run.phase === "Abandoning") return;
-      if (run.phase === "Complete") return yield* new InvalidRunTransitionError({ run: id, message: "cannot abandon a complete run" });
-      if (run.phase === "Finalizing") {
-        const rows = yield* sql`SELECT outcome_json FROM synchronization_runs WHERE id = ${id}`;
-        const row = (yield* decodeRows(Schema.Struct({ outcome_json: Schema.String }), rows, "run outcome", id))[0];
-        const outcome = yield* parseJson(SynchronizationOutcomeSchema, row?.outcome_json ?? "null", "run outcome", id);
-        if (outcome.outcome !== "Failed" || outcome.rollbackIncomplete !== true) return yield* new InvalidRunTransitionError({
-          run: id, message: "this run must finish finalization; run 'canonfig recover' instead",
-        });
-      }
-      yield* sql`UPDATE synchronization_runs SET phase = 'Abandoning',
-        outcome_json = ${encodeJson({ outcome: "Failed", run: id, reason: "the interrupted run was abandoned by the operator" })}, completed_at = NULL
-        WHERE id = ${id} AND phase = ${run.phase}`;
-    })).pipe(Effect.mapError((error) => error._tag === "SqlError" ? sqlError("abandon synchronization run")(error) : error));
-  });
-
-  const finalizeRun = Effect.fn("StateRepository.finalizeRun")(function*(id: RunIdType, completedAt: string): Effect.fn.Return<void, StateRepositoryError> {
-    yield* sql.withTransaction(Effect.gen(function*() {
-      const run = yield* loadRunStatus(id);
-      if (run.phase !== "Finalizing" && run.phase !== "Abandoning") return yield* new InvalidRunTransitionError({ run: id, message: `cannot finalize a ${run.phase} run` });
-      const rows = yield* sql`SELECT outcome_json FROM synchronization_runs WHERE id = ${id}`;
-      const row = (yield* decodeRows(Schema.Struct({ outcome_json: Schema.String }), rows, "run outcome", id))[0];
-      const outcome = yield* parseJson(SynchronizationOutcomeSchema, row?.outcome_json ?? "null", "run outcome", id);
-      if (outcome.outcome === "Interrupted" || outcome.outcome === "Failed" && outcome.rollbackIncomplete === true) return yield* new InvalidRunTransitionError({
-        run: id, message: "incomplete execution or rollback cannot be finalized; recover or abandon it first",
-      });
-      yield* sql`UPDATE synchronization_runs SET phase = 'Complete', completed_at = ${completedAt}
-        WHERE id = ${id} AND phase = ${run.phase}`;
-      yield* sql`INSERT INTO deployment_receipts
-        (run_id, follower_id, package_version, build_identity, state_format, outcome, recorded_at)
-        SELECT id, follower_id, ${buildIdentity.packageVersion}, ${buildIdentity.sourceDigest}, ${stateFormatVersion},
-          json_extract(outcome_json, '$.outcome'), ${completedAt}
-        FROM synchronization_runs WHERE id = ${id}`;
-    })).pipe(Effect.mapError((error) => error._tag === "SqlError" ? sqlError("finalize synchronization run")(error) : error));
-  });
-
-
-  const journalAction = Effect.fn("StateRepository.journalAction")(
-    function*(input: JournalActionInput): Effect.fn.Return<void, StateRepositoryError> {
-      const transaction = Effect.gen(function*() {
-        const run = yield* loadRunStatus(input.run);
-        if (run.phase !== "Applying" && run.phase !== "Interrupted") {
-          return yield* new InvalidRunTransitionError({
-            run: input.run,
-            message: `cannot journal an action while run phase is ${run.phase}`,
-          });
-        }
-        const actionCount = yield* statusCount(
-          sql,
-          sql`
-            SELECT COUNT(*) AS count
-            FROM run_actions
-            WHERE run_id = ${input.run} AND action_id = ${input.action}
-          `,
-          "planned action",
-          input.action,
-        );
-        if (actionCount === 0) {
-          return yield* new ActionNotInPlanError({
-            run: input.run,
-            action: input.action,
-          });
-        }
-        const priorRows = yield* sql`SELECT action_id, sequence, state, recorded_at, attempt, verification_json, rollback_reference, removed_resource_json
-          FROM action_journal WHERE run_id = ${input.run} AND action_id = ${input.action} ORDER BY sequence DESC LIMIT 1`;
-        const prior = (yield* decodeRows(ActionJournalRow, priorRows, "previous action event", input.action))[0];
-        const previous = prior === undefined ? undefined : yield* actionLifecycle(input.run, {
-          action: prior.action_id, state: prior.state, attempt: prior.attempt, rollbackReference: prior.rollback_reference ?? undefined,
-          verification: prior.verification_json === null ? undefined : yield* parseJson(VerificationEvidenceSchema, prior.verification_json, "action evidence", input.action),
-        });
-        yield* transitionAction(input.run, previous, input);
-        if ((input.appliedResource !== undefined || input.removedResource !== undefined || input.removedResourceRecord !== undefined)
-          && input.state !== "succeeded" && input.state !== "rolled-back") {
-          return yield* new InvalidRunTransitionError({ run: input.run, message: "ownership changes require verified success or completed rollback" });
-        }
-        const sequenceRows = yield* sql`
-          SELECT COALESCE(MAX(sequence), -1) + 1 AS count
-          FROM action_journal
-          WHERE run_id = ${input.run}
-        `;
-        const sequences = yield* decodeRows(
-          CountRow,
-          sequenceRows,
-          "action journal sequence",
-          input.run,
-        );
-        const sequence = sequences[0]?.count ?? 0;
-        yield* sql`
-          INSERT INTO action_journal (
-            run_id,
-            action_id,
-            sequence,
-            state,
-            recorded_at,
-            attempt,
-            verification_json,
-            rollback_reference,
-            removed_resource_json
-          ) VALUES (
-            ${input.run},
-            ${input.action},
-            ${sequence},
-            ${input.state},
-            ${input.recordedAt},
-            ${input.attempt},
-            ${input.verification === undefined ? null : encodeJson(input.verification)},
-            ${input.rollbackReference ?? null},
-            ${input.removedResourceRecord === undefined
-              ? null
-              : encodeJson(input.removedResourceRecord)}
-          )
-        `;
-        const removedResource = input.removedResourceRecord?.resource
-          ?? input.removedResource;
-        if (removedResource !== undefined) {
-          yield* sql`
-            DELETE FROM applied_resources
-            WHERE follower_id = ${run.follower_id}
-              AND resource_id = ${removedResource}
-          `;
-        }
-        if (input.appliedResource !== undefined) {
-          const record = input.appliedResource;
-          yield* sql`
-            INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json)
-            VALUES (${run.follower_id}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)})
-            ON CONFLICT(follower_id, resource_id) DO UPDATE SET
-              revision_id = excluded.revision_id, digest = excluded.digest,
-              applied_at = excluded.applied_at, record_json = excluded.record_json
-          `;
-          const projection = parseSurfaceResourceId(record.resource);
-          if (projection !== undefined) {
-            yield* sql`UPDATE harness_takeovers SET phase = ${input.state === "rolled-back" ? "Reserved" : "Owned"}
-              WHERE run_id = ${input.run} AND harness = ${projection.harness} AND
-                CASE WHEN instr(surface, '#') > 0 THEN substr(surface, 1, instr(surface, '#') - 1) ELSE surface END = ${projection.surface}`;
-          }
-        }
-      });
-      yield* sql.withTransaction(transaction).pipe(
-        Effect.mapError((error) =>
-          "_tag" in error && error._tag !== "SqlError"
-            ? error
-            : sqlError("journal synchronization action")(error)
-        ),
-      );
-    },
-  );
-
-  const recordDrift = Effect.fn("StateRepository.recordDrift")(
-    function*(input: RecordDriftInput): Effect.fn.Return<void, StateRepositoryError> {
-      const transaction = Effect.gen(function*() {
-        yield* loadRunStatus(input.run);
-        const sequenceRows = yield* sql`
-          SELECT COALESCE(MAX(sequence), -1) + 1 AS count
-          FROM drift_records
-          WHERE run_id = ${input.run}
-        `;
-        const sequences = yield* decodeRows(
-          CountRow,
-          sequenceRows,
-          "drift sequence",
-          input.run,
-        );
-        yield* sql`
-          INSERT INTO drift_records (
-            run_id,
-            sequence,
-            conflict_json,
-            recorded_at
-          ) VALUES (
-            ${input.run},
-            ${sequences[0]?.count ?? 0},
-            ${encodeJson(input.conflict)},
-            ${input.recordedAt}
-          )
-        `;
-      });
-      yield* sql.withTransaction(transaction).pipe(
-        Effect.mapError((error) =>
-          "_tag" in error && error._tag !== "SqlError"
-            ? error
-            : sqlError("record follower drift")(error)
-        ),
-      );
-    },
-  );
-
-  const completeRun = Effect.fn("StateRepository.completeRun")(
-    function*(input: CompleteRunInput): Effect.fn.Return<void, StateRepositoryError> {
-      const transaction = Effect.gen(function*() {
-        const run = yield* loadRunStatus(input.run);
-        if (run.phase !== "Preparing" && run.phase !== "Applying" && run.phase !== "Interrupted") {
-          return yield* new InvalidRunTransitionError({
-            run: input.run,
-            message: `run is already ${run.phase}`,
-          });
-        }
-        if (input.outcome.run !== input.run) {
-          return yield* new InvalidRunTransitionError({
-            run: input.run,
-            message: `outcome belongs to run ${input.outcome.run}`,
-          });
-        }
-        yield* sql`
-          UPDATE synchronization_runs
-          SET
-            phase = ${input.outcome.outcome === "Interrupted" ? "Interrupted" : "Finalizing"},
-            completed_at = NULL,
-            outcome_json = ${encodeJson(input.outcome)}
-          WHERE id = ${input.run}
         `;
         for (const resource of input.removedResources ?? []) {
           yield* sql`
             DELETE FROM applied_resources
-            WHERE follower_id = ${run.follower_id}
+            WHERE follower_id = ${input.follower}
               AND resource_id = ${resource}
           `;
         }
         for (const record of input.appliedResources) {
           yield* sql`
             INSERT INTO applied_resources (follower_id, resource_id, revision_id, digest, applied_at, record_json)
-            VALUES (${run.follower_id}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)})
+            VALUES (${input.follower}, ${record.resource}, ${record.revision}, ${record.digest}, ${record.appliedAt}, ${encodeJson(record)})
             ON CONFLICT(follower_id, resource_id) DO UPDATE SET
               revision_id = excluded.revision_id, digest = excluded.digest,
               applied_at = excluded.applied_at, record_json = excluded.record_json
           `;
-        }
-        if (input.outcome.outcome === "Failed" && input.outcome.rollbackIncomplete === true) {
-          for (const takeover of yield* loadHarnessTakeovers()) {
-            if (takeover.run !== input.run) continue;
-            const surface = takeover.surface.split("#", 1)[0]!;
-            if (input.outcome.failedRollbackResources === undefined
-              || input.outcome.failedRollbackResources.includes(surfaceResourceId(takeover.harness, surface))) {
-              yield* sql`UPDATE harness_takeovers SET phase = 'Uncertain'
-                WHERE harness = ${takeover.harness} AND surface = ${takeover.surface}`;
-            }
+          const projection = parseSurfaceResourceId(record.resource);
+          if (projection !== undefined) {
+            yield* sql`
+              UPDATE harness_takeovers SET phase = 'Owned'
+              WHERE phase = 'Reserved' AND harness = ${projection.harness} AND
+                CASE WHEN instr(surface, '#') > 0 THEN substr(surface, 1, instr(surface, '#') - 1) ELSE surface END = ${projection.surface}
+            `;
           }
+        }
+        if (input.outcome.outcome === "Converged") {
+          yield* sql`DELETE FROM incomplete_runs WHERE follower_id = ${input.follower}`;
+        } else {
+          yield* sql`DELETE FROM incomplete_runs WHERE follower_id = ${input.follower} AND run_id = ${input.id}`;
+        }
+        if (input.recordDeploymentReceipt === true) {
+          yield* sql`
+            INSERT INTO deployment_receipts (
+              run_id,
+              follower_id,
+              package_version,
+              build_identity,
+              state_format,
+              outcome,
+              recorded_at
+            ) VALUES (
+              ${input.id},
+              ${input.follower},
+              ${buildIdentity.packageVersion},
+              ${buildIdentity.sourceDigest},
+              ${stateFormatVersion},
+              ${input.outcome.outcome},
+              ${input.completedAt}
+            )
+          `;
         }
       });
       yield* sql.withTransaction(transaction).pipe(
         Effect.mapError((error) =>
           "_tag" in error && error._tag !== "SqlError"
             ? error
-            : sqlError("complete synchronization run")(error)
+            : sqlError("record completed synchronization run")(error)
         ),
       );
     },
   );
+
   const receiptOutcomes = [
     "Converged",
     "HumanActionRequired",
@@ -2526,308 +2020,58 @@ const makeRepository = Effect.gen(function*() {
   );
   const latestCompletedRun = Effect.fn("StateRepository.latestCompletedRun")(function*(follower: FollowerIdType) {
     const rows = yield* sql`
-      SELECT id, revision_id, outcome_json
+      SELECT id, revision_id, outcome_json, completed_at
       FROM synchronization_runs
-      WHERE follower_id = ${follower} AND phase = 'Complete'
+      WHERE follower_id = ${follower}
       ORDER BY completed_at DESC, rowid DESC
       LIMIT 1
     `.pipe(Effect.mapError(sqlError("load latest completed run")));
     const [row] = yield* decodeRows(
-      Schema.Struct({ id: RunId, revision_id: ProfileRevisionId, outcome_json: Schema.String }),
+      Schema.Struct({
+        id: RunId,
+        revision_id: ProfileRevisionId,
+        outcome_json: Schema.String,
+        completed_at: Schema.String,
+      }),
       rows, "latest completed run", follower,
     );
     if (row === undefined) return undefined;
     const outcome = yield* parseJson(SynchronizationOutcomeSchema, row.outcome_json, "run outcome", row.id);
-    return { run: row.id, revision: row.revision_id, outcome };
+    return { run: row.id, revision: row.revision_id, outcome, completedAt: row.completed_at };
   });
+
+  const hasIncompleteResourceCommits = Effect.fn("StateRepository.hasIncompleteResourceCommits")(
+    function*(follower: FollowerIdType): Effect.fn.Return<boolean, StateRepositoryError> {
+      const count = yield* statusCount(
+        sql,
+        sql`
+          SELECT COUNT(*) AS count
+          FROM incomplete_runs
+          WHERE follower_id = ${follower}
+        `,
+        "incomplete resource commits",
+        follower,
+      );
+      return count > 0;
+    },
+  );
 
   const loadRunEvidence = Effect.fn("StateRepository.loadRunEvidence")(
     function*(run: RunIdType): Effect.fn.Return<RunEvidenceSummary | undefined, StateRepositoryError> {
       const rows = yield* sql`
-        SELECT id, revision_id, json_extract(outcome_json, '$.outcome') AS status, completed_at, plan_json
+        SELECT evidence_json
         FROM synchronization_runs
         WHERE id = ${run}
-          AND phase = 'Complete'
-          AND completed_at IS NOT NULL
       `.pipe(Effect.mapError(sqlError("load completed synchronization run")));
-      const decoded = yield* decodeRows(CompletedRunRow, rows, "completed synchronization run", run);
-      const row = decoded[0];
-      if (row === undefined) return undefined;
-      const outcome = receiptOutcomes.find((candidate) => candidate === row.status);
-      if (outcome === undefined) {
-        return yield* new RepositoryDecodeError({
-          entity: "completed synchronization run",
-          id: run,
-          message: `unknown run outcome: ${row.status}`,
-        });
-      }
-      const plan = yield* parseJson(
-        SynchronizationPlanSchema,
-        row.plan_json,
-        "synchronization plan",
-        row.id,
-      );
-      const verificationRows = yield* sql`
-        SELECT verification_json
-        FROM action_journal
-        WHERE run_id = ${run}
-          AND verification_json IS NOT NULL
-      `.pipe(Effect.mapError(sqlError("load run verification evidence")));
-      const encoded = yield* decodeRows(
-        Schema.Struct({ verification_json: Schema.String }),
-        verificationRows,
-        "run verification evidence",
+      const decoded = yield* decodeRows(
+        Schema.Struct({ evidence_json: Schema.String }),
+        rows,
+        "completed synchronization run",
         run,
       );
-      let passedVerifications = 0;
-      const passedVerificationMethods: Array<string> = [];
-      for (const [index, stored] of encoded.entries()) {
-        const evidence = yield* parseJson(
-          VerificationEvidenceSchema,
-          stored.verification_json,
-          "run verification evidence",
-          `${run}:${index}`,
-        );
-        if (evidence.status === "passed") {
-          passedVerifications += 1;
-          passedVerificationMethods.push(evidence.method);
-        }
-      }
-      return {
-        run: row.id,
-        revision: row.revision_id,
-        outcome,
-        completedAt: row.completed_at,
-        totalActions: plan.actions.length,
-        mutatingActions: plan.actions.filter((action) =>
-          [
-            "write-file",
-            "write-config",
-            "mirror-directory",
-            "remove-resource",
-            "install-tool",
-          ].includes(action.kind)
-        ).length,
-        verifiedActions: encoded.length,
-        passedVerifications,
-        passedVerificationMethods: [...new Set(passedVerificationMethods)].sort(),
-      };
-    },
-  );
-
-  const loadRecovery = Effect.fn("StateRepository.loadRecovery")(
-    function*(follower: FollowerIdType): Effect.fn.Return<RecoveryState | undefined, StateRepositoryError> {
-      const runRows = yield* sql`
-        SELECT id, follower_id, revision_id, plan_json, started_at, phase, outcome_json
-        FROM synchronization_runs
-        WHERE follower_id = ${follower}
-          AND phase != 'Complete'
-        ORDER BY started_at DESC
-        LIMIT 1
-      `.pipe(Effect.mapError(sqlError("load active synchronization run")));
-      const runs = yield* decodeRows(
-        ActiveRunRow,
-        runRows,
-        "active synchronization run",
-        follower,
-      );
-      const row = runs[0];
-      if (row === undefined) return undefined;
-      const plan = yield* parseJson(
-        SynchronizationPlanSchema,
-        row.plan_json,
-        "synchronization plan",
-        row.id,
-      );
-
-      const journalRows = yield* sql`
-        SELECT
-          action_id,
-          sequence,
-          state,
-          recorded_at,
-          attempt,
-          verification_json,
-          rollback_reference,
-          removed_resource_json
-        FROM action_journal
-        WHERE run_id = ${row.id}
-        ORDER BY sequence
-      `.pipe(Effect.mapError(sqlError("load action journal")));
-      const journal = yield* decodeRows(
-        ActionJournalRow,
-        journalRows,
-        "action journal",
-        row.id,
-      );
-      const actions: Array<ActionJournalRecord> = [];
-      for (const event of journal) {
-        let verification: VerificationEvidence | undefined;
-        if (event.verification_json !== null) {
-          verification = yield* parseJson(
-            VerificationEvidenceSchema,
-            event.verification_json,
-            "action verification",
-            `${row.id}:${event.sequence}`,
-          );
-        }
-        const base = {
-          action: event.action_id,
-          ordinal: event.sequence,
-          state: event.state,
-          recordedAt: event.recorded_at,
-          attempt: event.attempt,
-        };
-        const rollbackReference = event.rollback_reference;
-        const removedResource = event.removed_resource_json === null
-          ? undefined
-          : yield* parseJson(
-            AppliedResourceRecordSchema,
-            event.removed_resource_json,
-            "removed resource ownership",
-            `${row.id}:${event.sequence}`,
-          );
-        const pushAction = (action: ActionJournalRecord): void => {
-          if (removedResource === undefined) {
-            actions.push(action);
-          } else {
-            actions.push({ ...action, removedResource });
-          }
-        };
-        if (verification === undefined) {
-          if (rollbackReference === null) {
-            pushAction(base);
-          } else {
-            pushAction({
-              ...base,
-              rollbackReference,
-            });
-          }
-        } else if (rollbackReference === null) {
-          pushAction({
-            ...base,
-            verification,
-          });
-        } else {
-          pushAction({
-            ...base,
-            verification,
-            rollbackReference,
-          });
-        }
-      }
-
-      const driftRows = yield* sql`
-        SELECT sequence, conflict_json, recorded_at
-        FROM drift_records
-        WHERE run_id = ${row.id}
-        ORDER BY sequence
-      `.pipe(Effect.mapError(sqlError("load drift records")));
-      const encodedDrift = yield* decodeRows(
-        DriftRow,
-        driftRows,
-        "drift records",
-        row.id,
-      );
-      const drift: Array<DriftRecord> = [];
-      for (const stored of encodedDrift) {
-        const conflict = yield* parseJson(
-          DriftConflictSchema,
-          stored.conflict_json,
-          "drift conflict",
-          `${row.id}:${stored.sequence}`,
-        );
-        drift.push({
-          ordinal: stored.sequence,
-          conflict,
-          recordedAt: stored.recorded_at,
-        });
-      }
-
-      const appliedResources = yield* loadAppliedResources(follower);
-      const removedResources = [
-        ...new Map(
-          actions
-            .flatMap((event) => event.removedResource === undefined
-              ? []
-              : [[event.removedResource.resource, event.removedResource] as const])
-        ).values(),
-      ].sort((left, right) => left.resource.localeCompare(right.resource));
-
-      return {
-        run: {
-          id: row.id,
-          follower: row.follower_id,
-          revision: row.revision_id,
-          startedAt: row.started_at,
-          plan,
-          lifecycle: row.phase === "Preparing" || row.phase === "Applying"
-            ? { _tag: row.phase }
-            : yield* parseJson(SynchronizationOutcomeSchema, row.outcome_json ?? "null", "run lifecycle", row.id).pipe(
-              Effect.flatMap((outcome): Effect.Effect<Exclude<RunLifecycle, { readonly _tag: "Complete" }>, RepositoryDecodeError> => {
-                if (row.phase === "Interrupted" && outcome.outcome === "Interrupted") return Effect.succeed({ _tag: "Interrupted" as const, outcome });
-                if (row.phase === "Finalizing" && outcome.outcome !== "Interrupted") return Effect.succeed({ _tag: "Finalizing" as const, outcome });
-                if (row.phase === "Abandoning" && outcome.outcome === "Failed") return Effect.succeed({ _tag: "Abandoning" as const, outcome });
-                return Effect.fail(new RepositoryDecodeError({ entity: "run lifecycle", id: row.id, message: "phase and outcome disagree; keep recovery evidence and repair this run before applying" }));
-              }),
-            ),
-        },
-        actions,
-        drift,
-        appliedResources,
-        removedResources,
-      };
-    },
-  );
-
-  const listOpenRunFollowers = Effect.fn("StateRepository.listOpenRunFollowers")(function*() {
-    const rows = yield* sql`
-      SELECT follower_id FROM synchronization_runs WHERE phase != 'Complete'
-    `.pipe(Effect.mapError(sqlError("list open run followers")));
-    const decoded = yield* decodeRows(Schema.Struct({ follower_id: FollowerId }), rows, "open run followers", "all");
-    return decoded.map(({ follower_id }) => follower_id);
-  });
-
-  /**
-   * What the still-open run of this follower knows about the build that
-   * created it. An undefined answer means no open run: nothing blocks an
-   * upgrade.
-   */
-  const loadOpenRunIdentity = Effect.fn("StateRepository.loadOpenRunIdentity")(
-    function*(
-      follower: FollowerIdType,
-    ): Effect.fn.Return<{
-      readonly run: string;
-      readonly creatingVersion: string;
-      readonly creatingIdentity: string;
-      readonly stateFormat: number;
-    } | undefined, StateRepositoryError> {
-      const rows = yield* sql`
-        SELECT
-          id,
-          creating_version,
-          creating_identity,
-          state_format
-        FROM synchronization_runs
-        WHERE follower_id = ${follower}
-          AND phase != 'Complete'
-        ORDER BY started_at DESC
-        LIMIT 1
-      `.pipe(Effect.mapError(sqlError("load open run identity")));
-      const decoded = yield* decodeRows(
-        OpenRunIdentityRow,
-        rows,
-        "open run identity",
-        follower,
-      );
       const row = decoded[0];
       if (row === undefined) return undefined;
-      return {
-        run: row.id,
-        creatingVersion: row.creating_version,
-        creatingIdentity: row.creating_identity,
-        stateFormat: row.state_format,
-      };
+      return yield* parseJson(RunEvidenceSummarySchema, row.evidence_json, "run evidence", run);
     },
   );
 
@@ -2882,17 +2126,9 @@ const makeRepository = Effect.gen(function*() {
           keyId: storedIdentity.key_id,
           publicKeyFingerprint: storedIdentity.public_key_fingerprint,
         }).pipe(Effect.mapError(decodeError("source identity", "1")));
-      const activeRecovery = yield* loadRecovery(follower);
-      if (sourceIdentity === undefined && activeRecovery === undefined) {
-        return { follower: decodedFollower };
-      }
-      if (sourceIdentity === undefined) {
-        return { follower: decodedFollower, activeRecovery };
-      }
-      if (activeRecovery === undefined) {
-        return { follower: decodedFollower, sourceIdentity };
-      }
-      return { follower: decodedFollower, sourceIdentity, activeRecovery };
+      return sourceIdentity === undefined
+        ? { follower: decodedFollower }
+        : { follower: decodedFollower, sourceIdentity };
     },
   );
 
@@ -2934,9 +2170,6 @@ const makeRepository = Effect.gen(function*() {
   });
 
   return StateRepository.of({
-    beginRun,
-    abandonRun,
-    finalizeRun,
     databaseFile,
     transitionScheduledInvocation,
     listScheduledInvocations,
@@ -2969,8 +2202,7 @@ const makeRepository = Effect.gen(function*() {
     findRevision,
     getLatestRevision,
     listRevisions,
-    listRevisionBlobCandidates,
-    readResourceBlobRange,
+    readRevisionBlobs,
     loadAppliedResources,
     recordLocalRevision,
     getLocalRevision,
@@ -2979,20 +2211,15 @@ const makeRepository = Effect.gen(function*() {
     removeRunTakeovers,
     recordArchiveEvent,
     releaseTakeovers,
-    loadStartedResources,
     adoptLocalProjection,
-    startRun,
-    journalAction,
-    recordDrift,
-    completeRun,
+    recordAppliedResourceChange,
+    recordCompletedRun,
     loadDeploymentReceipt,
     latestDeploymentReceipt,
     loadRevisionApproval,
     latestCompletedRun,
+    hasIncompleteResourceCommits,
     loadRunEvidence,
-    loadRecovery,
-    listOpenRunFollowers,
-    loadOpenRunIdentity,
     loadState,
   });
 });
