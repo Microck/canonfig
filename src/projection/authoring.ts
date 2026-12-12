@@ -82,7 +82,6 @@ const itemFrom = (path: string, files: ReadonlyMap<string, FolderFile>): Authori
 const readFiles = Effect.fn("Authoring.readFiles")(function*(folder: string) {
   const machine = yield* MachineState;
   const root = yield* Effect.tryPromise({ try: () => realpath(folder), catch: (error) => invalid(folder, String(error)) });
-  const anchor = yield* machine.normalizePath({ path: root });
   const files = new Map<string, FolderFile>();
   const names = yield* Effect.tryPromise({
     try: async () => {
@@ -111,7 +110,7 @@ const readFiles = Effect.fn("Authoring.readFiles")(function*(folder: string) {
   let remaining = maximumAuthoringBytes;
   for (const entry of names) {
     const path = yield* machine.normalizePath({ path: join(root, entry.path) });
-    const content = yield* machine.readFile({ path, anchor, maximumBytes: remaining });
+    const content = yield* machine.readFile({ path, maximumBytes: remaining });
     remaining -= content.length;
     files.set(entry.path, { content, executable: entry.executable });
   }
@@ -250,7 +249,7 @@ export const writeAuthoringItems = Effect.fn("Authoring.writeItems")(function*(t
       if (exists !== undefined && !exists.isDirectory()) return yield* Effect.fail(invalid(parent.absolute, "An authoring parent must be a real directory."));
       if (exists === undefined) yield* machine.ensureDirectory({ path: parent, mode: 0o700 });
     }
-    yield* machine.atomicWrite({ path, anchor, content: file.content, mode: file.executable ? 0o700 : 0o600, noReplace: prior === undefined });
+    yield* machine.atomicWrite({ path, content: file.content, mode: file.executable ? 0o700 : 0o600, noReplace: prior === undefined });
   }
   const scoped = scopedFiles(target, candidate);
   return changes.map(({ path }) => itemFrom(path, scoped));

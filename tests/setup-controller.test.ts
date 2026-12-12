@@ -68,7 +68,6 @@ const inventory: SetupInventory = {
   nodeRuntime: "v24.0.0 (/usr/bin/node)",
   credentialStorage: {
     kind: "local-file",
-    provider: "test",
     verification: "test fixture",
   },
   transport: {
@@ -239,7 +238,7 @@ describe("setup controller decisions", () => {
                 { name: "HOME", value: home },
                 { name: "PATH", value: "" },
               ],
-              credentialPolicy: { kind: "secure-store" },
+              credentialAvailable: false,
             })),
           ),
         ));
@@ -268,7 +267,7 @@ describe("setup controller decisions", () => {
             { name: "HOME", value: home },
             { name: "PATH", value: "" },
           ],
-          credentialPolicy: { kind: "secure-store" },
+          credentialAvailable: false,
         });
         const preflight = await Effect.runPromise(
           runSetupPreflight("source", "cli-only").pipe(Effect.provide(layer)),
@@ -280,68 +279,26 @@ describe("setup controller decisions", () => {
     },
   );
 
-  // secret-tool as libsecret runs it: with no Secret Service provider on the
-  // bus every operation fails; with one, items persist in FAKE_SECRET_STORE.
-  const fakeSecretTool = `#!${process.execPath}
-const fs = require("node:fs");
-const path = require("node:path");
-const [operation, ...rest] = process.argv.slice(2);
-if (process.env.FAKE_SECRET_PROVIDER !== "running") {
-  process.stderr.write("secret-tool: The name org.freedesktop.secrets was not provided by any .service files\\n");
-  process.exit(1);
-}
-const attributes = operation === "store" ? rest.slice(1) : rest;
-const item = path.join(process.env.FAKE_SECRET_STORE, Buffer.from(attributes.join("=")).toString("hex"));
-if (operation === "store") { fs.writeFileSync(item, fs.readFileSync(0)); process.exit(0); }
-if (!fs.existsSync(item)) process.exit(1);
-if (operation === "lookup") { process.stdout.write(fs.readFileSync(item)); process.exit(0); }
-if (operation === "clear") { fs.rmSync(item); process.exit(0); }
-process.exit(2);
-`;
-
-  it.runIf(process.platform === "linux").each(["stopped", "running"] as const)(
-    "proves Source key storage with a disposable probe, not provider presence (provider %s)",
-    async (provider) => {
-      const root = mkdtempSync(join(tmpdir(), "canonfig-setup-secret-service-"));
+  it.runIf(process.platform === "linux")(
+    "reports private local-file credential storage ready for Source preflight",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "canonfig-setup-private-creds-"));
       const home = join(root, "home");
-      const bin = join(root, "bin");
-      const store = join(root, "store");
+      const store = join(root, "credentials");
       mkdirSync(home);
-      mkdirSync(bin);
-      mkdirSync(store);
-      writeFileSync(join(bin, "secret-tool"), fakeSecretTool, { mode: 0o755 });
       const layer = linuxMachineStateLayer({
         environment: [
           { name: "HOME", value: home },
-          { name: "PATH", value: `${bin}:${dirname(process.execPath)}` },
-          // A reachable bus address and secret-tool on PATH: provider presence.
-          { name: "DBUS_SESSION_BUS_ADDRESS", value: "unix:path=/nonexistent/canonfig-test-bus" },
-          { name: "FAKE_SECRET_STORE", value: store },
-          { name: "FAKE_SECRET_PROVIDER", value: provider },
+          { name: "PATH", value: dirname(process.execPath) },
         ],
-        credentialPolicy: { kind: "secure-store" },
+        credentialDirectory: store,
       });
       try {
-        if (provider === "stopped") {
-          const error = await Effect.runPromise(Effect.flip(runSetupPreflight("source").pipe(Effect.provide(layer))));
-          expect(error).toMatchObject({ _tag: "SetupError", category: "prerequisite" });
-          expect(error.message).toContain("cannot be a Source");
-          expect(error.message).toContain("could not save and read a test value");
-          expect(error.message).toContain("before setup can continue");
-          expect(error.recovery).toContain("Secret Service provider");
-          // Narrow scopes create no keys and do not need the probe.
-          const narrow = await Effect.runPromise(runSetupPreflight("source", "cli-only").pipe(Effect.provide(layer)));
-          expect(narrow.credentialStorage).toMatchObject({ verification: "provider-presence" });
-        } else {
-          const preflight = await Effect.runPromise(runSetupPreflight("source").pipe(Effect.provide(layer)));
-          expect(preflight.credentialStorage).toEqual({
-            kind: "secure-noninteractive",
-            provider: "secret-service",
-            verification: "session-probe",
-          });
-        }
-        // The probe item never outlives the preflight.
-        expect(readdirSync(store)).toEqual([]);
+        const preflight = await Effect.runPromise(runSetupPreflight("source").pipe(Effect.provide(layer)));
+        expect(preflight.credentialStorage).toEqual({
+          kind: "local-file",
+          verification: "session-probe",
+        });
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -544,7 +501,7 @@ describe("setup diagnostic evidence", () => {
     try {
       const result = spawnSync(process.execPath, ["--import", "tsx", "src/runtime/main.ts", "setup", "plan", "--role", "follower", "--scope", "cli-only", "--file", home, "--json"], {
         cwd: resolve(import.meta.dirname, ".."), encoding: "utf8", timeout: 60_000,
-        env: { ...process.env, HOME: home, USERPROFILE: home, CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"), CANONFIG_LOG: "off" },
+        env: { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: join(home, "credentials"), CANONFIG_LOG: "off" },
       });
       expect(result.status, result.stderr || result.stdout).toBe(2);
       expect(result.stdout + result.stderr).toContain("discovery file");
@@ -560,7 +517,7 @@ describe("setup diagnostic evidence", () => {
     try {
       const result = spawnSync(process.execPath, ["--import", "tsx", "src/runtime/main.ts", "setup", "plan", "--role", "follower", "--scope", "cli-only", "--file", input, "--json"], {
         cwd: resolve(import.meta.dirname, ".."), encoding: "utf8", timeout: 60_000,
-        env: { ...process.env, HOME: home, USERPROFILE: home, CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"), CANONFIG_LOG: "off" },
+        env: { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: join(home, "credentials"), CANONFIG_LOG: "off" },
       });
       expect(result.status, result.stderr || result.stdout).toBe(2);
       expect(result.stdout + result.stderr).toContain("discovery file");
@@ -588,7 +545,7 @@ describe("setup decision record", () => {
             ...process.env,
             HOME: home,
             USERPROFILE: home,
-            CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, ".canonfig-credentials"),
+            XDG_DATA_HOME: join(home, ".canonfig-credentials"),
             CANONFIG_LOG: "off",
           },
         },
@@ -667,7 +624,7 @@ describe.runIf(process.platform === "linux" && existsSync(join(dirname(process.e
             USERPROFILE: home,
             PATH: bin,
             NPM_CONFIG_PREFIX: join(home, "packages"),
-            CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, ".canonfig-credentials"),
+            XDG_DATA_HOME: join(home, ".canonfig-credentials"),
             CANONFIG_LOG: "off",
           },
         },
@@ -870,7 +827,7 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
           XDG_CONFIG_HOME: join(home, ".config"),
           CODEX_HOME: "",
           CLAUDE_CONFIG_DIR: "",
-          CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, ".canonfig-credentials"),
+          XDG_DATA_HOME: join(home, ".canonfig-credentials"),
           CANONFIG_LOG: "off",
         },
       },
@@ -909,7 +866,7 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
         Effect.provide(stateRepositoryLayer(join(test.home, ".canonfig", "state.sqlite"))),
         Effect.provide(linuxMachineStateLayer({
           environment: [{ name: "HOME", value: test.home }, { name: "PATH", value: join(test.home, "bin") }],
-          credentialPolicy: { kind: "local-file", path: join(test.home, "credentials") },
+          credentialDirectory: join(test.home, "credentials"),
         })),
       ));
     try {

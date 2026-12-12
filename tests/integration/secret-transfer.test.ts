@@ -107,16 +107,15 @@ afterEach(async () => {
 const localFileMachineLayer = (
   platform: TestPlatform,
   root: string,
+  available = true,
 ): Layer.Layer<MachineState> => {
   const options = {
     environment: [
       { name: "HOME", value: join(root, "home") },
       { name: "PATH", value: join(root, "bin") },
     ],
-    credentialPolicy: {
-      kind: "local-file" as const,
-      path: join(root, "credentials"),
-    },
+    credentialDirectory: join(root, "credentials"),
+    credentialAvailable: available,
   };
   switch (platform) {
     case "macos":
@@ -128,24 +127,9 @@ const localFileMachineLayer = (
   }
 };
 
-// Integration tests use a deterministic temporary credential backend while
-// advertising the secure-store capability that production requires. Dedicated
-// tests below prove that unwrapped local-file layers are rejected.
 const secureTestMachineLayer = (
   layer: Layer.Layer<MachineState>,
-): Layer.Layer<MachineState> =>
-  Layer.effect(
-    MachineState,
-    Effect.map(MachineState, (machine) => ({
-      ...machine,
-      credentialCapability: () =>
-        Effect.succeed({
-          kind: "secure-noninteractive" as const,
-          provider: "secret-service" as const,
-          verification: "provider-presence" as const,
-        }),
-    })),
-  ).pipe(Layer.provide(layer));
+): Layer.Layer<MachineState> => layer;
 
 const failingRemovalMachineLayer = (
   layer: Layer.Layer<MachineState>,
@@ -590,7 +574,7 @@ describe("secure secret transfer", () => {
     ).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("rejects local-file storage before opening the secret transport", async () => {
+  it("rejects unavailable private credential storage before opening the secret transport", async () => {
     const root = mkdtempSync(join(tmpdir(), "canonfig-secret-preflight-"));
     temporaryDirectories.push(root);
     const fingerprint = Schema.decodeUnknownSync(CertificateFingerprint)(
@@ -608,7 +592,7 @@ describe("secure secret transfer", () => {
           credentialReference: reference,
           timeoutMilliseconds: 100,
         }).pipe(
-          Effect.provide(localFileMachineLayer("linux", root)),
+          Effect.provide(localFileMachineLayer("linux", root, false)),
         ),
       ),
     ).rejects.toMatchObject({
@@ -741,15 +725,15 @@ describe("secure secret transfer", () => {
     });
   });
 
-  it("rejects local-file credential mode on every platform seam", async () => {
+  it("rejects unavailable private credential storage on every platform seam", async () => {
     const root = mkdtempSync(join(tmpdir(), "canonfig-secret-policy-"));
     temporaryDirectories.push(root);
 
     for (const platform of ["linux", "macos", "windows"] as const) {
       await expect(
         Effect.runPromise(
-          storeSecret("blocked", "never-write-plaintext").pipe(
-            Effect.provide(localFileMachineLayer(platform, join(root, platform))),
+          storeSecret("blocked", "never-write-when-unavailable").pipe(
+            Effect.provide(localFileMachineLayer(platform, join(root, platform), false)),
           ),
         ),
       ).rejects.toMatchObject({

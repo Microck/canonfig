@@ -61,8 +61,8 @@ canonfig doctor --no-input
 ```
 
 `canonfig --version` prints `7.11.0`. `doctor` prints one line per check. Look
-at the `credentials` line: Canonfig keeps its keys in the system credential
-store (Secret Service on Linux, Keychain on macOS). If that line reports a
+at the `credentials` line: Canonfig keeps its keys in private owner-only files
+outside `~/.canonfig/`. If that line reports a
 problem, follow the fix it prints, or see
 [Run Canonfig unattended](/docs/how-to/run-unattended), before you continue.
 
@@ -360,8 +360,7 @@ The schedule runs only when the machine can run it:
 
 - **Linux:** while you are logged in, unless you turn on lingering with
   `loginctl enable-linger "$USER"`.
-- **macOS:** while you are logged in to the desktop with the login Keychain
-  unlocked.
+- **macOS:** while you are logged in to the desktop session.
 
 [Sync on a schedule](/docs/how-to/manage-schedules) covers time zones, daylight
 saving time, and missed runs.

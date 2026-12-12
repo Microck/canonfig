@@ -781,23 +781,19 @@ export const nativeServiceHost = (
 
     /**
      * Environment the supervised process must see. The manager does not
-     * inherit this shell, so the state location (HOME) and the local-file
-     * credential policy have to be written into the definition.
+     * inherit this shell, so HOME, PATH, and custom data/tailscale overrides
+     * are written into the definition.
      */
     const serviceEnvironment = Effect.fn("NativeService.environment")(function*(
       executable: string,
       installing: boolean,
     ): Effect.fn.Return<ReadonlyArray<ProcessEnvironmentEntry>, NativeServiceError> {
-      const credentialRoot = environment.CANONFIG_LOCAL_CREDENTIAL_ROOT;
       if (platform !== "windows") {
         return [
           { name: "HOME", value: home },
           { name: "PATH", value: nativeServicePath(executable, options.executableSearchPath) },
-          ...credentialRoot === undefined
-            ? []
-            : [{ name: "CANONFIG_LOCAL_CREDENTIAL_ROOT", value: credentialRoot }],
-          ...["CANONFIG_TAILSCALE_EXECUTABLE", "CANONFIG_TAILSCALE_SOCKET"].flatMap((name) =>
-            environment[name] === undefined ? [] : [{ name, value: environment[name] }]),
+          ...["XDG_DATA_HOME", "CANONFIG_TAILSCALE_EXECUTABLE", "CANONFIG_TAILSCALE_SOCKET"].flatMap((name) =>
+            environment[name] === undefined || environment[name] === "" ? [] : [{ name, value: environment[name] }]),
         ];
       }
       if (!installing) return [];
@@ -811,7 +807,7 @@ export const nativeServiceHost = (
         });
       }
       const registry = win32.join(environment.SystemRoot ?? "C:\\Windows", "System32", "reg.exe");
-      for (const name of ["CANONFIG_LOCAL_CREDENTIAL_ROOT", "CANONFIG_TAILSCALE_EXECUTABLE", "CANONFIG_TAILSCALE_SOCKET"]) {
+      for (const name of ["CANONFIG_TAILSCALE_EXECUTABLE", "CANONFIG_TAILSCALE_SOCKET"]) {
         const value = environment[name];
         if (value === undefined) continue;
         // A user value overrides a system value in the task's environment, so the system scope counts only when

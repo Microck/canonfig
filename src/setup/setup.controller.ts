@@ -226,8 +226,6 @@ const credentialInventory = (
       fail("setup preflight", `credential storage could not be inspected: ${cause.message}`, "state")),
     Effect.map((capability) => {
       switch (capability.kind) {
-        case "secure-noninteractive":
-          return { kind: capability.kind, provider: capability.provider, verification: capability.verification };
         case "local-file":
           return { kind: capability.kind };
         case "unavailable":
@@ -281,23 +279,13 @@ export const runSetupPreflight = (
         "Key storage is unavailable",
       );
     }
-    // Provider presence is not proven access: secret-tool on PATH and a
-    // session bus say nothing about whether a Secret Service provider is
-    // running and unlocked, so a full Source plan reported success and
-    // source-init failed at apply. Prove it the way source-init will use it,
-    // with a disposable store, read-back, and delete of a non-secret value.
-    const credentialStorage = needsKeyStorage
-        && capability.kind === "secure-noninteractive"
-        && capability.verification === "provider-presence"
+    const credentialStorage = needsKeyStorage && capability.kind === "local-file"
       ? yield* proveCredentialStorage(machine).pipe(
         Effect.as({ ...capability, verification: "session-probe" }),
         Effect.catch((cause) =>
           Effect.fail(keyStorageBlocked(
-            "Start and unlock this user's credential storage, then try setup again. On Linux, use a Secret Service "
-              + "provider such as gnome-keyring with a session bus. For a headless machine without a keyring, "
-              + "choose Canonfig's local-file credential storage explicitly, then plan again.",
-            `The ${capability.provider ?? "native"} credential store is installed, but Canonfig could not save `
-              + `and read a test value in this session (${cause})`,
+            "Ensure this user's private credential directory is writable, then try setup again.",
+            `Canonfig could not save and read a test value in private credential storage (${cause})`,
           ))
         ),
       )

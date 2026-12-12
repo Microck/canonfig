@@ -75,28 +75,13 @@ A probe that runs past `--timeout-ms` fails with `<probe> probe timed out`.
 | Result | `verification` | Meaning |
 | --- | --- | --- |
 | pass | `session-probe` | Canonfig wrote, read, and deleted a test item in this session. |
-| warning | `session-probe-failed` | The Secret Service or Credential Manager is installed, but the test item could not be saved and read back. The message says what to do; `details.reason` has the provider's error. |
-| warning | `configuration` | The local-file policy is in use; credentials are stored unencrypted. |
-| warning | `not-verified` | What is missing and what to do, for example `secret-tool was not found on PATH. Install it with ...`. The same text is in `details.recovery`. |
+| warning | `session-probe-failed` | The private credential directory could not be written and read back. The message says what to do; `details.reason` has the error. |
+| warning | `not-verified` | Private credential storage is unavailable. The same text is in `details.recovery`. |
 | fail, Human Action Required | | `credential capability check failed: <detail>` |
 
-On Linux and Windows the session probe writes a non-secret test item under
-a unique name, reads it back, and deletes it.
-
-On Linux, a successful session probe proves the current Secret Service session
-can store credentials. For evidence across a provider restart, first run
-`canonfig secrets bootstrap` in the intended session. It can save a disposable
-test credential. After Secret Service restarts, run `canonfig doctor` with the
-same keyring unlocked.
-
-When doctor finds restart evidence, the JSON report includes
-`details.restartPersistence` and `details.persistenceDetail`:
-
-| Verdict | Meaning |
-| --- | --- |
-| `manual` | Canonfig still needs a restart or could not verify the item. Read the detail for the next step. |
-| `verified` | Canonfig read the saved test credential after the restart and attempts to remove it. |
-| `failed` | The same keyring no longer held the test credential after the restart. The credentials check reports Human Action Required. |
+Canonfig checks write access with a disposable probe: it stores a test item under
+a unique name in the outside-folder private credential directory, reads it back,
+and deletes it.
 
 ### source
 
@@ -108,7 +93,7 @@ only after that succeeds.
 | pass | `source is reachable, TLS-pinned, and authenticated` | |
 | skipped | | No Source Machine is configured, for example on the Source Machine itself. |
 | fail, Human Action Required | `this machine's credential store could not return the follower credential, so no Source request was made: <detail>` | The store is locked or unreachable. The Follower Identity is not revoked. |
-| fail, Human Action Required | `this machine's credential store did not return the follower credential within <ms> ms, so no Source request was made; ...` | A locked keyring or Keychain may be waiting for an unlock prompt this session cannot show. `details.stage` is `credential-load`. |
+| fail, Human Action Required | `this machine's private credential store did not return the follower credential within <ms> ms, so no Source request was made` | Reading the private credential file timed out. `details.stage` is `credential-load`. |
 | fail, transport | `configured source is unreachable` | No connection. |
 | fail, transport | `configured source is unreachable because the managed tunnel <endpoint> is down: <detail>` (or `stopped`) | The managed tunnel is not running. Run `canonfig tunnel start`. |
 | fail, authentication | `source TLS pin validation failed` | The Source Machine's certificate differs from the pinned one. |

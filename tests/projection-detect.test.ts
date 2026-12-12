@@ -41,7 +41,7 @@ const fixture = () => {
   const environment = new Map([["HOME", home], ["PATH", bin], ["XDG_CACHE_HOME", join(home, ".cache")]]);
   const machine = linuxMachineStateLayer({
     environment: [...environment].map(([name, value]) => ({ name, value })),
-    credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+    credentialDirectory: join(home, "credentials"),
   });
   const statePath = join(folder, "state.sqlite");
   const layer = SynchronizationLive.pipe(

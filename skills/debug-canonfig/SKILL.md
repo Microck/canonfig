@@ -20,8 +20,8 @@ strictly as **Category A** (operator, profile, or local machine error) or
 - Never delete `~/.canonfig/state.sqlite`, run journals, lock files of active
   PIDs, or Takeover Snapshots to silence an error. Use `canonfig recover` for
   interrupted runs.
-- Keep credential storage as it is. When a Windows SSH session cannot reach
-  DPAPI or Credential Manager, sync through the scheduled task (section 3,
+- Keep private credential storage outside `~/.canonfig/` intact. When verifying
+  scheduled runs on Windows over SSH, trigger the scheduled task (section 3,
   Category A, step 4).
 - Leave a Category B bug unpatched: no local shims, wrapper scripts, manual
   edits to mirrored files, or insecure flags. Capture evidence and file an
@@ -109,9 +109,8 @@ canonfig sync --apply
 canonfig status --json
 ```
 
-On a Windows Follower over SSH where DPAPI or Credential Manager is
-inaccessible, run the scheduled task (`\Canonfig\canonfig-sync`) instead of
-direct `sync --apply`:
+On a Windows Follower over SSH, you can also trigger the scheduled task
+(`\Canonfig\canonfig-sync`) directly:
 
 ```bash
 canonfig schedule run --timeout-ms 600000 --json

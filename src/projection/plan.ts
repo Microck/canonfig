@@ -618,7 +618,7 @@ const resolveResourceSecrets = (id: string, target: string, keys: ReadonlyArray<
     for (const name of [...names].sort()) {
       const loaded = yield* loadNamedSecret(name).pipe(Effect.mapError(() => new ProjectionHumanActionError({
         harness: resourcesOwner,
-        message: `resources.${id} needs secret ${name}, which could not be read. Unlock the native credential store in this session, then sync again. Canonfig has not changed ${target}.`,
+        message: `resources.${id} needs secret ${name}, which could not be read from the private credential directory. Check permissions on the credential directory, then sync again. Canonfig has not changed ${target}.`,
       })));
       if (loaded === undefined) {
         return yield* new ProjectionHumanActionError({

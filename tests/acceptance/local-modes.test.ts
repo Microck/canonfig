@@ -80,7 +80,6 @@ const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine
     XDG_CONFIG_HOME: join(home, ".config"),
     XDG_DATA_HOME: join(home, ".local", "share"),
     XDG_CACHE_HOME: join(home, ".cache"),
-    CANONFIG_LOCAL_CREDENTIAL_ROOT: join(root, "credentials"),
     CANONFIG_LOG: "off",
     NODE_NO_WARNINGS: "1",
   };

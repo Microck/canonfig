@@ -32,7 +32,7 @@ export const resolveLaunchValue = (
       return resolved;
     }
     const storageFailure = () => new ProcessLaunchError(
-      `Secret ${value.fromSecret} could not be read. Unlock the native credential store in this session and retry canonfig secrets sync.`,
+      `Secret ${value.fromSecret} could not be read from the private credential directory. Check permissions on the credential directory or retry canonfig secrets sync.`,
       LAUNCH_EXIT.storage,
     );
     const loaded = yield* load(value.fromSecret).pipe(Effect.mapError(storageFailure));

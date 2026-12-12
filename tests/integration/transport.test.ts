@@ -116,10 +116,7 @@ const machineLayer = (root: string) =>
       { name: "HOME", value: join(root, "home") },
       { name: "PATH", value: join(root, "bin") },
     ],
-    credentialPolicy: {
-      kind: "local-file",
-      path: join(root, "credentials"),
-    },
+    credentialDirectory: join(root, "credentials"),
   });
 
 const sourceLayer = (

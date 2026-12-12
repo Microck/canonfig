@@ -11,7 +11,7 @@ import {
   type CliFailureCategory,
   type CliExitCode as CliExitCodeValue,
 } from "../cli/exit-codes.ts";
-import { MachineState } from "../machine/machine-state.service.ts";
+import type { MachineState } from "../machine/machine-state.service.ts";
 import type { StateRepository } from "../state/state-repository.service.ts";
 import {
   decodeSecretName,
@@ -23,10 +23,6 @@ import {
   SecretTransferError,
   storeSecret,
 } from "./secret-store.ts";
-import {
-  type LinuxCredentialBootstrapResult,
-  bootstrapMachineCredentialStore,
-} from "./linux-credential-bootstrap.ts";
 import {
   synchronizeSharedSecrets,
   type SecretSynchronizationResult,
@@ -40,7 +36,6 @@ Commands:
   list            List secret names and origins
   remove <name>   Remove a stored secret
   sync            Pull authorized secrets from the enrolled source
-  bootstrap       Verify the native credential store end to end
 
 Options:
   --json          Emit machine-readable JSON
@@ -51,9 +46,6 @@ values are stored byte for byte, trailing newlines included. At a terminal,
 entry is hidden and the Enter that ends it is not stored. Values hold at most
 ${maximumSecretBytes} bytes of UTF-8 and no NUL bytes.
 Followers must be enrolled with the ${SECRET_SHARE_GROUP} group to receive them.
-Bootstrap reports the credential policy, backup encryption, and persistence
-evidence. If the provider is already running, it can leave one disposable test
-credential for doctor to verify and remove after a restart.
 `;
 
 export const secretFailureCategory = (error: SecretTransferError): CliFailureCategory => {
@@ -355,7 +347,6 @@ export const readSecretInput = (
 type SecretCliData =
   | SharedSecretSummary
   | SecretSynchronizationResult
-  | LinuxCredentialBootstrapResult
   | { readonly commands: ReadonlyArray<string> }
   | { readonly secrets: ReadonlyArray<SharedSecretSummary> }
   | { readonly name: string; readonly removed: boolean };
@@ -487,26 +478,7 @@ export const runSecretsCli = (
       writeSuccess(io, json, commandName, result, human);
       return;
     }
-    if (command === "bootstrap") {
-      if (rest.length !== 0) return yield* usageError("usage: canonfig secrets bootstrap");
-      const machine = yield* MachineState;
-      const result = yield* bootstrapMachineCredentialStore(machine);
-      const provider = result.provider === "secret-service"
-        ? `Secret Service (${result.secretTool ?? "secret-tool"})`
-        : "local file";
-      const human = [
-        "Credential bootstrap complete.",
-        `Provider: ${provider}`,
-        `Selected policy: ${result.selectedPolicy}`,
-        `Backup encryption: ${result.backupEncryption} (${result.backupEncryptionDetail})`,
-        `Round trips passed: ${result.roundTripsPassed}`,
-        `Restart persistence: ${result.restartPersistence}`,
-        `Logout and reboot persistence: ${result.logoutPersistence} (${result.persistenceDetail})`,
-        "",
-      ].join("\n");
-      writeSuccess(io, json, commandName, result, human);
-      return;
-    }
+
     return yield* usageError(`unknown secrets command: ${command}`);
   });
 

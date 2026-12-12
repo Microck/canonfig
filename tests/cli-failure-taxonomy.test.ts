@@ -37,7 +37,6 @@ it("pins the classified error tags exposed in CLI JSON", () => {
       "AgentOutputLimitError",
       "AgentProcessError",
       "AgentVerificationError",
-      "AnchoredMutationUnconfirmedError",
       "ArchiveConflictError",
       "ArchiveIntegrityError",
       "ArchivePublicationError",

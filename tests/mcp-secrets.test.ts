@@ -44,13 +44,11 @@ const fixture = async () => {
   const home = join(root, "home");
   const folder = join(home, ".canonfig");
   mkdirSync(folder, { recursive: true });
-  const credentials = join(root, "credentials");
+  const dataDir = join(root, "data");
+  const credentials = join(dataDir, "canonfig", "credentials");
   const machine = linuxMachineStateLayer({
-    environment: [{ name: "HOME", value: home }],
-    credentialPolicy: { kind: "local-file", path: credentials },
+    environment: [{ name: "HOME", value: home }, { name: "XDG_DATA_HOME", value: dataDir }],
   });
-  // Exercise the real local-file credential implementation without claiming
-  // it satisfies secrets set's native-store requirement.
   const token = "private-launch-fixture-7c311";
   const reference = await Effect.runPromise(Effect.gen(function*() {
     const state = yield* MachineState;
@@ -59,7 +57,7 @@ const fixture = async () => {
   writeFileSync(join(folder, "secrets.json"), JSON.stringify({
     schemaVersion: 1, secrets: [{ name: "github.token", reference, origin: "source" }], retiredReferences: [],
   }));
-  const env = { ...process.env, HOME: home, USERPROFILE: home, CANONFIG_LOCAL_CREDENTIAL_ROOT: credentials,
+  const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: dataDir, LOCALAPPDATA: dataDir,
     CANONFIG_LOG_FILE: join(folder, "canonfig.log"), PATH: dirname(process.execPath) };
   const writeConfig = (mcp: Record<string, ConfigValue>) => writeFileSync(join(folder, "canonfig.jsonc"), JSON.stringify({
     version: 1, harnesses: [], local: { allow: ["mcp"] }, mcp,
@@ -112,9 +110,9 @@ describe("launcher environment passthrough", () => {
       env: { TOKEN: { fromSecret: "github.token" }, RENAMED: { fromEnv: "REGION", default: "eu" },
         DUPLICATE: { fromEnv: "REGION" }, LITERAL: "not-forwarded" },
     };
-    const session = platform === "linux"
-      ? { DBUS_SESSION_BUS_ADDRESS: { fromEnv: "DBUS_SESSION_BUS_ADDRESS" }, XDG_RUNTIME_DIR: { fromEnv: "XDG_RUNTIME_DIR" } }
-      : {};
+    const session = platform === "win32"
+      ? { LOCALAPPDATA: { fromEnv: "LOCALAPPDATA" } }
+      : { XDG_DATA_HOME: { fromEnv: "XDG_DATA_HOME" } };
     const stdio = projectedMcpServer("server", server, platform);
     expect(stdio.transport === "stdio" && stdio.env).toEqual({ ...session, REGION: { fromEnv: "REGION" } });
     const projected = projectedMcpServer("remote", remote, platform);
@@ -133,9 +131,9 @@ for (const platform of ["linux", "windows"] as const) {
       const local: McpServer = { transport: "stdio", command: "private-server", args: [], cwd: "/private", env: { TOKEN: { fromSecret: "github.token" } } };
       const model = { ...emptyModel(folder), mcp: [["remote", remote], ["local", local], ["ordinary", ordinary]] as const };
       const binding = scheduleCommand();
-      const sessionEnv = process.platform === "linux"
-        ? { DBUS_SESSION_BUS_ADDRESS: { fromEnv: "DBUS_SESSION_BUS_ADDRESS" }, XDG_RUNTIME_DIR: { fromEnv: "XDG_RUNTIME_DIR" } }
-        : {};
+      const sessionEnv = process.platform === "win32"
+        ? { LOCALAPPDATA: { fromEnv: "LOCALAPPDATA" } }
+        : { XDG_DATA_HOME: { fromEnv: "XDG_DATA_HOME" } };
       const wrapped: McpServer = { transport: "stdio", command: binding.executable,
         args: [binding.arguments[0]!, "mcp", "run", "remote"], env: { ...sessionEnv, REGION: { fromEnv: "REGION" } } };
       expect(projectedMcpServer("remote", remote)).toEqual(wrapped);

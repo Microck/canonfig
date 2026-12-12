@@ -4,7 +4,7 @@ import { machine } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { Effect, Schema } from "effect";
 import { parse } from "smol-toml";
-import { sameIdentity } from "../machine/anchored-directory.ts";
+import { sameIdentity } from "../machine/regular-file.ts";
 import { HumanActionRequiredError, MachineFilesystemError, type MachineStateError } from "../machine/machine-state.errors.ts";
 import type { MachineState } from "../machine/machine-state.service.ts";
 import type { MachinePath, ProcessEnvironmentEntry } from "../machine/machine-state.types.ts";

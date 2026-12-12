@@ -1,7 +1,7 @@
 import { Effect, Schema } from "effect";
 import { dirname, isAbsolute, posix, relative, win32 } from "node:path";
 
-import { classifyAuthoredResourceId, ContentDigest, type ResourceId, type RunId } from "../domain/brand.ts";
+import { classifyAuthoredResourceId, ContentDigest, type RunId } from "../domain/brand.ts";
 import type { PublishedResource, VerificationInput } from "../domain/profile.ts";
 import { checkTextWriteTransition, type PlannedAction } from "../domain/synchronization.ts";
 import { composeTextFile, parseTextComposition, sourceTextIssue } from "../domain/text-composition.ts";
@@ -130,11 +130,10 @@ export const artifact = (
 export const readIfPresent = (
   path: MachinePath,
   maximumBytes: number,
-  anchor?: MachinePath,
 ): Effect.Effect<Uint8Array | undefined, MachineStateError, MachineState> =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
-    return yield* machine.readFile({ path, anchor, maximumBytes }).pipe(
+    return yield* machine.readFile({ path, maximumBytes }).pipe(
       Effect.catchTag("MachineFilesystemError", (error) =>
         error.message.includes("ENOENT")
           ? Effect.succeed(undefined)
@@ -143,22 +142,13 @@ export const readIfPresent = (
     );
   });
 
-export const authoredResourceAnchor = (resourceId?: ResourceId) =>
-  resourceId !== undefined && classifyAuthoredResourceId(resourceId) === "authored"
-    ? Effect.gen(function*() {
-      const machine = yield* MachineState;
-      return (yield* machine.userDirectories()).home;
-    })
-    : Effect.succeed(undefined);
-
 export const captureStoredFile = (
   path: MachinePath,
   maximumBytes?: number | undefined,
-  anchor?: MachinePath,
 ): Effect.Effect<StoredFile, MachineStateError, MachineState> =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
-    const kind = yield* machine.inspectPath(path, anchor).pipe(
+    const kind = yield* machine.inspectPath(path).pipe(
       Effect.catchTag("MachineFilesystemError", (error) =>
         error.message.includes("ENOENT") || error.message.includes("ENOTDIR")
           ? Effect.succeed(undefined)
@@ -167,15 +157,15 @@ export const captureStoredFile = (
     );
     if (kind === undefined) return { path: path.absolute, state: "absent" };
     if (kind.kind === "directory") {
-      const permissions = yield* machine.snapshotPermissions(path, anchor);
+      const permissions = yield* machine.snapshotPermissions(path);
       return { path: path.absolute, state: "directory", permissions };
     }
     if (kind.kind === "symlink") {
-      const target = yield* machine.readSymlink(path, anchor);
+      const target = yield* machine.readSymlink(path);
       return { path: path.absolute, state: "symlink", target };
     }
-    const digest = yield* machine.digestFile({ path, anchor, maximumBytes });
-    const permissions = yield* machine.snapshotPermissions(path, anchor);
+    const digest = yield* machine.digestFile({ path, maximumBytes });
+    const permissions = yield* machine.snapshotPermissions(path);
     return {
       path: path.absolute,
       state: "regular",
@@ -188,7 +178,7 @@ const restoreStoredFile = (
   entry: StoredFile,
   reference: string,
   {
-    root, anchor, directoryPermissions = "restore", maximumBytes,
+    root, directoryPermissions = "restore", maximumBytes,
   }: {
     readonly root?: MachinePath | undefined;
     readonly anchor?: MachinePath | undefined;
@@ -207,11 +197,11 @@ const restoreStoredFile = (
         message: "permission snapshot belongs to a different platform",
       });
     }
-    const mutationRoot = root ?? anchor;
+    const mutationRoot = root;
     switch (entry.state) {
       case "absent":
         if (root === undefined) {
-          yield* machine.removeFile({ path, anchor });
+          yield* machine.removeFile({ path });
         } else {
           // An absent child behind a missing/non-directory ancestor already
           // has no managed object to remove. Inspect ancestors from the root
@@ -219,7 +209,7 @@ const restoreStoredFile = (
           for (const ancestor of ancestorsOf(path).filter((absolute) =>
             pathWithinMachineRoot(root, { platform: path.platform, absolute })
           ).reverse()) {
-            const kind = yield* machine.inspectPath({ platform: path.platform, absolute: ancestor }, anchor).pipe(
+            const kind = yield* machine.inspectPath({ platform: path.platform, absolute: ancestor }).pipe(
               Effect.catchTag("MachineFilesystemError", (error) =>
                 /\b(?:ENOENT|ENOTDIR)\b/u.test(error.message)
                   ? Effect.succeed(undefined) : Effect.fail(error)),
@@ -228,7 +218,7 @@ const restoreStoredFile = (
           }
           // The guarded remove handles both files and empty directories and
           // revalidates ancestry during mutation instead of following links.
-          yield* machine.mutateWithinRoot({ root, anchor, path, mutation: { kind: "remove" } });
+          yield* machine.mutateWithinRoot({ root, path, mutation: { kind: "remove" } });
         }
         return;
       case "directory": {
@@ -244,14 +234,13 @@ const restoreStoredFile = (
             ),
           );
           if (currentKind !== undefined && currentKind.kind !== "directory") {
-            yield* machine.removeFile({ path, anchor });
+            yield* machine.removeFile({ path});
           }
           yield* machine.ensureDirectory({ path, mode: entry.permissions.mode | 0o700 });
           yield* machine.setPermissions({ path, ...policy });
         } else {
           return yield* machine.mutateWithinRoot({
             root: mutationRoot,
-            anchor,
             path,
             mutation: { kind: "directory", ...policy },
           });
@@ -261,11 +250,10 @@ const restoreStoredFile = (
       case "regular": {
         const content = { file: backupFile(reference, entry.path), digest: entry.digest, maximumBytes };
         if (root === undefined) {
-          yield* machine.atomicWrite({ path, content, anchor, createAnchoredParents: anchor !== undefined, permissions: entry.permissions });
+          yield* machine.atomicWrite({ path, content, permissions: entry.permissions });
         } else {
           yield* machine.mutateWithinRoot({
             root,
-            anchor,
             path,
             mutation: { kind: "write", content, permissions: entry.permissions },
           });
@@ -278,7 +266,6 @@ const restoreStoredFile = (
         } else {
           yield* machine.mutateWithinRoot({
             root: mutationRoot,
-            anchor,
             path,
             mutation: { kind: "symlink", target: entry.target },
           });
@@ -471,7 +458,7 @@ const missingAncestors = (
       for (let ancestor = parentOf(target); ; ancestor = parentOf(ancestor)) {
         if (anchor !== undefined && sameMachinePath(ancestor, anchor)) break;
         if (missing.has(machinePathKey(ancestor))) break;
-        const present = yield* machine.inspectPath(ancestor, anchor).pipe(
+        const present = yield* machine.inspectPath(ancestor).pipe(
           Effect.as(true),
           Effect.catchTag("MachineFilesystemError", (error) =>
             error.message.includes("ENOENT")
@@ -501,7 +488,6 @@ const missingAncestors = (
 const removeCreatedParents = (
   parents: ReadonlyArray<CreatedParent>,
   afterCrash: boolean,
-  anchor?: MachinePath,
 ): Effect.Effect<void, MachineStateError, MachineState> =>
   Effect.gen(function*() {
     if (parents.length === 0) return;
@@ -509,7 +495,7 @@ const removeCreatedParents = (
     const deepest = deepestPathFirst(parents, (parent) => parent.path);
     for (const parent of deepest) {
       const path = yield* machine.normalizePath({ path: parent.path });
-      const kind = yield* machine.inspectPath(path, anchor).pipe(
+      const kind = yield* machine.inspectPath(path).pipe(
         Effect.map((object) => object.kind),
         Effect.catchTag("MachineFilesystemError", (error) =>
           /\b(?:ENOENT|ENOTDIR)\b/u.test(error.message) ? Effect.succeed(undefined) : Effect.fail(error)
@@ -517,8 +503,8 @@ const removeCreatedParents = (
       );
       if (kind === undefined) continue;
       if (kind !== "directory") return;
-      yield* machine.removeTemporaryEntries({ directory: path, anchor, recursive: false });
-      const removed = yield* machine.removeEmptyDirectory({ path, anchor }).pipe(
+      yield* machine.removeTemporaryEntries({ directory: path, recursive: false });
+      const removed = yield* machine.removeEmptyDirectory({ path}).pipe(
         Effect.as(true),
         Effect.catchTag("MachineFilesystemError", (error) =>
           /\b(?:ENOTEMPTY|EEXIST)\b/u.test(error.message)
@@ -532,7 +518,7 @@ const removeCreatedParents = (
     }
     if (afterCrash) {
       const outermost = yield* machine.normalizePath({ path: deepest.at(-1)!.path });
-      yield* machine.removeTemporaryEntries({ directory: parentOf(outermost), anchor, recursive: false });
+      yield* machine.removeTemporaryEntries({ directory: parentOf(outermost), recursive: false });
     }
   });
 
@@ -569,7 +555,7 @@ const restoreStoredFiles = (
     if (rootEntry !== undefined && rootState !== "absent" && rootState !== "directory") {
       for (const entry of deepestEntries) {
         if (entry === rootEntry) continue;
-        yield* restoreStoredFile(entry, reference, { root, anchor });
+        yield* restoreStoredFile(entry, reference, { root});
       }
       yield* restoreStoredFile(rootEntry, reference, { anchor });
       return;
@@ -580,7 +566,7 @@ const restoreStoredFiles = (
       const prepared = yield* restoreStoredFile(rootDirectory, reference, { anchor, directoryPermissions: "writable" });
       if (prepared) rootIdentity = prepared;
     } else {
-      const currentKind = yield* machine.inspectPath(root, anchor).pipe(
+      const currentKind = yield* machine.inspectPath(root).pipe(
         Effect.catchTag("MachineFilesystemError", (error) =>
           error.message.includes("ENOENT")
             ? Effect.succeed(undefined)
@@ -595,20 +581,20 @@ const restoreStoredFiles = (
       // operator created the directory by hand.
       if (currentKind === undefined && rootState === "absent") return;
       if (currentKind?.kind === "directory") {
-        yield* machine.setPermissions({ path: root, anchor, identity: currentKind.identity, mode: 0o700 });
+        yield* machine.setPermissions({ path: root, identity: currentKind.identity, mode: 0o700 });
       }
     }
 
     const nestedIdentities = new Map<string, FileIdentity>();
     for (const directory of [...deepestDirectories].reverse()) {
       if (directory === rootEntry) continue;
-      const identity = yield* restoreStoredFile(directory, reference, { root, anchor, directoryPermissions: "writable" });
+      const identity = yield* restoreStoredFile(directory, reference, { root, directoryPermissions: "writable" });
       if (identity) nestedIdentities.set(directory.path, identity);
     }
 
     for (const entry of deepestEntries) {
       if (entry === rootEntry || entry.state === "directory") continue;
-      yield* restoreStoredFile(entry, reference, { root, anchor });
+      yield* restoreStoredFile(entry, reference, { root});
     }
 
     for (const directory of deepestDirectories) {
@@ -623,13 +609,13 @@ const restoreStoredFiles = (
             path: directory.path, operation: "restore permissions", message: "the prepared directory has no confirmed identity",
           });
         }
-        yield* machine.setPermissions({ path, anchor, identity, permissions: directory.permissions });
+        yield* machine.setPermissions({ path, identity, permissions: directory.permissions });
       }
     }
     if (rootDirectory !== undefined) {
-      yield* machine.setPermissions({ path: root, anchor, identity: rootIdentity, permissions: rootDirectory.permissions });
+      yield* machine.setPermissions({ path: root, identity: rootIdentity, permissions: rootDirectory.permissions });
     } else if (rootEntry !== undefined && rootState === "absent") {
-      yield* machine.removeEmptyDirectory({ path: root, anchor }).pipe(
+      yield* machine.removeEmptyDirectory({ path: root}).pipe(
         Effect.catchTag("MachineFilesystemError", (error) =>
           error.message.includes("ENOENT") ? Effect.void : Effect.fail(error)
         ),
@@ -672,7 +658,7 @@ export const captureRollback = (
     const pathsWithAncestors = yield* rollbackPathSet(paths, root);
     const rootKind = root === undefined
       ? undefined
-      : yield* machine.inspectPath(root, anchor).pipe(
+      : yield* machine.inspectPath(root).pipe(
         Effect.catchTag("MachineFilesystemError", (error) =>
           error.message.includes("ENOENT")
             ? Effect.succeed(undefined)
@@ -691,7 +677,7 @@ export const captureRollback = (
             const appendLocalTarget = composesText(context)
               && paths.some((target) => sameMachinePath(target, path));
             const maximumBytes = appendLocalTarget ? context.limits.maximumFileBytes : undefined;
-            const entry = yield* captureStoredFile(path, maximumBytes, anchor);
+            const entry = yield* captureStoredFile(path, maximumBytes);
             const detail = context.action.detail;
             if (appendLocalTarget && detail.kind === "write-file" && detail.textTransition.kind === "adopt-local"
               && (entry.state !== "regular" || entry.digest !== detail.textTransition.retainedDigest)) {
@@ -703,7 +689,7 @@ export const captureRollback = (
               const backup = yield* machine.normalizePath({ path: backupFile(rollbackPath.absolute, entry.path) });
               yield* machine.atomicWrite({
                 path: backup,
-                content: { file: entry.path, anchor: anchor?.absolute, digest: entry.digest, maximumBytes },
+                content: { file: entry.path, digest: entry.digest, maximumBytes },
                 mode: 0o600,
               });
             }
@@ -715,7 +701,7 @@ export const captureRollback = (
       path: rollbackPath,
       content: encoder.encode(JSON.stringify([...stored, ...createdParents])),
     });
-    const removeParents = removeCreatedParents(createdParents, false, anchor);
+    const removeParents = removeCreatedParents(createdParents, false);
     const restore = (composesText(context)
       ? restoreAppendLocal(context, stored, rollbackPath.absolute)
       : restoreStoredFiles(stored, rollbackPath.absolute, root, anchor)
@@ -870,14 +856,13 @@ export const restoreRollbackReference = (
   MachineState
 > => {
   const restore = Effect.gen(function*() {
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
     const { stored, createdParents, root } = yield* loadRollbackMaterial(context, reference);
     if (composesText(context)) {
       yield* restoreAppendLocal(context, stored, reference);
     } else {
-      yield* restoreStoredFiles(stored, reference, root, anchor);
+      yield* restoreStoredFiles(stored, reference, root);
     }
-    yield* removeCreatedParents(createdParents, true, anchor);
+    yield* removeCreatedParents(createdParents, true);
   });
   const guard = authoredTargetGuard(context);
   return guard === undefined ? restore : guard.pipe(Effect.andThen(restore));
@@ -1096,7 +1081,6 @@ export const inspectRollbackTargets = (
 > => Effect.gen(function*() {
   const guard = authoredTargetGuard(context);
   if (guard !== undefined) yield* guard;
-  const anchor = yield* authoredResourceAnchor(context.resource.id);
   const { stored, root } = yield* loadRollbackMaterial(context, reference);
   const intended = yield* intendedStates(context, stored, root, reference);
   const edited: Array<string> = [];
@@ -1107,7 +1091,7 @@ export const inspectRollbackTargets = (
     const path = yield* targetPath(entry.path);
     const key = machinePathKey(path);
     preimages.set(key, entry);
-    const current = yield* captureStoredFile(path, undefined, anchor);
+    const current = yield* captureStoredFile(path);
     const after = intended.get(entry.path);
     // Only retired removals can be followed by an overlapping active resource.
     // Validate successors first, then inspect the removal as if those writes
@@ -1228,13 +1212,12 @@ export const sameTextSnapshot = (left: StoredFile, right: StoredTextFile): boole
       && left.digest === right.digest && left.permissions.mode === right.permissions.mode
       && (left.permissions.platform !== "windows"
         ? right.permissions.platform !== "windows"
-        : right.permissions.platform === "windows"
-          && left.permissions.securityDescriptor === right.permissions.securityDescriptor);
+        : right.permissions.platform === "windows");
 
 /** Refuse links and special objects before any file read, including recovery. */
-export const inspectTextTarget = (path: MachinePath, anchor?: MachinePath) => Effect.gen(function*() {
+export const inspectTextTarget = (path: MachinePath) => Effect.gen(function*() {
   const machine = yield* MachineState;
-  const kind = yield* machine.inspectPath(path, anchor).pipe(
+  const kind = yield* machine.inspectPath(path).pipe(
     Effect.catchTag("MachineFilesystemError", (error) => error.message.includes("ENOENT")
       ? Effect.succeed(undefined) : Effect.fail(error)),
   );
@@ -1251,9 +1234,8 @@ const restoreAppendLocal = (context: ResourceExecutionContext, stored: ReadonlyA
   Effect.gen(function*() {
     const before = yield* textSnapshot(stored);
     const path = yield* targetPath(before.path);
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
-    yield* inspectTextTarget(path, anchor);
-    const current = yield* captureStoredFile(path, context.limits.maximumFileBytes, anchor);
+    yield* inspectTextTarget(path);
+    const current = yield* captureStoredFile(path, context.limits.maximumFileBytes);
     if (sameTextSnapshot(current, before)) return;
     const { content, mode } = yield* appendLocalOutput(context, before, reference);
     // The intended write has a portable mode, not the preimage's native ACL.
@@ -1263,7 +1245,7 @@ const restoreAppendLocal = (context: ResourceExecutionContext, stored: ReadonlyA
     if (!matchesAfter) {
       return yield* new InvalidExecutionPlanError({ message: `append-local target changed after the action: ${before.path}. Inspect the retained rollback backup before recovering.` });
     }
-    yield* restoreStoredFile(before, reference, { anchor, maximumBytes: context.limits.maximumFileBytes });
+    yield* restoreStoredFile(before, reference, { maximumBytes: context.limits.maximumFileBytes });
   });
 
 export type DesiredConfigResource = Extract<DesiredResource, { readonly kind: "config" }>;

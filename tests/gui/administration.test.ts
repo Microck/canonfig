@@ -24,7 +24,7 @@ function fixture() {
     XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"),
     XDG_STATE_HOME: join(home, ".state"), XDG_RUNTIME_DIR: runtime,
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${runtime}/bus`,
-    CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"), CANONFIG_LOG: "off" };
+    XDG_DATA_HOME: join(home, "credentials"), CANONFIG_LOG: "off" };
   return { home, env, invoke: (args: string[], input?: string) => spawnSync(process.execPath,
     ["--import", "tsx", entry, "--json", ...args], { env, input, encoding: "utf8", timeout: 30_000 }) };
 }

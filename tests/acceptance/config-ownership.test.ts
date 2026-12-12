@@ -317,7 +317,7 @@ describe.runIf(process.platform === "linux")("native config ownership transition
       artifacts: new Map([[artifactDigest, { digest: artifactDigest, content }]]),
       limits: defaultSynchronizationExecutionLimits,
     };
-    const layer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }], credentialPolicy: { kind: "local-file", path: join(root, "credentials") } });
+    const layer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }], credentialDirectory: join(root, "credentials") });
     await Effect.runPromise(Effect.gen(function*() {
       const prepared = yield* prepareResourceAction(context);
       yield* prepared.execute;
@@ -376,7 +376,7 @@ describe("config files that hold resolved secrets", () => {
       artifacts: new Map([[artifactDigest, { digest: artifactDigest, content }]]),
       limits: defaultSynchronizationExecutionLimits,
     };
-    const layer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }], credentialPolicy: { kind: "local-file", path: join(root, "credentials") } });
+    const layer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }], credentialDirectory: join(root, "credentials") });
     await Effect.runPromise(Effect.gen(function*() {
       const prepared = yield* prepareResourceAction(context);
       yield* prepared.execute;

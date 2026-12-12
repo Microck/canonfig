@@ -21,8 +21,7 @@ const stateDir = join(homedir(), ".canonfig");
 const statePath = join(stateDir, "state.sqlite");
 const jobName = "canonfig-sync";
 const platform = process.platform;
-const followerCredentials = mkdtempSync(join(tmpdir(), "canonfig-fire-credentials-"));
-process.once("exit", () => rmSync(followerCredentials, { recursive: true, force: true }));
+
 
 const run = (command, arguments_, options = {}) => {
   const result = spawnSync(command, arguments_, {
@@ -53,8 +52,9 @@ if (!existsSync(main)) {
 const prepareFollower = async () => {
   const sourceHome = mkdtempSync(join(tmpdir(), "canonfig-fire-source-"));
   const sourceEnvironment = { ...process.env, HOME: sourceHome, USERPROFILE: sourceHome,
+    XDG_DATA_HOME: join(sourceHome, "data"),
     APPDATA: join(sourceHome, "AppData", "Roaming"), LOCALAPPDATA: join(sourceHome, "AppData", "Local"),
-    CANONFIG_LOCAL_CREDENTIAL_ROOT: join(sourceHome, "credentials"), NODE_NO_WARNINGS: "1" };
+    NODE_NO_WARNINGS: "1" };
   let child;
   const requireSuccess = (result, label) => {
     if (result.status !== 0) throw new Error(`${label} failed: ${result.stderr}`);
@@ -100,7 +100,7 @@ const prepareFollower = async () => {
     requireSuccess(run(process.execPath, [main, "follower", "enroll", "--stdin", "--name", "scheduler-fire-fixture",
       "--json"], {
       input: readFileSync(invitation, "utf8"),
-      env: { ...process.env, CANONFIG_LOCAL_CREDENTIAL_ROOT: followerCredentials, NODE_NO_WARNINGS: "1" },
+      env: { ...process.env, NODE_NO_WARNINGS: "1" },
     }), "fixture follower enrollment");
   } finally {
     if (child !== undefined && child.pid !== undefined && child.exitCode === null) {

@@ -27,7 +27,7 @@ const machineRuntime = (home: string, name: string) => {
   const state = join(directory, ".canonfig", "state.sqlite");
   const machine = linuxMachineStateLayer({
     environment: [{ name: "HOME", value: directory }, { name: "PATH", value: join(directory, "bin") }],
-    credentialPolicy: { kind: "local-file", path: join(directory, "credentials") },
+    credentialDirectory: join(directory, "credentials"),
   });
   const base = runtimeLayer({ statePath: state }, machine);
   return { directory, state, runtime: ManagedRuntime.make(Layer.merge(base, EnrollmentLive.pipe(Layer.provide(base)))) };

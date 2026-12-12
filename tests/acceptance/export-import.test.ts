@@ -353,7 +353,7 @@ describe("canonfig export and import", () => {
 
   it("signs a Source's export, verifies the signature on import and journals both", () => {
     const source = sourceHome();
-    const credentials = { CANONFIG_LOCAL_CREDENTIAL_ROOT: join(source, "credential-store") };
+    const credentials = { XDG_DATA_HOME: join(source, "credential-store") };
     const initialized = invoke(source, ["source", "init"], credentials);
     expect(initialized.status, initialized.stdout + initialized.stderr).toBe(0);
     const fingerprint: string = invoke(source, ["status"], credentials).envelope.data.machineRole.sourceFingerprint;

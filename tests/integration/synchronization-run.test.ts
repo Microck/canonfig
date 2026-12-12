@@ -350,10 +350,7 @@ const machineLayer = (root: string) =>
       { name: "HOME", value: join(root, "home") },
       { name: "PATH", value: join(root, "bin") },
     ],
-    credentialPolicy: {
-      kind: "local-file",
-      path: join(root, "credentials"),
-    },
+    credentialDirectory: join(root, "credentials"),
   });
 
 const applicationLayer = (
@@ -2242,154 +2239,6 @@ process.exit(1);
     chmodSync(managed, 0o700);
   });
 
-  it("keeps outside paths untouched when an ancestor is swapped during a mirror write", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const nested = join(managed, "nested");
-    const displaced = join(managed, "displaced");
-    const outside = join(root, "outside");
-    const outsideFile = join(outside, "settings.json");
-    mkdirSync(nested, { recursive: true });
-    mkdirSync(outside, { recursive: true });
-    writeFileSync(outsideFile, "outside content");
-    const context = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(machineLayer(root))),
-    );
-    const adversarialLayer = linuxMachineStateLayer({
-      environment: [
-        { name: "HOME", value: join(root, "home") },
-        { name: "PATH", value: join(root, "bin") },
-      ],
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
-      beforeSafeRootMutation: async () => {
-        renameSync(nested, displaced);
-        symlinkSync(outside, nested);
-      },
-    });
-
-    await expect(
-      Effect.runPromise(prepared.execute.pipe(Effect.provide(adversarialLayer))),
-    ).rejects.toMatchObject({
-      _tag: "MachineFilesystemError",
-      operation: "mutate managed path",
-    });
-    expect(await readFile(outsideFile, "utf8")).toBe("outside content");
-  });
-
-  it("keeps outside paths untouched when an ancestor is swapped during a mirror removal", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const nested = join(managed, "nested");
-    const displaced = join(managed, "displaced");
-    const outside = join(root, "outside");
-    const outsideFile = join(outside, "settings.json");
-    mkdirSync(nested, { recursive: true });
-    mkdirSync(outside, { recursive: true });
-    writeFileSync(join(nested, "settings.json"), "managed content");
-    writeFileSync(outsideFile, "outside content");
-    const base = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    const context: ResourceExecutionContext = {
-      ...base,
-      action: {
-        ...base.action,
-        detail: {
-          kind: "mirror-directory",
-          target: managed,
-          adds: [],
-          removes: ["nested/settings.json"],
-        },
-      },
-      desired: { kind: "directory", files: [] },
-    };
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(machineLayer(root))),
-    );
-    const adversarialLayer = linuxMachineStateLayer({
-      environment: [
-        { name: "HOME", value: join(root, "home") },
-        { name: "PATH", value: join(root, "bin") },
-      ],
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
-      beforeSafeRootMutation: async () => {
-        renameSync(nested, displaced);
-        symlinkSync(outside, nested);
-      },
-    });
-
-    await expect(
-      Effect.runPromise(prepared.execute.pipe(Effect.provide(adversarialLayer))),
-    ).rejects.toMatchObject({
-      _tag: "MachineFilesystemError",
-      operation: "mutate managed path",
-    });
-    expect(await readFile(outsideFile, "utf8")).toBe("outside content");
-  });
-
-  it("keeps outside paths untouched when an ancestor is swapped during mirror rollback", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const nested = join(managed, "nested");
-    const displaced = join(managed, "displaced");
-    const target = join(nested, "settings.json");
-    const outside = join(root, "outside");
-    const outsideFile = join(outside, "settings.json");
-    mkdirSync(nested, { recursive: true });
-    mkdirSync(outside, { recursive: true });
-    writeFileSync(target, "original content");
-    writeFileSync(outsideFile, "outside content");
-    const context = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(machineLayer(root))),
-    );
-    await Effect.runPromise(
-      prepared.execute.pipe(Effect.provide(machineLayer(root))),
-    );
-    const adversarialLayer = linuxMachineStateLayer({
-      environment: [
-        { name: "HOME", value: join(root, "home") },
-        { name: "PATH", value: join(root, "bin") },
-      ],
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
-      beforeSafeRootMutation: async () => {
-        renameSync(nested, displaced);
-        symlinkSync(outside, nested);
-      },
-    });
-
-    await expect(
-      Effect.runPromise(prepared.rollback!.pipe(Effect.provide(adversarialLayer))),
-    ).rejects.toMatchObject({
-      _tag: "MachineFilesystemError",
-      operation: "mutate managed path",
-    });
-    expect(await readFile(outsideFile, "utf8")).toBe("outside content");
-  });
-
   it("persists, atomically applies, verifies, and journals a successful plan", async () => {
     const fixture = fileFixture(temporaryDirectory());
     const outcome = await seedAndRun(fixture);
@@ -3480,38 +3329,6 @@ process.exit(1);
     expect(await readFile(fixture.target, "utf8")).toBe("external edit");
     expect(existsSync(reference)).toBe(true);
     expect(await readFile(`${reference}.${sha256Hex(fixture.target)}.bin`, "utf8")).toBe("original");
-  });
-
-  it("retains the rollback snapshot if a nested directory is replaced before restoring permissions", async () => {
-    const root = temporaryDirectory();
-    const home = join(root, "home");
-    const target = join(home, "notes");
-    const nested = join(target, "nested");
-    const resourceId = decode(ResourceId)("harness:resources:notes");
-    const base = mirrorContext(root, target, "nested/settings.json", "managed");
-    const context = {
-      ...base,
-      action: { ...base.action, resource: resourceId },
-      resource: { ...base.resource, id: resourceId },
-    };
-    await mkdir(nested, { recursive: true, mode: 0o750 });
-    await writeFile(join(nested, "settings.json"), "previous");
-    const normal = machineLayer(root);
-    const prepared = await Effect.runPromise(prepareResourceAction(context).pipe(Effect.provide(normal)));
-    await Effect.runPromise(prepared.execute.pipe(Effect.provide(normal)));
-    const replaced = decorateMachine(root, (service) => ({
-      ...service,
-      setPermissions: (input) => input.path.absolute !== nested || input.permissions === undefined
-        ? service.setPermissions(input)
-        : Effect.promise(async () => {
-          renameSync(nested, join(target, "prepared"));
-          await mkdir(nested, { mode: 0o700 });
-        }).pipe(Effect.andThen(service.setPermissions(input))),
-    }));
-    await expect(Effect.runPromise(prepared.rollback!.pipe(Effect.provide(replaced))))
-      .rejects.toMatchObject({ _tag: "AnchoredMutationUnconfirmedError" });
-    expect(statSync(nested).mode & 0o777).toBe(0o700);
-    expect(existsSync(prepared.rollbackReference!)).toBe(true);
   });
 
   it("cleans an interrupted authored mirror while its directory replacement is still a file", async () => {

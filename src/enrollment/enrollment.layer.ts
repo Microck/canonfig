@@ -506,7 +506,7 @@ const makeEnrollment = Effect.gen(function*() {
     const mismatch = sourceSecretsMismatch(material, secrets);
     if (mismatch !== undefined) {
       return yield* new SourceCredentialMismatchError({
-        message: `The native credential store no longer holds this Source's own credentials: ${mismatch}. They were not used, so nothing was signed or served as another Source. This Source's keys cannot be recovered from the store. ${sourceCredentialRecovery}`,
+        message: `The private credential directory no longer holds this Source's own credentials: ${mismatch}. They were not used, so nothing was signed or served as another Source. This Source's keys cannot be recovered from the directory. ${sourceCredentialRecovery}`,
       });
     }
     return { material, ...secrets };

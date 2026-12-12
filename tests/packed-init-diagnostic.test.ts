@@ -88,7 +88,7 @@ it("initializes a source from a clean packed install", () => {
         USERPROFILE: home,
         APPDATA: resolve(home, "AppData", "Roaming"),
         LOCALAPPDATA: resolve(home, "AppData", "Local"),
-        CANONFIG_LOCAL_CREDENTIAL_ROOT: resolve(home, ".canonfig-credentials"),
+        XDG_DATA_HOME: resolve(home, ".local", "share"),
       },
     });
     const diagnostic = JSON.stringify({

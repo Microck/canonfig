@@ -59,7 +59,7 @@ const runDiagnostics = (
   const environment = { HOME: home, PATH: binDirectories.join(":") };
   const machine = linuxMachineStateLayer({
     environment: Object.entries(environment).map(([name, value]) => ({ name, value })),
-    credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+    credentialDirectory: join(home, "credentials"),
   });
   const full: McpDiagnosticInput = {
     harnesses: ["codex", "claude-code"],
@@ -409,7 +409,7 @@ describe("end-to-end sync --plan and doctor MCP diagnostics", () => {
     const statePath = join(folder, "state.sqlite");
     const machine = linuxMachineStateLayer({
       environment: Object.entries(environment).map(([name, value]) => ({ name, value })),
-      credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+      credentialDirectory: join(home, "credentials"),
     });
     const layer = SynchronizationLive.pipe(
       Layer.provideMerge(stateRepositoryLayer(statePath)),

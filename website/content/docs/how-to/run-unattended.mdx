@@ -20,8 +20,8 @@ What each platform supports:
 
 | Platform | Runs while you are logged in | Runs while you are logged out |
 | --- | --- | --- |
-| Linux | yes | only with lingering on, and a credential store that is reachable and unlocked (or the local-file policy) |
-| macOS | in the logged-in desktop session, with the login Keychain unlocked | no |
+| Linux | yes | yes, with lingering on |
+| macOS | in the logged-in desktop session | no |
 | Windows | from logon, while you stay logged on | no |
 
 ## Keep the Source Machine serving
@@ -51,19 +51,11 @@ Platform requirements:
   when you log out unless lingering is on (see
   [Headless Linux credential storage](#headless-linux-credential-storage)). The
   service gets a fixed `PATH`: the Node.js directory, `/usr/local/bin`,
-  `/usr/bin`, and `/bin`. A helper installed only under `~/.local/bin`, such as
-  `secret-tool`, is not found. Install it with the system package manager
-  (`libsecret-tools`), then run `canonfig source service install` again.
-- **macOS.** Run `install` from a terminal in the logged-in desktop session,
-  not over SSH. The service reads the Source Machine's keys from the login
-  Keychain of that session.
-- **Windows.** A scheduled task does not inherit variables from your shell. If
-  `CANONFIG_LOCAL_CREDENTIAL_ROOT` is set only in the current shell, `install`
-  refuses. Make it permanent, open another terminal, and run `install` again:
-
-  ```text
-  setx CANONFIG_LOCAL_CREDENTIAL_ROOT "C:\Users\maria\.canonfig\credentials"
-  ```
+  `/usr/bin`, and `/bin`.
+- **macOS.** Run `install` from a terminal in the logged-in desktop session so
+  launchd can bootstrap the user agent in `gui/<uid>`.
+- **Windows.** Task Scheduler runs the service under your user profile and reads
+  credentials from `%LOCALAPPDATA%\canonfig\credentials`.
 
 ### Read the service status
 
@@ -139,53 +131,10 @@ loginctl show-user "$USER" --property=Linger
 The second command prints `Linger=yes`. If `loginctl` refuses, the machine's
 polkit rules do not let you change it; run `sudo loginctl enable-linger "$USER"`.
 
-Lingering keeps the user manager running. It does not unlock an encrypted login
-keyring. Install `secret-tool` and `busctl`, and select the login keyring as
-your Secret Service provider's default collection. Then check that a background
-process can read your credentials:
-
-```bash
-env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="/run/user/$(id -u)" canonfig secrets bootstrap
-```
-
-This runs with the environment a scheduled job has. If bootstrap reports a
-saved persistence test, run `canonfig doctor` after the next login or natural
-provider restart. Doctor checks the original test credential and removes it
-once verified. If the provider lost the credential, Doctor reports a failed
-credential check. Fix the provider's persistence settings and run
-`canonfig secrets bootstrap` to start a new test.
-
-If bootstrap fails:
-
-- `/run/user/<uid>/bus` does not exist: no user manager runs for you. Turn
-  lingering on and try again.
-- The keyring is locked: it unlocks when you log in with your password. A
-  machine that reboots and stays logged out keeps it locked.
-
-<Callout title="Do not use dbus-run-session" type="warning">
-  `dbus-run-session` starts a private, empty session bus. Its keyring is not
-  your login keyring, and it asks for a graphical prompt nobody can answer.
-</Callout>
-
-### Machines without a usable keyring
-
-If the machine has no Secret Service, or it stays locked, you can store
-credentials as plain files with mode `0600` under your home directory. Choose
-this before Canonfig writes the first credential:
-
-```bash
-CANONFIG_LOCAL_CREDENTIAL_ROOT="$HOME/.canonfig/credentials" canonfig secrets bootstrap
-```
-
-The output names the `local-file` policy and reports the storage as
-unencrypted.
-
-- **Follower Machine:** set the variable when you run `canonfig follower
-  enroll` as well. Enrollment records the policy, so scheduled runs use it
-  without the variable.
-- **Source Machine:** Canonfig reads the variable on every command. Export it
-  in your shell profile so `source init`, `source publish`, and
-  `source service install` see it; `install` copies it into the service.
+Because Canonfig stores credentials in owner-only files under
+`$XDG_DATA_HOME/canonfig/credentials` (default `~/.local/share/canonfig/credentials`),
+background services and timers read them directly without a D-Bus session or
+unlocked desktop keyring. Run `canonfig doctor --no-input` to verify access.
 
 ## Reconnect to a remote Source Machine after a reboot
 
@@ -248,8 +197,6 @@ On each Follower Machine:
 | "the systemd user manager stops when you log out (Linger=no), so the job only runs while you are logged in" (warning) | Lingering is off. | See [Headless Linux credential storage](#headless-linux-credential-storage). |
 | "the systemd user manager is not reachable: this session has no user session bus" (exit 3) | You ran the command from a session without a user bus, for example `su` or a bare SSH command. | Run it from a login session of that user, or turn lingering on and retry. |
 | "a Source is already answering at `<endpoint>` outside the service manager" | A `canonfig source serve` you started by hand holds the port. | Stop it, then run `canonfig source service install`. |
-| "CANONFIG_LOCAL_CREDENTIAL_ROOT is set in this shell only" | Windows only: a scheduled task cannot see a variable set in your shell. | Run the `setx` command it prints, open another terminal, and retry. See [Keep the Source Machine serving](#keep-the-source-machine-serving). |
-| "The login Keychain is locked in this SSH or background session" | macOS over SSH. | `security unlock-keychain ~/Library/Keychains/login.keychain-db` unlocks it for that SSH session only. Install services and schedules from the desktop session. |
 | "the Task Scheduler task uses an interactive logon, so it only runs while you are logged on to Windows" (warning) | A Windows limit. | Stay logged on. |
 | "the scheduled run at `<time>` did not start" | Windows: nobody was logged on, the machine was off, or task conditions blocked it. Skipped runs are not caught up. | Run `canonfig sync --apply` and stay logged on at the scheduled time. |
 | "the Source is unreachable because the managed tunnel `<endpoint>` is down" or "is stopped" (exit 6) | The tunnel is not running. | Run `canonfig tunnel start`. |

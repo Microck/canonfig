@@ -36,7 +36,7 @@ const fixture = () => {
     XDG_CONFIG_HOME: join(home, ".config"),
     XDG_CACHE_HOME: join(home, ".cache"),
     XDG_STATE_HOME: join(home, ".state"),
-    CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"),
+    XDG_DATA_HOME: join(home, "credentials"),
     CANONFIG_LOG: "off",
   };
   return {

@@ -1,4 +1,3 @@
-import { resumeMachineCredentialPersistence } from "../secrets/linux-credential-bootstrap.ts";
 import { createHash, X509Certificate } from "node:crypto";
 import { constants as filesystemConstants } from "node:fs";
 import { access, open } from "node:fs/promises";
@@ -331,23 +330,13 @@ const credentialProbe = (
 ): Effect.Effect<DoctorProbe, MachineStateError> =>
   machine.credentialCapability().pipe(
     Effect.flatMap((found) =>
-      found.kind === "secure-noninteractive" && found.verification === "provider-presence"
+      found.kind === "local-file"
         ? proveCredentialStorage(machine).pipe(
-          Effect.as(credentialReadiness({ ...found, verification: "session-probe" })),
+          Effect.as(credentialReadiness(found)),
           Effect.catch((reason) => Effect.succeed(credentialReadiness(found, reason))),
         )
         : Effect.succeed(credentialReadiness(found))
     ),
-    Effect.flatMap((probe) => Effect.gen(function*() {
-      if (process.platform !== "linux" || probe.details?.provider !== "secret-service") return probe;
-      const persistence = yield* resumeMachineCredentialPersistence(machine).pipe(Effect.catch((error) => Effect.succeed({ verdict: "manual" as const, detail: error.message })));
-      if (persistence === undefined) return probe;
-      const message = `${probe.message}. ${persistence.detail}`;
-      const details = { ...probe.details, restartPersistence: persistence.verdict, persistenceDetail: persistence.detail };
-      return persistence.verdict === "failed"
-        ? failed("credentials", "human-action-required", message, details)
-        : { ...probe, message, details };
-    })),
   );
 
 const sourceProbe = (
@@ -736,7 +725,7 @@ export const runDoctorProbes = Effect.fn("runDoctorProbes")(function*(
       ? failed(
         "source",
         "human-action-required",
-        `this machine's credential store did not return the follower credential within ${timeout} ms, so no Source request was made; a locked keyring or Keychain may be waiting for an unlock prompt that this session cannot show`,
+        `this machine's private credential store did not return the follower credential within ${timeout} ms, so no Source request was made`,
         { timeoutMilliseconds: timeout, stage: "credential-load" },
       )
       : failed("source", "transport", "source probe timed out", { timeoutMilliseconds: timeout })

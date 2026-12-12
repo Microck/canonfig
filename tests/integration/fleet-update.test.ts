@@ -29,7 +29,7 @@ it("binds admissions to the enrolled identity, advances only on fresh target-ver
   mkdirSync(folder);
   const machine = linuxMachineStateLayer({
     environment: [{ name: "HOME", value: home }, { name: "PATH", value: join(home, "bin") }],
-    credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+    credentialDirectory: join(home, "credentials"),
   });
   const base = runtimeLayer({ statePath: join(folder, "state.sqlite") }, machine);
   const runtime = ManagedRuntime.make(Layer.merge(base, EnrollmentLive.pipe(Layer.provide(base))));
@@ -168,7 +168,7 @@ it("reports the published Source revision after a real follower projection conve
     const state = join(directory, ".canonfig", "state.sqlite");
     const machine = linuxMachineStateLayer({
       environment: [{ name: "HOME", value: directory }, { name: "PATH", value: join(directory, "bin") }],
-      credentialPolicy: { kind: "local-file", path: join(directory, "credentials") },
+      credentialDirectory: join(directory, "credentials"),
     });
     const base = runtimeLayer({ statePath: state }, machine);
     return { directory, state, runtime: ManagedRuntime.make(Layer.merge(base, EnrollmentLive.pipe(Layer.provide(base)))) };

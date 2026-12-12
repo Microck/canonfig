@@ -34,24 +34,20 @@ import { SECRET_SHARE_GROUP, storeSecret } from "../../src/secrets/secret-store.
 
 const machineRuntime = (home: string) => {
   const statePath = join(home, ".canonfig", "state.sqlite");
-  const files = linuxMachineStateLayer({
-    environment: [{ name: "HOME", value: home }, { name: "PATH", value: "/usr/bin:/bin" }],
-    credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+  const machine = linuxMachineStateLayer({
+    environment: [
+      { name: "HOME", value: home },
+      { name: "XDG_DATA_HOME", value: join(home, "data") },
+      { name: "PATH", value: "/usr/bin:/bin" },
+    ],
   });
-  const machine = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
-    ...service,
-    credentialCapability: () => Effect.succeed({
-      kind: "secure-noninteractive" as const, provider: "secret-service" as const,
-      verification: "provider-presence" as const,
-    }),
-  }))).pipe(Layer.provide(files));
   const runtime = runtimeLayer({ statePath }, machine);
   return ManagedRuntime.make(Layer.merge(runtime, EnrollmentLive.pipe(Layer.provide(runtime))));
 };
 
 /** Every file under `root` except the credential store and `targets`, as text. */
 const everythingElse = (root: string, targets: ReadonlyArray<string>): string => {
-  const skipped = new Set([join(root, "credentials"), ...targets]);
+  const skipped = new Set([join(root, "data", "canonfig", "credentials"), ...targets]);
   const read = (path: string): string => {
     if (skipped.has(path)) return "";
     if (statSync(path).isDirectory()) return readdirSync(path).map((entry) => read(join(path, entry))).join("\n");
@@ -144,7 +140,7 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
       "--import", pathToFileURL(resolve("node_modules/tsx/dist/loader.mjs")).href, resolve("src/runtime/main.ts"),
       "--no-input", "tool", "run", "example", "--", ...childArgs,
     ], {
-      env: { ...process.env, HOME: sourceHome, USERPROFILE: sourceHome, CANONFIG_LOCAL_CREDENTIAL_ROOT: join(sourceHome, "credentials"),
+      env: { ...process.env, HOME: sourceHome, USERPROFILE: sourceHome, XDG_DATA_HOME: join(sourceHome, "data"),
         EXAMPLE_TOKEN: "inherited", CANONFIG_LOG_FILE: join(sourceHome, ".canonfig", "tool.log") },
       encoding: "utf8", timeout: 20_000,
     });

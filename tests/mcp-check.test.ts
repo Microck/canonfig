@@ -299,7 +299,7 @@ describe.skipIf(process.platform === "win32")("MCP server check", () => {
     } }));
     const machine = linuxMachineStateLayer({
       environment: [{ name: "HOME", value: home }],
-      credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+      credentialDirectory: join(home, "credentials"),
     });
 
     const entries = await read(context, ["claude-code"], { HOME: home, API_TOKEN: "inherited-token-value" });

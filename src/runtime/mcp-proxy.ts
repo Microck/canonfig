@@ -246,8 +246,6 @@ export const runMcpProxy = (
     // Publish after listening and refuse to replace another process's binding.
     if (binding === undefined) yield* machine.atomicWrite({
       path: { ...directories.home, absolute: join(folder, mcpProxyBindingFile) },
-      anchor: directories.home,
-      createAnchoredParents: true,
       content: new TextEncoder().encode(JSON.stringify(selected)),
       mode: 0o600,
       noReplace: true,

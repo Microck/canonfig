@@ -30,7 +30,6 @@ import { toolInstallMethods } from "./installer-bindings.ts";
 import { selectToolRecipe } from "./resource-plans.ts";
 import {
   artifact,
-  authoredResourceAnchor,
   decoder,
   inspectTextTarget,
   normalizeRelative,
@@ -56,12 +55,11 @@ export interface ResourceVerification {
 const verifyDigest = (
   target: string,
   desiredDigest: string,
-  anchor?: MachinePath,
 ): Effect.Effect<ResourceVerification, MachineStateError, MachineState> =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
     const path = yield* machine.normalizePath({ path: target });
-    const kind = yield* machine.inspectPath(path, anchor).pipe(
+    const kind = yield* machine.inspectPath(path).pipe(
       Effect.catchTag("MachineFilesystemError", (error) =>
         /\b(?:ENOENT|ENOTDIR)\b/u.test(error.message) ? Effect.succeed(undefined) : Effect.fail(error)),
     );
@@ -71,7 +69,7 @@ const verifyDigest = (
         method: `sha256:non-${kind?.kind ?? "absent"}`,
       };
     }
-    const observed = yield* machine.digestFile({ path, anchor });
+    const observed = yield* machine.digestFile({ path});
     return {
       passed: observed.value === desiredDigest,
       method: "sha256",
@@ -108,17 +106,16 @@ export const verifyResource = (
   switch (desired.kind) {
     case "file":
       return Effect.gen(function*() {
-        const anchor = yield* authoredResourceAnchor(context.resource.id);
         const digest = yield* (context.resource.policy === "append-local"
           ? verifyAppendLocal(context, declaredDigest)
-          : verifyDigest(context.resource.target, declaredDigest, anchor));
+          : verifyDigest(context.resource.target, declaredDigest));
         if (!digest.passed) return digest;
         const machine = yield* MachineState;
         const path = yield* machine.normalizePath({
           path: context.resource.target,
         });
-        const permissions = yield* machine.permissions(path, anchor);
-        const kind = yield* machine.inspectPath(path, anchor);
+        const permissions = yield* machine.permissions(path);
+        const kind = yield* machine.inspectPath(path);
         if (kind.kind !== "regular") {
           return {
             ...digest,
@@ -167,10 +164,9 @@ export const verifyResource = (
 const verifyAppendLocal = (context: ResourceExecutionContext, declaredDigest: string) =>
   Effect.gen(function*() {
     const path = yield* targetPath(context.resource.target);
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
-    yield* inspectTextTarget(path, anchor);
+    yield* inspectTextTarget(path);
     const machine = yield* MachineState;
-    const bytes = yield* machine.readFile({ path, anchor, maximumBytes: context.limits.maximumFileBytes });
+    const bytes = yield* machine.readFile({ path, maximumBytes: context.limits.maximumFileBytes });
     const composition = yield* Effect.try({
       try: () => parseTextComposition(bytes),
       catch: (error) => new InvalidExecutionPlanError({ message: `cannot verify Source text: ${String(error)}` }),
@@ -632,10 +628,9 @@ const verifySymlink = (
   target: string,
 ): Effect.Effect<ResourceVerification, MachineStateError, MachineState> =>
   Effect.gen(function*() {
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
     const machine = yield* MachineState;
     const path = yield* machine.normalizePath({ path: context.resource.target });
-    return yield* machine.readSymlink(path, anchor).pipe(
+    return yield* machine.readSymlink(path).pipe(
       Effect.map((observed) => ({
         passed: observed === target,
         method: "symlink-target",
@@ -657,10 +652,9 @@ const verifyDirectory = (
   }>,
 ): Effect.Effect<ResourceVerification, SynchronizationExecutionInputError | MachineStateError, MachineState> =>
   Effect.gen(function*() {
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
     const root = yield* targetPath(context.resource.target);
     const machine = yield* MachineState;
-    const rootKind = yield* machine.inspectPath(root, anchor).pipe(
+    const rootKind = yield* machine.inspectPath(root).pipe(
       Effect.catchTag("MachineFilesystemError", (error) =>
         error.message.includes("ENOENT")
           ? Effect.succeed(undefined)
@@ -677,7 +671,7 @@ const verifyDirectory = (
       };
     }
     if (context.desired.kind === "directory" || context.desired.kind === "skill") {
-      const rootPermissions = yield* machine.permissions(root, anchor);
+      const rootPermissions = yield* machine.permissions(root);
       if (rootPermissions.mode !== (context.desired.mode ?? 0o700)) {
         return { passed: false, method: "directory-root-permissions" };
       }
@@ -685,17 +679,17 @@ const verifyDirectory = (
     const observations = yield* Effect.forEach(files, (file) =>
       Effect.gen(function*() {
       const path = yield* normalizeRelative(root, file.path);
-      const kind = yield* machine.inspectPath(path, anchor);
+      const kind = yield* machine.inspectPath(path);
       if (file.objectKind === "directory") {
         if (kind.kind !== "directory") {
           return { expected: file.digest, observed: undefined, mode: -1, expectedMode: file.mode };
         }
-        const permissions = yield* machine.permissions(path, anchor);
+        const permissions = yield* machine.permissions(path);
         return { expected: file.digest, observed: file.digest, mode: permissions.mode, expectedMode: file.mode };
       }
       if (file.symlinkTo !== undefined) {
         const target = kind.kind === "symlink"
-          ? yield* machine.readSymlink(path, anchor)
+          ? yield* machine.readSymlink(path)
           : undefined;
         return {
           expected: file.digest,
@@ -712,9 +706,9 @@ const verifyDirectory = (
           expectedMode: file.mode,
         };
       }
-      const observed = yield* machine.digestFile({ path, anchor });
-      const permissions = yield* machine.permissions(path, anchor);
-      const finalKind = yield* machine.inspectPath(path, anchor);
+      const observed = yield* machine.digestFile({ path});
+      const permissions = yield* machine.permissions(path);
+      const finalKind = yield* machine.inspectPath(path);
         return {
           expected: file.digest,
           observed: finalKind.kind === "regular" ? observed.value : undefined,
@@ -744,7 +738,6 @@ const verifyConfig = (
   keys: ReadonlyArray<string>,
 ): Effect.Effect<ResourceVerification, SynchronizationExecutionInputError | MachineStateError, MachineState> =>
   Effect.gen(function*() {
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
     const desiredBytes = yield* artifact(context.artifacts, digest);
     if (context.desired.kind !== "config") {
       return yield* new InvalidExecutionPlanError({
@@ -765,7 +758,6 @@ const verifyConfig = (
     const path = yield* machine.normalizePath({ path: context.resource.target });
     const observedBytes = yield* machine.readFile({
       path,
-      anchor,
       maximumBytes: context.limits.maximumFileBytes,
     });
     const observed = yield* Effect.try({
@@ -787,7 +779,7 @@ const verifyConfig = (
       configValuesEqual(getConfigPath(observed, key), getConfigPath(desired, key))
     );
     if (!holdsSecrets) return { passed, method: "config-keys" };
-    const permissions = yield* machine.permissions(path, anchor);
+    const permissions = yield* machine.permissions(path);
     return { passed: passed && permissions.mode === secretConfigMode, method: "config-keys+permissions" };
   });
 

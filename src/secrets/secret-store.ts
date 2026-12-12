@@ -123,14 +123,11 @@ export const requireSecureStorage = (
         )
       ),
     );
-    if (capability.kind === "secure-noninteractive") return;
-    const recovery = capability.kind === "unavailable"
-      ? capability.recovery
-      : "configure the native platform credential store; local-file credential mode is not allowed for shared secrets";
+    if (capability.kind === "local-file") return;
     return yield* secretError(
       "storage",
       operation,
-      `shared secrets require secure noninteractive credential storage: ${recovery}`,
+      `shared secrets require private credential storage: ${capability.recovery}`,
     );
   });
 
@@ -457,12 +454,12 @@ const recoverSecretTransaction = () => Effect.gen(function*() {
   const paths = yield* secretPaths();
   if (!(yield* pathExists(paths.transaction.absolute))) return;
   const bytes = yield* machine.readFile({ path: paths.transaction, maximumBytes: maximumManifestBytes * 3 }).pipe(
-    Effect.mapError(() => secretError("state", "recover secret transaction", "the secret transaction cannot be read safely; preserve it and inspect the native credential store")),
+    Effect.mapError(() => secretError("state", "recover secret transaction", "the secret transaction cannot be read safely; preserve it and inspect the private credential directory")),
   );
   const { state } = yield* Effect.try({
     try: () => Schema.decodeUnknownSync(Schema.Struct({ version: Schema.Literal(1), state: SecretTransaction }))(
       JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))),
-    catch: () => secretError("state", "recover secret transaction", "the secret transaction is invalid; preserve secrets.json and secrets-transaction.json and inspect the native credential store before retrying"),
+    catch: () => secretError("state", "recover secret transaction", "the secret transaction is invalid; preserve secrets.json and secrets-transaction.json and inspect the private credential directory before retrying"),
   });
   if (state._tag === "Storing") {
     return yield* secretError("state", "recover secret transaction",

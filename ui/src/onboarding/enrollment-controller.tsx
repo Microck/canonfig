@@ -408,7 +408,7 @@ function SetupChangeSummary({ plan }: { plan: GuiSetupJournal | null }) {
         {typeof item.detail.installerMethod === "string" && <> using {item.detail.installerMethod}</>}.
       </li>)}
     </ul>
-    {plan.inventory.credentialStorage.kind === "local-file" && createsIdentity && <p className="text-sm">Source keys will be stored in a local file on this machine.</p>}
+    {plan.inventory.credentialStorage.kind === "local-file" && createsIdentity && <p className="text-sm">Source keys will be stored in private outside-folder credential files on this machine.</p>}
     {plan.inventory.credentialStorage.recovery && <p className="text-sm">{plan.inventory.credentialStorage.recovery}</p>}
     {requiredVariables.size > 0 && <p className="text-sm">Selected imports need environment variables: <Mono className="break-all">{[...requiredVariables].join(", ")}</Mono>. Set them on each machine that uses these imports.</p>}
   </div>;

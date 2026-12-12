@@ -86,7 +86,7 @@ const fixture = (options: {
     },
   }))).pipe(Layer.provide(linuxMachineStateLayer({
     environment: [{ name: "HOME", value: join(root, "home") }, { name: "PATH", value: join(root, "bin") }],
-    credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+    credentialDirectory: join(root, "credentials"),
   })));
   const id = Schema.decodeUnknownSync(ResourceId)("brew-tool");
   const context: ResourceExecutionContext = {

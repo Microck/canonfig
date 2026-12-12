@@ -64,20 +64,16 @@ the wrong role exits 2. Exit codes are in [SKILL.md](../SKILL.md), section 4.
 
 ## Platform boundaries
 
-| Platform | Credential store | Scheduler / Source service | Unattended while logged out |
+| Platform | Private credential storage | Scheduler / Source service | Unattended while logged out |
 | --- | --- | --- | --- |
-| Linux | Secret Service | systemd user timer / unit | Only with `loginctl enable-linger <user>` (human decision) |
-| macOS | Keychain | launchd user agent / LaunchAgent | No (requires logged-in desktop session with unlocked Keychain) |
-| Windows | Credential Manager | per-user Task Scheduler | No (runs while user stays logged on) |
+| Linux | `$XDG_DATA_HOME/canonfig/credentials` (`0700`/`0600`) | systemd user timer / unit | Only with `loginctl enable-linger <user>` (human decision) |
+| macOS | `~/Library/Application Support/canonfig/credentials` (`0700`/`0600`) | launchd user agent / LaunchAgent | No (requires logged-in desktop session) |
+| Windows | `%LOCALAPPDATA%\canonfig\credentials` (owner-only NTFS ACL) | per-user Task Scheduler | No (runs while user stays logged on) |
 
 Platform gotchas to watch for:
 
-- **Linux:** Secret Service needs `DBUS_SESSION_BUS_ADDRESS` or
-  `$XDG_RUNTIME_DIR/bus` with an unlocked login keyring. Avoid
-  `dbus-run-session` (creates an empty private keyring).
-- **macOS over SSH:** The login Keychain starts locked;
-  `security unlock-keychain ~/Library/Keychains/login.keychain-db` unlocks it
-  for that SSH session only.
+- **Linux:** Keep `XDG_DATA_HOME` consistent between interactive shells and user services if customized.
+- **macOS:** LaunchAgents require the logged-in desktop session (`gui/<uid>`).
 - **Windows:** Task Scheduler inherits no shell env vars; persist required
   overrides with `setx`. When an SSH session cannot reach DPAPI or Credential
   Manager, trigger the scheduled task (`\Canonfig\canonfig-sync`) with

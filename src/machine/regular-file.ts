@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import { constants as filesystemConstants, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
-
 import { join } from "node:path";
 
 import type { MachineDirectoryEntry, MachineObject } from "./machine-state.types.ts";
-import { sameIdentity } from "./anchored-directory.ts";
 import { FileSizeLimitError } from "./machine-state.errors.ts";
+
+export const sameIdentity = (
+  left: { readonly dev: number | bigint; readonly ino: number | bigint },
+  right: { readonly dev: number | bigint; readonly ino: number | bigint },
+): boolean => left.dev === right.dev && left.ino === right.ino;
 
 export const objectKind = (metadata: Stats | BigIntStats): MachineObject["kind"] => {
   if (metadata.isSymbolicLink()) return "symlink";
@@ -30,19 +33,16 @@ export const directoryEntries = async (path: string): Promise<ReadonlyArray<Mach
 
 export const pathEntryMetadata = async (path: string) => {
   const stats = await lstat(path, { bigint: true });
-  return { objectKind: objectKind(stats), mode: Number(stats.mode & 0o7777n), identity: { dev: stats.dev, ino: stats.ino } };
+  return {
+    objectKind: objectKind(stats),
+    mode: Number(stats.mode & 0o7777n),
+    identity: { dev: stats.dev, ino: stats.ino },
+  };
 };
 
-const assertStableRegularHandle = async (
-  path: string,
-  opened: Stats,
-): Promise<void> => {
+const assertRegularFile = (path: string, opened: Stats): void => {
   if (!opened.isFile()) {
     throw new Error(`path is not a regular file: ${path}`);
-  }
-  const visible = await lstat(path);
-  if (!visible.isFile() || !sameIdentity(opened, visible)) {
-    throw new Error(`regular file target changed during read: ${path}`);
   }
 };
 
@@ -59,7 +59,7 @@ export const regularFileBytes = async (
   );
   try {
     const metadata = await handle.stat();
-    await assertStableRegularHandle(path, metadata);
+    assertRegularFile(path, metadata);
     if (metadata.size > maximumBytes) {
       throw new FileSizeLimitError({ path, maximumBytes });
     }
@@ -71,7 +71,6 @@ export const regularFileBytes = async (
         if (result.bytesRead === 0) break;
         total += result.bytesRead;
       }
-      await assertStableRegularHandle(path, metadata);
       return bytes.subarray(0, total);
     }
     const chunks: Array<Buffer> = [];
@@ -87,7 +86,6 @@ export const regularFileBytes = async (
       }
       chunks.push(bytes);
     }
-    await assertStableRegularHandle(path, metadata);
     return Buffer.concat(chunks, total);
   } finally {
     await handle.close();
@@ -106,7 +104,7 @@ export const regularFileDigest = async (
   );
   try {
     const metadata = await handle.stat();
-    await assertStableRegularHandle(path, metadata);
+    assertRegularFile(path, metadata);
     const hash = createHash("sha256");
     const chunk = Buffer.allocUnsafe(64 * 1024);
     let total = 0;
@@ -119,7 +117,6 @@ export const regularFileDigest = async (
       }
       hash.update(chunk.subarray(0, result.bytesRead));
     }
-    await assertStableRegularHandle(path, metadata);
     return hash.digest("hex");
   } finally {
     await handle.close();

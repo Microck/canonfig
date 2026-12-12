@@ -35,7 +35,7 @@ export interface HelpGroup {
 
 export const uiUsage = "ui [--port <n>] [--tailnet | --host <address>] [--origin <https-url>] [--no-open]";
 
-export const secretsHelpCommands = ["set", "list", "remove", "sync", "bootstrap"] as const;
+export const secretsHelpCommands = ["set", "list", "remove", "sync"] as const;
 
 export const helpGroups: ReadonlyArray<HelpGroup> = [
   {
@@ -422,7 +422,6 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "secrets list",
       "secrets remove <name>",
       "secrets sync",
-      "secrets bootstrap",
     ],
   },
   {

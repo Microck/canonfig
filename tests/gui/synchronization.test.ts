@@ -30,7 +30,7 @@ function fixture(label: string, built = false) {
   const env: NodeJS.ProcessEnv = {
     HOME: home, USERPROFILE: home, PATH: bin, TMPDIR: tmpdir(), NODE_NO_WARNINGS: "1",
     XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"),
-    XDG_CACHE_HOME: join(home, ".cache"), CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"), CANONFIG_LOG: "off",
+    XDG_CACHE_HOME: join(home, ".cache"), CANONFIG_LOG: "off",
   };
   // Native jobs bind main.js, so scheduler tests must run the built installation.
   const runtime = built ? ["dist/runtime/main.js"] : ["--import", "tsx", "src/runtime/main.ts"];
@@ -77,7 +77,7 @@ async function interruptLocalPreparation(machine: Fixture) {
   const nativeLayer = process.platform === "win32" ? windowsMachineStateLayer : process.platform === "darwin" ? macosMachineStateLayer : linuxMachineStateLayer;
   const original = nativeLayer({
     environment: Object.entries(machine.env).flatMap(([name, value]) => value === undefined ? [] : [{ name, value }]),
-    credentialPolicy: { kind: "local-file", path: join(machine.home, "credentials") },
+    credentialDirectory: join(machine.home, "credentials"),
   });
   const captured = Effect.runSync(Deferred.make<void>());
   const paused = Layer.effect(MachineState, Effect.gen(function*() {
@@ -203,10 +203,11 @@ it("serves real role-gated secrets and a verified Source archive without leaking
     expect(failed.payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
     expect(JSON.stringify(failed.payload)).not.toContain(marker);
   }
-  const storageFailure = await api.call("/api/secrets", "PUT", { name: "test", value: marker });
-  expect(storageFailure.payload).toMatchObject({ category: "human-action-required", exitCode: 3 });
-  expect(JSON.stringify(storageFailure.payload)).not.toContain(marker);
-  expect((await api.call("/api/secrets")).payload).toMatchObject({ secrets: [] });
+  const storedSecret = await api.call("/api/secrets", "PUT", { name: "test", value: marker });
+  expect(storedSecret.payload).toEqual({ name: "test", origin: "local" });
+  expect(JSON.stringify(storedSecret.payload)).not.toContain(marker);
+  expect((await api.call("/api/secrets")).payload).toMatchObject({ secrets: [{ name: "test", origin: "local" }] });
+  expect((await api.call("/api/secrets", "DELETE", { name: "test" })).payload).toEqual({ name: "test", removed: true });
   expect((await api.call("/api/secrets", "DELETE", { name: "test" })).payload).toEqual({ name: "test", removed: false });
   expect((await api.call("/api/secrets", "DELETE", { name: "../invalid" })).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   for (const [path, method, body] of [
@@ -509,7 +510,8 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
   expect((await api.call("/api/tunnel/stop", "POST", { forget: false })).status).toBe(200);
   expect((await api.call("/api/secrets")).status).toBe(200);
   expect((await api.call("/api/secrets/sync", "POST", {})).status).toBe(200);
-  expect((await api.call("/api/secrets", "PUT", { name: "no", value: "private" })).payload).toMatchObject({ category: "human-action-required", exitCode: 3 });
+  expect((await api.call("/api/secrets", "PUT", { name: "no", value: "private" })).payload).toEqual({ name: "no", origin: "local" });
+  expect((await api.call("/api/secrets", "DELETE", { name: "no" })).payload).toEqual({ name: "no", removed: true });
   expect((await api.call("/api/secrets", "DELETE", { name: "no" })).payload).toEqual({ name: "no", removed: false });
   const backups = Schema.decodeUnknownSync(GuiBackups)((await api.call("/api/backups")).payload);
   expect(backups.snapshots.length).toBeGreaterThan(0);

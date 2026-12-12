@@ -23,7 +23,7 @@ const POLICY_SEED: SavedPolicy = {
 };
 const JOURNAL_SEED: SetupJournal = { phase: "planned", at: 0 };
 const SETUP_STEPS = [
-  { id: "keys", label: "Initialize the Source", detail: "Signing key in Secret Service" },
+  { id: "keys", label: "Initialize the Source", detail: "Signing key in private credential storage" },
   { id: "state", label: "Create the Canonfig folder", detail: "~/.canonfig" },
   { id: "profile", label: "Write canonfig.jsonc with your harnesses", detail: "~/.canonfig/canonfig.jsonc" },
   { id: "import", label: "Import what you chose from your harnesses", detail: "Into ~/.canonfig" },
@@ -102,7 +102,7 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
       : { fix: { why: "To keep user services running after you log out, run this yourself. Canonfig won't change it.", command: LINGER_FIX } },
     "Configuration Agent": agent, Harnesses: harnessCheck,
   } : {
-    "Credential storage": { detail: "macOS Keychain unlocked" }, "Native scheduler": { detail: "launchd user agent" },
+    "Credential storage": { detail: "Private credential files ready" }, "Native scheduler": { detail: "launchd user agent" },
     "Source service": !ws.tunnelConfigured ? { check: "SSH tunnel", detail: "Not set up" }
       : tunnelUp ? { check: "SSH tunnel", detail: "Connected to atlas" } : {
         check: "SSH tunnel", result: "warn", detail: "Stopped: updates fail until you start it",

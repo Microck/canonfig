@@ -48,7 +48,7 @@ const home = () => {
   write(join(folder, "AGENTS.md"), "# Instructions\n");
   const machine = linuxMachineStateLayer({
     environment: [{ name: "HOME", value: homeDirectory }, { name: "XDG_CACHE_HOME", value: join(homeDirectory, ".cache") }],
-    credentialPolicy: { kind: "local-file", path: join(homeDirectory, "credentials") },
+    credentialDirectory: join(homeDirectory, "credentials"),
   });
   const run = <A, E>(effect: Effect.Effect<A, E, MachineState>, layer: Layer.Layer<MachineState> = machine) =>
     Effect.runPromise(effect.pipe(Effect.provide(layer)));
@@ -194,34 +194,7 @@ describe("export keeps a Windows Source's hook intent", () => {
   });
 });
 
-describe.skipIf(!posix)("anchored machine reads and writes", () => {
-  it("refuses to read or write through an ancestor link below the anchor", async () => {
-    const target = home();
-    const outside = join(target.root, "outside");
-    write(join(outside, "secret.txt"), "outside the anchor\n");
-    symlinkSync(outside, join(target.home, "linked"));
-    const read = await target.run(Effect.gen(function*() {
-      const machine = yield* MachineState;
-      return yield* machine.readFile({
-        path: yield* machine.normalizePath({ path: join(target.home, "linked", "secret.txt") }),
-        anchor: yield* machine.normalizePath({ path: target.home }),
-        maximumBytes: 1024,
-      }).pipe(Effect.flip);
-    }));
-    expect(read._tag).toBe("MachineFilesystemError");
-    const written = await target.run(Effect.gen(function*() {
-      const machine = yield* MachineState;
-      return yield* machine.atomicWrite({
-        path: yield* machine.normalizePath({ path: join(target.home, "linked", "out.tar.gz") }),
-        anchor: yield* machine.normalizePath({ path: target.home }),
-        content: new TextEncoder().encode("archive"),
-        mode: 0o600,
-      }).pipe(Effect.flip);
-    }));
-    expect(written._tag).toBe("MachineFilesystemError");
-    expect(existsSync(join(outside, "out.tar.gz"))).toBe(false);
-  });
-
+describe.skipIf(!posix)("machine atomic writes and identity-checked removal", () => {
   it("fails a no-replace write on an existing file and leaves it alone", async () => {
     const target = home();
     write(target.output, "keep me");
@@ -229,7 +202,6 @@ describe.skipIf(!posix)("anchored machine reads and writes", () => {
       const machine = yield* MachineState;
       return yield* machine.atomicWrite({
         path: yield* machine.normalizePath({ path: target.output }),
-        anchor: yield* machine.normalizePath({ path: target.home }),
         noReplace: true,
         content: new TextEncoder().encode("replaced"),
         mode: 0o600,

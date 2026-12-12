@@ -12,7 +12,6 @@ import { relativePathAncestors } from "./resource-plans.ts";
 import {
   appendLocalOutput,
   artifact,
-  authoredResourceAnchor,
   authoredTargetGuard,
   captureRollback,
   captureStoredFile,
@@ -40,7 +39,6 @@ import { confirmInstalledVersion, installInvocation } from "./tool-installer.ts"
 
 export {
   assertAuthoredTargetPath,
-  authoredResourceAnchor,
   configMergeContent,
   configRemovalContent,
   inspectRollbackTargets,
@@ -56,23 +54,22 @@ export { verifyResource, type ResourceVerification } from "./resource-verificati
 const prepareAppendLocal = (context: ResourceExecutionContext, target: string) =>
   Effect.gen(function*() {
     const path = yield* targetPath(target);
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
-    yield* inspectTextTarget(path, anchor);
+    yield* inspectTextTarget(path);
     const rollback = yield* captureRollback(context, [path]);
     const before = yield* textSnapshot(rollback.stored);
     const { content, mode } = yield* appendLocalOutput(context, before, rollback.reference);
     const execute = Effect.gen(function*() {
-      yield* inspectTextTarget(path, anchor);
-      const current = yield* captureStoredFile(path, context.limits.maximumFileBytes, anchor);
+      yield* inspectTextTarget(path);
+      const current = yield* captureStoredFile(path, context.limits.maximumFileBytes);
       if (!sameTextSnapshot(current, before)) {
         return yield* new InvalidExecutionPlanError({ message: `append-local target changed while preparing: ${target}. Replan synchronization.` });
       }
       const machine = yield* MachineState;
       if (content === undefined) {
-        if (current.state !== "absent") yield* machine.removeFile({ path, anchor });
+        if (current.state !== "absent") yield* machine.removeFile({ path});
         return;
       }
-      yield* machine.atomicWrite({ path, content, mode, anchor, createAnchoredParents: anchor !== undefined });
+      yield* machine.atomicWrite({ path, content, mode });
     });
     return { rollbackReference: rollback.reference, execute, rollback: rollback.restore };
   });
@@ -99,7 +96,6 @@ const prepareWrite = (
     }
     if (transition.kind !== "whole-file") return yield* prepareAppendLocal(context, detail.target);
     const path = yield* targetPath(detail.target);
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
     const rollback = yield* captureRollback(context, [path]);
     const symlinkTo = context.desired.kind === "file" ? context.desired.symlinkTo : undefined;
     // The file this write put at `path`: atomicWrite's result, or the file
@@ -109,17 +105,13 @@ const prepareWrite = (
     const execute = Effect.gen(function*() {
       const machine = yield* MachineState;
       if (symlinkTo !== undefined) {
-        yield* anchor === undefined
-          ? machine.replaceSymlink({ path, target: symlinkTo })
-          : machine.mutateWithinRoot({ root: anchor, anchor, path, mutation: { kind: "symlink", target: symlinkTo } });
+        yield* machine.replaceSymlink({ path, target: symlinkTo });
         return;
       }
       const content = yield* artifact(context.artifacts, detail.digest);
       published = yield* machine.atomicWrite({
         path,
         content,
-        anchor,
-        createAnchoredParents: anchor !== undefined,
         mode: context.desired.kind === "file"
           ? context.desired.mode ?? (context.desired.executable ? 0o700 : 0o600)
           : undefined,
@@ -141,7 +133,7 @@ const prepareWrite = (
           ? Effect.void
           : Effect.gen(function*() {
             const machine = yield* MachineState;
-            yield* machine.removeFile({ path, anchor, identity: written });
+            yield* machine.removeFile({ path, identity: written });
           });
         return removeWritten.pipe(Effect.andThen(rollback.removeCreatedParents));
       }
@@ -169,8 +161,7 @@ const prepareConfig = (
       });
     }
     const path = yield* targetPath(target);
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
-    const currentBytes = yield* readIfPresent(path, context.limits.maximumFileBytes, anchor);
+    const currentBytes = yield* readIfPresent(path, context.limits.maximumFileBytes);
     const content = yield* configMergeContent(context, context.desired, target, keys, removes, currentBytes);
     const rollback = yield* captureRollback(context, [path]);
     // A config write always replaces the file with a private one (0600, a
@@ -179,7 +170,7 @@ const prepareConfig = (
     const mode = context.desired.holdsSecrets === true ? secretConfigMode : undefined;
     const execute = Effect.gen(function*() {
       const machine = yield* MachineState;
-      yield* machine.atomicWrite({ path, content, mode, anchor, createAnchoredParents: anchor !== undefined });
+      yield* machine.atomicWrite({ path, content, mode });
     });
     return {
       rollbackReference: rollback.reference,
@@ -202,7 +193,6 @@ const prepareMirror = (
       });
     }
     const root = yield* targetPath(target);
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
     const desiredByPath = new Map(desired.files.map((file) => [
       file.path,
       file,
@@ -243,23 +233,16 @@ const prepareMirror = (
       const activeMachine = yield* MachineState;
       const rootMode = desired.mode ?? 0o700;
       const traversableRootMode = rootMode | 0o700;
-      let rootIdentity: FileIdentity | undefined;
-      if (anchor !== undefined) {
-        const prepared = yield* activeMachine.mutateWithinRoot({
-          root: anchor, anchor, path: root, mutation: { kind: "directory", mode: traversableRootMode },
-        });
-        if (prepared) rootIdentity = prepared;
-      } else {
-        const rootKind = yield* activeMachine.inspectPath(root).pipe(
-          Effect.catchTag("MachineFilesystemError", (error) =>
-            error.message.includes("ENOENT") ? Effect.succeed(undefined) : Effect.fail(error)),
-        );
-        if (rootKind !== undefined && rootKind.kind !== "directory") {
-          yield* activeMachine.removeFile({ path: root });
-        }
-        yield* activeMachine.ensureDirectory({ path: root, mode: traversableRootMode });
-        yield* activeMachine.setPermissions({ path: root, mode: traversableRootMode });
+      const rootKind = yield* activeMachine.inspectPath(root).pipe(
+        Effect.catchTag("MachineFilesystemError", (error) =>
+          error.message.includes("ENOENT") ? Effect.succeed(undefined) : Effect.fail(error)),
+      );
+      if (rootKind !== undefined && rootKind.kind !== "directory") {
+        yield* activeMachine.removeFile({ path: root });
       }
+      yield* activeMachine.ensureDirectory({ path: root, mode: traversableRootMode });
+      yield* activeMachine.setPermissions({ path: root, mode: traversableRootMode });
+      const rootIdentity = (yield* activeMachine.inspectPath(root)).identity;
       const orderedDirectories = [...desiredDirectories.values()].sort((left, right) =>
         left.path.split("/").length - right.path.split("/").length
         || left.path.localeCompare(right.path)
@@ -273,7 +256,7 @@ const prepareMirror = (
       // Widen before child mutations, then restore surviving modes below.
       for (const relative of orderedMutationAncestors) {
         const path = byRelative.get(relative)!;
-        const current = yield* activeMachine.inspectPath(path, anchor).pipe(
+        const current = yield* activeMachine.inspectPath(path).pipe(
           Effect.catchTag("MachineFilesystemError", (error) =>
             error.message.includes("ENOENT")
               ? Effect.succeed(undefined)
@@ -282,7 +265,7 @@ const prepareMirror = (
         );
         if (current?.kind === "directory") {
           if (current.identity !== undefined) directoryIdentities.set(relative, current.identity);
-          const permissions = yield* activeMachine.permissions(path, anchor);
+          const permissions = yield* activeMachine.permissions(path);
           // Only surviving implicit directories keep their previous mode. A
           // desired file or symlink at this path replaces the directory below;
           // chmod after replacement would overwrite file intent or follow a link.
@@ -292,7 +275,7 @@ const prepareMirror = (
           }
           const writableMode = permissions.mode | 0o700;
           if (writableMode !== permissions.mode) {
-            yield* activeMachine.setPermissions({ path, anchor, identity: current.identity, mode: writableMode });
+            yield* activeMachine.setPermissions({ path, identity: current.identity, mode: writableMode });
           }
         }
       }
@@ -302,7 +285,6 @@ const prepareMirror = (
       for (const relative of orderedRemoves) {
         yield* activeMachine.mutateWithinRoot({
           root,
-          anchor,
           path: byRelative.get(relative)!,
           mutation: { kind: "remove" },
         });
@@ -310,11 +292,10 @@ const prepareMirror = (
       for (const directory of orderedDirectories) {
         const prepared = yield* activeMachine.mutateWithinRoot({
           root,
-          anchor,
           path: byRelative.get(directory.path)!,
           mutation: { kind: "directory", mode: directory.mode | 0o700 },
         });
-        if (prepared && anchor !== undefined) directoryIdentities.set(directory.path, prepared);
+        if (prepared) directoryIdentities.set(directory.path, prepared);
       }
       const orderedAdds = adds
         .filter((relative) => !desiredDirectories.has(relative))
@@ -326,7 +307,6 @@ const prepareMirror = (
         const desiredFile = desiredByPath.get(relative)!;
         yield* activeMachine.mutateWithinRoot({
           root,
-          anchor,
           path: byRelative.get(relative)!,
           mutation: desiredFile.symlinkTo === undefined
             ? {
@@ -347,12 +327,11 @@ const prepareMirror = (
       for (const directory of finalDirectoryModes) {
         yield* activeMachine.setPermissions({
           path: byRelative.get(directory.path)!,
-          anchor,
           identity: directoryIdentities.get(directory.path),
           mode: directory.mode,
         });
       }
-      yield* activeMachine.setPermissions({ path: root, anchor, identity: rootIdentity, mode: rootMode });
+      yield* activeMachine.setPermissions({ path: root, identity: rootIdentity, mode: rootMode });
     });
     return {
       rollbackReference: rollback.reference,
@@ -366,7 +345,6 @@ const prepareRemoval = (
   detail: Extract<PlannedAction["detail"], { readonly kind: "remove-resource" }>,
 ): Effect.Effect<PreparedResourceAction, SynchronizationExecutionInputError | MachineStateError, MachineState> =>
   Effect.gen(function*() {
-    const anchor = yield* authoredResourceAnchor(context.resource.id);
     switch (context.resource.kind) {
       case "file": {
         if (context.resource.policy === "append-local") return yield* prepareAppendLocal(context, detail.target);
@@ -374,7 +352,7 @@ const prepareRemoval = (
         const rollback = yield* captureRollback(context, [path]);
         const execute = Effect.gen(function*() {
           const machine = yield* MachineState;
-          yield* machine.removeFile({ path, anchor }).pipe(
+          yield* machine.removeFile({ path}).pipe(
             Effect.catchTag("MachineFilesystemError", (error) =>
               error.message.includes("ENOENT") ? Effect.void : Effect.fail(error)
             ),
@@ -388,7 +366,7 @@ const prepareRemoval = (
           const rollback = yield* captureRollback(context, [path]);
           const execute = Effect.gen(function*() {
             const machine = yield* MachineState;
-            yield* machine.removeFile({ path, anchor }).pipe(
+            yield* machine.removeFile({ path}).pipe(
               Effect.catchTag("MachineFilesystemError", (error) =>
                 error.message.includes("ENOENT") ? Effect.void : Effect.fail(error)
               ),
@@ -412,7 +390,6 @@ const prepareRemoval = (
           const currentBytes = yield* readIfPresent(
             path,
             context.limits.maximumFileBytes,
-            anchor,
           );
           if (currentBytes === undefined) return;
           const content = yield* configRemovalContent(
@@ -423,7 +400,7 @@ const prepareRemoval = (
             context.previouslyHeldSecrets,
           );
           const machine = yield* MachineState;
-          yield* machine.atomicWrite({ path, content, anchor, createAnchoredParents: anchor !== undefined });
+          yield* machine.atomicWrite({ path, content });
         });
         return { rollbackReference: rollback.reference, execute, rollback: rollback.restore };
       }
@@ -454,10 +431,10 @@ const prepareRemoval = (
           const originalModes = (yield* Effect.forEach(
             parentPaths,
             (path) =>
-              machine.inspectPath(path, anchor).pipe(
+              machine.inspectPath(path).pipe(
                 Effect.flatMap((kind) =>
                   kind.kind === "directory"
-                    ? machine.permissions(path, anchor).pipe(
+                    ? machine.permissions(path).pipe(
                       Effect.map((permissions) => ({ path, identity: kind.identity, mode: permissions.mode })),
                     )
                     : Effect.succeed(undefined)
@@ -477,13 +454,12 @@ const prepareRemoval = (
             for (const entry of [...deepestPathFirst(originalModes, (value) => value.path.absolute)].reverse()) {
               const writableMode = entry.mode | 0o700;
               if (writableMode === entry.mode) continue;
-              yield* machine.setPermissions({ path: entry.path, anchor, identity: entry.identity, mode: writableMode });
+              yield* machine.setPermissions({ path: entry.path, identity: entry.identity, mode: writableMode });
               changedModes.push(entry);
             }
             for (const path of deepestPathFirst(paths, (value) => value.absolute)) {
               yield* machine.mutateWithinRoot({
                 root,
-                anchor,
                 path,
                 mutation: { kind: "remove" },
               }).pipe(
@@ -499,14 +475,14 @@ const prepareRemoval = (
             deepestPathFirst(changedModes, (entry) => entry.path.absolute),
             (entry) => Effect.gen(function*() {
               if (removedPaths.has(machinePathKey(entry.path))) {
-                const stillPresent = yield* machine.inspectPath(entry.path, anchor).pipe(
+                const stillPresent = yield* machine.inspectPath(entry.path).pipe(
                   Effect.as(true),
                   Effect.catchTag("MachineFilesystemError", (error) =>
                     /\bENOENT\b/u.test(error.message) ? Effect.succeed(false) : Effect.fail(error)),
                 );
                 if (!stillPresent) return;
               }
-              yield* machine.setPermissions({ path: entry.path, anchor, identity: entry.identity, mode: entry.mode });
+              yield* machine.setPermissions({ path: entry.path, identity: entry.identity, mode: entry.mode });
             }),
             { discard: true },
           ));
@@ -522,7 +498,7 @@ const prepareRemoval = (
           // record of, which planned as Follower Drift. A root that still
           // holds entries holds someone else's files and stays. Rollback
           // captured the root, so it recreates it.
-          yield* machine.removeEmptyDirectory({ path: root, anchor }).pipe(
+          yield* machine.removeEmptyDirectory({ path: root}).pipe(
             Effect.catchTag("MachineFilesystemError", (error) =>
               /\b(?:ENOTEMPTY|EEXIST|ENOENT)\b/u.test(error.message) ? Effect.void : Effect.fail(error)
             ),
@@ -551,8 +527,7 @@ export const prepareResourceAction = (
       const execute = guard.pipe(
         Effect.andThen(prepared.execute),
         Effect.tapError((error) => Effect.sync(() => {
-          if (error._tag === "AnchoredMutationUnconfirmedError"
-            || error._tag === "UnconfirmedPublicationError" && error.state === "replaced") {
+          if (error._tag === "UnconfirmedPublicationError" && error.state === "replaced") {
             changedTarget = error.path;
           }
         })),

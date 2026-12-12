@@ -61,7 +61,7 @@ scheduleManagerContract("Linux", {
   supportsNamedTimezone: true,
   layer: (scheduler: SchedulerBackend) =>
     linuxMachineStateLayer({
-      credentialPolicy: { kind: "local-file", path: "/tmp/credentials" },
+      credentialDirectory: "/tmp/credentials",
       environment: linuxEnvironment,
       schedulerBackend: scheduler,
     }),
@@ -73,7 +73,7 @@ scheduleManagerContract("macOS", {
   supportsNamedTimezone: false,
   layer: (scheduler: SchedulerBackend) =>
     macosMachineStateLayer({
-      credentialPolicy: { kind: "local-file", path: "/tmp/credentials" },
+      credentialDirectory: "/tmp/credentials",
       environment: linuxEnvironment,
       schedulerBackend: scheduler,
     }),
@@ -85,10 +85,7 @@ scheduleManagerContract("Windows", {
   supportsNamedTimezone: false,
   layer: (scheduler: SchedulerBackend) =>
     windowsMachineStateLayer({
-      credentialPolicy: {
-        kind: "local-file",
-        path: "C:\\Users\\Follower\\.canonfig\\credentials",
-      },
+      credentialDirectory: "C:\\Users\\Follower\\.canonfig\\credentials",
       environment: windowsEnvironment,
       schedulerBackend: scheduler,
     }),
@@ -245,7 +242,7 @@ describe("Windows logged-on-only task status", () => {
       restore: () => Effect.void,
     };
     const machine = windowsMachineStateLayer({
-      credentialPolicy: { kind: "local-file", path: "C:\\Users\\Follower\\.canonfig\\credentials" },
+      credentialDirectory: "C:\\Users\\Follower\\.canonfig\\credentials",
       environment: windowsEnvironment,
       schedulerBackend: scheduler,
     });
@@ -374,7 +371,7 @@ exit 0
     await chmod(systemctl, 0o755);
     await chmod(loginctl, 0o755);
     const machine = linuxMachineStateLayer({
-      credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+      credentialDirectory: join(root, "credentials"),
       environment: [
         { name: "HOME", value: home },
         { name: "PATH", value: "/usr/bin:/bin" },

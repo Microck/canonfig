@@ -104,7 +104,7 @@ zone, so `--timezone` is refused there. Run the command again without it.
 | Platform | Runs while logged in | Runs while logged out |
 | --- | --- | --- |
 | Linux | Yes | Only with lingering turned on: `loginctl enable-linger "$USER"` |
-| macOS | Yes, in the desktop session with the login Keychain unlocked | No |
+| macOS | Yes, in the desktop session | No |
 | Windows | Yes | No. A run due while you are logged off or the machine is off is skipped. |
 
 `canonfig status` and `canonfig doctor` warn you about this. On Linux without
@@ -139,17 +139,13 @@ From an SSH shell on the Follower Machine, use:
 canonfig schedule run
 canonfig schedule run --timeout-ms 600000 --json
 ```
-
 This starts the same native job as the schedule, with the same installed
-identity and logon. Unlike `canonfig sync --apply` in the remote shell, it runs
-in the user's native session. Use it when Windows Credential Manager is
-unavailable to an OpenSSH key network logon, or when the macOS login Keychain
-is unavailable to SSH.
+identity and logon.
 
-The command refuses a missing, disabled, stopped, or changed job. Restore it
+The job must be installed, enabled, active, and matching the schedule: set it
 with `canonfig schedule set` and your chosen calendar first. Windows still
-requires the user to be logged on, and macOS needs the GUI session with the
-login Keychain unlocked. On Linux, the systemd user manager must be available.
+requires the user to be logged on, and macOS needs the GUI session. On Linux,
+the systemd user manager must be available.
 
 It waits up to two hours by default and reports the invocation's outcome and
 synchronization run id. `--timeout-ms` sets a positive wait limit in

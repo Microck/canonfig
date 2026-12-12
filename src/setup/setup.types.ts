@@ -87,11 +87,9 @@ export const SetupInventory = Schema.Struct({
   nodeRuntime: Schema.String,
   credentialStorage: Schema.Struct({
     kind: Schema.Literals([
-      "secure-noninteractive",
       "local-file",
       "unavailable",
     ]),
-    provider: Schema.optional(Schema.String),
     verification: Schema.optional(Schema.String),
     recovery: Schema.optional(Schema.String),
   }),

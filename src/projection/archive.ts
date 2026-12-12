@@ -599,12 +599,11 @@ const overBudget = (path: string) =>
  * rather than waited on, the size checked before reading and enforced while
  * reading against the budget. Undefined when the file does not exist.
  */
-const readBudgeted = (anchor: string, path: string, budget: ContentBudget, limit = budget.remaining) =>
+const readBudgeted = (_anchor: string, path: string, budget: ContentBudget, limit = budget.remaining) =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
     const content = yield* machine.readFile({
       path: yield* machine.normalizePath({ path }),
-      anchor: yield* machine.normalizePath({ path: anchor }),
       maximumBytes: Math.min(limit, budget.remaining),
     }).pipe(
       Effect.map((bytes): Uint8Array | undefined => bytes),
@@ -980,7 +979,7 @@ export const exportFolder = Effect.fn("Archive.export")(function*(input: ExportI
   const repository = yield* StateRepository;
   const identity = yield* machineIdentity;
   const home = (yield* machine.userDirectories()).home.absolute;
-  const { destination, realHome } = yield* archiveWork(input.output ?? input.cwd, () => destinationOf(input, home));
+  const { destination } = yield* archiveWork(input.output ?? input.cwd, () => destinationOf(input, home));
   const budget: ContentBudget = { remaining: MAXIMUM_CONTENT_BYTES };
   const collected = yield* collectFolder(input.folder, budget);
   // Harness files are not pattern-scanned: each is a projection of these
@@ -1052,15 +1051,10 @@ export const exportFolder = Effect.fn("Archive.export")(function*(input: ExportI
     ...files,
   ]);
   const archiveSha256 = sha256BytesHex(archive);
-  // The checked parent is real and below the real home, and the write is
-  // anchored there: it publishes only into that directory, reached without
-  // links (see `anchored-directory.ts` for the weaker macOS and Windows
-  // guarantee), so a parent swapped since the checks cannot move the archive
-  // out of home or into the folder. Without --force it publishes by hard
-  // link, which refuses a file even when one appeared after the checks.
+  // Publish atomically into the checked parent directory. Without --force,
+  // noReplace publishes by hard link so an existing file is never overwritten.
   yield* machine.atomicWrite({
     path: yield* machine.normalizePath({ path: destination }),
-    anchor: yield* machine.normalizePath({ path: realHome }),
     noReplace: !input.force,
     content: archive,
     mode: 0o600,

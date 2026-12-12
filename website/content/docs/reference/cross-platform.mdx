@@ -14,7 +14,7 @@ schedulers for its own platform, so you never publish a platform's paths.
 | --- | --- | --- | --- |
 | Follower Machine schedule | systemd user timer | launchd user agent | Task Scheduler task |
 | Source Machine service | systemd user unit `canonfig-source.service` | LaunchAgent `dev.canonfig.source` | Task Scheduler task `Canonfig\canonfig-source`, started at logon |
-| Credential store | Secret Service (for example GNOME Keyring) | login Keychain | Credential Manager |
+| Credential store | `$XDG_DATA_HOME/canonfig/credentials` (`0600`) | `~/Library/Application Support/canonfig/credentials` (`0600`) | `%LOCALAPPDATA%\canonfig\credentials` (owner-only NTFS ACL) |
 | Typical installers | apt, npm, uv, cargo, source | Homebrew, npm, uv, cargo, source | winget, npm, uv, cargo, source |
 | Path syntax | POSIX | POSIX | Windows |
 
@@ -168,8 +168,8 @@ The Source Machine's service and scheduled runs work under these conditions:
 
 | Platform | While logged in | While logged out |
 | --- | --- | --- |
-| Linux | yes | only with lingering on (`loginctl enable-linger <user>`) and a reachable, unlocked Secret Service, or the local-file credential policy |
-| macOS | in the logged-in desktop session, with the login Keychain unlocked | no |
+| Linux | yes | yes, with lingering on (`loginctl enable-linger <user>`) |
+| macOS | in the logged-in desktop session | no |
 | Windows | from logon, while you stay logged on | no |
 
 See [Run Canonfig unattended](/docs/how-to/run-unattended).

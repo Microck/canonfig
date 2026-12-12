@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { Predicate, Schema } from "effect";
 import { isWindowsNpmCommand, windowsNpmCommand } from "../machine/npm-command.ts";
-import { windowsPowerShellExecutable } from "../machine/windows-credentials.ts";
+import { windowsPowerShellExecutable } from "../machine/system-executable.ts";
 import { scheduleCommand } from "../schedule/schedule-command.ts";
 import type { McpServer, RemoteMcpServer } from "./model.ts";
 
@@ -121,9 +121,10 @@ export const projectWindowsNpmCommand = (name: string, server: McpServer, path: 
 
 function mcpRunLauncher(name: string, server: McpServer, platform: NodeJS.Platform): McpServer {
   const binding = scheduleCommand();
-  // Filtered harness environments must retain the bus session and source names,
-  // not the server's destination names or any resolved/default values.
-  const names = new Set(platform === "linux" ? ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] : []);
+  // Filtered harness environments must retain the outside-folder credential
+  // base variable (XDG_DATA_HOME on POSIX, LOCALAPPDATA on Windows) and source
+  // env names, never destination names or resolved values.
+  const names = new Set(platform === "win32" ? ["LOCALAPPDATA"] : ["XDG_DATA_HOME"]);
   for (const value of Object.values(server.transport === "stdio" ? server.env : server.headers)) {
     if (!Predicate.isString(value) && "fromEnv" in value) names.add(value.fromEnv);
   }

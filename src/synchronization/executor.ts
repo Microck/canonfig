@@ -1238,7 +1238,7 @@ export const removeRunTemporaryEntries = (
         });
         if (underBlocked) continue;
         if (paths.relative(anchor.absolute, directory.absolute) !== "") {
-          const current = yield* machine.inspectPath(directory, anchor).pipe(
+          const current = yield* machine.inspectPath(directory).pipe(
             Effect.catchTag("MachineFilesystemError", (error) =>
               /\bENOENT:/u.test(error.message) ? Effect.succeed(undefined) : Effect.fail(error)),
           );
@@ -1249,7 +1249,7 @@ export const removeRunTemporaryEntries = (
           }
         }
       }
-      const entries = yield* machine.removeTemporaryEntries({ directory, recursive, anchor }).pipe(
+      const entries = yield* machine.removeTemporaryEntries({ directory, recursive }).pipe(
         Effect.catchTag("MachineFilesystemError", (error) =>
           anchor !== undefined && /\bENOENT\b/u.test(error.message) ? Effect.succeed([]) : Effect.fail(error)),
       );

@@ -105,7 +105,7 @@ it("retains secrets JSON group help when version flags accompany it", () => {
       expect(result.status, result.stdout + result.stderr).toBe(0);
       const envelope = JSON.parse(result.stdout);
       expect(envelope).toMatchObject({ schema: "canonfig.cli/v1", command: "secrets.help", exitCode: 0 });
-      expect(envelope.data.commands).toContain("bootstrap");
+      expect(envelope.data.commands).toEqual(["set", "list", "remove", "sync"]);
     }
     expect(existsSync(join(home, ".canonfig/state.sqlite"))).toBe(false);
   } finally { rmSync(home, { recursive: true, force: true }); }

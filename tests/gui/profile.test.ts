@@ -17,7 +17,7 @@ const base64 = (value: string) => Buffer.from(value).toString("base64");
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), "canonfig-profile-")); homes.push(home);
   const folder = join(home, ".canonfig");
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".state"), CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"), CANONFIG_LOG: "off" };
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".state"), XDG_DATA_HOME: join(home, "credentials"), CANONFIG_LOG: "off" };
   const invoke = (args: string[]) => spawnSync(process.execPath, ["--import", "tsx", entry, "--json", ...args], { env, encoding: "utf8", timeout: 30_000 });
   return { home, folder, env, invoke };
 }

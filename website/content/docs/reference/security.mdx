@@ -210,17 +210,15 @@ Each Follower Machine gets its own credential at enrollment, its Follower
 Identity, stored in its native credential store. Follower Machines never share
 a token, so revoking one does not affect the others.
 
-| OS | Credential store |
-| --- | --- |
-| Linux | Secret Service (for example GNOME Keyring), when it can be used without a prompt |
-| macOS | The login Keychain |
-| Windows | Credential Manager |
-| Any | A plaintext file with mode `0600`, only when you choose it with `CANONFIG_LOCAL_CREDENTIAL_ROOT` |
+| OS | Private credential directory | Access control |
+| --- | --- | --- |
+| Linux | `$XDG_DATA_HOME/canonfig/credentials` (default `~/.local/share/canonfig/credentials`) | Directory `0700`, files `0600` |
+| macOS | `~/Library/Application Support/canonfig/credentials` (or `$XDG_DATA_HOME/canonfig/credentials`) | Directory `0700`, files `0600` |
+| Windows | `%LOCALAPPDATA%\canonfig\credentials` | Owner-only inheriting NTFS ACL via `icacls.exe` |
 
-Canonfig never falls back to a plaintext file on its own. When no secure store
-is usable, enrollment fails with Human Action Required, before it uses up the
-invitation. The store a Follower Machine enrolled with is recorded and used by
-later runs, including scheduled ones.
+Credentials live outside `~/.canonfig/` so they are never published or exported.
+Canonfig creates and restricts the directory autonomously without elevation,
+keychain prompts, or background credential daemons.
 
 ### Credential lifecycle
 
@@ -250,28 +248,15 @@ store's own recovery text. For example, during `canonfig sync`:
 
 > the follower credential could not be read from this machine's credential store: …
 
-**Linux.** Canonfig reaches Secret Service through `DBUS_SESSION_BUS_ADDRESS`,
-or the socket at `$XDG_RUNTIME_DIR/bus`. From a background shell, set
-`XDG_RUNTIME_DIR=/run/user/$(id -u)`. If that socket does not exist, no user
-session manager is running; `sudo loginctl enable-linger <user>` starts one.
-The login keyring must also be unlocked, which a password login does. A private
-`dbus-run-session` bus does not work. Run `canonfig secrets bootstrap` to check
-the store end to end; see
-[Headless Linux credential storage](/docs/how-to/run-unattended#headless-linux-credential-storage).
+**Linux and macOS.** Confirm that your user owns and can write to the private
+credential directory (`~/.local/share/canonfig/credentials` on Linux or
+`~/Library/Application Support/canonfig/credentials` on macOS) and that
+`XDG_DATA_HOME`, if set, points to a writable directory.
 
-**macOS.** Over SSH or in the background, the login Keychain is often locked:
-
-> The login Keychain is locked in this SSH or background session. To continue
-> in this session, run `security unlock-keychain ~/Library/Keychains/login.keychain-db`
-> and retry; the unlock lasts only for this session and does not carry over to
-> new SSH sessions, the desktop session, or scheduled runs. Scheduled runs need
-> the logged-in desktop session (launchd domain gui/`<uid>`).
-
-**Windows.** An OpenSSH session that signed in with a public key may have no
-access to Credential Manager. Set up credentials from the signed-in desktop
-session. On Windows 10 ARM64, install PowerShell 7 in
+**Windows.** Confirm that `%LOCALAPPDATA%\canonfig\credentials` is writable
+by your account. On Windows 10 ARM64, install PowerShell 7 in
 `%ProgramFiles%\PowerShell\7\pwsh.exe`, or set `CANONFIG_POWERSHELL` to its
-path.
+path for Task Scheduler queries.
 
 ## Opt-in shared secrets
 
@@ -302,9 +287,8 @@ Follower Machine. `canonfig secrets sync` retries the copy on its own.
   machines.
 - When you remove a secret on the Source Machine, Follower Machines delete
   their copy on the next apply.
-- `canonfig secrets set` and secret transfer require a secure store. A
-  plaintext `CANONFIG_LOCAL_CREDENTIAL_ROOT` file is not accepted for shared
-  secrets.
+- `canonfig secrets set` and secret transfer store values in the private
+  outside-folder credential directory using owner-only permissions.
 
 ### Value limits
 
