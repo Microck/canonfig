@@ -107,10 +107,10 @@ OS-specific absolute paths in shared MCPs or hooks, declare `tools` plus
 `requires` for stdio MCP binaries, and review each hook command and trigger
 before migrating it.
 
-- To keep all native MCP lists untouched, set `preserveMcp: true` in
+- To keep all native MCP lists untouched, set `exclusions.mcp: true` in
   `~/.canonfig/local/local.jsonc`. To preserve individual harnesses when the
   preview shows unwanted removals, offer
-  `canonfig local mcp preserve --harness <id>`. `preserveMcp` freezes MCP
+  `canonfig local mcp preserve --harness <id>`. `exclusions.mcp` freezes MCP
   projection until re-enabled with `canonfig local mcp project`.
 - To keep destination-only instructions or skills alongside shared ones, use
   `local.appendLocal` (it does not merge MCP lists or resolve skill name

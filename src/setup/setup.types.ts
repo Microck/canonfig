@@ -9,42 +9,20 @@ export type SetupRole = typeof SetupRole.Type;
  * How much of the machine setup establishes. `full` is the default.
  * `cli-only` verifies the CLI runs without creating identities, installing
  * recipes, scaffolding the Canonical Folder, or touching schedules and remote
- * connections. Named `request` scope because plan items already use `scope`
- * for the machine or resource a step belongs to.
+ * connections.
  */
 export const SetupRequestScope = Schema.Literals(["full", "cli-only"]);
 export type SetupRequestScope = typeof SetupRequestScope.Type;
 
-/**
- * The interview depth the operator chose (the setup skill's Simple or
- * Advanced). It is a record of the decision only: it changes neither the plan
- * nor its digest, so switching modes keeps approvals.
- */
-export const SetupMode = Schema.Literals(["simple", "advanced"]);
-export type SetupMode = typeof SetupMode.Type;
-/**
- * Ordered setup stages. `harnesses` (harness selection and import review)
- * exists only in a full Source plan. `apply` resumes at the next eligible stage.
- */
-export const setupStages = [
-  "role",
-  "preflight",
-  "inventory",
-  "harnesses",
-  "plan",
-  "approve",
-  "apply",
-] as const;
-export type SetupStage = typeof setupStages[number];
+/** Current lifecycle phase of a saved setup plan. */
+export const SetupPhase = Schema.Literals(["planned", "applied", "failed"]);
+export type SetupPhase = typeof SetupPhase.Type;
 
 /** Bounds that keep setup inspection deterministic on any machine. */
 export const maxSetupTools = 16;
 export const maxSetupDiscoveryFiles = 32;
 export const maxSetupDiscoveryFileBytes = 256 * 1024;
-// Import offers and chosen candidates duplicate metadata, not file or skill bytes.
-// Budgeting 2 KiB per item leaves room for several thousand items and evidence
-// within 16 MiB, matching MAX_CONFIG_BYTES in projection/import.ts.
-export const maxSetupJournalBytes = 16 * 1024 * 1024;
+export const maxSetupPlanBytes = 16 * 1024 * 1024;
 export const maxSetupProcessBytes = 16 * 1024;
 export const setupProcessTimeoutMilliseconds = 5_000;
 export const setupRecipeTimeoutMilliseconds = 5 * 60_000;
@@ -86,10 +64,7 @@ export const SetupInventory = Schema.Struct({
   osRelease: Schema.String,
   nodeRuntime: Schema.String,
   credentialStorage: Schema.Struct({
-    kind: Schema.Literals([
-      "local-file",
-      "unavailable",
-    ]),
+    kind: Schema.Literals(["local-file", "unavailable"]),
     verification: Schema.optional(Schema.String),
     recovery: Schema.optional(Schema.String),
   }),
@@ -104,6 +79,7 @@ export const SetupInventory = Schema.Struct({
   discoveryDigest: Schema.String,
 });
 export type SetupInventory = typeof SetupInventory.Type;
+
 export const SetupRecipe = Schema.Struct({
   resource: Schema.String,
   installerMethod: Schema.String,
@@ -130,11 +106,7 @@ export const SetupItemKind = Schema.Literals([
 ]);
 export type SetupItemKind = typeof SetupItemKind.Type;
 
-/**
- * One executable plan step. `scope` names the machine or resource the step
- * belongs to, so unrelated approved work can continue when an optional step
- * fails; `dependsOn` names the item ids that must complete first.
- */
+/** One executable plan step. */
 export const SetupPlanItem = Schema.Struct({
   id: Schema.String,
   kind: SetupItemKind,
@@ -145,61 +117,12 @@ export const SetupPlanItem = Schema.Struct({
 });
 export type SetupPlanItem = typeof SetupPlanItem.Type;
 
-export const SetupItemStatus = Schema.Literals([
-  "pending",
-  "running",
-  "interrupted",
-  "completed",
-  "skipped",
-  "failed",
-]);
-export type SetupItemStatus = typeof SetupItemStatus.Type;
-
-const setupItemRecordFields = {
-  id: Schema.String,
-  detailDigest: Schema.String,
-  updatedAt: Schema.String,
-};
-
-/** Only started work can be uncertain; terminal records always carry proof. */
-export const SetupItemRecord = Schema.Union([
-  Schema.Struct({ ...setupItemRecordFields, status: Schema.Literal("pending") }),
-  Schema.Struct({
-    ...setupItemRecordFields,
-    status: Schema.Literal("running"),
-    startedAt: Schema.String,
-  }),
-  Schema.Struct({
-    ...setupItemRecordFields,
-    status: Schema.Literal("interrupted"),
-    startedAt: Schema.String,
-    evidence: Schema.String,
-  }),
-  Schema.Struct({
-    ...setupItemRecordFields,
-    status: Schema.Literal("completed"),
-    evidence: Schema.String,
-  }),
-  Schema.Struct({
-    ...setupItemRecordFields,
-    status: Schema.Literal("failed"),
-    evidence: Schema.String,
-  }),
-  Schema.Struct({
-    ...setupItemRecordFields,
-    status: Schema.Literal("skipped"),
-    dependencies: Schema.Array(Schema.String),
-    evidence: Schema.optionalKey(Schema.String),
-  }),
-]);
-export type SetupItemRecord = typeof SetupItemRecord.Type;
-
-/** Public status omits journal digests and timestamps, not outcome guarantees. */
-export const SetupItemSummary = Schema.Union([
-  Schema.Struct({ id: Schema.String, status: Schema.Literals(["pending", "running"]) }),
+/** Recorded outcome of one setup item. */
+export const SetupItemResult = Schema.Union([
+  Schema.Struct({ id: Schema.String, status: Schema.Literal("pending") }),
   Schema.Struct({
     id: Schema.String,
-    status: Schema.Literals(["interrupted", "completed", "failed"]),
+    status: Schema.Literals(["completed", "failed"]),
     evidence: Schema.String,
   }),
   Schema.Struct({
@@ -208,35 +131,7 @@ export const SetupItemSummary = Schema.Union([
     evidence: Schema.optionalKey(Schema.String),
   }),
 ]);
-export type SetupItemSummary = typeof SetupItemSummary.Type;
-
-export const SetupStageRecord = Schema.Struct({
-  stage: Schema.Literals(setupStages),
-  digest: Schema.String,
-  completedAt: Schema.String,
-});
-export type SetupStageRecord = typeof SetupStageRecord.Type;
-
-export const SetupApproval = Schema.Struct({
-  digest: Schema.String,
-  approver: Schema.String,
-  approvedAt: Schema.String,
-});
-export type SetupApproval = typeof SetupApproval.Type;
-
-/** Qualified local or artifact provenance kept for reuse across runs. */
-export const SetupProvenance = Schema.Struct({
-  resource: Schema.String,
-  method: Schema.String,
-  platform: Schema.String,
-  executable: Schema.String,
-  version: Schema.optional(Schema.String),
-  source: Schema.String,
-  upstream: Schema.optional(Schema.String),
-  integrity: Schema.optional(Schema.String),
-  verifiedAt: Schema.optional(Schema.String),
-});
-export type SetupProvenance = typeof SetupProvenance.Type;
+export type SetupItemResult = typeof SetupItemResult.Type;
 
 export const SetupDiscoveryInput = Schema.Struct({
   path: Schema.String,
@@ -295,17 +190,15 @@ export const SetupImportReview = Schema.Struct({
 export type SetupImportReview = typeof SetupImportReview.Type;
 
 /**
- * The persisted setup journal. Intent, decisions, exclusions, evidence, and
- * approvals are all recorded against `planDigest`, so a re-plan invalidates
- * stale approvals instead of reusing them.
+ * The persisted two-phase setup plan (`setup.json`). `setup plan` writes it
+ * with `phase: "planned"`; `setup apply` executes the planned items in order
+ * and updates `phase` and `results`.
  */
-export const SetupJournal = Schema.Struct({
-  schema: Schema.Literal("canonfig.setup/v3"),
+export const SetupPlan = Schema.Struct({
+  schema: Schema.Literal("canonfig.setup/v4"),
+  phase: SetupPhase,
   role: SetupRole,
   scope: SetupRequestScope,
-  // Recorded only once the operator chooses one.
-  mode: Schema.optional(SetupMode),
-  // The normalized `--file` paths and exact bounded bytes discovery reviewed.
   discoveryPaths: Schema.Array(Schema.String),
   discoveryInputs: Schema.Array(SetupDiscoveryInput),
   planDigest: Schema.String,
@@ -314,17 +207,13 @@ export const SetupJournal = Schema.Struct({
   items: Schema.Array(SetupPlanItem),
   decisions: Schema.Array(Schema.String),
   exclusions: Schema.Array(Schema.String),
-  // Source plans only: what the selected harnesses hold for import.
   imports: Schema.optional(SetupImportReview),
   evidence: Schema.Array(Schema.String),
-  approvals: Schema.Array(SetupApproval),
-  catalog: Schema.Array(SetupProvenance),
-  stages: Schema.Array(SetupStageRecord),
-  records: Schema.Array(SetupItemRecord),
+  results: Schema.Array(SetupItemResult),
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });
-export type SetupJournal = typeof SetupJournal.Type;
+export type SetupPlan = typeof SetupPlan.Type;
 
-export const decodeSetupJournal = Schema.decodeUnknownSync(SetupJournal, { onExcessProperty: "error" });
-export const encodeSetupJournal = Schema.encodeUnknownSync(SetupJournal);
+export const decodeSetupPlan = Schema.decodeUnknownSync(SetupPlan, { onExcessProperty: "error" });
+export const encodeSetupPlan = Schema.encodeUnknownSync(SetupPlan);

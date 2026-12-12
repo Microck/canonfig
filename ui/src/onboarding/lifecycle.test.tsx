@@ -16,19 +16,19 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 // Static imports run too early: Motion and Radix must detect the registered DOM, not Node's loading environment.
 const { MotionConfig } = await import("motion/react");
 const { createRoot } = await import("react-dom/client");
-const { EnrollmentOnboarding, SetupApproval, useEnrollmentController } = await import("./enrollment-controller");
+const { EnrollmentOnboarding, useEnrollmentController } = await import("./enrollment-controller");
 const { TooltipProvider } = await import("../components/ui/tooltip");
 after(async () => { await GlobalRegistrator.unregister(); });
 const session = GuiSession.make({ role: "unconfigured", machineName: "Isolated test", folderPath: "/tmp/onboarding-test", version: "7.1.0" });
-const journal = { schema: "canonfig.setup/v3", scope: "full", discoveryPaths: [], discoveryInputs: [], role: "source", planDigest: "digest", intent: "Test", inventory: { schema: "canonfig.setup-inventory/v1", platform: "linux", home: "/tmp/onboarding-test", account: "test", osRelease: "test", nodeRuntime: "24", credentialStorage: { kind: "local-file" }, transport: { policy: "loopback", initialized: false }, tools: [], discoveryFiles: 0, discoveryEvidence: 0, discoveryDigest: "" }, items: [], records: [], approvals: [], decisions: [], exclusions: [], evidence: [], catalog: [], stages: [], createdAt: "", updatedAt: "" };
+const journal = { schema: "canonfig.setup/v4", phase: "planned", scope: "full", discoveryPaths: [], discoveryInputs: [], role: "source", planDigest: "digest", intent: "Test", inventory: { schema: "canonfig.setup-inventory/v1", platform: "linux", home: "/tmp/onboarding-test", account: "test", osRelease: "test", nodeRuntime: "24", credentialStorage: { kind: "local-file" }, transport: { policy: "loopback", initialized: false }, tools: [], discoveryFiles: 0, discoveryEvidence: 0, discoveryDigest: "" }, items: [], results: [], decisions: [], exclusions: [], evidence: [], createdAt: "", updatedAt: "" };
 const inspection = { endpoint: "https://127.0.0.1:17342", sourceFingerprint: "source", tlsFingerprint: "tls", expiresAt: "2099-01-01T00:00:00Z", groups: [] };
 let current: EnrollmentController;
-function Probe({ backend, evidenceView }: { backend: WorkspaceBackend; evidenceView?: "journal" }) {
+function Probe({ backend }: { backend: WorkspaceBackend }) {
   const controller = useEnrollmentController(backend, session);
   useLayoutEffect(() => { current = controller; }, [controller]);
-  return evidenceView ? <SetupApproval controller={controller} confirm /> : <div>{controller.joined ? "Joined" : "Not joined"}</div>;
+  return <div>{controller.joined ? "Joined" : "Not joined"}</div>;
 }
-async function fixture(handler: (path: string, method: string, out: ServerResponse, body: string) => void, wizard = false, evidenceView?: "journal", machineSession = session) {
+async function fixture(handler: (path: string, method: string, out: ServerResponse, body: string) => void, wizard = false, machineSession = session) {
   const server = createServer((req, out) => {
     out.setHeader("Content-Type", "application/json");
     out.setHeader("Access-Control-Allow-Origin", "http://localhost");
@@ -50,7 +50,7 @@ async function fixture(handler: (path: string, method: string, out: ServerRespon
   };
   const container = document.createElement("div"); document.body.append(container);
   const root = createRoot(container);
-  await act(async () => root.render(wizard ? <MotionConfig skipAnimations><TooltipProvider><EnrollmentOnboarding backend={backend} session={machineSession} embedded={machineSession.role === "follower"} /></TooltipProvider></MotionConfig> : <Probe backend={backend} evidenceView={evidenceView} />));
+  await act(async () => root.render(wizard ? <MotionConfig skipAnimations><TooltipProvider><EnrollmentOnboarding backend={backend} session={machineSession} embedded={machineSession.role === "follower"} /></TooltipProvider></MotionConfig> : <Probe backend={backend} />));
   return { container, async close() { await act(async () => root.unmount()); container.remove(); server.closeAllConnections(); const stopped = once(server, "close"); server.close(); await stopped; } };
 }
 async function until(check: () => boolean) {
@@ -135,7 +135,7 @@ it("the early privacy choice keeps every Source plan from reading import candida
     await until(() => !!app.container.textContent?.includes("Import skipped."));
     assert.equal(app.container.querySelector('[aria-label="Review imports"]'), null);
     await press("Continue");
-    await until(() => !!app.container.textContent?.includes("Approve setup"));
+    await until(() => !!app.container.textContent?.includes("Make Isolated test the Source"));
     assert.deepEqual(inputs, [{ kind: "none" }, { kind: "none" }, { kind: "none" }]);
   } finally { await app.close(); }
 });
@@ -148,7 +148,7 @@ it("replacement onboarding explains policy and binding resets and requires conse
     else if (path === "/api/operations/join") respond(out, { id: "join", state: "succeeded", journal: null, result: {} });
     else if (path === "/api/harnesses") respond(out, { installed: [], listed: [], excluded: [] });
     else assert.fail(path);
-  }, true, undefined, GuiSession.make({ ...session, role: "follower" }));
+  }, true, GuiSession.make({ ...session, role: "follower" }));
   const press = async (text: string) => {
     const button = [...app.container.querySelectorAll("button")].find((node) => node.textContent?.trim().startsWith(text));
     assert.ok(button, text);
@@ -192,7 +192,7 @@ for (const literal of [false, true]) for (const replace of [false, true]) it(`ha
   let submitted: readonly string[] | null = null;
   const app = await fixture((path, _method, out, body) => {
     if (path !== "/api/setup/plan") {
-      respond(out, { stage: "role", approved: false, approvals: [], stages: [], items: [], catalog: [], discoveryPaths: [] });
+      respond(out, { phase: "planned", items: [], catalog: [], discoveryPaths: [] });
       return;
     }
     const input = Schema.decodeUnknownSync(GuiSetupPlanInput)(JSON.parse(body));
@@ -256,7 +256,7 @@ for (const retainedCollision of [false, true]) it(`a replacement collision choic
   let submitted: readonly string[] | null = null;
   const app = await fixture((path, _method, out, body) => {
     if (path !== "/api/setup/plan") {
-      respond(out, { stage: "role", approved: false, approvals: [], stages: [], items: [], catalog: [], discoveryPaths: [] });
+      respond(out, { phase: "planned", items: [], catalog: [], discoveryPaths: [] });
       return;
     }
     const input = Schema.decodeUnknownSync(GuiSetupPlanInput)(JSON.parse(body));
@@ -343,58 +343,32 @@ it("a status reload certifies completed setup after a lost apply observation", a
   let failStatus = true;
   const app = await fixture((path, _method, out) => {
     if (path === "/api/setup/plan") respond(out, journal);
-    else if (path === "/api/setup/approve") respond(out, { ...journal, approvals: [{ digest: "digest", approver: "test", approvedAt: "" }] });
     else if (path === "/api/setup/apply") respond(out, { id: "setup" });
     else if (path === "/api/operations/setup") respond(out, { id: "setup", state: "succeeded", journal: null, result: {} });
     else if (failStatus) failure(out);
-    else respond(out, { planDigest: "digest", stage: "complete", approved: true, items: [], approvals: [], discoveryPaths: [], stages: [], catalog: [] });
+    else respond(out, { planDigest: "digest", phase: "applied", items: [], discoveryPaths: [], catalog: [] });
   });
   try {
     await act(async () => { await current.planSetup([], [], () => {}); });
-    await act(async () => { current.setApprover("test"); });
-    await act(async () => { await current.approveSetup(); });
     await act(async () => { await current.applySetup(); });
     assert.equal(current.applied, false);
     failStatus = false;
     await act(async () => { current.reloadStatus(); });
     await until(() => !current.state.loading);
-    assert.equal(current.applied, true, "Reloaded journal must certify completion without another apply");
-  } finally { await app.close(); }
-});
-
-it("approval remains committed when its follow-up status read fails", async () => {
-  let approvals = 0;
-  const app = await fixture((path, _method, out) => {
-    if (path === "/api/setup/plan") respond(out, journal);
-    else if (path === "/api/setup/approve") {
-      approvals++;
-      respond(out, { ...journal, approvals: [{ digest: "digest", approver: "test", approvedAt: "" }] });
-    } else failure(out);
-  });
-  try {
-    await act(async () => { await current.planSetup([], [], () => {}); });
-    await act(async () => { current.setApprover("test"); });
-    await act(async () => { await current.approveSetup(); });
-    assert.equal(current.sourceState.kind, "observation-lost");
-    assert.equal(current.approved, true);
-    assert.throws(() => current.approveSetup(), { _tag: "TransitionError" });
-    assert.equal(approvals, 1, "A lost status read must not repeat approval");
+    assert.equal(current.applied, true, "Reloaded setup plan must certify completion without another apply");
   } finally { await app.close(); }
 });
 
 it("setup stopping for human action is not reported as complete", async () => {
-  let stage = "approved";
+  let phase = "planned";
   const app = await fixture((path, _method, out) => {
     if (path === "/api/setup/plan") respond(out, journal);
-    else if (path === "/api/setup/approve") respond(out, { ...journal, approvals: [{ digest: "digest", approver: "test", approvedAt: "" }] });
-    else if (path === "/api/setup/apply") { stage = "human-action-required"; respond(out, { id: "setup" }); }
+    else if (path === "/api/setup/apply") { phase = "failed"; respond(out, { id: "setup" }); }
     else if (path === "/api/operations/setup") respond(out, { id: "setup", state: "succeeded", journal: null, result: {} });
-    else respond(out, { planDigest: "digest", stage, approved: true, items: [], approvals: [], discoveryPaths: [], stages: [], catalog: [] });
+    else respond(out, { planDigest: "digest", phase, items: [], discoveryPaths: [], catalog: [] });
   });
   try {
     await act(async () => { await current.planSetup([], [], () => {}); });
-    await act(async () => { current.setApprover("test"); });
-    await act(async () => { await current.approveSetup(); });
     await act(async () => { await current.applySetup(); });
     assert.equal(current.sourceState.kind, "needs-human-action");
     assert.equal(current.applied, false);
@@ -426,67 +400,22 @@ it("preference retry preserves its draft and rechecks partial server progress", 
   } finally { await app.close(); }
 });
 
-it("the Settings journal keeps an unapproved plan reviewable and approvable", async () => {
-  const plan = { ...journal, items: [{
-    id: "source-init", kind: "source-init", scope: "machine", optional: false, dependsOn: [], detail: {},
-  }] };
-  let approvals = 0;
-  const app = await fixture((path, _method, out, body) => {
-    if (path === "/api/setup/plan") respond(out, plan);
-    else if (path === "/api/setup/approve") {
-      assert.deepEqual(JSON.parse(body), { approver: "Reviewer", planDigest: "digest" });
-      approvals++;
-      respond(out, { ...plan, approvals: [{ digest: "digest", approver: "Reviewer", approvedAt: "" }] });
-    } else respond(out, { planDigest: "digest", stage: "approved", approved: true, items: [], approvals: [], discoveryPaths: [], stages: [], catalog: [] });
-  }, false, "journal");
-  try {
-    await act(async () => { await current.planSetup([], [], () => {}); });
-    // Settings, Setup lists the steps from /api/setup; this test covers the approval control it shows beside them.
-    const start = [...app.container.querySelectorAll("button")].find((button) => button.textContent === "Approve setup");
-    assert.ok(start && !start.disabled);
-    await act(async () => start.click());
-    const name = app.container.querySelector<HTMLInputElement>("#setup-approver");
-    assert.ok(name, "Settings must still let the operator approve its pending plan");
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-    assert.ok(setter);
-    await act(async () => {
-      setter.call(name, "Reviewer");
-      name.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    const approve = [...app.container.querySelectorAll("button")].find((button) => button.textContent === "Confirm");
-    assert.ok(approve && !approve.disabled);
-    await act(async () => approve.click());
-    await until(() => current.approved);
-    assert.equal(approvals, 1);
-    assert.equal(app.container.querySelector("#setup-approver"), null);
-  } finally { await app.close(); }
-});
-
-it("Continue on Approve records the named approval and only then moves to Create", async () => {
-  let pending: ServerResponse | undefined;
-  let approvals = 0;
+it("Create Source applies the planned setup directly without a separate approval gate", async () => {
   const plan = { ...journal, items: [{
     id: "canonfig-folder", kind: "folder-scaffold", scope: "machine", optional: false, dependsOn: [],
     detail: { folder: "/tmp/onboarding-test", harnesses: ["codex"], detected: ["codex"] },
   }] };
+  const applied: unknown[] = [];
   const app = await fixture((path, _method, out, body) => {
     if (path === "/api/setup/plan") respond(out, plan);
-    else if (path === "/api/setup/approve") {
-      assert.deepEqual(JSON.parse(body), { approver: "Reviewer", planDigest: "digest" });
-      approvals++;
-      pending = out;
-    } else respond(out, { planDigest: "digest", stage: "approved", approved: true, items: [], approvals: [], discoveryPaths: [], stages: [], catalog: [] });
+    else if (path === "/api/setup/apply") { applied.push(JSON.parse(body)); respond(out, { id: "setup" }); }
+    else if (path === "/api/operations/setup") respond(out, { id: "setup", state: "succeeded", journal: null, result: {} });
+    else respond(out, { planDigest: "digest", phase: "applied", items: [], discoveryPaths: [], catalog: [] });
   }, true);
-  const button = (label: string) => {
-    const found = [...app.container.querySelectorAll("button")].find((node) => node.textContent?.trim() === label);
+  const press = async (label: string) => {
+    const found = [...app.container.querySelectorAll("button")].find((node) => node.textContent?.includes(label));
     assert.ok(found, `Missing button: ${label}`);
-    return found;
-  };
-  const press = async (label: string) => { await act(async () => button(label).click()); };
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-  assert.ok(setter);
-  const type = async (input: HTMLInputElement, value: string) => {
-    await act(async () => { setter.call(input, value); input.dispatchEvent(new Event("input", { bubbles: true })); });
+    await act(async () => found.click());
   };
   try {
     const source = [...app.container.querySelectorAll("button")].find((node) => node.textContent?.includes("Make this the Source"));
@@ -498,76 +427,9 @@ it("Continue on Approve records the named approval and only then moves to Create
     await press("Continue");
     await until(() => !!app.container.querySelector('[aria-label="Review imports"]'));
     await press("Continue");
-    await until(() => !!app.container.textContent?.includes("Approve setup"));
-    // Without a name, neither Continue nor a direct form submission can approve.
-    assert.equal(button("Continue").disabled, true);
-    await act(async () => app.container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
-    assert.equal(approvals, 0);
-    await press("Approve setup");
-    let name = app.container.querySelector<HTMLInputElement>("#setup-approver");
-    assert.ok(name);
-    assert.equal(document.activeElement, name);
-    assert.ok(![...app.container.querySelectorAll("button")].some((node) => node.textContent?.trim() === "Confirm"), "the wizard's Continue is the only confirmation");
-    await type(name, "Reviewer");
-    assert.equal(approvals, 0, "typing must not approve the plan");
-    assert.equal(button("Continue").disabled, false);
-    // Replanning invalidates the draft, including when the approval field remounts closed.
-    await press("Back");
-    await until(() => !!app.container.querySelector('[aria-label="Review imports"]'));
-    await press("Continue");
-    await until(() => !!app.container.textContent?.includes("Approve setup"));
-    assert.equal(app.container.querySelector("#setup-approver"), null);
-    assert.equal(button("Continue").disabled, true);
-    assert.equal(approvals, 0);
-    await press("Approve setup");
-    name = app.container.querySelector<HTMLInputElement>("#setup-approver");
-    assert.ok(name);
-    assert.equal(name.value, "");
-    await type(name, "Reviewer");
-    // Cancelling discards the name, so Continue cannot approve behind a closed field.
-    await act(async () => name.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
-    assert.equal(app.container.querySelector("#setup-approver"), null);
-    assert.equal(document.activeElement, button("Approve setup"));
-    assert.equal(button("Continue").disabled, true);
-    await press("Approve setup");
-    const reopened = app.container.querySelector<HTMLInputElement>("#setup-approver");
-    assert.equal(reopened?.value, "");
-    await type(reopened!, "Reviewer");
-    await press("Continue");
-    await until(() => !!pending);
-    assert.equal(button("Continue").disabled, true);
-    assert.ok(!app.container.textContent?.includes("Approved by"), "Create waits for the approval to be recorded");
-    await act(async () => respond(pending!, { ...plan, approvals: [{ digest: "digest", approver: "Reviewer", approvedAt: "" }] }));
-    await until(() => !!app.container.textContent?.includes("Approved by Reviewer."));
-    assert.equal(app.container.querySelector('[aria-label="Setup changes"]'), null, "Create must not repeat the Approve step's list");
-    assert.equal(approvals, 1);
-    assert.equal(app.container.querySelector("#setup-approver"), null);
-  } finally { await app.close(); }
-});
-
-it("failed approval keeps the entered name available for an explicit retry", async () => {
-  let approvals = 0;
-  const app = await fixture((path, _method, out) => {
-    if (path === "/api/setup/plan") respond(out, journal);
-    else if (path === "/api/setup/approve") {
-      if (++approvals === 1) failure(out);
-      else respond(out, { ...journal, approvals: [{ digest: "digest", approver: "Reviewer", approvedAt: "" }] });
-    } else respond(out, { planDigest: "digest", stage: "approved", approved: true, items: [], approvals: [], discoveryPaths: [], stages: [], catalog: [] });
-  }, false, "journal");
-  const press = async (label: string) => {
-    const button = [...app.container.querySelectorAll("button")].find((node) => node.textContent === label);
-    assert.ok(button && !button.disabled);
-    await act(async () => button.click());
-  };
-  try {
-    await act(async () => { await current.planSetup([], [], () => {}); });
-    await press("Approve setup");
-    await act(async () => current.setApprover("Reviewer"));
-    await press("Confirm");
-    await until(() => current.sourceState.kind === "failed");
-    assert.equal(app.container.querySelector<HTMLInputElement>("#setup-approver")?.value, "Reviewer");
-    await press("Confirm");
-    await until(() => current.approved);
-    assert.equal(approvals, 2);
+    await until(() => !!app.container.querySelector('[aria-label="Setup changes"]'));
+    await press("Make Isolated test the Source");
+    await until(() => applied.length === 1);
+    assert.deepEqual(applied, [{ planDigest: "digest" }]);
   } finally { await app.close(); }
 });

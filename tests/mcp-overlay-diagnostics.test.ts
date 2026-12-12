@@ -66,7 +66,6 @@ const runDiagnostics = (
     preserveMcp: new Set(),
     publishedMcp: {},
     localMcp: {},
-    rawLocalMcp: {},
     effectiveMcp: [],
     tools: {},
     ...input,
@@ -399,8 +398,8 @@ describe("end-to-end sync --plan and doctor MCP diagnostics", () => {
       write(join(bin, name), "#!/bin/sh\nexit 0\n", 0o755);
     }
     const folderConfig = options.tools === undefined
-      ? { version: 1, harnesses: ["codex"], local: { allow: ["mcp"] }, mcp: options.mcp }
-      : { version: 1, harnesses: ["codex"], local: { allow: ["mcp"] }, mcp: options.mcp, tools: options.tools };
+      ? { version: 1, harnesses: ["codex"], mcp: options.mcp }
+      : { version: 1, harnesses: ["codex"], mcp: options.mcp, tools: options.tools };
     write(join(folder, "canonfig.jsonc"), JSON.stringify(folderConfig, undefined, 2));
     if (options.local !== undefined) {
       write(join(folder, "local", "local.jsonc"), JSON.stringify(options.local, undefined, 2));
@@ -443,8 +442,7 @@ describe("end-to-end sync --plan and doctor MCP diagnostics", () => {
         },
       },
       local: {
-        preserveMcp: ["codex"],
-        overlays: ["mcp/apify", "mcp/composio"],
+        exclusions: { mcp: ["codex"] },
         mcp: {
           apify: {
             transport: "stdio",
@@ -478,7 +476,8 @@ describe("end-to-end sync --plan and doctor MCP diagnostics", () => {
       "MCP_OVERLAY_PLAINTEXT_SECRET",
       "MCP_COMMAND_MISSING",
     ]));
-    expect((planned.diagnostics ?? []).every((diagnostic) => diagnostic.level === "warning")).toBe(true);
+    expect((planned.diagnostics ?? []).filter((diagnostic) => diagnostic.code.startsWith("MCP_")).every((diagnostic) => diagnostic.level === "warning")).toBe(true);
+    expect((planned.diagnostics ?? []).filter((diagnostic) => diagnostic.code === "LOCAL_SHADOWS_PUBLISHED").every((diagnostic) => diagnostic.level === "info")).toBe(true);
     expect(JSON.stringify(planned)).not.toContain(leakedToken);
 
     // Non-blocking: sync --apply still converges cleanly despite warnings.

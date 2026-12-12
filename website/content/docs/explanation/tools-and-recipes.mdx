@@ -276,8 +276,8 @@ execution limits.
 discovery on the files you name. An accepted recipe becomes a plan item only
 when its package manager is present on the machine.
 
-After `canonfig setup approve`, `canonfig setup apply` runs the approved
-recipes, verifies each one, and records the result. A failed optional recipe
+`canonfig setup apply` runs the planned recipes, verifies each one, and
+records the result. A failed optional recipe
 does not block unrelated required work. Unknown or ambiguous recipes stay
 excluded for you to review; setup does not hand them to an agent.
 

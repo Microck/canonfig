@@ -8,7 +8,7 @@ import type {
   ProfileRevisionId as ProfileRevisionIdType,
   ResourceId as ResourceIdType,
 } from "../domain/brand.ts";
-import { configPathSegments, configPathsOverlap } from "../domain/config-path.ts";
+import { configPathSegments } from "../domain/config-path.ts";
 import type { PublishedResource, VerificationInput } from "../domain/profile.ts";
 import type { ApplyPolicy } from "../domain/resource.ts";
 import { ConfigValue } from "../domain/resource.ts";
@@ -49,7 +49,7 @@ import type {
 } from "../synchronization/synchronization.types.ts";
 import { adapterFor } from "./adapters/index.ts";
 import { commandSkill, groupProjectedSkillNames, skillDirectoryFiles } from "./adapters/shared-documents.ts";
-import { resourceTargetFor, CanonicalFolderError, itemResourceId, type KeyClaim, type LoadedFolder, mapStoredSecrets, storedSecretNames } from "./folder.ts";
+import { resourceTargetFor, CanonicalFolderError, itemResourceId, type LoadedFolder, mapStoredSecrets, storedSecretNames } from "./folder.ts";
 import { diagnoseMcpConfiguration } from "./mcp-diagnostics.ts";
 import { mcpProxyBindingFile, projectWindowsNpmCommand, proxyMcpServer, readMcpProxyBinding } from "./mcp-launcher.ts";
 import { pathsFor, reservedResourcePaths, settingsSurfaceOf, supportedCategories, within } from "./layout-metadata.ts";
@@ -196,27 +196,7 @@ const withSettings = (
   ];
 };
 
-/**
- * Why a key claim (`settings/<harness>#<key>` in `local/local.jsonc`) cannot
- * apply on this machine, or undefined. The harness needs a settings file
- * Canonfig writes, and the key must not be one the harness keeps for itself:
- * Canonfig never writes those, so claiming one would only hide a typo.
- * Projection checks every claim, listed harness or not, and `canonfig overlay
- * set` checks one before it records it.
- */
-export const keyClaimIssue = (claim: KeyClaim, context: RootContext, model: CanonicalModel): string | undefined => {
-  const item = `settings/${claim.harness}#${claim.key}`;
-  const surface = settingsSurfaceOf(adapterFor(claim.harness).layout(context, model));
-  if (surface === undefined) return `overlay ${item}: ${claim.harness} has no settings file Canonfig writes`;
-  const reserved = (surface.settings?.reserved ?? []).find((pattern) => reservedOverlap(claim.key, pattern));
-  return reserved === undefined
-    ? undefined
-    : `overlay ${item}: ${claim.key} overlaps ${reserved}, which ${claim.harness} keeps for itself and Canonfig never writes`;
-};
 
-/** Whether config key `key` is the claimed key itself or a key inside it. */
-const claimCovers = (claimed: string, key: string): boolean =>
-  configPathsOverlap(claimed, key) && configPathSegments(key).length >= configPathSegments(claimed).length;
 
 export interface HarnessPlan {
   readonly harness: TargetId;
@@ -343,15 +323,10 @@ export const projectSurfaces = (
     };
     const surfaces: Array<ProjectedSurface> = [];
     const diagnostics: Array<Diagnostic> = [
-      ...loaded.ignoredLocal.map((path) => ({
-        level: "warning" as const,
-        code: "LOCAL_NOT_ALLOWED",
-        message: `${path} is not admitted by canonfig.jsonc local.allow and was not projected`,
-      })),
-      ...loaded.overlays.flatMap((overlay) => overlay.kind === "item" && !overlay.local ? [overlay] : []).map((overlay) => ({
-        level: "warning" as const,
-        code: "OVERLAY_UNUSED",
-        message: `overlay ${overlay.item} finds no admitted local/ item of that name, so ${overlay.published ? "the published item is projected" : "it changes nothing"}; add the local item or run 'canonfig overlay remove ${overlay.item}'`,
+      ...loaded.shadowed.map((entry) => ({
+        level: "info" as const,
+        code: "LOCAL_SHADOWS_PUBLISHED",
+        message: entry.detail,
       })),
       ...(yield* diagnoseMcpConfiguration(loaded.mcpDiagnostics, context)),
     ];
@@ -834,7 +809,7 @@ export const buildProjection = (
     if (loaded.local.excludeSkills.length > 0 && !loaded.model.appendLocal.includes("skills")) {
       return yield* new CanonicalFolderError({
         path: pathsFor(context.platform).join(loaded.model.folder, "local", "local.jsonc"),
-        message: "excludeSkills requires the Source to share skill directories with local.appendLocal: [\"skills\"]",
+        message: "exclusions.skills requires the Source to share skill directories with local.appendLocal: [\"skills\"]",
       });
     }
     const excludedSkills = new Set(loaded.local.excludeSkills);
@@ -885,40 +860,6 @@ export const buildProjection = (
     const folder = loaded.model.folder;
     const paths = pathsFor(context.platform);
 
-    // Key claims. A claimed key leaves its harness's settings file content
-    // before takeover units are counted, so Canonfig neither takes it over
-    // nor writes it, and a key an Applied Resource Record still owns under a
-    // claim is given back as it is (`releases`): not removed, not checked.
-    const claims = loaded.local.claims;
-    const localPath = paths.join(folder, "local", "local.jsonc");
-    for (const claim of claims) {
-      const issue = keyClaimIssue(claim, context, loaded.model);
-      if (issue !== undefined) return yield* new CanonicalFolderError({ path: localPath, message: issue });
-    }
-    const usedClaims = new Set<KeyClaim>();
-    // The keys of `harness`'s settings file that a claim covers. A claim
-    // inside a key Canonfig writes as one value (`mcp_servers.docs` under
-    // `mcp_servers`) would need part of that value, so it is refused.
-    const claimed = (harness: string, keys: ReadonlyArray<string>) =>
-      Effect.gen(function*() {
-        const covered = preservedMcpKeys(harness, keys);
-        for (const claim of claims) {
-          if (claim.harness !== harness) continue;
-          for (const key of keys) {
-            if (!configPathsOverlap(claim.key, key)) continue;
-            if (!claimCovers(claim.key, key)) {
-              return yield* new CanonicalFolderError({
-                path: localPath,
-                message: `overlay settings/${harness}#${claim.key} claims part of ${key}, which Canonfig writes as one value; claim ${key} instead`,
-              });
-            }
-            covered.add(key);
-            usedClaims.add(claim);
-          }
-        }
-        return covered;
-      });
-
     const units: Array<TakeoverUnit> = [];
     const built: Array<BuiltResource> = [];
     for (const projectedSurface of projected.surfaces) {
@@ -926,17 +867,15 @@ export const buildProjection = (
       const id = surfaceResourceId(projectedSurface.harness, projectedSurface.surface.id);
       let entry = projectedSurface;
       let releases: ReadonlyArray<string> = [];
-      // Key claims apply to a harness's settings file; preserved MCP keys to every config surface,
-      // including the separate MCP files and Hermes's or Qwen's MCP-and-hooks surface.
-      if (entry.surface.kind === "config" && entry.content.kind === "config" && (entry.surface.settings !== undefined || preservedHarnesses.has(entry.harness))) {
+      // Preserved MCP keys leave every config surface untouched, including separate MCP files.
+      if (entry.surface.kind === "config" && entry.content.kind === "config" && preservedHarnesses.has(entry.harness)) {
         const keys = entry.content.keys;
         const previous = applied.get(id);
         const ownedKeys = previous?.ownership === "ConfigKeys" ? previous.ownedKeys : [];
         const keyPaths = [...keys.map((key) => key.path), ...ownedKeys];
-        const covered = entry.surface.settings !== undefined ? yield* claimed(entry.harness, keyPaths) : preservedMcpKeys(entry.harness, keyPaths);
+        const covered = preservedMcpKeys(entry.harness, keyPaths);
         releases = ownedKeys.filter((key) => covered.has(key));
         entry = { ...entry, content: { ...entry.content, keys: keys.filter((key) => !covered.has(key.path)) } };
-        // Claims covering every key leave nothing to write or give back.
         if (entry.content.kind === "config" && entry.content.keys.length === 0 && releases.length === 0) continue;
       }
       const allUnits = takeoverUnits(entry);
@@ -989,29 +928,17 @@ export const buildProjection = (
         ));
       }
     }
-    // A settings file this run projects nothing into would retire, and
-    // retirement removes every key its record owns. Claimed keys stay: the
-    // file is planned with no keys, giving the claimed ones back and removing
-    // only the others. Preserved MCP keys of any config surface stay the same way.
+    // Preserved MCP keys of any retiring config surface stay in place rather than being removed.
     const builtIds = new Set(built.map((item) => item.resource.id));
     for (const record of appliedResources) {
       const parsed = parseSurfaceResourceId(record.resource);
       const harness = TARGET_IDS.find((candidate) => candidate === parsed?.harness);
       if (harness === undefined || builtIds.has(record.resource) || isHeldSurface(record) || record.ownership !== "ConfigKeys") continue;
-      const settings = parsed?.surface === settingsSurfaceOf(adapterFor(harness).layout(context, loaded.model))?.id;
-      const covered = settings ? yield* claimed(harness, record.ownedKeys) : preservedMcpKeys(harness, record.ownedKeys);
+      const covered = preservedMcpKeys(harness, record.ownedKeys);
       if (covered.size === 0) continue;
       built.push(configResource(record.resource, record.target, "replace-if-unmodified", record.configFormat, [], [...covered]));
     }
-    const diagnostics = [
-      ...projected.diagnostics,
-      ...claims.filter((claim) => !usedClaims.has(claim)).map((claim): Diagnostic => ({
-        level: "warning",
-        code: "CLAIM_UNUSED",
-        harness: claim.harness,
-        message: `overlay settings/${claim.harness}#${claim.key} covers no key Canonfig writes in ${claim.harness}'s settings file, so it changes nothing; run 'canonfig overlay remove settings/${claim.harness}#${claim.key}' if you no longer need it`,
-      })),
-    ];
+    const diagnostics = [...projected.diagnostics];
     if (loaded.model.hooks.length > 0) {
       // Install the runtime before any harness output can begin referring to it.
       const version = projected.runtimeVersion;

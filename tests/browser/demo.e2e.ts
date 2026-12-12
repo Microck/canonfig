@@ -106,20 +106,6 @@ test("the public demo reapplies a restored harness after it is included again", 
 });
 
 
-test("the public demo automatically reapplies a settings key after its claim is removed", async ({ app, screen }) => {
-  await app.open("/demo/source/sync");
-  await screen.getByRole("switch", { name: "Apply changes automatically" }).tap();
-  await expect(screen.getByRole("heading", { name: "Local changes applied", exact: true })).toBeVisible({ timeout: 10_000 });
-
-  await screen.getByRole("link", { name: "Local settings", exact: true }).tap();
-  await screen.getByRole("button", { name: "Remove claim settings/claude-code#includeCoAuthoredBy", exact: true }).tap();
-  const confirm = screen.getByRole("dialog", { name: "Let Canonfig manage includeCoAuthoredBy again?" });
-  await confirm.getByRole("button", { name: "Remove", exact: true }).tap();
-  await screen.getByRole("link", { name: "Local sync", exact: true }).tap();
-  await expect(screen.getByRole("button", /^Done Set keys settings\/claude-code/)).toBeVisible({ timeout: 10_000 });
-  await expect(screen.getByText("1 change", { exact: true })).toBeVisible();
-});
-
 test("the public demo retires projections when a surface or harness is unlisted", async ({ app, screen }) => {
   await app.open("/demo/source/sync");
   await screen.getByRole("switch", { name: "Apply changes automatically" }).tap();
@@ -142,23 +128,12 @@ test("the public demo retires projections when a surface or harness is unlisted"
   await expect(screen.getByRole("button", /^Done Remove settings\/claude-code/)).toBeVisible({ timeout: 10_000 });
 });
 
-test("the public demo waits for an item collision to be settled before applying", async ({ app, screen }) => {
+test("the public demo shows automatic local shadowing and applies without blocking", async ({ app, screen }) => {
   await app.open("/demo/source/local-settings");
-  await screen.getByRole("button", { name: "Remove overlay mcp/docs", exact: true }).tap();
-  const confirm = screen.getByRole("dialog", { name: "Stop replacing mcp/docs?" });
-  await confirm.getByRole("button", { name: "Remove", exact: true }).tap();
+  await expect(screen.getByRole("button", /Overrides atlas's mcp\/docs here/)).toBeVisible();
 
   const localSync = screen.getByRole("link", { name: "Local sync", exact: true });
-  const localSettings = screen.getByRole("link", { name: "Local settings", exact: true });
   await localSync.tap();
   await screen.getByRole("switch", { name: "Apply changes automatically" }).tap();
-  await expect(screen.getByText(/mcp\/docs clashes with what atlas publishes/)).toBeVisible();
-  await screen.getByRole("button", { name: "Plan local changes", exact: true }).tap();
-  await expect(screen.getByText("Local changes planned", { exact: true })).toBeVisible();
-  await expect(screen.getByRole("button", { name: "Apply changes", exact: true, disabled: true })).toBeVisible();
-
-  await localSettings.tap();
-  await screen.getByRole("button", /mcp\/docs.*Use mine/).tap();
-  await localSync.tap();
   await expect(screen.getByRole("heading", { name: "Local changes applied", exact: true })).toBeVisible({ timeout: 10_000 });
 });

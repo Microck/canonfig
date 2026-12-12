@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { Effect, Schema } from "effect";
@@ -10,8 +10,8 @@ import { RunId } from "../../domain/brand.ts";
 import { MachineState } from "../../machine/machine-state.service.ts";
 import { sha256BytesHex } from "../../profile/profile-codec.ts";
 import { MAXIMUM_ARCHIVE_BYTES } from "../../projection/archive.ts";
-import { maximumAuthoringBytes, readAuthoringItem, readAuthoringItems, writeAuthoringItems, editAuthoringConfig, type AuthoringItem } from "../../projection/authoring.ts";
-import { decodeFolderConfig, decodeLocalConfig, parseOverlay } from "../../projection/folder.ts";
+import { readAuthoringItem, readAuthoringItems, writeAuthoringItems, editAuthoringConfig, type AuthoringItem } from "../../projection/authoring.ts";
+import { decodeFolderConfig, decodeLocalConfig } from "../../projection/folder.ts";
 import { emptyModel } from "../../projection/detect.ts";
 import { projectionSettingsFiles } from "../../projection/layout-metadata.ts";
 import { rootContext } from "../../projection/plan.ts";
@@ -22,7 +22,7 @@ import { TunnelLive } from "../../enrollment/tunnel.layer.ts";
 import { Tunnel } from "../../enrollment/tunnel.service.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
 import {
-  GuiScheduleRequest, GuiSynchronizationResult, GuiHarnessRequest, GuiOverlayRequest, GuiRestoreRequest,
+  GuiScheduleRequest, GuiSynchronizationResult, GuiHarnessRequest, GuiRestoreRequest,
   GuiLocalWrite, GuiLocalConfigRequest, GuiSecretSet, GuiSecretName, GuiExportRequest, GuiSyncApplyRequest,
   GuiArchiveImportInput, GuiArchiveImportApply,
   type GuiLocalItem,
@@ -91,13 +91,7 @@ export const synchronizationRoutes = Effect.gen(function*() {
     Effect.provideService(MachineState, machine),
     Effect.mapError(commandFailure),
   );
-  const changeOverlay = (action: "set" | "remove", item: string) => {
-    // The command service expects the same boundary validation as the CLI parser.
-    const parsed = parseOverlay(item);
-    return both(parsed.kind === "invalid"
-      ? Effect.fail(invalid(parsed.reason))
-      : commands.overlays({ change: { action, item } }));
-  };
+
 
   // Capture identity from this command's result or typed failure details, never a mutable "latest run".
   // Planning has no run journal. Before an apply returns its identity the journal is explicitly unknown.
@@ -165,34 +159,7 @@ export const synchronizationRoutes = Effect.gen(function*() {
     mutationRoute("DELETE", "/api/watch", EmptyBody, () => anyRole(commands.disableWatch())),
     queryRoute("/api/harnesses", () => both(commands.harnesses({}))),
     mutationRoute("PUT", "/api/harnesses", GuiHarnessRequest, (change) => both(commands.harnesses({ change }))),
-    queryRoute("/api/local/overlays", () => localTarget.pipe(
-      Effect.flatMap((target) => Effect.gen(function*() {
-        const root = yield* Effect.tryPromise({
-          try: () => realpath(target.folder),
-          catch: (cause) => invalid(String(cause)),
-        });
-        const readConfig = (relativePath: string, prefixBytes?: number) => Effect.gen(function*() {
-          const path = yield* machine.normalizePath({ path: join(root, relativePath) });
-          return yield* machine.readFile({ path, maximumBytes: maximumAuthoringBytes, prefixBytes }).pipe(
-            Effect.catchTag("MachineFilesystemError", (error) => error.message.startsWith("ENOENT:")
-              ? Effect.succeed(undefined) : Effect.fail(error)),
-          );
-        });
-        // Check only the canonical file's identity and size; the command reads its contents.
-        if ((yield* readConfig("canonfig.jsonc", 0)) !== undefined) return yield* commands.overlays({});
-        const local = yield* readConfig("local/local.jsonc");
-        const config = yield* Effect.try({
-          try: () => local === undefined ? undefined :
-            decodeLocalConfig("local.jsonc", new TextDecoder("utf-8", { fatal: true }).decode(local)),
-          catch: (cause) => invalid(String(cause)),
-        });
-        // Local choices cannot resolve until a published profile has been mirrored.
-        return { configured: false, overlays: [], pending: config?.overlays ?? [] };
-      })),
-      Effect.mapError(commandFailure), Effect.map(printable),
-    )),
-    mutationRoute("PUT", "/api/local/overlays", GuiOverlayRequest, ({ item }) => changeOverlay("set", item)),
-    mutationRoute("DELETE", "/api/local/overlays", GuiOverlayRequest, ({ item }) => changeOverlay("remove", item)),
+
     queryRoute("/api/local/items", localItems),
     mutationRoute("PUT", "/api/local/items", GuiLocalWrite, ({ changes }) => localTarget.pipe(
       Effect.flatMap((target) => writeAuthoringItems(target, changes.map((change) => ({

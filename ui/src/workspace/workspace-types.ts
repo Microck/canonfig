@@ -1,7 +1,7 @@
 import type { FollowerLive, FolderWatch } from "./follower-types";
 import type { PublishedLook } from "@/shared/machine-map/model";
 import type { Dispatch, SetStateAction } from "react";
-import type { AppendLocalCategory, Follower, FollowerState, Harness, HarnessId, ItemCategory, KeptSurface, LocalCategory, LocalItem, MachineHealthView, Resource, Revision, SkillSource, Snapshot, SurfaceCategory, UpstreamSkill } from "@/shared/metadata";
+import type { AppendLocalCategory, Follower, FollowerState, Harness, HarnessId, ItemCategory, KeptSurface, LocalItem, MachineHealthView, Resource, Revision, SkillSource, Snapshot, SurfaceCategory, UpstreamSkill } from "@/shared/metadata";
 import type { GuiRequestError, GuiSession, GuiStatus } from "../gui-client";
 import type { MachinesMode, Navigate, NavigateOptions, ProfileTab, WorkspaceRole } from "./routes";
 import type { AdministrationSlice } from "./administration-types";
@@ -111,7 +111,6 @@ export interface WorkspaceProfile {
   id: string;
   name: string;
   groups: { name: string; description: string }[];
-  localAllow: LocalCategory[];
   appendLocal: AppendLocalCategory[];
 }
 export interface SourceMachine {
@@ -132,7 +131,6 @@ export interface FollowerSelf {
   revision?: number;
   state?: FollowerState;
   local: LocalItem[];
-  overlays: string[];
   kept: KeptSurface[];
 }
 
@@ -347,7 +345,7 @@ export interface FollowerSlice {
   followerLive?: FollowerLive;
   demoWatch?: FolderWatch;
   followerState: ResourceState;
-  followerStates: Record<"harnesses" | "local" | "schedule" | "backups" | "overlays" | "tunnel", ResourceState>;
+  followerStates: Record<"harnesses" | "local" | "schedule" | "backups" | "tunnel", ResourceState>;
   followerSchedule: Schedule | null;
   secretsRefresh: { busy: boolean; updated: string };
   serviceInstalled: boolean;
@@ -381,9 +379,6 @@ export interface FollowerSlice {
   /** This machine's ~/.canonfig/local/ items. */
   local: LocalItem[];
   setLocal: SetState<LocalItem[]>;
-  /** local.jsonc `overlays`: `<category>/<name>` items whose local version replaces the published one here, and `settings/<harness>#<key>` key claims. */
-  overlays: string[];
-  setOverlays: SetState<string[]>;
   /** What `local.appendLocal` keeps of this machine's own in harness files it already applied. */
   kept: KeptSurface[];
   unenrollOpen: boolean;

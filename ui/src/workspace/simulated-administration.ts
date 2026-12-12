@@ -175,8 +175,7 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
       },
     },
     setup: {
-      journal, steps: SETUP_STEPS, journalLabel: "Journal #3", lingerCommand: LINGER_FIX,
-      approve: () => setJournal({ phase: "approved", at: 0 }),
+      journal, steps: SETUP_STEPS, journalLabel: "Plan", lingerCommand: LINGER_FIX,
       apply: () => {
         setJournal({ phase: "applying", at: 0 });
         const advance = (index: number): void => ws.later(() => {

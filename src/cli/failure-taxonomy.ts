@@ -628,10 +628,7 @@ export const failureTaxonomy = {
     () => "the agent harness returned output Canonfig cannot use",
   ),
 
-  LocalItemCollisionError: describe(
-    "human-action-required",
-    (error) => `${text(error.path)}: ${error.message}`,
-  ),
+
   ProjectionHumanActionError: declared(
     "human-action-required",
     (error) => `${text(error.harness)} needs human action before projection`,

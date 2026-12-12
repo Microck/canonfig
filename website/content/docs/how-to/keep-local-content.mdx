@@ -144,7 +144,7 @@ canonfig local skills add review
 canonfig local skills list
 ```
 
-This saves `excludeSkills` in `~/.canonfig/local/local.jsonc`. Names use lowercase
+This saves `exclusions.skills` in `~/.canonfig/local/local.jsonc`. Names use lowercase
 letters, digits and hyphens, starting with a letter or digit. In the browser,
 open the machine-local settings page and use **Kept on this machine**.
 To remove a name, run `canonfig local skills remove deploy`.
@@ -170,7 +170,7 @@ canonfig local mcp preserve --harness codex
 canonfig local mcp status
 ```
 
-This saves `"preserveMcp": ["codex"]` in `~/.canonfig/local/local.jsonc`.
+This saves `"exclusions": { "mcp": ["codex"] }` in `~/.canonfig/local/local.jsonc`.
 Codex app updates can then change their own `node_repl` server without MCP drift.
 Repeat `--harness <id>` to preserve more harnesses. Use
 `canonfig local mcp project --harness codex` to return Codex to projection.
@@ -191,7 +191,7 @@ and credentials. Turning preservation off does not adopt conflicting local data.
 
 ## Keep text and skills in the local folder
 
-With `instructions` and `skills` in `local.allow`, a machine can also keep
+A machine can also keep
 items in its own folder:
 
 ```text

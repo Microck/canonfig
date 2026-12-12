@@ -1,73 +1,56 @@
-import { detectTailnet } from "../enrollment/tailnet.ts";
 import { arch, release, userInfo } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
 
 import { Effect, Schema } from "effect";
 
+import type { SetupImportRequest } from "../cli/setup-commands.ts";
 import { Enrollment } from "../enrollment/enrollment.service.ts";
+import { detectTailnet } from "../enrollment/tailnet.ts";
+import type { MachineStateError } from "../machine/machine-state.errors.ts";
+import { MachineState } from "../machine/machine-state.service.ts";
+import type { MachinePath, ProcessResult } from "../machine/machine-state.types.ts";
+import { scanDiscovery } from "../profile/discovery.ts";
+import { canonicalJson, sha256BytesHex, sha256Hex, type JsonValue } from "../profile/profile-codec.ts";
+import type { DiscoveredTool, InstallationRecipe } from "../profile/tool-catalog.ts";
+import { nodeRuntimeIsSupported, supportedNodeVersions } from "../runtime/build-identity.ts";
+import { proveCredentialStorage } from "../runtime/readiness.ts";
 import { refuseOnFollower, refuseOnSource } from "../state/machine-role.ts";
 import { MachineRoleConflictError } from "../state/state-repository.errors.ts";
-import { MachineState } from "../machine/machine-state.service.ts";
-import type { MachineStateError } from "../machine/machine-state.errors.ts";
-import type { MachinePath, ProcessResult } from "../machine/machine-state.types.ts";
-import { canonicalJson, sha256BytesHex, sha256Hex, type JsonValue } from "../profile/profile-codec.ts";
-import { scanDiscovery } from "../profile/discovery.ts";
-import type { DiscoveredTool, InstallationRecipe } from "../profile/tool-catalog.ts";
-import {
-  supportedNodeVersions,
-  nodeRuntimeIsSupported,
-} from "../runtime/build-identity.ts";
-import { proveCredentialStorage } from "../runtime/readiness.ts";
-import type { SetupImportRequest } from "../cli/setup-commands.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
-import { runLockHolder, withRunLock } from "../synchronization/run-lock.ts";
+import { withRunLock } from "../synchronization/run-lock.ts";
 import { SetupError } from "./setup.errors.ts";
 import {
   executeFolderScaffold,
   executeHarnessImport,
-  verifyFolderSetupItem,
   planSourceFolder,
   type SourceFolderPlan,
 } from "./setup.folder.ts";
 import {
-  findSetupDependencyCycle,
-  isSetupApproved,
-  nextEligibleSetupStage,
-  setupItemVerdicts,
-  setupPlanDigest,
-  setupItemDetailDigest,
-  transitionSetup,
-  validateSetupJournal,
-} from "./setup.plan.ts";
-import {
-  decodeSetupJournal,
-  encodeSetupJournal,
+  decodeSetupPlan,
+  encodeSetupPlan,
   maxSetupDiscoveryFileBytes,
   maxSetupDiscoveryFiles,
-  maxSetupJournalBytes,
+  maxSetupPlanBytes,
   maxSetupProcessBytes,
   maxSetupRecipeOutputBytes,
   maxSetupTools,
-  setupProcessTimeoutMilliseconds,
-  setupRecipeTimeoutMilliseconds,
-  setupToolMethodsFor,
-  type SetupInventory,
-  type SetupItemSummary,
-  type SetupJournal,
-  SetupMode,
-  type SetupPlanItem,
   SetupRecipe,
   SetupRequestScope,
   SetupRole,
-  type SetupProvenance,
+  setupProcessTimeoutMilliseconds,
+  setupRecipeTimeoutMilliseconds,
+  setupToolMethodsFor,
   type SetupDiscoveryInput,
-  type SetupStageRecord,
-  type SetupApproval,
   type SetupImportReview,
+  type SetupInventory,
+  type SetupItemResult,
+  type SetupPhase,
+  type SetupPlan,
+  type SetupPlanItem,
 } from "./setup.types.ts";
 
-/** The journal lives next to the state database, like the schedule fires. */
-export const setupJournalPath = (statePath: string): string =>
+/** The setup plan lives next to the state database. */
+export const setupPlanPath = (statePath: string): string =>
   join(dirname(statePath), "setup.json");
 
 const fail = (
@@ -76,21 +59,47 @@ const fail = (
   category: SetupError["category"],
   recovery?: string,
 ): SetupError => new SetupError({ operation, message, category, recovery });
+
 const asJson = <Value>(value: Value): JsonValue =>
   Schema.decodeUnknownSync(Schema.MutableJson)(JSON.parse(JSON.stringify(value)));
 
-/** All setup writers share one journal lease, including separate CLI processes. */
-const withSetupJournalLock = <A, R>(journalPath: string, operation: string, effect: Effect.Effect<A, SetupError, R>) =>
-  withRunLock(journalPath, operation, effect).pipe(Effect.mapError((cause) =>
+/**
+ * Deterministic digest covering everything the operator reviews before apply:
+ * role, scope, intent, exclusions, bounded inventory, discovery inputs,
+ * structured import review, and exact executable items.
+ */
+export const setupPlanDigest = (input: {
+  readonly role: SetupRole;
+  readonly scope: SetupRequestScope;
+  readonly intent: string;
+  readonly exclusions: ReadonlyArray<string>;
+  readonly inventory: SetupInventory;
+  readonly items: ReadonlyArray<SetupPlanItem>;
+  readonly discoveryInputs: ReadonlyArray<SetupDiscoveryInput>;
+  readonly imports?: SetupImportReview;
+}): string =>
+  sha256Hex(canonicalJson(asJson({
+    role: input.role,
+    scope: input.scope,
+    intent: input.intent,
+    exclusions: input.exclusions,
+    inventory: input.inventory,
+    items: input.items,
+    discoveryInputs: input.discoveryInputs,
+    imports: input.imports,
+  })));
+
+const withSetupLock = <A, R>(planPath: string, operation: string, effect: Effect.Effect<A, SetupError, R>) =>
+  withRunLock(planPath, operation, effect).pipe(Effect.mapError((cause) =>
     cause instanceof SetupError ? cause
       : cause._tag === "RunLockHeldError"
-        ? fail(operation, "Another process is changing the setup journal. Retry after it finishes.", "conflict")
+        ? fail(operation, "Another process is running setup. Retry after it finishes.", "conflict")
         : fail(operation, cause.message, "state"),
   ));
 
-const checkPlanDigest = (journal: SetupJournal, expectedDigest: string | undefined, operation: string) =>
-  expectedDigest === undefined || journal.planDigest === expectedDigest ? Effect.void
-    : Effect.fail(fail(operation, "The setup plan changed. Reload and review the current plan before approving or applying it.", "conflict"));
+const checkPlanDigest = (plan: SetupPlan, expectedDigest: string | undefined, operation: string) =>
+  expectedDigest === undefined || plan.planDigest === expectedDigest ? Effect.void
+    : Effect.fail(fail(operation, "The setup plan changed. Reload and review the current plan before applying it.", "conflict"));
 
 /** Establish the requested role before running role-specific inspection. */
 export const establishSetupRole = (value: string): Effect.Effect<SetupRole, SetupError> =>
@@ -118,102 +127,112 @@ export const establishSetupScope = (value: string): Effect.Effect<SetupRequestSc
     ),
   );
 
-/** Establish the interview depth the operator chose. */
-export const establishSetupMode = (value: string): Effect.Effect<SetupMode, SetupError> =>
-  Schema.decodeUnknownEffect(SetupMode)(value).pipe(
-    Effect.mapError(() =>
-      fail(
-        "setup mode",
-        `unknown setup mode: ${value}`,
-        "usage",
-        "Run setup plan with --mode simple or --mode advanced.",
-      )
-    ),
-  );
+const isEarlierSetupFile = Schema.is(Schema.Struct({
+  schema: Schema.Literals(["canonfig.setup/v2", "canonfig.setup/v3"]),
+}));
 
-// Read only the version tag for recovery guidance, never an earlier journal's executable contents.
-const isEarlierSetupJournal = Schema.is(Schema.Struct({ schema: Schema.Literal("canonfig.setup/v2") }));
+const validatePlanIntegrity = (plan: SetupPlan): Effect.Effect<void, SetupError> => {
+  const digest = setupPlanDigest({
+    role: plan.role,
+    scope: plan.scope,
+    intent: plan.intent,
+    exclusions: plan.exclusions,
+    inventory: plan.inventory,
+    items: plan.items,
+    discoveryInputs: plan.discoveryInputs,
+    imports: plan.imports,
+  });
+  const ids = new Set(plan.items.map((item) => item.id));
+  const resultIds = new Set(plan.results.map((result) => result.id));
+  if (
+    digest !== plan.planDigest
+    || ids.size !== plan.items.length
+    || resultIds.size !== plan.results.length
+    || plan.items.some((item) => !resultIds.has(item.id))
+    || plan.results.some((result) => !ids.has(result.id))
+  ) {
+    return Effect.fail(fail(
+      "setup plan",
+      "The saved setup plan is inconsistent or tampered. Run setup plan again before applying. Do not remove state.sqlite.",
+      "prerequisite",
+      "Run setup plan again before applying. Do not remove state.sqlite.",
+    ));
+  }
+  return Effect.void;
+};
 
-const readJournal = (
+const readPlan = (
   machine: MachineState["Service"],
-  journalPath: string,
-): Effect.Effect<SetupJournal | undefined, SetupError> =>
+  planPath: string,
+): Effect.Effect<SetupPlan | undefined, SetupError> =>
   Effect.gen(function*() {
-    const path = yield* machine.normalizePath({ path: journalPath }).pipe(
-      Effect.mapError((cause) =>
-        fail("setup journal", `the setup journal path is invalid: ${cause.message}`, "state")),
+    const path = yield* machine.normalizePath({ path: planPath }).pipe(
+      Effect.mapError((cause) => fail("setup plan", `the setup plan path is invalid: ${cause.message}`, "state")),
     );
-    const bytes = yield* machine.readFile({ path, maximumBytes: maxSetupJournalBytes }).pipe(
+    const bytes = yield* machine.readFile({ path, maximumBytes: maxSetupPlanBytes }).pipe(
       Effect.catchTag("MachineFilesystemError", (cause) =>
         /\b(?:ENOENT|ENOTDIR)\b/u.test(cause.message)
           ? Effect.succeed(undefined)
-          : Effect.fail(fail("setup journal", `the setup journal could not be read: ${cause.message}`, "state"))),
+          : Effect.fail(fail("setup plan", `the setup plan could not be read: ${cause.message}`, "state"))),
       Effect.catchTag("FileSizeLimitError", (cause) =>
         Effect.fail(fail(
-          "setup journal",
-          `the setup journal at ${cause.path} exceeds its size bound; back it up and remove it before re-running setup`,
+          "setup plan",
+          `the setup plan at ${cause.path} exceeds its size bound; remove it and run setup plan again`,
           "state",
         ))),
       Effect.mapError((cause) =>
         cause instanceof SetupError
           ? cause
-          : fail("setup journal", `the setup journal could not be read: ${cause.message}`, "state")),
+          : fail("setup plan", `the setup plan could not be read: ${cause.message}`, "state")),
     );
     if (bytes === undefined) return undefined;
     const text = yield* Effect.try({
       try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      catch: () => fail("setup journal", "the setup journal is not valid UTF-8", "state"),
+      catch: () => fail("setup plan", "the setup plan is not valid UTF-8", "state"),
     });
-    const journal = yield* Effect.try({
+    const plan = yield* Effect.try({
       try: () => {
         const document = JSON.parse(text);
-        if (isEarlierSetupJournal(document)) {
+        if (isEarlierSetupFile(document)) {
           throw fail(
-            "setup journal",
-            `The setup journal at ${journalPath} was written by an earlier Canonfig. Inspect any setup side effects first, then move it aside and start setup again. Do not remove state.sqlite.`,
+            "setup plan",
+            `The setup file at ${planPath} was written by an earlier Canonfig. Run setup plan again to replace it. Do not remove state.sqlite.`,
             "prerequisite",
-            "Preserve the earlier journal, move it aside, then start setup again.",
+            "Run setup plan again to replace it. Do not remove state.sqlite.",
           );
         }
-        return decodeSetupJournal(document);
+        return decodeSetupPlan(document);
       },
-      catch: (cause) => cause instanceof SetupError ? cause :
-        fail(
-          "setup journal",
-          `The setup journal is invalid. Inspect any setup side effects first, then back up and remove ${journalPath} and run setup plan again. Do not remove state.sqlite.`,
-          "prerequisite",
-          `Inspect any setup side effects first, then back up and remove ${journalPath} and run setup plan again. Do not remove state.sqlite.`,
-        ),
+      catch: (cause) => cause instanceof SetupError ? cause : fail(
+        "setup plan",
+        `The saved setup plan at ${planPath} is invalid. Run setup plan again to replace it. Do not remove state.sqlite.`,
+        "prerequisite",
+        `Run setup plan again to replace ${planPath}. Do not remove state.sqlite.`,
+      ),
     });
-    yield* validateSetupJournal(journal);
-    return journal;
+    yield* validatePlanIntegrity(plan);
+    return plan;
   });
 
-const writeJournal = (
+const writePlan = (
   machine: MachineState["Service"],
-  journalPath: string,
-  journal: SetupJournal,
+  planPath: string,
+  plan: SetupPlan,
 ): Effect.Effect<void, SetupError> =>
   Effect.gen(function*() {
-    const path = yield* machine.normalizePath({ path: journalPath }).pipe(
-      Effect.mapError((cause) =>
-        fail("setup journal", `the setup journal path is invalid: ${cause.message}`, "state")),
+    const path = yield* machine.normalizePath({ path: planPath }).pipe(
+      Effect.mapError((cause) => fail("setup plan", `the setup plan path is invalid: ${cause.message}`, "state")),
     );
     const encoded = yield* Effect.try({
-      try: () => encodeSetupJournal({ ...journal, updatedAt: new Date().toISOString() }),
-      catch: (cause) => fail("setup journal", `the setup journal could not be encoded: ${String(cause)}`, "state"),
+      try: () => encodeSetupPlan({ ...plan, updatedAt: new Date().toISOString() }),
+      catch: (cause) => fail("setup plan", `the setup plan could not be encoded: ${String(cause)}`, "state"),
     });
     const content = new TextEncoder().encode(`${canonicalJson(asJson(encoded))}\n`);
-    if (content.length > maxSetupJournalBytes) {
-      return yield* fail(
-        "setup journal",
-        "the setup journal exceeds its size bound; exclusions and evidence grew past what setup can persist",
-        "state",
-      );
+    if (content.length > maxSetupPlanBytes) {
+      return yield* fail("setup plan", "the setup plan exceeds its size bound", "state");
     }
     yield* machine.atomicWrite({ path, content, mode: 0o600 }).pipe(
-      Effect.mapError((cause) =>
-        fail("setup journal", `the setup journal could not be written: ${cause.message}`, "state")),
+      Effect.mapError((cause) => fail("setup plan", `the setup plan could not be written: ${cause.message}`, "state")),
     );
   });
 
@@ -261,8 +280,6 @@ export const runSetupPreflight = (
         fail("setup preflight", `machine directories could not be read: ${cause.message}`, "state")),
     );
     const capability = yield* credentialInventory(machine);
-    // Narrow requests create no identity, so missing key storage is not a
-    // prerequisite for them.
     const needsKeyStorage = role === "source" && requestScope === "full";
     const keyStorageBlocked = (recovery: string | undefined, detail: string) =>
       fail(
@@ -273,10 +290,7 @@ export const runSetupPreflight = (
         recovery,
       );
     if (needsKeyStorage && capability.kind === "unavailable") {
-      return yield* keyStorageBlocked(
-        capability.recovery,
-        "Key storage is unavailable",
-      );
+      return yield* keyStorageBlocked(capability.recovery, "Key storage is unavailable");
     }
     const credentialStorage = needsKeyStorage && capability.kind === "local-file"
       ? yield* proveCredentialStorage(machine).pipe(
@@ -344,7 +358,7 @@ export const probeTools = (
       const probe = yield* probeVersion(machine, found.path).pipe(
         Effect.catch(() => Effect.succeed(undefined)),
       );
-      const result = probe?.ran === true ? probe.result : undefined;
+      const result = probe?.ran ? probe.result : undefined;
       if (result === undefined || result.exitCode !== 0) {
         tools.push({
           method,
@@ -380,7 +394,6 @@ const probeTransport = (
       fail("setup inventory", `source enrollment state could not be read: ${cause.message}`, "state")),
   );
 
-/** Bounded typed inventory with verified identities. */
 const collectSetupInventory = (
   preflight: Pick<SetupInventory, "platform" | "home" | "credentialStorage">,
   transport: SetupInventory["transport"],
@@ -460,9 +473,8 @@ const checkDiscoverySizes = (
     }
     return { accepted, inputs, exclusions };
   });
-const installerMethodFor = (
-  recipe: InstallationRecipe,
-): string | undefined => {
+
+const installerMethodFor = (recipe: InstallationRecipe): string | undefined => {
   switch (recipe.method) {
     case "homebrew": return "brew";
     case "npm":
@@ -501,8 +513,6 @@ const setupRecipeFor = (
       installerExecutable: installer.executable,
       arguments: recipe.command.slice(1),
       verifyExecutable,
-      // Absent for a presence-only verifier, such as an MCP server that would
-      // start serving instead of printing a version.
       verifyArguments: tool.verify.method === "command" ? tool.verify.command.slice(1) : undefined,
       version: recipe.version,
       source: recipe.source,
@@ -530,8 +540,8 @@ const setupDiscoveryInputsUnchanged = (
   });
 
 /**
- * Run the shipped discovery operation over the bounded file set. Files the
- * operator passes but setup cannot take become exclusions, not failures.
+ * Run discovery over the bounded file set. Files the operator passes that
+ * setup cannot take become exclusions, not failures.
  */
 export const runSetupDiscovery = (
   files: ReadonlyArray<string>,
@@ -539,7 +549,6 @@ export const runSetupDiscovery = (
 ): Effect.Effect<
   {
     readonly files: number;
-    /** The normalized absolute paths discovery read. */
     readonly paths: ReadonlyArray<string>;
     readonly inputs: ReadonlyArray<SetupDiscoveryInput>;
     readonly evidence: number;
@@ -598,9 +607,7 @@ export const runSetupDiscovery = (
       if (installed) continue;
       const recipe = setupRecipeFor(tool, inventoryTools);
       if (recipe === undefined) {
-        exclusions.push(
-          `${tool.id}: no qualified recipe matches an available native installer`,
-        );
+        exclusions.push(`${tool.id}: no qualified recipe matches an available native installer`);
       } else {
         recipes.push(recipe);
       }
@@ -616,6 +623,7 @@ export const runSetupDiscovery = (
       exclusions,
     };
   });
+
 const planItemsFor = (
   role: SetupRole,
   requestScope: SetupRequestScope,
@@ -623,7 +631,6 @@ const planItemsFor = (
   recipes: ReadonlyArray<SetupRecipe>,
 ): ReadonlyArray<SetupPlanItem> => {
   const items: Array<SetupPlanItem> = [];
-  // Narrow requests never create an identity: only full setup initializes.
   if (role === "source" && requestScope === "full") {
     items.push({
       id: "source-init",
@@ -653,7 +660,6 @@ const planItemsFor = (
       detail: { method: tool.method, executable: tool.executable },
     });
   }
-  // CLI-only setup verifies the CLI runs and changes nothing else.
   const installations = requestScope === "cli-only"
     ? []
     : recipes.map((recipe) => `recipe-install:${recipe.resource}`);
@@ -683,132 +689,70 @@ const planItemsFor = (
   return items;
 };
 
-const reuseCatalog = (
-  previous: SetupJournal | undefined,
-  tools: SetupInventory["tools"],
-  recipes: ReadonlyArray<SetupRecipe>,
-  platform: SetupInventory["platform"],
-): ReadonlyArray<SetupProvenance> => {
-  if (previous === undefined) return [];
-  const current = new Set([
-    ...tools.map((tool) => `installer:${tool.method}`),
-    ...recipes.map((recipe) => recipe.resource),
-  ]);
-  return previous.catalog.filter((entry) =>
-    entry.platform === platform && current.has(entry.resource));
-};
-
 const defaultSetupIntent = (role: SetupRole, requestScope: SetupRequestScope): string =>
   requestScope === "cli-only" ? "verify the CLI runs without machine changes" : `establish this machine as ${role}`;
-
-/** The operator's choices and listings that are recorded but do not shape the plan digest. */
-interface SetupDecisionRecord {
-  readonly mode: SetupMode | undefined;
-  readonly discoveryPaths: ReadonlyArray<string>;
-  readonly imports: SetupImportReview | undefined;
-}
-
-/**
- * Keep an unchanged plan and its approvals, updating only the recorded mode,
- * discovery paths and import listing when they changed.
- */
-const recordSetupDecisions = (
-  machine: MachineState["Service"],
-  journalPath: string,
-  journal: SetupJournal,
-  decision: SetupDecisionRecord,
-): Effect.Effect<SetupJournal, SetupError> => {
-  const recordedPaths = journal.discoveryPaths;
-  const unchanged = journal.mode === decision.mode
-    && recordedPaths.length === decision.discoveryPaths.length
-    && recordedPaths.every((path, index) => path === decision.discoveryPaths[index])
-    && JSON.stringify(journal.imports) === JSON.stringify(decision.imports);
-  if (unchanged) return Effect.succeed(journal);
-  const updated: SetupJournal = {
-    ...journal,
-    mode: decision.mode,
-    discoveryPaths: [...decision.discoveryPaths],
-    imports: decision.imports,
-    updatedAt: new Date().toISOString(),
-  };
-  return writeJournal(machine, journalPath, updated).pipe(Effect.as(updated));
-};
 
 export interface SetupPlanInput {
   readonly roleText: string;
   readonly scopeText?: string | undefined;
-  readonly modeText?: string | undefined;
   readonly files: ReadonlyArray<string>;
   readonly intent?: string | undefined;
-  /** `--harness` values (full Source setup only). */
   readonly harnesses?: ReadonlyArray<string> | undefined;
-  readonly imports: SetupImportRequest;
-  /** The environment harness roots resolve from (`CODEX_HOME` and similar). */
-  readonly environment: (name: string) => string | undefined;
+  readonly imports?: SetupImportRequest | undefined;
+  readonly environment?: ((name: string) => string | undefined) | undefined;
 }
 
-/**
- * The `harnesses` stage of a full Source plan, or nothing for other plans.
- * Harness and import flags are refused where the stage does not exist.
- */
-const planHarnessStage = (
+const planSourceSetup = (
   input: SetupPlanInput,
   role: SetupRole,
   requestScope: SetupRequestScope,
-  journalPath: string,
+  planPath: string,
 ): Effect.Effect<SourceFolderPlan | undefined, SetupError, MachineState | StateRepository> => {
+  const imports = input.imports ?? { kind: "offer" as const };
   if (role === "source" && requestScope === "full") {
     return planSourceFolder({
-      folder: dirname(journalPath),
-      environment: input.environment,
+      folder: dirname(planPath),
+      environment: input.environment ?? ((name) => process.env[name]),
       harnesses: input.harnesses,
-      imports: input.imports,
+      imports,
     });
   }
-  if (input.harnesses !== undefined || input.imports.kind !== "offer") {
+  if (input.harnesses !== undefined || imports.kind !== "offer") {
     return Effect.fail(fail(
       "setup plan",
-      "--harness, --import, --import-all and --no-import apply only to a full Source setup",
+      "--harness and --import flags apply only to a full Source setup",
       "usage",
-      "Plan with --role source and the default --scope full to choose harnesses and imports.",
+      "Run setup plan --role source (with --scope full) to select harnesses or import their settings.",
     ));
   }
   return Effect.succeed(undefined);
 };
 
-/**
- * A machine is a Source or a Follower, never both: setup for `role` stops,
- * with exit 2 and before it inspects or writes anything, when the machine
- * holds the other role. Plan checks this, and apply checks it again because
- * the machine can change role between plan and apply.
- */
 const refuseOtherRole = (
   role: SetupRole,
-  journalPath: string,
+  planPath: string,
   operation: string,
 ): Effect.Effect<void, SetupError, StateRepository> =>
   Effect.flatMap(StateRepository, (repository) =>
     (role === "source"
       ? refuseOnFollower(repository, "be set up as a Source")
-      : refuseOnSource(repository, "be set up as a Follower", dirname(journalPath))).pipe(
+      : refuseOnSource(repository, "be set up as a Follower", dirname(planPath))).pipe(
         Effect.mapError((cause) =>
           cause instanceof MachineRoleConflictError
             ? fail(operation, cause.message, "usage")
             : fail(operation, `the machine's role could not be read: ${cause.message}`, "state")),
       ));
 
+/** Phase 1: inspect this machine and write a deterministic setup plan to `setup.json`. */
 export const planSetup = (
   input: SetupPlanInput,
-  journalPath: string,
-): Effect.Effect<SetupJournal, SetupError, MachineState | Enrollment | StateRepository> =>
-  withSetupJournalLock(journalPath, "setup plan", Effect.gen(function*() {
+  planPath: string,
+): Effect.Effect<SetupPlan, SetupError, MachineState | Enrollment | StateRepository> =>
+  withSetupLock(planPath, "setup plan", Effect.gen(function*() {
     const machine = yield* MachineState;
-    // The role is established before any role-specific inspection runs.
     const role = yield* establishSetupRole(input.roleText);
-    yield* refuseOtherRole(role, journalPath, "setup plan");
+    yield* refuseOtherRole(role, planPath, "setup plan");
     const requestScope = yield* establishSetupScope(input.scopeText ?? "full");
-    const chosenMode = input.modeText === undefined ? undefined : yield* establishSetupMode(input.modeText);
-    // Reject unreadable Source state before preflight can probe the native store.
     const transport = yield* probeTransport(yield* Enrollment);
     const preflight = yield* runSetupPreflight(role, requestScope);
     const partial = yield* collectSetupInventory(preflight, transport);
@@ -819,40 +763,8 @@ export const planSetup = (
       discoveryEvidence: discovery.evidence,
       discoveryDigest: discovery.digest,
     };
-    const folder = yield* planHarnessStage(input, role, requestScope, journalPath);
+    const folder = yield* planSourceSetup(input, role, requestScope, planPath);
     const items = [...planItemsFor(role, requestScope, inventory.tools, discovery.recipes), ...folder?.items ?? []];
-    const cycle = findSetupDependencyCycle(items);
-    if (cycle !== undefined) {
-      return yield* fail(
-        "setup plan",
-        `the setup plan contains a dependency cycle: ${cycle.join(", ")}`,
-        "state",
-      );
-    }
-    const previous = yield* readJournal(machine, journalPath);
-    if (previous !== undefined && previous.role !== role) {
-      return yield* fail(
-        "setup plan",
-        `a setup journal already exists for role ${previous.role}; remove ${journalPath} to switch roles`,
-        "usage",
-        `Remove ${journalPath} to start over with --role ${role}.`,
-      );
-    }
-    if (previous !== undefined && previous.scope !== requestScope) {
-      return yield* fail(
-        "setup plan",
-        `a setup journal already exists for scope ${previous.scope}; remove ${journalPath} to switch scopes`,
-        "usage",
-        `Remove ${journalPath} to start over with --scope ${requestScope}.`,
-      );
-    }
-    const catalog = reuseCatalog(previous, inventory.tools, discovery.recipes, inventory.platform);
-    // A mode chosen earlier stays recorded until the operator chooses another.
-    const decision: SetupDecisionRecord = {
-      mode: chosenMode ?? previous?.mode,
-      discoveryPaths: discovery.paths,
-      imports: folder?.imports,
-    };
     const intent = input.intent ?? defaultSetupIntent(role, requestScope);
     const exclusions = discovery.exclusions;
     const planDigest = setupPlanDigest({
@@ -865,22 +777,14 @@ export const planSetup = (
       discoveryInputs: discovery.inputs,
       imports: folder?.imports,
     });
-    if (previous?.records.some((record) => record.status === "running" || record.status === "interrupted")) {
-      return yield* fail("setup plan", "An interrupted setup item still owns possible machine changes. Run setup apply to verify its result first. If verification cannot resolve it, inspect the named side effects, back up and remove setup.json, then plan again.", "prerequisite",
-        "Run setup apply to verify its result first. If verification cannot resolve it, inspect the named side effects, back up and remove setup.json, then plan again.");
-    }
-    if (previous !== undefined && previous.planDigest === planDigest) {
-      // Unchanged discovery and approvals survive a re-plan.
-      return yield* recordSetupDecisions(machine, journalPath, previous, decision);
-    }
     const timestamp = new Date().toISOString();
     const tailnet = yield* detectTailnet();
-    const journal: SetupJournal = {
-      schema: "canonfig.setup/v3",
+    const plan: SetupPlan = {
+      schema: "canonfig.setup/v4",
+      phase: "planned",
       role,
       scope: requestScope,
-      mode: decision.mode,
-      discoveryPaths: [...decision.discoveryPaths],
+      discoveryPaths: [...discovery.paths],
       discoveryInputs: [...discovery.inputs],
       planDigest,
       intent,
@@ -894,92 +798,28 @@ export const planSetup = (
         tailnet.ready
           ? `${tailnet.detail} After setup, choose Tailscale in Settings, Source service, or run canonfig source service install --tailnet.`
           : tailnet.detail,
-        catalog.length > 0
-          ? `Previously verified tool installation records reused: ${catalog.length}.`
-          : "Canonfig found no previously verified tool installations.",
         ...inventory.tools.flatMap((tool) => tool.reason ? [tool.reason] : []),
         ...folder?.decisions ?? [],
       ],
       exclusions,
-      imports: decision.imports,
+      imports: folder?.imports,
       evidence: [
         `Machine checked: ${inventory.platform} ${inventory.osRelease}. Tools found: ${inventory.tools.length}. `
         + `Files checked for required tools: ${discovery.files}. Tool findings: ${discovery.evidence}.`,
       ],
-      approvals: [],
-      catalog: [...catalog],
-      stages: [
-        { stage: "role", digest: sha256Hex(canonicalJson(role)), completedAt: timestamp },
-        {
-          stage: "preflight",
-          digest: sha256Hex(canonicalJson(asJson(preflight.credentialStorage))),
-          completedAt: timestamp,
-        },
-        {
-          stage: "inventory",
-          digest: sha256Hex(canonicalJson(asJson(inventory))),
-          completedAt: timestamp,
-        },
-        ...folder === undefined ? [] : [{ ...folder.stage, completedAt: timestamp }],
-        { stage: "plan", digest: planDigest, completedAt: timestamp },
-      ],
-      records: items.map((item) => ({
-        id: item.id, status: "pending" as const, detailDigest: setupItemDetailDigest(item), updatedAt: timestamp,
-      })),
-      createdAt: previous?.createdAt ?? timestamp,
+      results: items.map((item): SetupItemResult => ({ id: item.id, status: "pending" })),
+      createdAt: timestamp,
       updatedAt: timestamp,
     };
-    yield* writeJournal(machine, journalPath, journal);
-    return journal;
+    yield* writePlan(machine, planPath, plan);
+    return plan;
   }));
 
-export const approveSetup = (
-  approver: string,
-  journalPath: string,
-  expectedDigest?: string,
-): Effect.Effect<SetupJournal, SetupError, MachineState> =>
-  withSetupJournalLock(journalPath, "setup approve", Effect.gen(function*() {
-    const machine = yield* MachineState;
-    if (approver.trim().length === 0) {
-      return yield* fail(
-        "setup approve",
-        "an approver name is required",
-        "usage",
-        "Run setup approve --approver <name>.",
-      );
-    }
-    const journal = yield* readJournal(machine, journalPath);
-    if (journal === undefined) {
-      return yield* fail("setup approve", "no setup plan exists", "usage", "Run setup plan first.");
-    }
-    yield* checkPlanDigest(journal, expectedDigest, "setup approve");
-    if (isSetupApproved(journal)) return journal;
-    const updated = yield* transitionSetup(journal, { type: "approve", approver });
-    yield* writeJournal(machine, journalPath, updated);
-    return updated;
-  }));
-
-/**
- * Execute one plan item through the typed Canonfig controller. Every command
- * is a structured argv invocation on MachineState: no agent adapters take
- * part, so known recipes complete with the outer agent unavailable.
- */
-type SetupItemOutcome =
-  | {
-    readonly ok: true;
-    readonly evidence: string;
-    readonly catalog?: SetupProvenance | undefined;
-  }
-  | { readonly ok: false; readonly cause: SetupError };
-
-/** Re-observe the recipe's approved verifier without invoking its installer. */
 const verifySetupRecipe = (recipe: SetupRecipe, installer: MachinePath) =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
     let searchPath: ReadonlyArray<MachinePath> | undefined;
     if (recipe.installerMethod === "npm") {
-      // Setup inherits npm configuration, unlike synchronized recipes.
-      // Ask the reviewed installer where this actual global install went.
       const prefixResult = yield* machine.runProcess({
         executable: installer,
         arguments: ["prefix", "--global"],
@@ -993,7 +833,9 @@ const verifySetupRecipe = (recipe: SetupRecipe, installer: MachinePath) =>
       const paths = installer.platform === "windows" ? win32 : posix;
       if (prefixResult.exitCode !== 0 || !paths.isAbsolute(prefix)) {
         return yield* fail(
-          "setup apply", "npm did not report an absolute global installation prefix", "prerequisite",
+          "setup apply",
+          "npm did not report an absolute global installation prefix",
+          "prerequisite",
         );
       }
       const directory = yield* machine.normalizePath({
@@ -1018,7 +860,6 @@ const verifySetupRecipe = (recipe: SetupRecipe, installer: MachinePath) =>
           "prerequisite",
         )),
     );
-    // A presence-only verifier is satisfied by the lookup above.
     if (recipe.verifyArguments !== undefined) {
       const verified = yield* machine.runProcess({
         executable: target.path,
@@ -1037,39 +878,20 @@ const verifySetupRecipe = (recipe: SetupRecipe, installer: MachinePath) =>
         );
       }
     }
-    return {
-      evidence: `installed and verified ${recipe.resource} ${recipe.version}`,
-      catalog: {
-        resource: recipe.resource,
-        method: recipe.installerMethod,
-        platform: target.path.platform,
-        executable: target.path.absolute,
-        version: recipe.version,
-        source: recipe.source,
-        upstream: recipe.upstream,
-        integrity: recipe.integrity,
-        verifiedAt: new Date().toISOString(),
-      },
-    };
+    return { evidence: `installed and verified ${recipe.resource} ${recipe.version}` };
   });
 
 const executeSetupItem = (
   item: SetupPlanItem,
-  journal: SetupJournal,
+  completedIds: ReadonlySet<string>,
   environment: (name: string) => string | undefined,
-): Effect.Effect<
-  { readonly evidence: string; readonly catalog?: SetupProvenance | undefined },
-  SetupError | MachineRoleConflictError,
-  MachineState | Enrollment
-> =>
+): Effect.Effect<{ readonly evidence: string }, SetupError | MachineRoleConflictError, MachineState | Enrollment> =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
     switch (item.kind) {
       case "source-init": {
         const enrollment = yield* Enrollment;
         const material = yield* enrollment.initializeSource().pipe(
-          // A concurrent role change is still a refusal, but the durable
-          // Running record must retain this attempt's outcome.
           Effect.mapError((cause) =>
             cause instanceof MachineRoleConflictError
               ? cause
@@ -1117,49 +939,32 @@ const executeSetupItem = (
         if (!probe.ran) {
           return yield* fail("setup apply", `tool ${method} was not run: ${probe.reason}`, "prerequisite");
         }
-        const result = probe.result;
-        if (result.exitCode !== 0) {
+        if (probe.result.exitCode !== 0) {
           return yield* fail(
             "setup apply",
-            `tool ${method} failed its bounded --version check with exit ${String(result.exitCode)}`,
+            `tool ${method} failed its bounded --version check with exit ${String(probe.result.exitCode)}`,
             "prerequisite",
           );
         }
-        const version = new TextDecoder().decode(result.standardOutput).split("\n")[0]!.trim().slice(0, 200);
-        return {
-          evidence: `tool ${method} verified at ${executable.absolute} (${version})`,
-          catalog: {
-            resource: `installer:${method}`,
-            method,
-            platform: executable.platform,
-            executable: executable.absolute,
-            version,
-            source: "local-path",
-            verifiedAt: new Date().toISOString(),
-          },
-        };
+        const version = new TextDecoder().decode(probe.result.standardOutput).split("\n")[0]!.trim().slice(0, 200);
+        return { evidence: `tool ${method} verified at ${executable.absolute} (${version})` };
       }
       case "recipe-install": {
         const recipe = yield* Schema.decodeUnknownEffect(SetupRecipe)(item.detail).pipe(
-          Effect.mapError(() =>
-            fail("setup apply", `recipe ${item.id} is invalid`, "state")),
+          Effect.mapError(() => fail("setup apply", `recipe ${item.id} is invalid`, "state")),
         );
-        const installer = yield* machine.normalizePath({
-          path: recipe.installerExecutable,
-        }).pipe(
+        const installer = yield* machine.normalizePath({ path: recipe.installerExecutable }).pipe(
           Effect.mapError((cause) =>
             fail("setup apply", `recipe installer path is invalid: ${cause.message}`, "state")),
         );
-        const currentInstaller = yield* machine.findExecutable({
-          name: recipe.installerMethod,
-        }).pipe(
+        const currentInstaller = yield* machine.findExecutable({ name: recipe.installerMethod }).pipe(
           Effect.map((found) => found.path.absolute),
           Effect.catch(() => Effect.succeed(undefined)),
         );
         if (currentInstaller !== installer.absolute) {
           return yield* fail(
             "setup apply",
-            `installer ${recipe.installerMethod} moved since approval`,
+            `installer ${recipe.installerMethod} moved since planning`,
             "state",
           );
         }
@@ -1182,12 +987,9 @@ const executeSetupItem = (
         return yield* verifySetupRecipe(recipe, installer);
       }
       case "toolchain-verify": {
-        const verified = journal.records
-          .filter((record) =>
-            (record.id.startsWith("tool-verify:") || record.id.startsWith("recipe-install:"))
-            && record.status === "completed"
-          )
-          .map((record) => record.id);
+        const verified = [...completedIds].filter((id) =>
+          id.startsWith("tool-verify:") || id.startsWith("recipe-install:"),
+        );
         return { evidence: `toolchain verified: ${verified.join(", ") || "no tools"}` };
       }
       case "folder-scaffold": return yield* executeFolderScaffold(item);
@@ -1195,227 +997,117 @@ const executeSetupItem = (
     }
   });
 
-/** Observe an uncertain item's postcondition without repeating its mutation. */
-const verifySetupItem = (
-  item: SetupPlanItem,
-  journal: SetupJournal,
-  environment: (name: string) => string | undefined,
-): Effect.Effect<
-  { readonly evidence: string; readonly catalog?: SetupProvenance | undefined },
-  SetupError | MachineRoleConflictError,
-  MachineState | Enrollment
-> => Effect.gen(function*() {
-  const machine = yield* MachineState;
-  switch (item.kind) {
-    case "recipe-install": {
-      const recipe = yield* Schema.decodeUnknownEffect(SetupRecipe)(item.detail).pipe(
-        Effect.mapError(() => fail("setup verify", `recipe ${item.id} is invalid`, "state")),
-      );
-      const installer = yield* machine.normalizePath({ path: recipe.installerExecutable }).pipe(
-        Effect.mapError((cause) => fail("setup verify", cause.message, "state")),
-      );
-      return yield* verifySetupRecipe(recipe, installer);
-    }
-    case "source-init": {
-      const enrollment = yield* Enrollment;
-      const material = yield* enrollment.source().pipe(
-        Effect.mapError((cause) => fail("setup verify", cause.message, "state")),
-      );
-      return { evidence: `source initialized as ${material.source.keyId}` };
-    }
-    case "ensure-directory": {
-      const directories = yield* machine.userDirectories().pipe(
-        Effect.mapError((cause) => fail("setup verify", cause.message, "state")),
-      );
-      const path = yield* machine.normalizePath({ path: ".canonfig", base: directories.home }).pipe(
-        Effect.mapError((cause) => fail("setup verify", cause.message, "state")),
-      );
-      const observed = yield* machine.inspectPath(path).pipe(
-        Effect.mapError((cause) => fail("setup verify", cause.message, "state")),
-      );
-      if (observed.kind !== "directory") return yield* fail("setup verify", `${path.absolute} is not a directory`, "state");
-      return { evidence: `verified directory ${path.absolute}` };
-    }
-    case "folder-scaffold":
-    case "harness-import": return yield* verifyFolderSetupItem(item);
-    case "tool-verify":
-    case "toolchain-verify": return yield* executeSetupItem(item, journal, environment);
-  }
-});
-
-const persistSetupTransition = (
-  machine: MachineState["Service"],
-  journalPath: string,
-  journal: SetupJournal,
-  event: Parameters<typeof transitionSetup>[1],
-): Effect.Effect<SetupJournal, SetupError> =>
-  Effect.gen(function*() {
-    const updated = yield* transitionSetup(journal, event);
-    yield* writeJournal(machine, journalPath, updated);
-    return updated;
-  });
-
+/** Phase 2: apply the saved setup plan in deterministic order. */
 export const applySetup = (
-  journalPath: string,
+  planPath: string,
   environment: (name: string) => string | undefined,
   expectedDigest?: string,
-): Effect.Effect<SetupJournal, SetupError, MachineState | Enrollment | StateRepository> =>
-  withSetupJournalLock(journalPath, "setup apply", Effect.gen(function*() {
+): Effect.Effect<SetupPlan, SetupError, MachineState | Enrollment | StateRepository> =>
+  withSetupLock(planPath, "setup apply", Effect.gen(function*() {
     const machine = yield* MachineState;
-    const stored = yield* readJournal(machine, journalPath);
+    const stored = yield* readPlan(machine, planPath);
     if (stored === undefined) {
       return yield* fail("setup apply", "no setup plan exists", "usage", "Run setup plan first.");
     }
     yield* checkPlanDigest(stored, expectedDigest, "setup apply");
-    // The machine may have taken the other role since the plan was made (a
-    // Follower plan on a machine that ran `source init`, a Source plan on one
-    // that enrolled). Refuse before anything runs or the journal changes.
-    yield* refuseOtherRole(stored.role, journalPath, "setup apply");
-    let journal: SetupJournal = stored;
-    if (!isSetupApproved(journal)) {
+    yield* refuseOtherRole(stored.role, planPath, "setup apply");
+    if (!(yield* setupDiscoveryInputsUnchanged(machine, stored.discoveryInputs))) {
       return yield* fail(
         "setup apply",
-        `plan ${journal.planDigest} is not approved`,
+        "the setup discovery files changed or cannot be read since planning",
         "prerequisite",
-        "Run setup approve --approver <name> first.",
+        "Run setup plan again with the selected role, scope and files, then review and apply the new plan.",
       );
     }
-    if (!(yield* setupDiscoveryInputsUnchanged(machine, journal.discoveryInputs))) {
-      yield* persistSetupTransition(machine, journalPath, journal, { type: "invalidate" });
-      return yield* fail(
-        "setup apply",
-        "the setup discovery files changed or cannot be read since approval",
-        "prerequisite",
-        "Run setup plan with the selected role, scope and files, then review and approve the new plan.",
-      );
-    }
-    // Resolve the one uncertain effect before retrying earlier optional failures.
-    const uncertain = journal.records.find((record) => record.status === "running" || record.status === "interrupted");
-    const applyOrder = uncertain === undefined ? journal.items
-      : [...journal.items.filter((item) => item.id === uncertain.id),
-        ...journal.items.filter((item) => item.id !== uncertain.id)];
-    for (const item of applyOrder) {
-      const prior = journal.records.find((record) => record.id === item.id);
-      if (prior?.status === "completed") continue;
-      const detailDigest = setupItemDetailDigest(item);
-      if (prior?.status === "running" || prior?.status === "interrupted") {
-        if (prior.status === "running") {
-          journal = yield* persistSetupTransition(machine, journalPath, journal, {
-            type: "interrupt", id: item.id, detailDigest,
-            evidence: `${item.id} was started but has no confirmed outcome`,
-          });
-        }
-        const verified = yield* verifySetupItem(item, journal, environment).pipe(
-          Effect.mapError((cause) => fail("setup apply",
-            `Interrupted item ${item.id} could not be verified: ${cause.message}. Its side effects may already exist. Inspect them, then back up and remove setup.json and review a new plan. The item was not rerun.`, "prerequisite",
-            "Its side effects may already exist. Inspect them, then back up and remove setup.json and review a new plan. The item was not rerun.")),
-        );
-        journal = yield* persistSetupTransition(machine, journalPath, journal, {
-          type: "complete", id: item.id, detailDigest, ...verified,
-        });
-        continue;
-      }
-      const blocked = item.dependsOn.filter((dependency) =>
-        journal.records.find((candidate) => candidate.id === dependency)?.status !== "completed");
+
+    const byId = new Map<string, SetupItemResult>(stored.results.map((result) => [result.id, result]));
+    const completedIds = new Set<string>(
+      stored.results.filter((result) => result.status === "completed").map((result) => result.id),
+    );
+    const evidence = [...stored.evidence];
+
+    const save = (phase: SetupPhase): Effect.Effect<SetupPlan, SetupError> => {
+      const next: SetupPlan = {
+        ...stored,
+        phase,
+        evidence: [...evidence],
+        results: stored.items.map((item) => byId.get(item.id) ?? { id: item.id, status: "pending" }),
+        updatedAt: new Date().toISOString(),
+      };
+      return writePlan(machine, planPath, next).pipe(Effect.as(next));
+    };
+
+    for (const item of stored.items) {
+      if (completedIds.has(item.id)) continue;
+      const blocked = item.dependsOn.filter((dependency) => !completedIds.has(dependency));
       if (blocked.length > 0) {
-        journal = yield* persistSetupTransition(machine, journalPath, journal, {
-          type: "skip", id: item.id, detailDigest,
+        byId.set(item.id, {
+          id: item.id,
+          status: "skipped",
           evidence: `skipped ${item.id}: dependency ${blocked.join(", ")} did not complete`,
         });
         continue;
       }
-      journal = yield* persistSetupTransition(machine, journalPath, journal, {
-        type: "start", id: item.id, detailDigest,
-      });
-      const outcome: SetupItemOutcome = yield* executeSetupItem(item, journal, environment).pipe(
-        Effect.map((result) => ({ ok: true as const, ...result })),
+      const outcome = yield* executeSetupItem(item, completedIds, environment).pipe(
+        Effect.map((result) => ({ ok: true as const, evidence: result.evidence })),
         Effect.catch((cause) => Effect.succeed({
           ok: false as const,
           cause: cause instanceof MachineRoleConflictError
-            ? fail("setup apply", cause.message, "usage") : cause,
+            ? fail("setup apply", cause.message, "usage")
+            : cause,
         })),
       );
-      journal = yield* persistSetupTransition(machine, journalPath, journal, outcome.ok
-        ? { type: "complete", id: item.id, detailDigest, evidence: outcome.evidence, catalog: outcome.catalog }
-        : { type: "fail", id: item.id, detailDigest, evidence: `${item.id} failed: ${outcome.cause.message}` });
-      if (!outcome.ok && !item.optional) return yield* outcome.cause;
+      if (outcome.ok) {
+        completedIds.add(item.id);
+        byId.set(item.id, { id: item.id, status: "completed", evidence: outcome.evidence });
+        evidence.push(outcome.evidence);
+      } else {
+        const message = `${item.id} failed: ${outcome.cause.message}`;
+        byId.set(item.id, { id: item.id, status: "failed", evidence: message });
+        evidence.push(message);
+        if (!item.optional) {
+          yield* save("failed");
+          return yield* outcome.cause;
+        }
+      }
     }
-    journal = yield* persistSetupTransition(machine, journalPath, journal, { type: "finish-apply" });
-    return journal;
+
+    return yield* save("applied");
   }));
 
-/**
- * The setup decision record: what was chosen (role, scope, mode, intent,
- * discovery paths), who approved the current plan, and which stages completed
- * when.
- */
+/** Read-only view of the saved setup plan and item results. */
 export interface SetupStatus {
+  readonly phase: SetupPhase | "unplanned";
   readonly role?: SetupRole | undefined;
   readonly scope?: SetupRequestScope | undefined;
-  readonly mode?: SetupMode | undefined;
   readonly intent?: string | undefined;
   readonly discoveryPaths: ReadonlyArray<string>;
   readonly discoveryInputs?: ReadonlyArray<SetupDiscoveryInput> | undefined;
   readonly planDigest?: string | undefined;
-  readonly stage: string;
-  readonly approved: boolean;
-  /** Approvals of the current plan digest only. */
-  readonly approvals: ReadonlyArray<SetupApproval>;
-  readonly stages: ReadonlyArray<SetupStageRecord>;
-  readonly items: ReadonlyArray<SetupItemSummary>;
-  readonly catalog: ReadonlyArray<SetupProvenance>;
+  readonly items: ReadonlyArray<SetupItemResult>;
 }
 
 export const setupStatus = (
-  journalPath: string,
+  planPath: string,
 ): Effect.Effect<SetupStatus, SetupError, MachineState> =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
-    const journal = yield* readJournal(machine, journalPath);
-    if (journal === undefined) {
+    const plan = yield* readPlan(machine, planPath);
+    if (plan === undefined) {
       return {
-        stage: "role",
-        approved: false,
+        phase: "unplanned",
         discoveryPaths: [],
-        approvals: [],
-        stages: [],
         items: [],
-        catalog: [],
       };
     }
-    const verdicts = setupItemVerdicts(journal.items, journal.records);
-    const holder = yield* runLockHolder(journalPath);
     return {
-      role: journal.role,
-      scope: journal.scope,
-      mode: journal.mode,
-      intent: journal.intent,
-      discoveryPaths: [...journal.discoveryPaths],
-      discoveryInputs: journal.discoveryInputs,
-      planDigest: journal.planDigest,
-      stage: nextEligibleSetupStage(journal),
-      approved: isSetupApproved(journal),
-      approvals: journal.approvals.filter((approval) => approval.digest === journal.planDigest),
-      stages: [...journal.stages],
-      items: journal.items.map((item): SetupItemSummary => {
-        const record = journal.records.find((entry) => entry.id === item.id);
-        if (verdicts.get(item.id) === "skipped" && record?.status !== "skipped") {
-          return { id: item.id, status: "skipped" };
-        }
-        if (record === undefined) return { id: item.id, status: "pending" };
-        switch (record.status) {
-          case "running": return holder === undefined
-            ? { id: item.id, status: "interrupted", evidence: `${item.id} was started but has no confirmed outcome` }
-            : { id: item.id, status: "running" };
-          case "pending": return { id: item.id, status: "pending" };
-          case "skipped": return record.evidence === undefined
-            ? { id: item.id, status: "skipped" }
-            : { id: item.id, status: "skipped", evidence: record.evidence };
-          case "interrupted":
-          case "completed":
-          case "failed": return { id: item.id, status: record.status, evidence: record.evidence };
-        }
-      }),
-      catalog: [...journal.catalog],
+      phase: plan.phase,
+      role: plan.role,
+      scope: plan.scope,
+      intent: plan.intent,
+      discoveryPaths: [...plan.discoveryPaths],
+      discoveryInputs: plan.discoveryInputs,
+      planDigest: plan.planDigest,
+      items: [...plan.results],
     };
   });

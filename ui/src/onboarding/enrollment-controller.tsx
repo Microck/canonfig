@@ -1,21 +1,17 @@
-import { useCallback, useContext, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
-import { flushSync } from "react-dom";
-import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Schema } from "effect";
 import { toast } from "sonner";
 import { record, text } from "@/workspace/live/follower";
 import { Button } from "@/components/ui/button";
 import { cn } from "cn";
-import { Check, Circle, Copy, FileArrowUp, HourglassMedium, Question, Warning, X } from "@/components/icons";
-import { copy, SectionLabel, settingsGroup } from "@/workspace/kit";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { isCoarsePointer, SNAP } from "@/lib/utils";
+import { Check, Circle, FileArrowUp, Warning } from "@/components/icons";
+import { SectionLabel, settingsGroup } from "@/workspace/kit";
 import { HARNESS_NAMES, type HarnessId } from "@/shared/metadata";
 import { CliText, Mono } from "@/shared/shared";
 import { ErrorNotice } from "@/live/session";
 import type { GuiRequestError, GuiSession, WorkspaceBackend } from "@/gui-client";
 import { LiveResourcesContext, requestError, useLiveActions, useLiveResource } from "@/workspace/live/resource";
-import { GuiInvitationInspection, GuiSetupJournal, GuiSetupStatus } from "../../../src/gui/contract/enrollment";
+import { GuiInvitationInspection, GuiSetupPlan, GuiSetupStatus } from "../../../src/gui/contract/enrollment";
 import { GuiHarnessReport } from "../../../src/gui/contract/synchronization";
 import { TARGET_IDS } from "../../../src/projection/model";
 import { Onboarding, type OnboardingData } from "./onboarding";
@@ -33,12 +29,9 @@ export interface EnrollmentController {
   preferenceDraft: PreferenceDraft | null;
   editPreferences: (draft: PreferenceDraft) => void;
   session: GuiSession;
-  plan: GuiSetupJournal | null;
+  plan: GuiSetupPlan | null;
   status: GuiSetupStatus | null;
   data: OnboardingData;
-  approver: string;
-  setApprover: (name: string) => void;
-  approved: boolean;
   applied: boolean;
   inspection: GuiInvitationInspection | null;
   envelope: string;
@@ -46,8 +39,6 @@ export interface EnrollmentController {
   harnessReport: GuiHarnessReport | null;
   preferencesSaved: boolean;
   planSetup: (harnesses: HarnessId[] | undefined, imports: string[] | undefined, next: () => void) => Promise<void>;
-  /** `next` runs once approval is recorded and observed, like `planSetup`'s. */
-  approveSetup: (next?: () => void) => Promise<void>;
   applySetup: () => Promise<void>;
   reloadStatus: () => void;
   inspectInvitation: (contents: string, next: (inspection: GuiInvitationInspection) => void, label?: string) => Promise<void>;
@@ -57,7 +48,7 @@ export interface EnrollmentController {
   savePreferences: (excluded: HarnessId[], schedule: boolean) => Promise<void>;
 }
 
-const ITEM_LABELS: Record<GuiSetupJournal["items"][number]["kind"], string> = {
+const ITEM_LABELS: Record<GuiSetupPlan["items"][number]["kind"], string> = {
   "source-init": "Create the Source identity", "ensure-directory": "Create folder", "tool-verify": "Check tool",
   "recipe-install": "Install tool", "toolchain-verify": "Check required tools", "folder-scaffold": "Create the shared setup folder", "harness-import": "Import selected AI tool settings",
 };
@@ -82,9 +73,8 @@ export function useEnrollmentController(backend: WorkspaceBackend, session: GuiS
       sendSource({ kind: "observed", status });
     }
   }, [statusState, sendSource, sourceCurrent]);
-  const [importReview, setImportReview] = useState<GuiSetupJournal | null>(null);
+  const [importReview, setImportReview] = useState<GuiSetupPlan | null>(null);
   const [selectedHarnesses, setSelectedHarnesses] = useState<HarnessId[]>([]);
-  const [approver, setApprover] = useState("");
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
   const assertIdle = () => {
@@ -103,20 +93,19 @@ export function useEnrollmentController(backend: WorkspaceBackend, session: GuiS
     statusState?.[1](status);
   };
   const evidence = setupEvidence(source.state);
-  const plan = evidence.journal;
+  const plan = evidence.plan;
   const status = evidence.status ?? statusState?.[0] ?? null;
   const fs = follower.state;
   const inspection = "inspection" in fs ? fs.inspection : null;
   const envelope = "envelope" in fs && fs.kind !== "inspecting" ? fs.envelope : "";
   const harnessReport = "report" in fs ? fs.report : null;
-  const sourceBusy = ["planning", "approving", "approval-observing", "applying", "observing"].includes(source.state.kind);
+  const sourceBusy = ["planning", "applying", "observing"].includes(source.state.kind);
   const followerBusy = ["inspecting", "joining", "joined-loading", "saving-preferences"].includes(fs.kind);
   const error = "error" in fs ? fs.error : "error" in source.state ? source.state.error : null;
   const detected = importReview?.items.find((item) => item.kind === "folder-scaffold")?.detail.detected;
   return {
     state: { loading: sourceBusy || followerBusy, error }, sourceState: source.state, followerState: fs,
-    session, plan, status, approver, setApprover,
-    approved: ["approved", "applying", "needs-human-action", "complete"].includes(source.state.kind) || (source.state.kind === "observation-lost" && source.state.committed === "approval"),
+    session, plan, status,
     applied: source.state.kind === "complete", inspection, envelope, joined: hasJoined(fs), harnessReport,
     invitationLabel: "label" in fs && fs.kind !== "inspecting" ? fs.label : null,
     preferenceDraft: "draft" in fs ? fs.draft : null,
@@ -132,43 +121,35 @@ export function useEnrollmentController(backend: WorkspaceBackend, session: GuiS
       followerInstalled: [],
     },
     planSetup(harnesses, imports, next) {
-      assertIdle(); setApprover(""); sendSource({ kind: "plan" });
+      assertIdle(); sendSource({ kind: "plan" });
       return run(async (signal) => {
-        const journal = await backend.request("/api/setup/plan", GuiSetupJournal, signal, { method: "POST", body: {
-          role: "source", scope: "full", mode: "simple", files: [], ...(harnesses === undefined ? {} : { harnesses }),
+        const body = {
+          role: "source",
+          scope: "full",
+          files: [],
           imports: imports === undefined ? { kind: "offer" } : imports.length ? { kind: "some", requested: imports } : { kind: "none" },
-        } });
+          ...(harnesses === undefined ? {} : { harnesses }),
+        };
+        const planned = await backend.request("/api/setup/plan", GuiSetupPlan, signal, { method: "POST", body });
         if (harnesses === undefined) {
-          const choices = journal.items.find((item) => item.kind === "folder-scaffold")?.detail.harnesses;
+          const choices = planned.items.find((item) => item.kind === "folder-scaffold")?.detail.harnesses;
           setSelectedHarnesses(TARGET_IDS.filter((id) => Array.isArray(choices) && choices.includes(id)));
         }
-        if (imports === undefined || importReview === null) setImportReview(journal);
-        sendSource({ kind: "planned", journal }); next();
+        if (imports === undefined || importReview === null) setImportReview(planned);
+        sendSource({ kind: "planned", plan: planned }); next();
       }, (error) => sendSource({ kind: "failed", error }));
-    },
-    approveSetup(next) {
-      assertIdle(); sendSource({ kind: "approve" });
-      let committed = false;
-      return run(async (signal) => {
-        const digest = plan?.planDigest ?? status?.planDigest;
-        if (!digest) throw new Error("Create a setup plan before approving it.");
-        const journal = await backend.request("/api/setup/approve", GuiSetupJournal, signal, { method: "POST", body: { approver: approver.trim(), planDigest: digest } });
-        committed = true; sendSource({ kind: "approval-committed", journal });
-        await observe(signal);
-        next?.();
-      }, (error) => sendSource({ kind: "failed", error, ...(committed ? { committed: "approval" } : {}) }));
     },
     applySetup() {
       assertIdle(); sendSource({ kind: "apply" });
       let committed = false;
       return run(async (signal) => {
         const digest = plan?.planDigest ?? status?.planDigest;
-        if (!digest) throw new Error("Create and approve a setup plan before applying it.");
+        if (!digest) throw new Error("Create a setup plan before applying it.");
         try {
           await actions.operation("/api/setup/apply", { planDigest: digest }, signal);
           committed = true; await observe(signal);
         } finally {
-          resources?.cache.invalidate(["/api/status", "/api/profile/items", "/api/harnesses", "/api/skills", "/api/local/items", "/api/local/overlays"]);
+          resources?.cache.invalidate(["/api/status", "/api/profile/items", "/api/harnesses", "/api/skills", "/api/local/items"]);
         }
       }, (error) => sendSource({ kind: "failed", error, ...(committed ? { committed: "apply" } : {}) }));
     },
@@ -191,8 +172,6 @@ export function useEnrollmentController(backend: WorkspaceBackend, session: GuiS
       return run(async (signal) => {
         if (input.tunnel) await actions.operation("/api/enrollment/tunnel", { envelope: joining.envelope, sshHost: input.sshHost, sshUser: input.sshUser, sshPort: input.sshPort, sshHostKeyPath: input.hostKey, timeoutMilliseconds: input.timeoutMilliseconds, trustConfirmed: true }, signal);
         const enrolled = await actions.operation("/api/enrollment", { envelope: joining.envelope, followerName: input.name, replace: input.replace }, signal);
-        // A replaced identity the old Source could not revoke (for example behind an SSH tunnel that now reaches the
-        // new Source) stays active there until someone revokes it; say so until dismissed.
         const previousIdentity = record(record(enrolled.state === "succeeded" ? enrolled.result : null).previousIdentity);
         if (previousIdentity.revoked === false) toast.warning("The old identity is still active on its Source", { description: text(previousIdentity.detail), duration: Infinity });
         follower.send({ kind: "joined" });
@@ -211,7 +190,6 @@ export function useEnrollmentController(backend: WorkspaceBackend, session: GuiS
       const saving = follower.send({ kind: "save-preferences" });
       if (saving.kind !== "saving-preferences") throw new TransitionError("Enrollment preferences", saving.kind, "save");
       return run(async (signal) => {
-        // Re-read after partial failure before attempting another multi-commit save.
         const actual = await backend.request("/api/harnesses", GuiHarnessReport, signal);
         for (const harness of TARGET_IDS) {
           if (excluded.includes(harness) === actual.excluded.includes(harness)) continue;
@@ -233,9 +211,7 @@ export function EnrollmentOnboarding({ backend, session, onCancel, embedded }: {
 
 function setupRecordEvidence(record: GuiSetupStatus["items"][number]): string | undefined {
   switch (record.status) {
-    case "pending":
-    case "running": return undefined;
-    case "interrupted":
+    case "pending": return undefined;
     case "completed":
     case "failed":
     case "skipped": return record.evidence;
@@ -245,142 +221,13 @@ function setupRecordEvidence(record: GuiSetupStatus["items"][number]): string | 
     }
   }
 }
-/** Explanations stay available to touch and keyboard users, not only on hover. */
-function SetupHelp({ label, children }: { label: string; children: ReactNode }) {
-  return <Popover>
-    <PopoverTrigger asChild>
-      <button type="button" aria-label={`Explain ${label}`} className="inline-flex size-10 shrink-0 items-center justify-center rounded-sm text-faint hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring pointer-coarse:size-11">
-        <Question className="size-3.5" aria-hidden="true" />
-      </button>
-    </PopoverTrigger>
-    <PopoverContent align="end" aria-label={`About ${label}`} className="max-w-[calc(100vw-2rem)]">
-      {children}
-    </PopoverContent>
-  </Popover>;
-}
-/** Keeps a fading face visible while removing its controls from interaction. */
-function ApprovalFace({ children, animate, className, ref }: {
-  children: ReactNode; animate: boolean; className?: string; ref?: Ref<HTMLDivElement>;
-}) {
-  const present = useIsPresent();
-  const fade = {
-    initial: { opacity: 0 },
-    animate: { opacity: 1, transition: { duration: 0.16, delay: 0.04, ease: SNAP } },
-    exit: { opacity: 0, transition: { duration: 0.1, ease: SNAP } },
-  };
-  return <motion.div ref={ref} inert={!present} className={className} {...(animate ? fade : {})}>{children}</motion.div>;
-}
-
-/**
- * Approve setup morphs in place: the gold button widens into a name field on the same
- * 32px line, so the card never changes height. Motion projects the change in
- * layout while the label and field crossfade. Opening or typing never approves.
- *
- * In the wizard the field sits inside the wizard form, so Continue (or Enter, which
- * submits that form) is the approval; the wizard keeps Continue disabled until a name
- * is entered. Settings has no Continue, so `confirm` adds its own Confirm button.
- * The one help button beside the pill explains the planned changes and why the name is kept.
- */
-export function SetupApproval({ controller: c, confirm: inlineConfirm }: { controller: EnrollmentController; confirm: boolean }) {
-  const [editing, setEditing] = useState(false);
-  const [tried, setTried] = useState(false);
-  const reduced = useReducedMotion();
-  const trigger = useRef<HTMLButtonElement>(null);
-  const name = useRef<HTMLInputElement>(null);
-  const invalid = tried && !c.approver.trim();
-  const layoutTransition = { duration: 0.24, ease: SNAP };
-  const focusApproved = useCallback((node: HTMLParagraphElement | null) => {
-    if (node && editing) node.focus();
-  }, [editing]);
-  const open = () => {
-    flushSync(() => setEditing(true));
-    if (!isCoarsePointer()) name.current?.focus();
-  };
-  // Cancelling discards the name: in the wizard a typed name is what enables Continue,
-  // so keeping it would leave approval one click away behind a closed field.
-  const close = () => {
-    if (c.state.loading) return;
-    flushSync(() => { setEditing(false); setTried(false); c.setApprover(""); });
-    trigger.current?.focus();
-  };
-  const confirm = () => {
-    if (c.state.loading || c.approved) return;
-    if (!c.approver.trim()) {
-      flushSync(() => setTried(true));
-      name.current?.focus();
-      return;
-    }
-    void c.approveSetup();
-  };
-  const content = editing ? <ApprovalFace key="name" animate={!reduced} className="flex h-full min-w-0 flex-1 items-center gap-1 pr-0.5">
-    <input ref={name} id="setup-approver" name="approver" autoComplete="name" value={c.approver} disabled={c.state.loading}
-      aria-label="Your name" placeholder={invalid ? "Enter your name" : "Your name"}
-      aria-invalid={invalid || undefined} aria-describedby={invalid ? "setup-approver-error" : undefined}
-      onChange={(event) => c.setApprover(event.target.value)} onKeyDown={inlineConfirm ? (event) => {
-        if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-          event.preventDefault();
-          event.stopPropagation();
-          confirm();
-        }
-      } : undefined}
-      className={cn("h-full min-w-0 flex-1 bg-transparent px-2.5 text-sm outline-none max-sm:text-[16px]", invalid ? "placeholder:text-bad" : "placeholder:text-faint")} />
-    {inlineConfirm && <Button type="button" size="sm" variant="primary" disabled={c.state.loading} onClick={confirm}>{c.state.loading ? "Approving…" : "Confirm"}</Button>}
-    <Button type="button" size="icon-sm" variant="ghost" aria-label="Cancel" disabled={c.state.loading} onClick={close}><X className="size-3.5" aria-hidden="true" /></Button>
-  </ApprovalFace> : <ApprovalFace key="trigger" animate={!reduced} className="h-full">
-    <button ref={trigger} type="button" disabled={c.state.loading} onClick={open}
-      className="h-full whitespace-nowrap px-2.5 text-sm font-medium text-gold-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60">
-      Approve setup
-    </button>
-  </ApprovalFace>;
-  // Every state is one h-8 line; the help button's negative margin keeps its larger hit area from growing it.
-  return <div className="flex h-8 items-center gap-1">
-    {c.approved ? <p ref={focusApproved} role="status" tabIndex={-1} className="flex items-center gap-2 text-sm text-ok outline-none">
-      <Check className="size-4" aria-hidden="true" />Approved
-    </p> : <>
-      <motion.div layout={reduced ? false : "size"} transition={{ layout: layoutTransition }}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && editing && !event.defaultPrevented) {
-            event.preventDefault();
-            event.stopPropagation();
-            close();
-          }
-        }}
-        className={cn("relative flex h-8 min-w-0 items-center overflow-hidden rounded-lg border transition-colors duration-200 ease-snap motion-reduce:transition-none",
-          editing ? cn("w-[360px] bg-panel focus-within:border-ring", invalid ? "border-bad" : "border-input") : "border-transparent bg-gold not-has-disabled:hover:bg-gold-hover")}>
-        {/* Project the shell's size while its controls keep their own dimensions. */}
-        <motion.div layout={reduced ? false : "position"} transition={{ layout: layoutTransition }} className="relative flex h-full min-w-0 flex-1">
-          {reduced ? content : <AnimatePresence mode="popLayout" initial={false}>{content}</AnimatePresence>}
-        </motion.div>
-      </motion.div>
-      {invalid && <span id="setup-approver-error" role="alert" className="sr-only">Enter a name to record this approval.</span>}
-      <motion.span layout={reduced ? false : "position"} transition={{ layout: layoutTransition }} className="-my-2 shrink-0">
-        <SetupHelp label="this approval">
-          <SetupChangeNotes plan={c.plan} />
-          <p>Canonfig saves your name with the plan to record who approved it. Approval does not apply anything; the Create step does.</p>
-        </SetupHelp>
-      </motion.span>
-    </>}
-  </div>;
-}
 
 /** Selected import entries of a plan; offers include unselected items, so only executable import items count. */
-function selectedImports(plan: GuiSetupJournal): unknown[] {
+function selectedImports(plan: GuiSetupPlan): unknown[] {
   return plan.items.filter((item) => item.kind === "harness-import").flatMap((item) => Array.isArray(item.detail.items) ? item.detail.items : []);
 }
 
-/** What the planned changes mean, shown in the approval help beside the name field. */
-function SetupChangeNotes({ plan }: { plan: GuiSetupJournal | null }) {
-  if (!plan) return null;
-  const folder = plan.items.find((item) => item.kind === "folder-scaffold");
-  const createsFolder = !!folder || plan.items.some((item) => item.kind === "ensure-directory");
-  return <>
-    {createsFolder && <p>Create the shared setup folder{typeof folder?.detail.folder === "string" && <> at <Mono className="break-all">{folder.detail.folder}</Mono></>}{folder?.detail.profile !== undefined ? " and its machine profile." : "."}</p>}
-    {plan.items.some((item) => item.kind === "source-init") && <p>Canonfig generates this Source's identity keys. These are separate from your AI tools' API keys.</p>}
-    {selectedImports(plan).length > 0 && <p>The original AI coding tools' files stay unchanged.</p>}
-  </>;
-}
-
-function SetupChangeSummary({ plan }: { plan: GuiSetupJournal | null }) {
+function SetupChangeSummary({ plan }: { plan: GuiSetupPlan | null }) {
   if (!plan) return <p className="text-muted-foreground">The saved status does not include the planned changes. Open Settings, Setup to review the recorded steps.</p>;
   const createsIdentity = plan.items.some((item) => item.kind === "source-init");
   const createsFolder = plan.items.some((item) => item.kind === "folder-scaffold" || item.kind === "ensure-directory");
@@ -396,7 +243,6 @@ function SetupChangeSummary({ plan }: { plan: GuiSetupJournal | null }) {
       }
     }
   }
-  // The explanation of these lines lives in the single help button beside the approval field.
   return <div className="space-y-3">
     <ul aria-label="Setup changes" className="list-disc space-y-1 ps-4">
       {createsFolder && <li>Create the Canonfig folder</li>}
@@ -414,23 +260,20 @@ function SetupChangeSummary({ plan }: { plan: GuiSetupJournal | null }) {
   </div>;
 }
 
-export function SetupEvidence({ controller: c, view }: { controller: EnrollmentController; view: "approve" | "create" }) {
-  const records: GuiSetupStatus["items"] = c.status?.items ?? c.plan?.records ?? [];
-  // Create names who approved this exact plan instead of repeating the Approve step's list.
-  const digest = c.plan?.planDigest ?? c.status?.planDigest;
-  const approvedBy = view === "create" ? [...(c.status?.approvals ?? []), ...(c.plan?.approvals ?? [])].find((approval) => approval.digest === digest)?.approver : undefined;
+export function SetupEvidence({ controller: c }: { controller: EnrollmentController }) {
+  const records: GuiSetupStatus["items"] = c.status?.items ?? c.plan?.results ?? [];
   return <div className="space-y-4">
-    {view === "create" ? <p className="text-muted-foreground">
-      {approvedBy && <>Approved by <span className="text-foreground">{approvedBy}</span>. </>}Making {c.session.machineName} the Source applies the approved changes on this machine now. Go back to review them.
-    </p> : <SetupChangeSummary plan={c.plan} />}
-    {records.filter((record) => record.status === "failed" || record.status === "interrupted" || record.status === "skipped").map((record) => {
+    <SetupChangeSummary plan={c.plan} />
+    <p className="text-muted-foreground">
+      Making {c.session.machineName} the Source applies these changes on this machine now.
+    </p>
+    {records.filter((record) => record.status === "failed" || record.status === "skipped").map((record) => {
       const evidence = setupRecordEvidence(record);
       return <div key={record.id} className="space-y-1 text-sm">
         <p>{RECORD_LABELS[record.id.split(":")[0]] ?? record.id}: {record.status}.</p>
         {evidence && <p><CliText>{evidence}</CliText></p>}
       </div>;
     })}
-    {view === "approve" && <SetupApproval key={c.plan?.planDigest ?? c.status?.planDigest} controller={c} confirm={false} />}
     {c.state.loading && <p role="status">Running setup…</p>}
   </div>;
 }
@@ -449,16 +292,12 @@ function SetupFields({ value }: { value: unknown }) {
 const STEP_MARK: Record<GuiSetupStatus["items"][number]["status"], ReactNode> = {
   completed: <Check className="size-3.5 text-ok" aria-label="Done" />,
   skipped: <Check className="size-3.5 text-faint" aria-label="Skipped" />,
-  running: <HourglassMedium className="size-3.5 text-muted-foreground" aria-label="Running" />,
-  interrupted: <Warning className="size-3.5 text-act" aria-label="Interrupted" />,
   failed: <Warning className="size-3.5 text-bad" aria-label="Failed" />,
   pending: <Circle className="size-3 text-faint" aria-label="Pending" />,
 };
 
 /**
- * Settings, Setup on a real machine: the recorded steps as one list, like the rest of Settings. The plan's
- * identifiers, decisions and field-level detail stay in a closed "Technical details" section.
- * `frame` places the page actions in the page header and the content in the page body.
+ * Settings, Setup on a real machine: the planned and applied steps as one list, like the rest of Settings.
  */
 export function SetupJournal({ backend, session, frame }: { backend: WorkspaceBackend; session: GuiSession; frame: (actions: ReactNode, content: ReactNode) => ReactNode }) {
   const resources = useContext(LiveResourcesContext);
@@ -470,25 +309,24 @@ export function SetupJournal({ backend, session, frame }: { backend: WorkspaceBa
   const error = status.error ?? c.state.error;
   const busy = status.loading || c.state.loading;
   const current = c.status;
-  const complete = current?.stage === "complete";
+  const complete = current?.phase === "applied";
+  const canApply = current?.planDigest !== undefined && (current.phase === "planned" || current.phase === "failed");
   const records = current?.items ?? [];
   const actions = <>
     <Button size="sm" variant="outline" disabled={busy} onClick={c.reloadStatus}>Reload</Button>
-    {current?.approved && !complete && <Button size="sm" variant="primary" disabled={c.state.loading} onClick={() => void c.applySetup()}>Apply approved setup</Button>}
+    {canApply && <Button size="sm" variant="primary" disabled={c.state.loading} onClick={() => void c.applySetup()}>Apply setup</Button>}
   </>;
   return frame(actions,
     <div className="space-y-4" aria-busy={busy}>
       {error && <ErrorNotice error={error} />}
       {current?.planDigest ? <>
-        <SectionLabel action={<span className="text-xs text-faint">{complete ? "Done" : current.approved ? "Approved, not applied" : "Waiting for approval"}</span>}>Steps</SectionLabel>
+        <SectionLabel action={<span className="text-xs text-faint">{complete ? "Done" : current.phase === "failed" ? "Needs retry" : "Planned, not applied"}</span>}>Steps</SectionLabel>
         <ol aria-label="Setup steps" className={cn("mt-1", settingsGroup)}>
           {records.map((record) => {
-            // Ids are "<kind>:<target>"; the target names the tool, so "tool-verify:pnpm" reads "Check pnpm".
             const [kind, target] = record.id.split(/:(.*)/s);
             const label = (kind === "tool-verify" || kind === "recipe-install") && target ? `${kind === "tool-verify" ? "Check" : "Install"} ${target}` : RECORD_LABELS[kind] ?? record.id;
-            // Evidence repeats the id ("tool-verify:pnpm failed: …"); the row already names it.
             const evidence = setupRecordEvidence(record)?.replace(`${record.id} ${record.status}: `, "");
-            const problem = record.status === "failed" || record.status === "interrupted";
+            const problem = record.status === "failed";
             return <li key={record.id} className="grid min-h-10 grid-cols-[16px_minmax(0,1fr)] items-center gap-x-3 px-4 py-2 text-base">
               <span className="flex justify-center">{STEP_MARK[record.status]}</span>
               <span>{label}</span>
@@ -496,51 +334,23 @@ export function SetupJournal({ backend, session, frame }: { backend: WorkspaceBa
             </li>;
           })}
         </ol>
-        {!current.approved && <SetupApproval key={current.planDigest} controller={c} confirm />}
         {c.state.loading && <p role="status" className="text-sm text-muted-foreground">Running setup…</p>}
         <details className="text-sm">
           <summary className="min-h-6 cursor-pointer text-muted-foreground">Technical details</summary>
           <div className="mt-3 space-y-3">
             <Facts items={[
               ["Plan identifier", <Mono key="plan-digest" className="break-all">{current.planDigest}</Mono>],
-              ["Stage", current.stage],
+              ["Phase", current.phase],
               ...(current.role ? [["Role", current.role] as [ReactNode, ReactNode]] : []),
               ...(current.scope ? [["Scope", current.scope] as [ReactNode, ReactNode]] : []),
-              ...(current.mode ? [["Mode", current.mode] as [ReactNode, ReactNode]] : []),
               ...(current.intent ? [["Intent", current.intent] as [ReactNode, ReactNode]] : []),
               ...(current.discoveryPaths.length ? [["Discovery paths", <SetupFields key="discovery-paths" value={current.discoveryPaths} />] as [ReactNode, ReactNode]] : []),
             ]} />
-            {current.approvals.length > 0 && <section aria-label="Approvals" className="space-y-2">
-              <h3 className="font-medium">Approvals for this plan</h3>
-              {current.approvals.map((approval, index) => <Facts key={index} items={[
-                ["Approver", approval.approver], ["Approved at", approval.approvedAt],
-              ]} />)}
-            </section>}
-            {current.stages.length > 0 && <section aria-label="Stages" className="space-y-2">
-              <h3 className="font-medium">Stages</h3>
-              <div className="overflow-x-auto rounded-lg border border-border">
-                <table className="w-full text-left text-sm">
-                  <thead className="border-b border-border text-muted-foreground">
-                    <tr><th className="px-4 py-2 font-medium">Stage</th><th className="px-4 py-2 font-medium">Completed at</th><th className="px-4 py-2 font-medium">Digest</th></tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {current.stages.map((record) => <tr key={record.stage}>
-                      <td className="px-4 py-2">{record.stage}</td>
-                      <td className="px-4 py-2 whitespace-nowrap tabular-nums"><time dateTime={record.completedAt}>{record.completedAt}</time></td>
-                      <td className="px-4 py-2"><span className="flex items-center gap-2">
-                        <span title={record.digest}><Mono>{record.digest.slice(0, 12)}…</Mono></span>
-                        <Button type="button" size="icon-xs" variant="ghost" aria-label={`Copy ${record.stage} digest`} title={`Copy ${record.stage} digest`} onClick={() => void copy(record.digest, "Digest copied")}><Copy /></Button>
-                      </span></td>
-                    </tr>)}
-                  </tbody>
-                </table>
-              </div>
-            </section>}
-            <SetupFields value={{ discoveryInputs: current.discoveryInputs, items: current.items, catalog: current.catalog }} />
+            <SetupFields value={{ discoveryInputs: current.discoveryInputs, items: current.items }} />
             {c.plan && <SetupFields value={{ decisions: c.plan.decisions, exclusions: c.plan.exclusions, evidence: c.plan.evidence, imports: c.plan.imports }} />}
           </div>
         </details>
-      </> : !busy && <p className="text-muted-foreground">No setup has been recorded on this machine.</p>}
+      </> : !busy && <p className="text-muted-foreground">No setup plan has been saved on this machine.</p>}
     </div>,
   );
 }

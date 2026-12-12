@@ -111,7 +111,7 @@ export function itemPath(category: ItemCategory, name: string): string {
   return `canonfig.jsonc ${category}.${name}`;
 }
 
-/** Categories a follower's ~/.canonfig/local/ may add to, as canonfig.jsonc `local.allow` names them (LOCAL_CATEGORIES). */
+/** Categories a machine's ~/.canonfig/local/ may hold (LOCAL_CATEGORIES). */
 export type LocalCategory = "instructions" | "rules" | "skills" | "agents" | "commands" | "mcp" | "settings";
 export const LOCAL_CATEGORIES: LocalCategory[] = ["instructions", "rules", "skills", "agents", "commands", "mcp", "settings"];
 
@@ -202,14 +202,7 @@ export const SURFACE_NAMES: Record<SurfaceCategory, string> = {
   settings: "Settings",
 };
 
-/** A key claim, `settings/<harness>#<key>` in local.jsonc `overlays`, or null for an item overlay. */
-export function parseKeyClaim(entry: string): { harness: HarnessId; key: string } | null {
-  const match = /^settings\/([^#]+)#(.+)$/.exec(entry);
-  return match ? { harness: match[1] as HarnessId, key: match[2]! } : null;
-}
 
-/** Whether `key` is the claimed key or sits inside it, which is what a claim covers. */
-export const keyClaimCovers = (claimed: string, key: string) => key === claimed || key.startsWith(`${claimed}.`);
 
 /**
  * One harness as `canonfig harnesses` reports it on this machine. Canonfig projects a harness that is listed
@@ -222,7 +215,7 @@ export interface Harness {
   installed: boolean;
   /** Named in canonfig.jsonc `harnesses`. */
   listed: boolean;
-  /** Named in local/local.jsonc `excludeHarnesses`. */
+  /** Named in local/local.jsonc `exclusions.harnesses`. */
   excluded: boolean;
   /** The root pinned at takeover, or null before Canonfig first wrote there. */
   root: string | null;

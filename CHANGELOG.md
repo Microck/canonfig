@@ -4,6 +4,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Two-Phase Setup and Simplified Local Overrides
+
+- Collapsed the seven-stage `setup` journal and separate approval gate into a two-phase `canonfig setup plan` -> `canonfig setup apply` workflow backed by `canonfig.setup/v4`, removing `canonfig setup approve`, `--mode`, `--approver`, and `POST /api/setup/approve`.
+- Simplified machine-local configuration to three rules: items in `~/.canonfig/local/` always apply and automatically override published items of the same name with a `LOCAL_SHADOWS_PUBLISHED` diagnostic, local exclusions live under `local/local.jsonc` `exclusions` (`harnesses`, `resources`, `skills`, `mcp`), and `local.appendLocal` continues to preserve native instructions and skills alongside shared ones.
+- Removed `canonfig.jsonc` `local.allow`, `local/local.jsonc` `overlays` and key claims, `canonfig overlay`, and `/api/local/overlays`.
+
 ### On-Demand SSH Tunnel and Unified Updates
 
 - Replaced the persistent supervised SSH tunnel daemon (`canonfig tunnel start|stop`) with an ephemeral on-demand SSH tunnel (`canonfig tunnel configure|status|remove`) that allocates a free loopback port per command and tears down cleanly when finished.

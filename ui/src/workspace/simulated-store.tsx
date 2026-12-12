@@ -8,9 +8,8 @@ import {
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
-import { keyClaimCovers, parseKeyClaim } from "@/shared/metadata";
 import { demoProjection } from "./demo-projection";
-import { unsettledCollisions } from "./local-collisions";
+import { effectiveRules, effectiveSettingsKeys } from "./local-collisions";
 import {
   DEMO,
   APP_VERSION,
@@ -156,26 +155,35 @@ const SEED_RUNS: Run[] = [
 
 type SourceProjectionItem = { step: PlanItem; content: string };
 
-/** The Source demo projects sample rules and settings into Claude Code. */
-function sourceLocalChanges(resources: Resource[], listed: boolean, surfaces: SurfaceCategory[] | undefined, applied: Map<string, SourceProjectionItem>, overlays: readonly string[]) {
+/** The Source demo projects sample rules and settings into Claude Code, with local items shadowing published ones. */
+function sourceLocalChanges(resources: Resource[], local: LocalItem[], listed: boolean, surfaces: SurfaceCategory[] | undefined, applied: Map<string, SourceProjectionItem>) {
   const rules = listed && (surfaces?.includes("rules") ?? true);
   const settings = listed && (surfaces?.includes("settings") ?? true);
-  const claudeClaims = overlays.map(parseKeyClaim).flatMap((claim) => claim?.harness === "claude-code" ? [claim.key] : []);
   const desired = new Map<string, SourceProjectionItem>();
-  for (const item of resources) {
-    if (item.change === "removed") continue;
-    let step: PlanItem;
-    let content: string;
-    if (rules && item.category === "rules") {
-      step = { resource: item.id, category: "rules", target: `~/.claude/${item.path}`, action: "write", reason: "Projects this machine's rule to Claude Code." };
-      content = JSON.stringify(item.detail);
-    } else if (settings && item.id === "settings/claude-code") {
-      step = { resource: item.id, category: "settings", target: "~/.claude/settings.json", action: "merge", reason: "Applies Canonical Folder keys that this machine lets Canonfig manage." };
-      // A Key Claim releases ownership even if every authored key in the file is claimed.
-      const keys = Object.entries(item.keys ?? {}).filter(([key]) => !claudeClaims.some((claim) => keyClaimCovers(claim, key)));
-      content = JSON.stringify(keys);
-    } else continue;
-    desired.set(item.id, { step, content });
+  if (rules) {
+    for (const rule of effectiveRules(resources, local)) {
+      const reason = rule.origin === "local"
+        ? "Projects this machine's local rule to Claude Code (shadows any published rule with the same name)."
+        : "Projects this machine's rule to Claude Code.";
+      const step: PlanItem = { resource: rule.id, category: "rules", target: `~/.claude/${rule.path}`, action: "write", reason };
+      desired.set(rule.id, { step, content: JSON.stringify({ origin: rule.origin, detail: rule.detail }) });
+    }
+  }
+  if (settings) {
+    const published = resources.find((item) => item.change !== "removed" && item.id === "settings/claude-code");
+    const localSettings = local.find((item) => item.id === "settings/claude-code");
+    if (published || localSettings) {
+      const merged = effectiveSettingsKeys(published?.keys, localSettings?.keys);
+      const keys = Object.entries(merged).sort(([a], [b]) => a.localeCompare(b));
+      const step: PlanItem = {
+        resource: "settings/claude-code",
+        category: "settings",
+        target: "~/.claude/settings.json",
+        action: "merge",
+        reason: "Applies Canonical Folder keys that this machine lets Canonfig manage.",
+      };
+      desired.set("settings/claude-code", { step, content: JSON.stringify(keys) });
+    }
   }
 
   const changes: { step: PlanItem; desired: SourceProjectionItem | null }[] = [];
@@ -288,16 +296,14 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   );
   const [backups, setBackups] = useState(true);
   const [local, setLocal] = useState<LocalItem[]>(() => (joined ? [] : followerSelf.local));
-  const [overlays, setOverlays] = useState<string[]>(() => (joined ? [] : followerSelf.overlays));
   const [watchEnabled, setWatchEnabled] = useState(false);
   const [appliedSourceItems, setAppliedSourceItems] = useState(() => new Map<string, SourceProjectionItem>());
   const claude = harnessRows.find((harness) => harness.id === "claude-code");
   const sourceChanges = useMemo(() => {
     // Local exclusion and temporary non-detection hold ownership. Unlisting retires it.
     if (role !== "source" || !claude || claude.excluded || (claude.listed && !claude.installed)) return [];
-    return sourceLocalChanges(resources, claude.listed, surfaces["claude-code"], appliedSourceItems, overlays);
-  }, [role, claude, resources, surfaces, appliedSourceItems, overlays]);
-  const sourceHasCollisions = role === "source" && unsettledCollisions(local, overlays, { resources, profile }).length > 0;
+    return sourceLocalChanges(resources, local, claude.listed, surfaces["claude-code"], appliedSourceItems);
+  }, [role, claude, resources, local, surfaces, appliedSourceItems]);
   const snapshots = fresh ? [] : seedSnapshots;
 
   // Follower state. One that just joined has downloaded revision 7 and applied nothing: no runs,
@@ -386,7 +392,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   const applyPlan = useCallback(() => {
     const local = role === "source";
     const current = followerCurrent.current;
-    if (local && (sourceHasCollisions || sourceChanges.length === 0 || (current.kind === "enrolled" && current.run.kind === "applying"))) return;
+    if (local && (sourceChanges.length === 0 || (current.kind === "enrolled" && current.run.kind === "applying"))) return;
     const started = sendFollower({
       kind: "apply", target: targetRevision,
       plan: local ? sourceChanges.map(({ step }) => step) : undefined,
@@ -424,12 +430,12 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       if (held) toast(`Revision ${targetRevision} applied, ${heldText}`, { description: `${held === 1 ? "It keeps" : "They keep"} your local edit.\nSee Sync for how to settle ${held === 1 ? "it" : "them"}.${next.evidence.humanAction ? "\nAlso sign in to the GitHub CLI." : ""}` });
       else toast.success(`Revision ${targetRevision} applied`, { description: next.evidence.humanAction ? "One step needs you: sign in to the GitHub CLI." : "This machine is up to date." });
     }, 140);
-  }, [role, sourceChanges, sourceHasCollisions, targetRevision, followerCurrent, sendFollower]);
+  }, [role, sourceChanges, targetRevision, followerCurrent, sendFollower]);
   useEffect(() => {
-    if (!watchEnabled || phase !== "plan" || sourceHasCollisions || sourceChanges.length === 0) return;
+    if (!watchEnabled || phase !== "plan" || sourceChanges.length === 0) return;
     const debounce = window.setTimeout(applyPlan, 500);
     return () => window.clearTimeout(debounce);
-  }, [applyPlan, phase, sourceChanges.length, sourceHasCollisions, watchEnabled]);
+  }, [applyPlan, phase, sourceChanges.length, watchEnabled]);
   const [followerSchedule] = useSharedState(followerScheduleKey);
   const [secretsRefresh] = useSharedState(secretsRefreshKey);
   const [serviceInstalled] = useSharedState(serviceInstalledKey);
@@ -453,7 +459,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     followerState: READY,
     profileStates: { items: READY, revisions: READY, skills: READY, secrets: READY },
     machineStates: { inventory: READY, enrollment: READY, setup: READY },
-    followerStates: { harnesses: READY, local: READY, schedule: READY, backups: READY, overlays: READY, tunnel: READY },
+    followerStates: { harnesses: READY, local: READY, schedule: READY, backups: READY, tunnel: READY },
     capabilities: { invitationCancel: true, selectiveScanWrite: true, serviceRestart: true, privateReviewDelete: true, simulatedTelemetry: true, profileWrite: true, enrollmentWrite: true, followerWrite: true },
     sourceMachine: machine,
     followerSelf,
@@ -529,8 +535,6 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     exportArchive,
     local,
     setLocal,
-    overlays,
-    setOverlays,
     kept,
     unenrollOpen,
     setUnenrollOpen,

@@ -9,7 +9,7 @@ import { readInvitationEnvelope } from "../../enrollment/invitation-envelope.ts"
 import { StateRepository } from "../../state/state-repository.service.ts";
 import {
   GuiEnrollInput, GuiEnrollmentTunnelInput, GuiInvitationInput, GuiInviteInput,
-  GuiRevokeInput, GuiSetupApplyInput, GuiSetupApproveInput, GuiSetupPlanInput,
+  GuiRevokeInput, GuiSetupApplyInput, GuiSetupPlanInput,
   GuiSetupStatus, GuiSourceLook, type GuiMachines,
 } from "../contract/enrollment.ts";
 import { GuiOperations } from "../operations.ts";
@@ -149,7 +149,6 @@ export const enrollmentRoutes = Effect.gen(function*() {
     })),
     queryRoute("/api/setup", () => setupStatus().pipe(Effect.flatMap(json))),
     mutationRoute("POST", "/api/setup/plan", GuiSetupPlanInput, (input) => setup.plan(input).pipe(Effect.flatMap(json))),
-    mutationRoute("POST", "/api/setup/approve", GuiSetupApproveInput, (input) => setup.approve(input).pipe(Effect.flatMap(json))),
     mutationRoute("POST", "/api/setup/apply", GuiSetupApplyInput, (input) => operations.start(
       setup.apply(input).pipe(Effect.flatMap(json)),
       () => setupStatus().pipe(Effect.flatMap((status) => json(status.planDigest === input.planDigest ? status : null))),

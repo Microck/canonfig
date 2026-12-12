@@ -21,14 +21,14 @@ import {
   CATEGORY_LABEL,
   DEMO,
   HARNESS_NAMES,
-  LOCAL_CATEGORIES,
+
   PLAIN,
   SECRETS_GROUP,
   itemPath,
   type AppendLocalCategory,
   type HarnessId,
   type ItemCategory,
-  type LocalCategory,
+
   type Resource,
 } from "@/shared/metadata";
 import { sharedKey, useSharedState, useWorkspace } from "./store";
@@ -365,13 +365,12 @@ function McpHarnessPicker({ value, onChange }: { value: string[]; onChange: (har
 }
 
 /**
- * What Profile → Defaults has saved: canonfig.jsonc `profile.name`, `scheduleDefault`, `local.allow` and
+ * What Profile → Defaults has saved: canonfig.jsonc `profile.name`, `scheduleDefault`, and
  * `local.appendLocal`. The page header reads the name from here too.
  */
 interface ProfileDefaults {
   name: string;
   schedule: Schedule | null;
-  localAllow: LocalCategory[];
   appendLocal: AppendLocalCategory[];
 }
 
@@ -391,7 +390,6 @@ function useProfileDefaults(which: "saved" | "published" = "saved") {
   return [value ?? {
     name: ws.profileName,
     schedule: ws.profileSchedule,
-    localAllow: ws.profile.localAllow,
     appendLocal: ws.profile.appendLocal,
   }, set] as const;
 }
@@ -401,7 +399,6 @@ function sameDefaults(a: ProfileDefaults, b: ProfileDefaults) {
   return (
     a.name === b.name &&
     scheduleDefaultOf(a.schedule) === scheduleDefaultOf(b.schedule) &&
-    LOCAL_CATEGORIES.every((c) => a.localAllow.includes(c) === b.localAllow.includes(c)) &&
     APPEND_LOCAL_CATEGORIES.every((c) => a.appendLocal.includes(c) === b.appendLocal.includes(c))
   );
 }
@@ -1451,22 +1448,20 @@ function GroupDetail({ group: g, onClose }: { group: Group; onClose: () => void 
 function DefaultsTab() {
   const ws = useWorkspace();
   const [demoSaved, setSaved] = useProfileDefaults();
-  const saved = ws.profileLive ? { name: ws.profileName, schedule: ws.profileSchedule, localAllow: ws.profile.localAllow, appendLocal: ws.profile.appendLocal } : demoSaved;
+  const saved = ws.profileLive ? { name: ws.profileName, schedule: ws.profileSchedule, appendLocal: ws.profile.appendLocal } : demoSaved;
   const [profileId, setProfileId] = useState(ws.profile.id);
   const [published, setPublished] = useProfileDefaults("published");
   const [name, setName] = useState(saved.name);
   const [schedule, setSchedule] = useState<Schedule>(saved.schedule ?? { cadence: "daily", days: [], time: "" });
   const [scheduleEnabled, setScheduleEnabled] = useState(!ws.profileLive || saved.schedule !== null);
-  const [localAllow, setLocalAllow] = useState<LocalCategory[]>(saved.localAllow);
   const [appendLocal, setAppendLocal] = useState<AppendLocalCategory[]>(saved.appendLocal);
   const [tried, setTried] = useState(false);
   const trimmed = name.trim();
   const nameError = tried && !trimmed ? "Enter a display name." : null;
   const scheduleProblem = scheduleEnabled ? scheduleError(schedule) : null;
   // Compares what Save would write, so day picks hidden under a daily cadence don't count as edits.
-  const dirty = profileId !== ws.profile.id || !sameDefaults({ name, schedule: scheduleEnabled ? schedule : null, localAllow, appendLocal }, saved);
+  const dirty = profileId !== ws.profile.id || !sameDefaults({ name, schedule: scheduleEnabled ? schedule : null, appendLocal }, saved);
   const { dialog: leaveDialog } = useLeaveGuard(dirty, "the profile defaults");
-  const allowed = LOCAL_CATEGORIES.filter((c) => localAllow.includes(c));
   const shared = APPEND_LOCAL_CATEGORIES.filter((c) => appendLocal.includes(c));
   return (
     <Body>
@@ -1476,9 +1471,9 @@ function DefaultsTab() {
           e.preventDefault();
           setTried(true);
           if (!trimmed || scheduleProblem) return;
-          const next = { name: trimmed, schedule, localAllow: allowed, appendLocal: shared };
+          const next = { name: trimmed, schedule, appendLocal: shared };
           if (ws.profileLive?.snapshot) {
-            const edits = [{ path: ["profile", "name"], value: trimmed }, ...(!ws.profile.id ? [{ path: ["profile", "id"], value: profileId }] : []), { path: ["scheduleDefault"], ...(scheduleEnabled ? { value: scheduleDefaultOf(schedule) } : {}) }, { path: ["local", "allow"], value: allowed }, { path: ["local", "appendLocal"], value: shared }];
+            const edits = [{ path: ["profile", "name"], value: trimmed }, ...(!ws.profile.id ? [{ path: ["profile", "id"], value: profileId }] : []), { path: ["scheduleDefault"], ...(scheduleEnabled ? { value: scheduleDefaultOf(schedule) } : {}) }, { path: ["local", "appendLocal"], value: shared }];
             if (await ws.profileLive.saveConfig(ws.profileLive.snapshot, edits)) toast.success("Defaults saved");
             return;
           }
@@ -1520,20 +1515,6 @@ function DefaultsTab() {
         {scheduleEnabled && <ScheduleFields idPrefix="def" value={schedule} onChange={setSchedule} />}
 
         <SectionLabel className="mt-6">
-          <Term label term="Local folder">What machines may add locally</Term>
-        </SectionLabel>
-        <p className="mb-3 text-sm text-pretty text-muted-foreground">Kinds a machine may add in <Mono>~/.canonfig/local</Mono>.</p>
-        <div className="grid gap-0.5 sm:grid-cols-2">
-          {LOCAL_CATEGORIES.map((c) => (
-            <Label key={c} htmlFor={`allow-${c}`} className="flex h-7 cursor-pointer items-center gap-2 text-base font-normal">
-              <Checkbox id={`allow-${c}`} checked={localAllow.includes(c)} onCheckedChange={(on) => setLocalAllow((prev) => (on ? [...prev, c] : prev.filter((x) => x !== c)))} />
-              {CATEGORY_LABEL[c].label}
-              <span className="font-mono text-xs text-faint">{c}</span>
-            </Label>
-          ))}
-        </div>
-
-        <SectionLabel className="mt-6">
           <Term label term="Append-local">What machines keep of their own</Term>
         </SectionLabel>
         <p className="mb-3 text-sm text-pretty text-muted-foreground">
@@ -1564,7 +1545,6 @@ function DefaultsTab() {
               setSchedule(saved.schedule ?? { cadence: "daily", days: [], time: "" });
               setScheduleEnabled(!ws.profileLive || saved.schedule !== null);
               setProfileId(ws.profile.id);
-              setLocalAllow(saved.localAllow);
               setAppendLocal(saved.appendLocal);
               setTried(false);
             }}

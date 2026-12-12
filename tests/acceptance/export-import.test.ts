@@ -70,7 +70,6 @@ const sourceHome = (): string => {
     harnesses: ["codex"],
     mcp: { docs: { transport: "streamable-http", url: "https://example.invalid/mcp", headers: { Authorization: { fromEnv: "DOCS_TOKEN" } } } },
     hooks: [{ id: "format", event: "after_tool", run: ["hooks/format.sh"], timeoutMs: 5000 }],
-    local: { allow: ["rules"] },
   }, undefined, 2)}\n`);
   write(join(folder, "AGENTS.md"), "# Global instructions\n");
   write(join(folder, "rules", "style.md"), "---\ndescription: Style\n---\nUse two spaces.\n");
@@ -462,13 +461,12 @@ describe("canonfig export and import", () => {
     expect(existsSync(join(target, ".agents"))).toBe(false);
   }, 180_000);
 
-  it("carries authored resources, files/, Local Overlays and key claims, and resource projections an import accepts", () => {
+  it("carries authored resources, files/, local overrides and exclusions, and resource projections an import accepts", () => {
     const source = newHome();
     const folder = join(source, ".canonfig");
     write(join(folder, "canonfig.jsonc"), `${JSON.stringify({
       version: 1,
       harnesses: [],
-      local: { allow: ["rules"] },
       resources: {
         gitconfig: { kind: "file", target: "~/.gitconfig", source: "files/gitconfig" },
         team: { kind: "file", target: "~/notes/TEAM.md", source: "files/TEAM.md", policy: "append-local" },
@@ -481,7 +479,7 @@ describe("canonfig export and import", () => {
     write(join(folder, "files", "scripts", "build.sh"), "#!/bin/sh\nexit 0\n", 0o755);
     write(join(folder, "rules", "style.md"), "---\ndescription: Style\n---\nUse two spaces.\n");
     write(join(folder, "local", "rules", "style.md"), "---\ndescription: Style\n---\nUse tabs here.\n");
-    write(join(folder, "local", "local.jsonc"), `${JSON.stringify({ overlays: ["rules/style", "settings/codex#model"] })}\n`);
+    write(join(folder, "local", "local.jsonc"), `${JSON.stringify({ settings: { codex: { model: "local-model" } }, exclusions: { mcp: ["codex"] } })}\n`);
     write(join(source, "notes", "TEAM.md"), "My own notes.\n");
     write(join(source, ".config", "tool", "settings.json"), JSON.stringify({ theme: "dark" }));
     const applied = invoke(source, ["sync", "--apply"]);
@@ -515,13 +513,10 @@ describe("canonfig export and import", () => {
       expect(readFileSync(join(target, ".canonfig", ...path.split("/"))).equals(readFileSync(join(folder, ...path.split("/")))), path).toBe(true);
     }
     expect(existsSync(join(target, ".gitconfig"))).toBe(false);
-    // The overlay and the key claim arrive as this machine's own decisions.
-    const overlays = invoke(target, ["overlay", "list"]);
-    expect(overlays.status, overlays.stdout + overlays.stderr).toBe(0);
-    expect(overlays.envelope.data.overlays).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "item", item: "rules/style", local: true, published: true }),
-      expect.objectContaining({ kind: "claim", item: "settings/codex#model" }),
-    ]));
+    // Local overrides and exclusions arrive as this machine's own decisions.
+    const mcpStatus = invoke(target, ["local", "mcp", "status"]);
+    expect(mcpStatus.status, mcpStatus.stdout + mcpStatus.stderr).toBe(0);
+    expect(mcpStatus.envelope.data).toMatchObject({ preservedMcpHarnesses: ["codex"] });
     // The next sync projects the imported resources.
     const synced = invoke(target, ["sync", "--apply"]);
     expect(synced.status, synced.stdout + synced.stderr).toBe(0);

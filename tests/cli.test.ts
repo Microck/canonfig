@@ -89,7 +89,6 @@ const recordingLayers = (
     synchronize: synchronize ?? ((input) => invoke("sync", input)),
     restore: (input) => invoke("restore", input),
     harnesses: (input) => invoke("harnesses", input),
-    overlays: (input) => invoke("overlays", input),
     localPreservation: (input) => invoke("local.preservation", input),
     status: (input) => invoke("status", input),
     setAgentPolicy: (input) => invoke("agent.policy.set", input),
@@ -111,7 +110,6 @@ const recordingLayers = (
   };
   const setup: SetupCommandsService = {
     plan: (input) => invoke("setup.plan", input),
-    approve: (input) => invoke("setup.approve", input),
     apply: () => invoke("setup.apply"),
     status: () => invoke("setup.status"),
   };
@@ -219,7 +217,6 @@ describe("typed CLI command boundary", () => {
       "--intent",
       "prepare source",
     ], "setup.plan"],
-    [["setup", "approve", "--approver", "operator"], "setup.approve"],
     [["setup", "apply"], "setup.apply"],
     [["setup", "status"], "setup.status"],
     [["schedule", "set", "daily@00:00"], "schedule.set"],
@@ -961,8 +958,6 @@ it("routes an explicit plan digest and the global noninteractive flag", () => {
   expect(evaluateCli(["--no-input", "sync", "--apply", "--expect-plan", digest]))
     .toMatchObject({ command: { mode: "apply", expectedPlanDigest: digest, noInput: true } });
   expect(evaluateCli(["sync", "--plan", "--expect-plan", digest])).toMatchObject({ _tag: "InvalidInput" });
-  expect(evaluateCli(["setup", "--no-input", "approve", "--approver", "dana", "--expect-plan", digest]))
-    .toMatchObject({ command: { _tag: "SetupApprove", planDigest: digest } });
   expect(evaluateCli(["setup", "apply", "--expect-plan", digest, "--no-input"]))
     .toMatchObject({ command: { _tag: "SetupApply", planDigest: digest } });
   expect(evaluateCli(["agent", "harness", "custom", "--executable", "/opt/agent", "--argument", "--", "--no-input"]))

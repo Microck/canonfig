@@ -12,7 +12,7 @@ process.once("SIGINT", stop);
 const stopped = new Promise((resolve) => shutdown.signal.addEventListener("abort", resolve, { once: true }));
 
 const outDir = await mkdtemp(join(tmpdir(), "canonfig-browser-"));
-const localItems = { items: [], config: {}, settingsFiles: {}, canonicalConfig: { local: { allow: ["instructions"] } } };
+const localItems = { items: [], config: {}, settingsFiles: {}, canonicalConfig: {} };
 let pending;
 
 function json(response, status, data) {
@@ -34,8 +34,6 @@ const fixture = {
           return json(response, 200, localItems);
         case "GET /api/harnesses":
           return json(response, 200, { folder: outDir, configured: true, listed: [], excluded: [], detected: [], notInstalled: [], snapshots: 0, harnesses: [] });
-        case "GET /api/local/overlays":
-          return json(response, 200, {});
         case "PUT /api/local/items":
           request.resume();
           request.on("end", () => { pending = response; });

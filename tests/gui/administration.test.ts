@@ -198,31 +198,15 @@ it("reads fresh enrolled Follower settings, saves them, and preserves malformed 
   const enrolled = follower.invoke(["follower", "enroll", "--stdin", "--name", "admin-follower"], readFileSync(invitation, "utf8"));
   expect(enrolled.status, enrolled.stderr).toBe(0);
   const api = await start(follower.env);
-  expect(await api("/api/local/overlays")).toEqual({
-    status: 200, body: { configured: false, overlays: [], pending: [] },
-  });
   expect(await api("/api/local/items")).toMatchObject({
     status: 200, body: { items: [], config: {}, canonicalConfig: {}, settingsFiles: { codex: { owned: ["mcp_servers"] } } },
   });
-  const localDirectory = join(follower.home, ".canonfig", "local");
-  mkdirSync(localDirectory, { recursive: true });
-  const localConfig = join(localDirectory, "local.jsonc");
-  writeFileSync(localConfig, JSON.stringify({ overlays: ["rules/pending"] }));
-  expect(await api("/api/local/overlays")).toEqual({
-    status: 200, body: { configured: false, overlays: [], pending: ["rules/pending"] },
-  });
-  writeFileSync(localConfig, "{");
-  expect((await api("/api/local/overlays")).status).not.toBe(200);
-  rmSync(localConfig);
   const mirror = join(follower.home, ".canonfig", "canonfig.jsonc");
   writeFileSync(mirror, "{");
-  for (const path of ["/api/local/overlays", "/api/local/items"]) {
-    const failed = await api(path);
-    expect(failed.status).not.toBe(200);
-    expect(failed.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
-  }
+  const failed = await api("/api/local/items");
+  expect(failed.status).not.toBe(200);
+  expect(failed.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   writeFileSync(mirror, JSON.stringify({ version: 1, harnesses: [] }));
-  expect(await api("/api/local/overlays")).toEqual({ status: 200, body: { overlays: [] } });
   expect(await api("/api/agent/policy")).toEqual({ status: 200, body: "deterministic-only" });
   const initialHarness = await api("/api/agent/harness");
   expect(initialHarness).toEqual({ status: 200, body: { configured: false } });

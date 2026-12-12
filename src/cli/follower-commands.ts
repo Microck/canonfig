@@ -78,10 +78,7 @@ export interface HarnessesInput {
   readonly change?: { readonly action: "include" | "exclude"; readonly harness: TargetId } | undefined;
 }
 
-export interface OverlaysInput {
-  /** `set` or `remove` one `<category>/<name>`; absent lists the overlays. */
-  readonly change?: { readonly action: "set" | "remove"; readonly item: string } | undefined;
-}
+
 
 export interface DoctorCommandInput {
   readonly noInput: boolean;
@@ -138,10 +135,7 @@ export interface FollowerCommandsService {
   readonly harnesses: (
     input: HarnessesInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
-  /** List this machine's Local Overlays, or set or remove one in `local/local.jsonc`. */
-  readonly overlays: (
-    input: OverlaysInput,
-  ) => Effect.Effect<CliPayload, CliCommandFailure>;
+
   readonly localPreservation: (
     change?: LocalPreservationChange,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;

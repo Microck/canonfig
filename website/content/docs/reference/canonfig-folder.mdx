@@ -45,7 +45,7 @@ it.
 | `.backups/` | No | Takeover snapshots, of harnesses and of folder entries `canonfig import --replace` replaced. See [Restore a harness from a backup](/docs/how-to/restore-from-a-backup). |
 | `.runtime/` | No | `hook-runner.mjs`, which every projected hook calls. |
 | `state.sqlite` | No | Enrollment, Profile Revisions, run journal, Applied Resource Records, and the export and import journal. |
-| `setup.json` | No | The `canonfig setup` plan, approval, and progress. |
+| `setup.json` | No | The `canonfig setup` plan and apply results. |
 | `canonfig.log` | No | The command log. |
 | `installers/` | No | Installer bindings. |
 | `skills-sources.json` | No | Where tracked upstream skills came from. |
@@ -103,7 +103,7 @@ authored items; see [Enrollment](#enrollment).
   "credentials": { "docs-token": { "reference": "DOCS_MCP_TOKEN" } },
   "groups": { "work": ["mcp/docs"] },
   "scheduleDefault": "daily@09:00",
-  "local": { "allow": ["skills", "mcp", "settings"] }
+  "local": { "appendLocal": ["instructions", "skills"] }
 }
 ```
 
@@ -123,7 +123,7 @@ does not list is an error, so a typo fails instead of being ignored.
 | `credentials` | No | object: id to `{ "reference": string }` | A credential each Follower Machine must already hold, by name. The value never leaves the Follower Machine. |
 | `groups` | No | object: group name to array of item references | Items only Follower Machines in that Follower Group receive. See [Groups](#groups). |
 | `scheduleDefault` | No | `daily@HH:mm` or `weekly:Mon,Thu@HH:mm` | A suggested schedule. Sync never installs it; a Follower Machine accepts it with `canonfig schedule set --default`. |
-| `local` | No | `{ "allow"?: array, "appendLocal"?: array }` | `allow`: which categories machines may add in `local/`: any of `instructions`, `rules`, `skills`, `agents`, `commands`, `mcp`, `settings`. `appendLocal`: `instructions`, `skills`, or both; those harness outputs keep each machine's own text and skills (see [Keep a machine's own instructions and skills](/docs/how-to/keep-local-content)). Default: none. |
+| `local` | No | `{ "appendLocal"?: array }` | `appendLocal`: `instructions`, `skills`, or both; those harness outputs keep each machine's own text and skills (see [Keep a machine's own instructions and skills](/docs/how-to/keep-local-content)). Default: none. |
 | `resources` | No | object: id to resource | Files, directories, and config keys outside every harness. A `config` resource's key values can hold `{ "fromSecret": name }`. See [Manage files outside the harnesses](/docs/how-to/manage-files-outside-harnesses). |
 
 Names used as object keys (MCP servers, hook ids, tools, credentials, groups)
@@ -161,8 +161,8 @@ a harness that no longer receives it, subject to the usual drift checks and
 local preservation settings.
 
 The field also works in `local/local.jsonc` for locally authored servers.
-A Local Overlay replaces the published server's entire declaration,
-including its harness list.
+A local server with the same name automatically shadows the published server's
+entire declaration, including its harness list.
 
 A harness that cannot express a field, or the `sse` transport, gets a warning
 in the plan naming the server; Canonfig does not write the field somewhere
@@ -183,15 +183,15 @@ shared-secret reference:
 `fromSecret` uses the same name as `canonfig secrets set`: 1 to 128 characters,
 starting with a letter or digit, followed by letters, digits, `.`, `_`, `:`,
 or `-`. It cannot have a default or be combined with `fromEnv`. Both
-`canonfig.jsonc` and allowed `local/local.jsonc` MCP entries accept it.
+`canonfig.jsonc` and `local/local.jsonc` MCP entries accept it.
 A `config` resource accepts it in its key values too: sync writes the value
 into the target file and keeps that file private to its owner. See
 [Put a shared secret in a config file](/docs/how-to/manage-files-outside-harnesses#put-a-shared-secret-in-a-config-file).
 
 If any value uses `fromSecret` and the entry omits `proxy`, every harness receives a stdio command for
 `canonfig mcp run <name>`, bound to the absolute installed Node executable and
-CLI entrypoint. The launcher reads this machine's applied folder, honors its
-local allowlist and explicit overlays, and resolves credentials only at launch.
+CLI entrypoint. The launcher reads this machine's applied folder, applies local
+items that shadow published names, and resolves credentials only at launch.
 It bridges remote servers through pinned `mcp-remote@0.16.6`, using an installed
 `npx` JavaScript entrypoint with the same Node executable. If npm is unavailable,
 install it for that Node installation before restarting the server.
@@ -364,31 +364,16 @@ takes these keys:
 | --- | --- | --- |
 | `mcp` | object: name to [MCP server](#mcp-servers) | MCP servers only this machine adds. |
 | `settings` | object: harness id to object of key path to value | Settings keys only this machine adds. |
-| `excludeHarnesses` | array of harness ids | Harnesses this machine never projects, even when listed. `canonfig harnesses exclude` and `canonfig restore` edit it. |
-| `excludeResources` | array of resource ids | Authored resources this machine never projects. `canonfig restore` adds the ones it gives back. |
-| `excludeSkills` | array of skill names | Skill directories this machine keeps local in every harness, including shared skills. Requires Source `local.appendLocal` to include `skills`. Excluded skills are not written, checked, or deleted, even if previously managed. Source copies can remain in the canonical mirror. Removing an exclusion does not adopt a local copy; overlapping local content stops sync. Use `canonfig local skills list`, `add <name>`, or `remove <name>`, or **Kept on this machine** in the machine-local settings page. |
-| `preserveMcp` | boolean or non-empty array of harness ids | `true` keeps every harness's native MCP configuration outside projection on this machine. Omit it or set it to `false` to project MCP according to each server's harness scope. An array such as `["codex"]` preserves only those harnesses; the rest use normal projection. Unknown ids and empty arrays are rejected. Native options the canonical format cannot represent stay untouched, including on later Source additions. Other settings still follow the Source. Use `canonfig local mcp status`, `preserve` or `project` with repeatable `--harness <id>`, or **Native MCP** under **Kept on this machine** in the browser. Preserved is not disabled or verified connectivity. |
-| `overlays` | array of `<category>/<name>` or `settings/<harness>#<key>` | Local Overlays: published items this machine's local item replaces. Key claims: settings keys Canonfig never writes, removes, or checks on this machine, while the other keys of that settings file follow the Source. `canonfig overlay set` and `remove` edit it. See [Replace a published item on one machine](/docs/how-to/use-local-overlays). |
+| `exclusions` | object: `{ harnesses?, resources?, skills?, mcp? }` | Machine-local exclusions. `harnesses`: harness ids never projected on this machine (`canonfig harnesses exclude` and `canonfig restore` edit it). `resources`: authored resource ids never projected (`canonfig restore` adds resources it gives back). `skills`: skill directories kept local in every harness (requires Source `local.appendLocal` to include `skills`; use `canonfig local skills list`, `add <name>`, or `remove <name>`). `mcp`: `true` or a non-empty array of harness ids whose native MCP configuration stays outside projection (use `canonfig local mcp status`, `preserve`, or `project`). |
 | `backups` | boolean | `false` turns harness takeover snapshots off on this machine; `canonfig import --replace` still snapshots the folder entries it replaces. Default `true`. |
 
-The Source Machine decides which categories local items may add, with
-`local.allow` in `canonfig.jsonc`. A local category that `local.allow` does not
-name is skipped and reported in the plan:
-
-> local/skills/ is not admitted by canonfig.jsonc local.allow and was not projected
-
-`excludeHarnesses` and `backups` always apply: a Source Machine cannot turn
-off a Follower Machine's exclusions or backups. On the Source Machine itself,
-`local.allow` applies the same way. See
+Local items always load on both Source and Follower Machines. A local rule,
+skill, subagent, command, or MCP server with the same name as a published item
+automatically shadows the published item on this machine, and a local setting
+key overrides overlapping published keys while leaving other published keys
+intact. Sync plans emit an informational `LOCAL_SHADOWS_PUBLISHED` diagnostic
+for every shadowed item or setting key. See
 [Add items only one machine uses](/docs/how-to/add-machine-local-items).
-
-A local item with the same name as a published one stops the run with Human
-Action Required (exit 3), because Canonfig will not choose between them:
-
-| Message | Fix |
-| --- | --- |
-| `<path>: local <kind> <name> has the same name as a published one; rename or remove one of them, or let yours replace it on this machine with 'canonfig overlay set <category>/<name>'` (kind is `rule`, `skill`, `agent`, `command`, or `MCP server`) | Rename the local item, ask the Source Machine to drop the published one, or set a Local Overlay. |
-| `<path>: local setting <harness> <key> overlaps published setting <key>; remove one of them, or let yours replace it on this machine with 'canonfig overlay set settings/<harness>'` | Remove the local key, or set a Local Overlay. |
 
 ## Enrollment
 

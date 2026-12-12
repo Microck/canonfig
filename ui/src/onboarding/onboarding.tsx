@@ -234,7 +234,7 @@ export interface FollowerSetup {
   tunnel: boolean;
   /** Whether the profile's default schedule was set. False leaves the machine without a schedule. */
   schedule: boolean;
-  /** Harnesses the Source lists that this machine excludes (local/local.jsonc `excludeHarnesses`). */
+  /** Harnesses the Source lists that this machine excludes (local/local.jsonc `exclusions.harnesses`). */
   excluded: HarnessId[];
 }
 
@@ -553,7 +553,6 @@ function Wizard({
   onFinish,
   blocked = false,
   onBlocked,
-  awaitingApproval = false,
   busy = false,
   done,
   wide = false,
@@ -571,7 +570,6 @@ function Wizard({
   onFinish: () => void;
   blocked?: boolean;
   onBlocked?: () => void;
-  awaitingApproval?: boolean;
   busy?: boolean;
   done?: ReactNode;
   wide?: boolean;
@@ -618,7 +616,7 @@ function Wizard({
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy || done || awaitingApproval) return;
+    if (busy || done) return;
     if (blocked) {
       const form = event.currentTarget;
       // Errors already on screen shake once, so a repeated Continue visibly registers.
@@ -700,7 +698,7 @@ function Wizard({
                 </span>
               </Button>
             ) : (
-              <Button type="submit" variant={awaitingApproval ? "ghost" : "secondary"} className="min-w-24" disabled={busy || awaitingApproval}>
+              <Button type="submit" variant="secondary" className="min-w-24" disabled={busy}>
                 Continue
               </Button>
             )}
@@ -884,24 +882,21 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
     <Wizard
       role="source"
       title={`Make ${data.hostname} the Source`}
-      steps={live ? ["Profile", "AI tools", "Import", "Approve", "Create"] : SOURCE_STEPS}
+      steps={live ? ["Profile", "AI tools", "Import", "Create"] : SOURCE_STEPS}
       step={step}
       wide={step === SOURCE_STEP.import}
       onStep={(s) => {
         setTried(false);
         if (live && s === SOURCE_STEP.harnesses && step === SOURCE_STEP.profile) void live.planSetup(undefined, skipReading ? [] : undefined, () => setStep(s));
         else if (live && s === SOURCE_STEP.import && step === SOURCE_STEP.harnesses) void live.planSetup(selected, skipReading ? [] : undefined, () => setStep(s));
-        else if (live && s === SOURCE_STEP.service && step === SOURCE_STEP.import) void live.planSetup(selected, imported, () => setStep(s));
-        // Continue on Approve is the approval itself: record it, then move to Create.
-        else if (live && s === SOURCE_STEP.create && !live.approved) void live.approveSetup(() => setStep(s));
+        else if (live && s === 3 && step === SOURCE_STEP.import) void live.planSetup(selected, imported, () => setStep(s));
         else setStep(s);
       }}
       onBack={onBack}
-      finalLabel={live?.sourceState.kind === "needs-human-action" ? "Resume approved setup" : `Make ${data.hostname} the Source`}
+      finalLabel={live?.sourceState.kind === "needs-human-action" ? "Retry setup" : `Make ${data.hostname} the Source`}
       busyLabel="Creating…"
       blocked={(step === SOURCE_STEP.import && skillConflict !== undefined)
-        || (live ? !live.approved && step === SOURCE_STEP.create : (step === SOURCE_STEP.profile && !name.trim()) || (step === SOURCE_STEP.service && !portValid))}
-      awaitingApproval={!!live && step === SOURCE_STEP.service && !live.approved && !live.approver.trim()}
+        || (!live && ((step === SOURCE_STEP.profile && !name.trim()) || (step === SOURCE_STEP.service && !portValid)))}
       onBlocked={() => {
         setTried(true);
         // The port lives under Advanced; its error must be visible.
@@ -935,7 +930,7 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
     >
       {live?.state.error && <ErrorNotice error={live.state.error} title="Setup could not continue" recovery="Follow the instructions above, then reload setup status before continuing. To review a new plan, go Back to machine choice and choose Source again." />}
       {(live?.sourceState.kind === "observation-lost" || live?.sourceState.kind === "failed") && <div className="space-y-2"><p>Setup could not finish or refresh its status. Reload setup status to check what has already completed before continuing.</p><Button type="button" variant="outline" onClick={live.reloadStatus}>Reload setup status</Button></div>}
-      {live?.sourceState.kind === "needs-human-action" && <p role="status">Setup needs your help. Follow the instructions in the setup details below, then resume the approved setup.</p>}
+      {live?.sourceState.kind === "needs-human-action" && <p role="status">Setup could not finish. Follow the instructions in the setup details below, then retry setup.</p>}
       {step === SOURCE_STEP.profile && (
         <div className="space-y-5">
           <p className="leading-relaxed text-muted-foreground">
@@ -1002,7 +997,7 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
           </label>}
         </div>
       )}
-      {step === SOURCE_STEP.service && (live ? <><SetupEvidence controller={live} view="approve" />{tried && !live.approved && <FieldError>Enter your name and approve this plan before continuing.</FieldError>}</> :
+      {step === SOURCE_STEP.service && !live && (
         <div className="space-y-5">
           <p className="leading-relaxed text-muted-foreground">
             Other machines need a connection to {data.hostname} to copy its setup. Choose when the Source service runs. They connect through SSH, a secure connection you configure when each machine joins.
@@ -1043,9 +1038,9 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
           </Collapsible>
         </div>
       )}
-      {step === SOURCE_STEP.create && (
+      {(live ? step === 3 : step === SOURCE_STEP.create) && (
         <div>
-          {live ? <SetupEvidence controller={live} view="create" /> : progress === null ? (
+          {live ? <SetupEvidence controller={live} /> : progress === null ? (
             <>
               <p className="mb-3 leading-relaxed text-muted-foreground">Review what Canonfig will create on {data.hostname}, then make it the Source.</p>
               <ul className="space-y-2">

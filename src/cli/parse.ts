@@ -20,7 +20,7 @@ import { ExecutableAuthorizationSchema } from "../domain/synchronization.ts";
 import type { EnrollmentInvitationGrant } from "../enrollment/enrollment.types.ts";
 import { sourceEndpointUrl } from "../enrollment/tailnet.ts";
 import { guiHostProblem, guiOrigin } from "../gui/server.ts";
-import { keptLocalSkillName, parseOverlay } from "../projection/folder.ts";
+import { keptLocalSkillName } from "../projection/folder.ts";
 import { TARGET_IDS, type TargetId } from "../projection/model.ts";
 import {
   defaultScheduleRunTimeoutMilliseconds,
@@ -442,17 +442,7 @@ const evaluateWatchCommand = ({ arguments_, format }: AreaContext): CliOutcome =
   }
 };
 
-const evaluateOverlayCommand = ({ action, rest, format }: AreaContext): CliOutcome => {
-  const options = parseOptions(rest, new Set(), new Set());
-  const [item, ...extra] = options.positionals;
-  if (action === "list" && item === undefined) return command({ _tag: "Overlays" }, format);
-  if ((action !== "set" && action !== "remove") || item === undefined || extra.length > 0) {
-    return invalid("Usage: canonfig overlay list | canonfig overlay set|remove <category>/<name> | canonfig overlay set|remove settings/<harness>#<key>");
-  }
-  const parsed = parseOverlay(item);
-  if (parsed.kind === "invalid") return invalid(parsed.reason);
-  return command({ _tag: "Overlays", change: { action, item } }, format);
-};
+
 
 const evaluateLocalCommand = ({ arguments_, format }: AreaContext): CliOutcome => {
   const options = parseOptions(arguments_.slice(1), new Set(["--harness"]), new Set());
@@ -606,19 +596,10 @@ const evaluateSetupCommand = ({ action, rest, format }: AreaContext): CliOutcome
       ? { _tag: "SetupApply", planDigest: one(options, "--expect-plan") }
       : { _tag: "SetupStatus" }, format);
   }
-  if (action === "approve") {
-    const options = parseOptions(rest, new Set(["--approver", "--expect-plan"]), new Set());
-    if (options.positionals.length > 0) return invalid("setup approve accepts only named options");
-    return command({
-      _tag: "SetupApprove",
-      planDigest: one(options, "--expect-plan"),
-      approver: one(options, "--approver", true)!,
-    }, format);
-  }
   if (action === "plan") {
     const options = parseOptions(
       rest,
-      new Set(["--role", "--scope", "--mode", "--file", "--intent", "--harness", "--import"]),
+      new Set(["--role", "--scope", "--file", "--intent", "--harness", "--import"]),
       new Set(["--import-all", "--no-import"]),
     );
     if (options.positionals.length > 0) return invalid("setup plan accepts only named options");
@@ -631,7 +612,6 @@ const evaluateSetupCommand = ({ action, rest, format }: AreaContext): CliOutcome
       _tag: "SetupPlan",
       role: one(options, "--role", true)!,
       scope: one(options, "--scope") ?? "full",
-      mode: one(options, "--mode"),
       files: options.values.get("--file") ?? [],
       intent: one(options, "--intent"),
       harnesses: options.values.get("--harness"),
@@ -791,7 +771,7 @@ const evaluateScheduleCommand = ({ action, rest, format }: AreaContext): CliOutc
   return invalid(`Unknown schedule command: ${action ?? ""}`);
 };
 
-const commandGroups = new Set(["source", "follower", "profile", "overlay", "tunnel", "setup", "agent", "schedule"]);
+const commandGroups = new Set(["source", "follower", "profile", "tunnel", "setup", "agent", "schedule"]);
 
 const areaEvaluators = new Map<string, (context: AreaContext) => CliOutcome>([
   ["ui", evaluateUiCommand],
@@ -800,7 +780,6 @@ const areaEvaluators = new Map<string, (context: AreaContext) => CliOutcome>([
   ["profile", evaluateProfileCommand],
   ["sync", evaluateSyncCommand],
   ["watch", evaluateWatchCommand],
-  ["overlay", evaluateOverlayCommand],
   ["local", evaluateLocalCommand],
   ["restore", evaluateRestoreCommand],
   ["export", evaluateExportCommand],

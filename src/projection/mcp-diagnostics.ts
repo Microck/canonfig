@@ -25,17 +25,15 @@ import { TARGET_IDS, type McpServer, type SecretValue, type StoredSecretReferenc
  * `mcp-config` probe) so CLI and GUI surface identical warnings.
  */
 export interface McpDiagnosticInput {
-  /** Listed harnesses in `canonfig.jsonc` minus local `excludeHarnesses`. */
+  /** Listed harnesses in `canonfig.jsonc` minus local `exclusions.harnesses`. */
   readonly harnesses: ReadonlyArray<TargetId>;
   /** Harnesses whose native MCP configuration is preserved via `local/local.jsonc`. */
   readonly preserveMcp: ReadonlySet<TargetId>;
   /** Published MCP entries from `canonfig.jsonc`, including `enabled: false`. */
   readonly publishedMcp: Readonly<Record<string, FolderMcpServer>>;
-  /** Admitted local MCP entries from `local/local.jsonc` (when `local.allow` admits `mcp`). */
+  /** Local MCP entries from `local/local.jsonc`. */
   readonly localMcp: Readonly<Record<string, FolderMcpServer>>;
-  /** All local MCP entries in `local/local.jsonc`, even when not admitted, for plaintext secret checks. */
-  readonly rawLocalMcp: Readonly<Record<string, FolderMcpServer>>;
-  /** Effective enabled MCP servers after merging published and admitted local overlays, sorted by name. */
+  /** Effective enabled MCP servers after merging published and local overrides, sorted by name. */
   readonly effectiveMcp: ReadonlyArray<readonly [string, McpServer]>;
   /** Declared tool entries from `canonfig.jsonc` (`tools.<id>`). */
   readonly tools: Readonly<Record<string, FolderTool>>;
@@ -284,7 +282,7 @@ export const diagnoseMcpConfiguration = Effect.fn("Projection.diagnoseMcpConfigu
     diagnostics.push({
       level: "warning",
       code: "MCP_PRESERVE_ACTIVE",
-      message: `preserveMcp is active for ${scope} in local/local.jsonc; native MCP configs will not sync. Run '${command}' to resume.`,
+      message: `exclusions.mcp is active for ${scope} in local/local.jsonc; native MCP configs will not sync. Run '${command}' to resume.`,
     });
   }
 
@@ -303,7 +301,7 @@ export const diagnoseMcpConfiguration = Effect.fn("Projection.diagnoseMcpConfigu
       diagnostics.push({
         level: "warning",
         code: "MCP_OVERLAY_DISABLED",
-        message: `local/local.jsonc disables published cross-platform MCP server '${name}'; remove the local override or run 'canonfig overlay remove mcp/${name}' to restore it.`,
+        message: `local/local.jsonc disables published cross-platform MCP server '${name}'; remove the local entry in local/local.jsonc to restore it.`,
       });
     }
 
@@ -338,15 +336,15 @@ export const diagnoseMcpConfiguration = Effect.fn("Projection.diagnoseMcpConfigu
         diagnostics.push({
           level: "warning",
           code: "MCP_OVERLAY_DROPPED_SECRET",
-          message: `local/local.jsonc overlay for MCP server '${name}' drops fromSecret binding for ${dropped.kind} field(s) ${dropped.fields.join(", ")} declared in canonfig.jsonc; restore fromSecret or remove the overlay.`,
+          message: `local/local.jsonc override for MCP server '${name}' drops fromSecret binding for ${dropped.kind} field(s) ${dropped.fields.join(", ")} declared in canonfig.jsonc; restore fromSecret or remove the local entry.`,
         });
       }
     }
   }
 
   // 3b. Plaintext credential values in local/local.jsonc MCP headers or env (never echo values)
-  for (const name of Object.keys(input.rawLocalMcp).sort(byName)) {
-    const localServer = input.rawLocalMcp[name]!;
+  for (const name of Object.keys(input.localMcp).sort(byName)) {
+    const localServer = input.localMcp[name]!;
     const kind = localServer.transport === "stdio" ? "env" : "headers";
     const table = localServer.transport === "stdio" ? (localServer.env ?? {}) : (localServer.headers ?? {});
     const flagged: Array<string> = [];

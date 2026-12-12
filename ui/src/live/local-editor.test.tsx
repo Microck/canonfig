@@ -40,7 +40,7 @@ async function fixture(category: LocalCategory = "skills", existing = false) {
   const save = async (body: unknown) => (await fetch(origin, { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } })).ok;
   const item: LocalItem | null = existing ? category === "mcp" || category === "settings" ? { id: `${category}/example`, path: `${category}/example`, category, summary: "" } : { id: "skills/example", path: "skills/example", category: "skills", summary: "" } : null;
   const live: FollowerLive = {
-    action: { loading: false, error: null }, operation: null, operationName: "", allowed: [category, ...["instructions", "skills", "mcp", "settings"].filter((entry): entry is LocalCategory => entry !== category)],
+    action: { loading: false, error: null }, operation: null, operationName: "",
     command: { kind: "Idle" }, canApply: false, resumeObservation: unexpected,
     local: { items: [{ path: "local.jsonc", digest: "config-digest", files: [] }, ...(existing ? [{ path: "skills/example", digest: "item-digest", files: [
       { path: "skills/example/SKILL.md", base64: "b3JpZ2luYWw=", executable: false, digest: "text-digest" },
@@ -56,6 +56,7 @@ async function fixture(category: LocalCategory = "skills", existing = false) {
   document.body.append(container);
   const root = createRoot(container);
   await act(async () => { root.render(<TooltipProvider><LocalAuthoringEditor live={live} item={item} onClose={() => { closed++; }} /></TooltipProvider>); });
+  if (!existing && category !== "instructions") await input("local-kind", category);
   return {
     container, writes, pending, get closed() { return closed; },
     async refresh(local: NonNullable<FollowerLive["local"]>) {

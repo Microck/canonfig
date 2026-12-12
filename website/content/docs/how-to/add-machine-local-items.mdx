@@ -9,36 +9,17 @@ and never replaced by a sync. Use the local folder for a skill you only need at
 work, an MCP server that only runs on one machine, or a setting that differs on
 a laptop.
 
-## Before you start
+## How local items combine with published ones
 
-- The Source Machine decides which kinds of local items any machine may add,
-  with `local.allow` in its `~/.canonfig/canonfig.jsonc`. Local items of a kind
-  it does not allow are reported and not projected.
-- A local rule, skill, subagent, command, or MCP server cannot have the name
-  of a published one, and a local setting cannot overlap a published key,
-  unless this machine records a Local Overlay for that item: then the local
-  item replaces the published one on this machine. See
-  [Replace a published item on one machine](/docs/how-to/use-local-overlays). Local
-  instructions never collide: `local/AGENTS.md` is appended after the
+- Local items always load on both Source and Follower Machines.
+- A local rule, skill, subagent, command, or MCP server with the same name as a
+  published item automatically shadows the published item on this machine. A
+  local setting key overrides overlapping published keys while leaving other
+  published keys intact. Sync plans report each override as an informational
+  `LOCAL_SHADOWS_PUBLISHED` diagnostic so overrides stay visible.
+- Local instructions never shadow: `local/AGENTS.md` is appended after the
   published `AGENTS.md`.
-
-## Allow local items (Source Machine)
-
-On the Source Machine, list the kinds of local items to allow, then publish:
-
-```jsonc title="part of ~/.canonfig/canonfig.jsonc"
-{
-  "local": { "allow": ["skills", "mcp", "settings"] }
-}
-```
-
-```bash
-canonfig source publish --reviewer "$USER"
-```
-
-The kinds are `instructions` (`local/AGENTS.md`, appended after the published `AGENTS.md`), `rules`, `skills`, `agents`, `commands`, `mcp`, and `settings`.
-Hooks and tools cannot be local. The same `local.allow` applies to the Source
-Machine's own local folder.
+- Hooks and tools cannot be local.
 
 ## Add local items
 
@@ -46,6 +27,7 @@ The local folder uses the same files and formats as the main folder:
 
 ```text
 ~/.canonfig/local/
+  AGENTS.md
   rules/<id>.md
   skills/<name>/SKILL.md
   agents/<id>.md
@@ -89,11 +71,14 @@ canonfig sync --plan
 canonfig sync --apply
 ```
 
-`local.jsonc` also holds two settings that work whatever `local.allow` says:
+`local.jsonc` also holds machine-local exclusions and backup settings:
 
 | Key | What it does |
 | --- | --- |
-| `excludeHarnesses` | Harnesses this machine never projects into. `canonfig harnesses exclude` and `canonfig restore` edit it. See [Choose which harnesses Canonfig manages](/docs/how-to/choose-harnesses). |
+| `exclusions.harnesses` | Harnesses this machine never projects into. `canonfig harnesses exclude` and `canonfig restore` edit it. See [Choose which harnesses Canonfig manages](/docs/how-to/choose-harnesses). |
+| `exclusions.resources` | Authored resources this machine never projects. `canonfig restore` adds resources it gives back. |
+| `exclusions.skills` | Skill directories kept local in every harness when the Source sets `local.appendLocal` to include `skills`. |
+| `exclusions.mcp` | `true` or a list of harness ids whose native MCP maps stay outside projection. |
 | `backups` | `false` takes over harnesses on this machine without a Takeover Snapshot. See [Restore a harness from a backup](/docs/how-to/restore-from-a-backup). |
 
 ## Move a machine's own items before it becomes a Follower Machine
@@ -113,12 +98,4 @@ projections. Put the change in the local folder instead.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| "local/skills/ is not admitted by canonfig.jsonc local.allow and was not projected" (warning) | The Source Machine does not allow local skills. The same message names `local/rules/`, `local/agents/`, `local/commands/`, `local/local.jsonc mcp`, or `local/local.jsonc settings`. | Ask for the kind to be added to `local.allow` on the Source Machine, or remove the local items. |
-| "/home/maria/.canonfig/local: local skill code-review has the same name as a published one; rename or remove one of them" (exit 3) | A local rule, skill, subagent, or command has the name of a published one. | Rename or remove the local item, or [record a Local Overlay](/docs/how-to/use-local-overlays) so it replaces the published one, then sync again. |
-| "/home/maria/.canonfig/local/local.jsonc: local MCP server docs has the same name as a published one; rename or remove one of them" (exit 3) | A local MCP server has the name of a published one. | Rename or remove the local server, or record a Local Overlay for `mcp/<name>`. |
-| "/home/maria/.canonfig/local/local.jsonc: local setting codex model_reasoning_effort overlaps published setting model_reasoning_effort; remove one of them" (exit 3) | A local setting overlaps a published one. | Remove the local setting, record a Local Overlay for `settings/<harness>`, or ask for the published one to be removed. |
 | "/home/maria/.canonfig already holds authored items (canonfig.jsonc, skills), where a follower keeps its Source's mirror; ..." (`follower enroll`, exit 2) | The machine has its own items where the mirror goes. | See [Move a machine's own items before it becomes a Follower Machine](#move-a-machines-own-items-before-it-becomes-a-follower-machine). |
-
-A collision stops the whole run before anything changes. It can start after
-the Source Machine publishes an item whose name you already use locally; the
-fix is the same.

@@ -79,7 +79,7 @@ export interface DoctorCheck {
 }
 
 export interface SetupJournal {
-  phase: "planned" | "approved" | "applying" | "paused" | "complete";
+  phase: "planned" | "applying" | "paused" | "complete";
   at: number;
 }
 
@@ -127,7 +127,6 @@ export interface AdministrationSlice {
     steps: readonly { id: string; label: string; detail: string }[];
     journalLabel: string;
     lingerCommand: string;
-    approve: () => void;
     apply: () => void;
     resume: () => void;
   } | null;

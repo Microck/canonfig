@@ -113,7 +113,7 @@ On the machine that should not use the harness:
 canonfig harnesses exclude opencode
 ```
 
-This adds `opencode` to `excludeHarnesses` in `~/.canonfig/local/local.jsonc`,
+This adds `opencode` to `exclusions.harnesses` in `~/.canonfig/local/local.jsonc`,
 which is never published. The next `canonfig sync --apply` removes what
 Canonfig wrote into OpenCode, except files someone changed since. It does not
 put back what OpenCode had before Canonfig took it over. To get that back as

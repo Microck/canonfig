@@ -1,4 +1,4 @@
-import { APP_VERSION, HARNESS_NAMES, skillManifest, type LocalItem, type KeptSurface, type SkillSource, type UpstreamSkill, type LocalCategory, type AppendLocalCategory, type FollowerState, type Resource, type Follower, type Revision, type HarnessId, type Harness, type Snapshot } from "./metadata";
+import { APP_VERSION, HARNESS_NAMES, skillManifest, type LocalItem, type KeptSurface, type SkillSource, type UpstreamSkill, type AppendLocalCategory, type FollowerState, type Resource, type Follower, type Revision, type HarnessId, type Harness, type Snapshot } from "./metadata";
 export * from "./metadata";
 
 // Demo data. Shapes follow the Canonical Folder (src/projection/folder.ts), the harness
@@ -53,8 +53,6 @@ export const profile = {
     { name: "gpu", description: "Machines with a CUDA GPU" },
     { name: "canonfig:secrets", description: "May receive shared secrets" },
   ],
-  /** canonfig.jsonc `local.allow`: what a follower's ~/.canonfig/local/ may add. */
-  localAllow: ["instructions", "rules", "skills", "mcp", "settings"] as LocalCategory[],
   /** canonfig.jsonc `local.appendLocal`: harness outputs every machine keeps its own content in. */
   appendLocal: ["instructions", "skills"] as AppendLocalCategory[],
 };
@@ -379,8 +377,8 @@ export const followerSelf = {
   revision: 7,
   state: "converged" as FollowerState,
   /**
-   * Its ~/.canonfig/local/. commands/standup sits outside the Source's local.allow, so projection ignores it.
-   * mcp/docs shares a published server's name; the overlay below lets it replace that server here.
+   * Its ~/.canonfig/local/. Local items always apply; mcp/docs shares a published server's name,
+   * so it automatically overrides the published server on this machine with a shadowing notice.
    */
   local: [
     { id: "instructions", category: "instructions", path: "AGENTS.md", summary: "3 lines", detail: { Body: "## On this laptop\n\nRepositories live in ~/src." } },
@@ -390,11 +388,6 @@ export const followerSelf = {
     { id: "settings/codex", category: "settings", path: "local.jsonc settings.codex", summary: "1 key", keys: { model: '"gpt-5.5"' } },
     { id: "commands/standup", category: "commands", path: "commands/standup.md", summary: "/standup", detail: { Description: "Summarize yesterday's commits." } },
   ] as LocalItem[],
-  /**
-   * local.jsonc `overlays`: published items this machine's local item of the same name replaces, and key claims
-   * (`settings/<harness>#<key>`) that keep one key of a harness's settings file this machine's own.
-   */
-  overlays: ["mcp/docs", "settings/claude-code#includeCoAuthoredBy"],
   /** What appendLocal keeps of this machine's own, as of the revision it applied. */
   kept: [
     { category: "instructions", target: "~/.codex/AGENTS.md", text: "# Laptop notes\n\nUse fish, not bash.\n" },

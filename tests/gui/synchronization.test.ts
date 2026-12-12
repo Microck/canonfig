@@ -269,12 +269,12 @@ it("round trips a signed archive through GUI preview/import with signer checks, 
   expect((await sourceApi.call("/api/imports/preview", "POST", { base64: unsigned.base64, replace: true })).status).toBe(200);
 }, 300_000);
 
-it("keeps Source harness exclusions, item overlays and key claims machine-local without applying files", async () => {
+it("keeps Source harness exclusions and local preferences machine-local without applying files", async () => {
   const machine = fixture("source-local");
   success(machine.invoke(["source", "init"]));
   const canonical = JSON.stringify({
     version: 1, profile: { id: "source-local", name: "Source local" }, harnesses: ["codex"],
-    local: { allow: ["rules", "settings"] }, settings: { codex: { model: "published-model" } },
+    settings: { codex: { model: "published-model" } },
   });
   write(join(machine.folder, "canonfig.jsonc"), canonical);
   write(join(machine.folder, "rules/test.md"), "Canonical rule\n");
@@ -288,21 +288,8 @@ it("keeps Source harness exclusions, item overlays and key claims machine-local 
     const included = await api.call("/api/harnesses", "PUT", { harness, action: "include" });
     expect(included.status).toBe(200);
     if (harness === "claude-code") expect(included.payload).toMatchObject({ warnings: [expect.stringContaining("not listed")] });
-    expect(JSON.parse(readFileSync(join(machine.folder, "local/local.jsonc"), "utf8")).excludeHarnesses).not.toContain(harness);
+    expect(JSON.parse(readFileSync(join(machine.folder, "local/local.jsonc"), "utf8")).exclusions?.harnesses ?? []).not.toContain(harness);
   }
-  expect((await api.call("/api/local/overlays", "PUT", { item: "rules/test" })).status).toBe(200);
-  expect((await api.call("/api/local/overlays")).payload).toMatchObject({ overlays: [{ item: "rules/test", local: true, published: true }] });
-  for (const item of ["settings/codex", "settings/codex#model"]) {
-    expect((await api.call("/api/local/overlays", "PUT", { item })).status).toBe(200);
-    expect((await api.call("/api/local/items")).payload).toMatchObject({ config: { overlays: ["rules/test", item] } });
-    expect((await api.call("/api/local/overlays")).status).toBe(200);
-    // A claim changes ownership metadata, not the native value.
-    expect(readFileSync(join(machine.home, ".codex/config.toml"), "utf8")).toBe('model = "native-model"\n');
-    expect((await api.call("/api/local/overlays", "DELETE", { item })).status).toBe(200);
-    expect((await api.call("/api/local/items")).payload).toMatchObject({ config: { overlays: ["rules/test"] } });
-  }
-  for (const method of ["PUT", "DELETE"]) expect((await api.call("/api/local/overlays", method, { item: "instructions" })).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
-  expect((await api.call("/api/local/overlays", "PUT", { item: "settings/hermes#model" })).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   const local = Schema.decodeUnknownSync(GuiLocalItems)((await api.call("/api/local/items")).payload);
   const preferences = await api.call("/api/local/preferences", "PUT", {
     expectedDigest: local.items.find((item) => item.path === "local.jsonc")!.digest,
@@ -310,8 +297,6 @@ it("keeps Source harness exclusions, item overlays and key claims machine-local 
   });
   expect(preferences.status).toBe(200);
   expect(preferences.payload).toMatchObject({ config: { settings: { codex: { theme: "local-theme" } } } });
-  expect((await api.call("/api/local/overlays", "DELETE", { item: "rules/test" })).status).toBe(200);
-  expect((await api.call("/api/local/overlays")).payload).toMatchObject({ category: "human-action-required", exitCode: 3 });
   expect(readFileSync(join(machine.folder, "canonfig.jsonc"), "utf8")).toBe(canonical);
   expect(readFileSync(join(machine.folder, "local/rules/test.md"), "utf8")).toBe("Machine-local rule\n");
   expect(readFileSync(join(machine.home, ".codex/config.toml"), "utf8")).toBe('model = "native-model"\n');
@@ -320,7 +305,7 @@ it("keeps Source harness exclusions, item overlays and key claims machine-local 
 it("plans and applies an enrolled follower and performs digest-checked local operations", async () => {
   const source = fixture("source");
   success(source.invoke(["source", "init"]));
-  write(join(source.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "gui-test", name: "GUI test" }, harnesses: ["codex"], local: { allow: ["instructions", "rules", "skills", "agents", "mcp", "settings"] } }));
+  write(join(source.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "gui-test", name: "GUI test" }, harnesses: ["codex"] }));
   write(join(source.folder, "AGENTS.md"), "Source instructions\n");
   success(source.invoke(["source", "publish", "--reviewer", "gui-test"]));
   const port = await unusedPort();
@@ -366,11 +351,11 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
   const localInstructions = `Local instructions\n${"a".repeat(1024 * 1024)}`;
   const change = { path: "AGENTS.md", expectedDigest: null, files: [{ path: "AGENTS.md", base64: Buffer.from(localInstructions).toString("base64"), executable: false }] };
   const created = await api.call("/api/local/items", "PUT", { changes: [change] });
-  expect(created.status).toBe(200);
+  expect(created.status, JSON.stringify(created.payload)).toBe(200);
   const items = Schema.decodeUnknownSync(GuiLocalItems)(created.payload).items;
   expect(created.payload).toMatchObject({
     config: {},
-    canonicalConfig: { local: { allow: ["instructions", "rules", "skills", "agents", "mcp", "settings"] } },
+    canonicalConfig: { harnesses: ["codex"] },
   });
   const item = items.find((value) => value.path === "AGENTS.md");
   expect(item?.digest).toBeTypeOf("string");
@@ -379,10 +364,6 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
   expect((await api.call("/api/local/items", "PUT", { changes: [{ ...change, path: "../escape" }] })).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   expect((await api.call("/api/local/items", "PUT", { changes: [{
     ...change, files: [{ ...change.files[0], base64: "invalid base64!" }],
-  }] })).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
-  expect((await api.call("/api/local/items", "PUT", { changes: [{
-    path: "commands/blocked.md", expectedDigest: null,
-    files: [{ path: "commands/blocked.md", base64: Buffer.from("Not allowed\n").toString("base64"), executable: false }],
   }] })).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   expect((await api.call("/api/local/items", "PUT", { changes: [{ ...change, expectedDigest: item?.digest, files: [] }] })).status).toBe(200);
   const rule = { path: "rules/first.md", expectedDigest: null, files: [{ path: "rules/first.md", base64: Buffer.from("First\n").toString("base64"), executable: false }] };
@@ -413,25 +394,15 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
   expect((await api.call("/api/local/preferences", "PUT", preference)).status).toBe(200);
   expect((await api.call("/api/local/items")).payload).toMatchObject({ config: { backups: false } });
   expect((await api.call("/api/local/preferences", "PUT", preference)).payload).toMatchObject({ category: "conflict-or-drift", exitCode: 4 });
-  const preservation = { expectedDigest: (await getConfig())?.digest ?? null, edits: [{ path: ["preserveMcp"], value: true }] };
+  const preservation = { expectedDigest: (await getConfig())?.digest ?? null, edits: [{ path: ["exclusions", "mcp"], value: true }] };
   expect((await api.call("/api/local/preferences", "PUT", preservation)).status).toBe(200);
-  expect((await api.call("/api/local/items")).payload).toMatchObject({ config: { preserveMcp: true } });
+  expect((await api.call("/api/local/items")).payload).toMatchObject({ config: { exclusions: { mcp: true } } });
   expect((await api.call("/api/local/preferences", "PUT", preservation)).payload).toMatchObject({ category: "conflict-or-drift", exitCode: 4 });
   const deniedSkill = await api.call("/api/local/preferences", "PUT", {
-    expectedDigest: (await getConfig())?.digest ?? null, edits: [{ path: ["excludeSkills"], value: ["deploy"] }],
+    expectedDigest: (await getConfig())?.digest ?? null, edits: [{ path: ["exclusions", "skills"], value: ["deploy"] }],
   });
   expect(deniedSkill.payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   expect(JSON.stringify(deniedSkill.payload)).toContain("local.appendLocal");
-  const beforeInvalidOverlay = readFileSync(join(follower.folder, "local/local.jsonc"), "utf8");
-  for (const method of ["PUT", "DELETE"]) {
-    const refused = await api.call("/api/local/overlays", method, { item: "instructions" });
-    expect(refused.payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
-    expect(readFileSync(join(follower.folder, "local/local.jsonc"), "utf8")).toBe(beforeInvalidOverlay);
-  }
-  expect((await api.call("/api/local/overlays", "PUT", { item: "settings/codex#model" })).status).toBe(200);
-  expect((await api.call("/api/local/overlays")).status).toBe(200);
-  expect((await api.call("/api/local/overlays", "DELETE", { item: "settings/codex#model" })).status).toBe(200);
-  expect((await api.call("/api/local/overlays", "PUT", { item: "settings/hermes#model" })).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   for (const action of ["exclude", "include"]) expect((await api.call("/api/harnesses", "PUT", { harness: "codex", action })).status).toBe(200);
   expect((await api.call("/api/harnesses")).status).toBe(200);
   expect((await api.call("/api/harnesses", "PUT", { harness: "unknown", action: "include" })).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
@@ -518,7 +489,7 @@ for (const role of ["source", "unconfigured"] as const) {
     const restoredSnapshot = await api.operation("/api/backups/restore", { snapshot: backups.snapshots[0] });
     expect(restoredSnapshot.state, JSON.stringify(restoredSnapshot)).toBe("succeeded");
     expect(readFileSync(target, "utf8")).toBe(privateText);
-    expect(JSON.parse(readFileSync(preferences, "utf8"))).toMatchObject({ excludeHarnesses: ["codex"] });
+    expect(JSON.parse(readFileSync(preferences, "utf8"))).toMatchObject({ exclusions: { harnesses: ["codex"] } });
     rmSync(preferences);
     if (role === "source") {
       const exported = Schema.decodeUnknownSync(GuiArchiveDownload)((await api.call("/api/exports", "POST", { includeHarnesses: false })).payload);

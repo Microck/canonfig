@@ -128,7 +128,6 @@ that content.
 
 ```sh
 canonfig setup plan --role source
-canonfig setup approve --approver "$USER"
 canonfig setup apply
 ```
 

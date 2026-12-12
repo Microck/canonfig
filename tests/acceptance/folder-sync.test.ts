@@ -145,7 +145,6 @@ const authorSource = (folder: string, config: Readonly<Record<string, ConfigValu
       { id: "zeta", event: "after_tool", run: ["hooks/format.sh"] },
       { id: "alpha", event: "before_tool", run: ["hooks/format.sh"] },
     ],
-    local: { allow: ["skills"] },
     ...config,
   }, undefined, 2)}\n`);
   write(join(folder, "AGENTS.md"), "# Source instructions\n\nPrefer small diffs.\n");
@@ -527,16 +526,16 @@ describe("folder sync across a Source and its followers", () => {
     expect(read(join(follower.home, ".claude", "CLAUDE.md"))).toBe(projected);
   }, 240_000);
 
-  it("stops with Human Action Required when local/ reuses a published name", async () => {
+  it("automatically shadows a published item when local/ reuses its name", async () => {
     const { source, endpoint } = await startSource();
     const follower = machine("laptop", ["claude-code"]);
     enroll(source, endpoint, follower, "laptop");
     write(join(follower.folder, "local", "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Mine\n---\nMine.\n");
 
-    const collided = follower.run(["sync", "--apply"]);
-    expect(collided.status, collided.stdout + collided.stderr).toBe(3);
-    expect(JSON.stringify(collided.envelope)).toContain("deploy");
-    expect(existsSync(join(follower.home, ".claude"))).toBe(false);
+    const synced = follower.run(["sync", "--apply"]);
+    expect(synced.status, synced.stdout + synced.stderr).toBe(0);
+    expect(JSON.stringify(synced.envelope)).toContain("LOCAL_SHADOWS_PUBLISHED");
+    expect(read(join(follower.home, ".claude", "skills", "deploy", "SKILL.md"))).toContain("Mine.");
     expect(read(join(follower.folder, "local", "skills", "deploy", "SKILL.md"))).toContain("Mine.");
   }, 240_000);
 
@@ -609,14 +608,13 @@ describe("folder sync across a Source and its followers", () => {
 
     // A plan made before the machine took the other role is refused at apply,
     // before any item runs and without touching setup.json.
-    const planAndApprove = (target: Machine, role: string) => {
+    const planForRole = (target: Machine, role: string) => {
       succeed(target.run(["setup", "plan", "--role", role]), `setup plan --role ${role}`);
-      succeed(target.run(["setup", "approve", "--approver", "reviewer@example.test"]), "setup approve");
       return readFileSync(join(target.folder, "setup.json"));
     };
     // A Follower plan, then source init.
     const bench = machine("bench");
-    const followerPlan = planAndApprove(bench, "follower");
+    const followerPlan = planForRole(bench, "follower");
     succeed(bench.run(["source", "init"]), "bench source init");
     const benchApply = bench.run(["setup", "apply"]);
     expect(benchApply.status, benchApply.stdout + benchApply.stderr).toBe(2);
@@ -624,7 +622,7 @@ describe("folder sync across a Source and its followers", () => {
     expect(readFileSync(join(bench.folder, "setup.json"))).toEqual(followerPlan);
     // A Source plan, then follower enroll.
     const studio = machine("studio");
-    const sourcePlan = planAndApprove(studio, "source");
+    const sourcePlan = planForRole(studio, "source");
     enroll(source, endpoint, studio, "studio");
     const studioApply = studio.run(["setup", "apply"]);
     expect(studioApply.status, studioApply.stdout + studioApply.stderr).toBe(2);

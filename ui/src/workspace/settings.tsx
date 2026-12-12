@@ -671,10 +671,6 @@ export function SetupView() {
   const last = steps.length - 1;
   const primary =
     phase === "planned" ? (
-      <Button size="sm" variant="primary" onClick={setup.approve}>
-        Approve plan
-      </Button>
-    ) : phase === "approved" ? (
       <Button size="sm" variant="primary" onClick={setup.apply}>
         Apply
       </Button>
@@ -685,7 +681,7 @@ export function SetupView() {
       <Body>
         <Column>
           <SectionLabel action={<span className="text-xs text-faint tabular-nums">{setup.journalLabel}</span>}>
-            {phase === "planned" ? "Plan" : phase === "complete" ? "Done" : "Approved plan"}
+            {phase === "planned" ? "Plan" : phase === "complete" ? "Done" : "Applying plan"}
           </SectionLabel>
           <ol data-tour="setup-plan" className={cn("mt-1", settingsGroup)} aria-live="polite">
             {steps.map((s, i) => {

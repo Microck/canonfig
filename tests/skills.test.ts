@@ -63,7 +63,7 @@ describe("Canonfig skill safety and platform contracts", () => {
   it("defines the debug-canonfig A-vs-B triage workflow and safety guardrails", () => {
     expect(debugSkill).toContain("Category A");
     expect(debugSkill).toContain("Category B");
-    expect(debugSkill).toContain("preserveMcp");
+    expect(debugSkill).toContain("exclusions.mcp");
     expect(debugSkill).toContain('"enabled": false');
     expect(debugSkill).toContain("fromSecret");
     expect(debugSkill).toContain("EBADPLATFORM");
@@ -83,7 +83,6 @@ describe("Canonfig skill safety and platform contracts", () => {
       ["sync", "--apply", "--no-input", "--json"],
       ["local", "mcp", "preserve", "--harness", "codex"],
       ["local", "mcp", "status"],
-      ["overlay", "list"],
       ["schedule", "run", "--timeout-ms", "600000", "--json"],
       ["restore", "--no-input", "--json"],
     ]) {
