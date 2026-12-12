@@ -4,6 +4,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Antigravity CLI
+
+- Canonfig now detects the Antigravity CLI bundled with T3 Code, so selected skills sync even when `agy` is missing from `PATH`.
+
 ### Two-Phase Setup and Simplified Local Overrides
 
 - Collapsed the seven-stage `setup` journal and separate approval gate into a two-phase `canonfig setup plan` -> `canonfig setup apply` workflow backed by `canonfig.setup/v4`, removing `canonfig setup approve`, `--mode`, `--approver`, and `POST /api/setup/approve`.

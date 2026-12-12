@@ -61,6 +61,24 @@ const fixture = () => {
 };
 
 describe("harness detection", () => {
+  it("projects skills for T3's active Antigravity CLI even when agy is off PATH", async () => {
+    const value = fixture();
+    const tools = join(value.home, ".t3", "tools", "antigravity-acp", `linux-${process.arch}`);
+    const releaseId = "a".repeat(64);
+    write(join(tools, "active.json"), JSON.stringify({ releaseId }));
+    const release = join(tools, "versions", releaseId);
+    install(release, "agy");
+    write(join(value.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["antigravity"] }));
+    const skill = "---\nname: prototype\ndescription: Build a prototype\n---\nBuild it.\n";
+    write(join(value.folder, "skills", "prototype", "SKILL.md"), skill);
+
+    expect((await value.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(value.home, ".gemini", "config", "skills", "prototype", "SKILL.md"), "utf8")).toBe(skill);
+
+    write(join(tools, "active.json"), JSON.stringify({ releaseId: "b".repeat(64) }));
+    expect((await value.detect()).find((entry) => entry.harness === "antigravity")?.installed).toBe(false);
+  });
+
   it("finds executables through install directories and PATH without running them; roots are evidence only", async () => {
     const value = fixture();
     install(value.bin, "claude");
