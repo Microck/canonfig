@@ -28,11 +28,10 @@ Show the user:
 
 Ask which harnesses to include and which items to import (resolve collisions
 explicitly; items not imported stay in the Takeover Snapshot on first sync).
-Re-plan with their choices, show the plan digest, get approval, and apply:
+Re-plan with their choices, show the plan digest, get confirmation, and apply:
 
 ```bash
 canonfig setup plan --role source --harness claude-code --harness codex --import claude-code
-canonfig setup approve --approver operator
 canonfig setup apply
 canonfig setup status --json
 ```

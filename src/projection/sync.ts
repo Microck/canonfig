@@ -26,12 +26,11 @@ import type {
   SynchronizationArtifact,
   SynchronizationRunInput,
 } from "../synchronization/synchronization.types.ts";
-import { detectHarnesses, emptyModel, harnessReport } from "./detect.ts";
+import { detectHarnesses, harnessReport } from "./detect.ts";
 import { adapterFor } from "./adapters/index.ts";
-import { CanonicalFolderError, holdsEntries, LocalItemCollisionError, loadCanonicalFolder, parseOverlay } from "./folder.ts";
+import { CanonicalFolderError, holdsEntries, loadCanonicalFolder } from "./folder.ts";
 import type { TargetId } from "./model.ts";
 import {
-  keyClaimIssue,
   planFolder,
   planRestore,
   ProjectionHumanActionError,
@@ -168,9 +167,9 @@ const finishRestore = (statePath: string, revision: PlanningLocalRevision) =>
         if (adapterFor(harness).layout(context, loaded.model).sharedSkills) harnesses.add(harness);
       }
     }
-    if (resources.size > 0) yield* editLocalList(folderOf(statePath), "excludeResources", (previous) => [...previous, ...resources]);
+    if (resources.size > 0) yield* editLocalList(folderOf(statePath), "exclusions.resources", (previous) => [...previous, ...resources]);
     const excluded = [...harnesses].filter((harness) => harness !== sharedSkillsOwner).sort();
-    if (excluded.length > 0) yield* editLocalList(folderOf(statePath), "excludeHarnesses", (previous) => [...previous, ...excluded]);
+    if (excluded.length > 0) yield* editLocalList(folderOf(statePath), "exclusions.harnesses", (previous) => [...previous, ...excluded]);
     const takeovers = yield* repository.loadHarnessTakeovers();
     yield* repository.releaseTakeovers(takeovers
       .filter((takeover) =>
@@ -182,13 +181,13 @@ const finishRestore = (statePath: string, revision: PlanningLocalRevision) =>
   });
 
 /**
- * Rewrite one list in `local/local.jsonc` (sorted, unique), keeping the
- * file's comments and other keys: `excludeHarnesses`, `excludeResources`, and
- * `overlays`. Callers hold the run lock around this read-modify-write.
+ * Rewrite one exclusion list in `local/local.jsonc` (sorted, unique), keeping
+ * the file's comments and other keys. Callers hold the run lock around this
+ * read-modify-write.
  */
 export const editLocalList = (
   folder: string,
-  key: "excludeHarnesses" | "excludeResources" | "overlays",
+  key: "exclusions.harnesses" | "exclusions.resources",
   update: (current: ReadonlyArray<string>) => ReadonlyArray<string>,
 ) =>
   Effect.gen(function*() {
@@ -221,7 +220,7 @@ const loadFolder = (statePath: string) =>
   Effect.tryPromise({
     try: () => loadCanonicalFolder(folderOf(statePath)),
     catch: (error) =>
-      error instanceof CanonicalFolderError || error instanceof LocalItemCollisionError
+      error instanceof CanonicalFolderError
         ? error
         : new CanonicalFolderError({ path: folderOf(statePath), message: String(error) }),
   });
@@ -623,7 +622,7 @@ export const harnessesLocal = Effect.fn("LocalProjection.harnesses")(function*(
   const repository = yield* StateRepository;
   const folder = folderOf(statePath);
   if (change !== undefined) {
-    yield* withRunLock(statePath, `harnesses ${change.action}`, editLocalList(folder, "excludeHarnesses", (current) =>
+    yield* withRunLock(statePath, `harnesses ${change.action}`, editLocalList(folder, "exclusions.harnesses", (current) =>
       change.action === "exclude" ? [...current, change.harness] : current.filter((harness) => harness !== change.harness)));
   }
   const report = yield* harnessReport({
@@ -641,33 +640,4 @@ export const harnessesLocal = Effect.fn("LocalProjection.harnesses")(function*(
   };
 });
 
-export interface OverlayChange {
-  readonly action: "set" | "remove";
-  /** `<category>/<name>` or `settings/<harness>#<key>`, already checked by `parseOverlay`. */
-  readonly item: string;
-}
 
-/**
- * `canonfig overlay set|remove <item>` edits this machine's Local Overlays and
- * key claims in `local/local.jsonc` and reports the list; it works before the
- * first sync.
- */
-export const overlaysLocal = Effect.fn("LocalProjection.overlays")(function*(
-  statePath: string,
-  environment: (name: string) => string | undefined,
-  change: OverlayChange | undefined,
-) {
-  const folder = folderOf(statePath);
-  if (change !== undefined) {
-    const parsed = parseOverlay(change.item);
-    if (change.action === "set" && parsed.kind === "claim") {
-      const issue = keyClaimIssue(parsed, yield* rootContext(environment), emptyModel(folder));
-      if (issue !== undefined) return yield* new CanonicalFolderError({ path: join(folder, "local", "local.jsonc"), message: issue });
-    }
-    const overlays = yield* withRunLock(statePath, `overlay ${change.action}`, editLocalList(folder, "overlays", (current) =>
-      change.action === "set" ? [...current, change.item] : current.filter((item) => item !== change.item)));
-    return { change, overlays };
-  }
-  const loaded = yield* loadFolder(statePath);
-  return { overlays: loaded.overlays };
-});

@@ -178,18 +178,18 @@ describe("what a follower keeps of its own", () => {
       excludeSkills: [], preserveMcp: false, preservedMcpHarnesses: [],
     });
     succeed(local.run(["local", "mcp", "preserve", "--harness", "codex", "--harness", "pi", "--harness", "codex"]), "preserve selected");
-    expect(jsonc(config).preserveMcp).toEqual(["codex", "pi"]);
+    expect(jsonc(config).exclusions.mcp).toEqual(["codex", "pi"]);
     expect(succeed(local.run(["local", "mcp", "status"]), "selected status").data).toMatchObject({
       preserveMcp: false, preservedMcpHarnesses: ["codex", "pi"],
     });
     succeed(local.run(["local", "mcp", "project", "--harness", "pi"]), "project one");
-    expect(jsonc(config).preserveMcp).toEqual(["codex"]);
+    expect(jsonc(config).exclusions.mcp).toEqual(["codex"]);
     succeed(local.run(["local", "mcp", "preserve", ...TARGET_IDS.flatMap((id) => ["--harness", id])]), "preserve all by id");
-    expect(jsonc(config).preserveMcp).toBe(true);
+    expect(jsonc(config).exclusions.mcp).toBe(true);
     succeed(local.run(["local", "mcp", "project", "--harness", "codex"]), "project one from all");
-    expect(jsonc(config).preserveMcp).toEqual(TARGET_IDS.filter((id) => id !== "codex"));
+    expect(jsonc(config).exclusions.mcp).toEqual(TARGET_IDS.filter((id) => id !== "codex"));
     succeed(local.run(["local", "mcp", "project", ...TARGET_IDS.flatMap((id) => ["--harness", id])]), "project all by id");
-    expect(jsonc(config).preserveMcp).toBe(false);
+    expect(jsonc(config).exclusions.mcp).toBe(false);
     succeed(local.run(["local", "mcp", "preserve"]), "global preserve");
     expect(succeed(local.run(["local", "mcp", "status"]), "global status").data).toMatchObject({
       preserveMcp: true, preservedMcpHarnesses: [...TARGET_IDS].sort(),
@@ -200,7 +200,7 @@ describe("what a follower keeps of its own", () => {
     expect(invalid.output).toContain("Unknown harness: chatgpt; expected one of codex");
     expect(read(config)).toBe(before);
     succeed(local.run(["local", "mcp", "project"]), "global project");
-    expect(jsonc(config).preserveMcp).toBe(false);
+    expect(jsonc(config).exclusions.mcp).toBe(false);
   }, 180_000);
 
   it("keeps follower Codex native across app updates while Claude receives Source MCP", async () => {
@@ -234,7 +234,7 @@ describe("what a follower keeps of its own", () => {
   it("keeps the follower's instructions and skills beside the Source's in Codex, across updates and restore", async () => {
     const { source, endpoint } = await startSource({
       harnesses: ["codex"],
-      local: { allow: ["instructions", "skills"], appendLocal: ["instructions", "skills"] },
+      local: { appendLocal: ["instructions", "skills"] },
     }, {
       "AGENTS.md": "# Team rules\n\nPrefer small diffs.\n",
       "skills/deploy/SKILL.md": skill("deploy", "Deploy carefully."),
@@ -315,7 +315,7 @@ describe("what a follower keeps of its own", () => {
     write(join(skills, "deploy", "SKILL.md"), localDeploy);
     write(join(skills, "deploy", "local.md"), "Local supporting file.\n");
     const localConfig = join(laptop.folder, "local", "local.jsonc");
-    write(localConfig, JSON.stringify({ excludeSkills: ["deploy"] }));
+    write(localConfig, JSON.stringify({ exclusions: { skills: ["deploy"] } }));
     enroll(source, endpoint, laptop, "excluded-skills");
 
     succeed(laptop.run(["sync", "--plan"]), "excluded skill plan");
@@ -330,7 +330,7 @@ describe("what a follower keeps of its own", () => {
     // including a local edit; it must not retire or restore Source bytes.
     const localReview = skill("review", "Review customized on the follower.");
     write(join(skills, "review", "SKILL.md"), localReview);
-    write(localConfig, JSON.stringify({ excludeSkills: ["deploy", "review"] }));
+    write(localConfig, JSON.stringify({ exclusions: { skills: ["deploy", "review"] } }));
     succeed(laptop.run(["sync", "--apply"]), "release excluded skill");
     expect(read(join(skills, "review", "SKILL.md"))).toBe(localReview);
     succeed(laptop.run(["sync", "--apply"]), "stable excluded skill run");
@@ -342,10 +342,10 @@ describe("what a follower keeps of its own", () => {
     expect(read(join(skills, "deploy", "SKILL.md"))).toBe(localDeploy);
     expect(read(join(skills, "review", "SKILL.md"))).toBe(localReview);
 
-    write(localConfig, JSON.stringify({ excludeSkills: ["../deploy"] }));
+    write(localConfig, JSON.stringify({ exclusions: { skills: ["../deploy"] } }));
     expect(laptop.run(["sync", "--plan"]).status).toBe(2);
     expect(read(join(skills, "deploy", "SKILL.md"))).toBe(localDeploy);
-    write(localConfig, JSON.stringify({ excludeSkills: ["deploy", "review"] }));
+    write(localConfig, JSON.stringify({ exclusions: { skills: ["deploy", "review"] } }));
 
     rmSync(join(source.folder, "skills"), { recursive: true });
     publish(source);
@@ -357,7 +357,7 @@ describe("what a follower keeps of its own", () => {
     // Removing an exclusion does not silently adopt the machine's copy.
     write(join(source.folder, "skills", "deploy", "SKILL.md"), skill("deploy", "New Source deploy."));
     publish(source);
-    write(localConfig, JSON.stringify({ excludeSkills: ["review"] }));
+    write(localConfig, JSON.stringify({ exclusions: { skills: ["review"] } }));
     expect(laptop.run(["sync", "--apply"]).status).toBe(4);
     expect(read(join(skills, "deploy", "SKILL.md"))).toBe(localDeploy);
 
@@ -382,7 +382,7 @@ describe("what a follower keeps of its own", () => {
     write(codex, ownCodex);
     write(claude, ownClaude);
     const localConfig = join(laptop.folder, "local", "local.jsonc");
-    write(localConfig, JSON.stringify({ preserveMcp: true }));
+    write(localConfig, JSON.stringify({ exclusions: { mcp: true } }));
     enroll(source, endpoint, laptop, "native-mcp");
     succeed(laptop.run(["sync", "--apply"]), "preserve native MCP");
     expect(read(codex)).toBe(ownCodex);
@@ -409,7 +409,7 @@ describe("what a follower keeps of its own", () => {
     const nextConfig = jsonc(join(source.folder, "canonfig.jsonc"));
     write(join(source.folder, "canonfig.jsonc"), JSON.stringify({ ...nextConfig, settings: { codex: { model: "team-model" } } }));
     publish(source);
-    write(join(desktop.folder, "local", "local.jsonc"), JSON.stringify({ preserveMcp: true }));
+    write(join(desktop.folder, "local", "local.jsonc"), JSON.stringify({ exclusions: { mcp: true } }));
     succeed(desktop.run(["sync", "--apply"]), "preserve previously managed MCP");
     expect(parseToml(read(desktopCodex))).toEqual({ model: "team-model", mcp_servers: parseToml(ownCodex).mcp_servers });
     expect(read(desktopClaude)).toBe(ownClaude);
@@ -446,7 +446,7 @@ describe("what a follower keeps of its own", () => {
     const localDeploy = skill("deploy", "This Source machine's own deploy.");
     write(join(claudeSkills, "deploy", "SKILL.md"), localDeploy);
     write(join(hermesSkills, "deploy", "SKILL.md"), localDeploy);
-    write(join(source.folder, "local", "local.jsonc"), JSON.stringify({ preserveMcp: true, excludeSkills: ["deploy"] }));
+    write(join(source.folder, "local", "local.jsonc"), JSON.stringify({ exclusions: { mcp: true, skills: ["deploy"] } }));
     succeed(source.run(["source", "init"]), "source init");
 
     succeed(source.run(["sync", "--apply"]), "Source-local apply");
@@ -468,11 +468,10 @@ describe("what a follower keeps of its own", () => {
     expect(repeated.plan.actions.every((action) => action.kind === "no-op")).toBe(true);
   }, 600_000);
 
-  it("lets a Local Overlay replace a published item on one machine, across revisions", async () => {
+  it("automatically shadows a published item on one machine across revisions with a diagnostic", async () => {
     const { source, endpoint } = await startSource({
       harnesses: ["codex"],
       mcp: { docs: { transport: "streamable-http", url: "https://docs.example.invalid/mcp" } },
-      local: { allow: ["mcp"] },
     }, {});
     const laptop = machine("laptop", ["codex"]);
     const config = join(laptop.home, ".codex", "config.toml");
@@ -480,24 +479,16 @@ describe("what a follower keeps of its own", () => {
     succeed(laptop.run(["sync", "--apply"]), "first sync");
     expect(read(config)).toContain("https://docs.example.invalid/mcp");
 
-    // A local server under a published name stops the run until someone decides.
+    // A local server under a published name automatically overrides it with a shadowing notice.
     write(join(laptop.folder, "local", "local.jsonc"), JSON.stringify({
       mcp: { docs: { transport: "streamable-http", url: "http://127.0.0.1:9000/mcp" } },
     }));
-    const collided = laptop.run(["sync", "--apply"]);
-    expect(collided.status, collided.output).toBe(3);
-    expect(collided.output).toContain("canonfig overlay set mcp/docs");
-
-    expect(laptop.run(["overlay", "set", "mcp/nope/extra"]).status).toBe(2);
-    expect(succeed(laptop.run(["overlay", "set", "mcp/docs"]), "overlay set").data).toMatchObject({ overlays: ["mcp/docs"] });
-    expect(succeed(laptop.run(["overlay", "list"]), "overlay list").data).toEqual({
-      overlays: [{ kind: "item", item: "mcp/docs", local: true, published: true }],
-    });
-    succeed(laptop.run(["sync", "--apply"]), "overlaid sync");
+    const shadowed = succeed(laptop.run(["sync", "--apply"]), "shadowed sync");
+    expect(JSON.stringify(shadowed.data)).toContain("LOCAL_SHADOWS_PUBLISHED");
     expect(read(config)).toContain("http://127.0.0.1:9000/mcp");
     expect(read(config)).not.toContain("docs.example.invalid");
 
-    // A new revision changes the published server; the overlay still holds,
+    // A new revision changes the published server; the local override still holds,
     // and nothing of it reaches the Source.
     write(join(source.folder, "canonfig.jsonc"), JSON.stringify({
       version: 1,
@@ -507,7 +498,6 @@ describe("what a follower keeps of its own", () => {
         docs: { transport: "streamable-http", url: "https://docs-v2.example.invalid/mcp" },
         search: { transport: "streamable-http", url: "https://search.example.invalid/mcp" },
       },
-      local: { allow: ["mcp"] },
     }));
     publish(source);
     succeed(laptop.run(["sync", "--apply"]), "sync after new revision");
@@ -517,11 +507,13 @@ describe("what a follower keeps of its own", () => {
     expect(jsonc(join(laptop.folder, "canonfig.jsonc")).mcp.docs.url).toBe("https://docs-v2.example.invalid/mcp");
     expect(existsSync(join(source.folder, "local"))).toBe(false);
 
-    expect(succeed(laptop.run(["overlay", "remove", "mcp/docs"]), "overlay remove").data).toMatchObject({ overlays: [] });
-    expect(laptop.run(["sync", "--apply"]).status).toBe(3);
+    // Removing the local override restores the published server on the next sync.
+    write(join(laptop.folder, "local", "local.jsonc"), "{}");
+    succeed(laptop.run(["sync", "--apply"]), "unshadowed sync");
+    expect(read(config)).toContain("https://docs-v2.example.invalid/mcp");
   }, 600_000);
 
-  it("lets a key claim keep one settings key on one machine while the other keys follow the Source", async () => {
+  it("lets local settings override one key while other keys follow the Source across revisions", async () => {
     const team = {
       harnesses: ["codex"],
       mcp: { docs: { transport: "streamable-http", url: "https://docs.example.invalid/mcp" } },
@@ -536,34 +528,13 @@ describe("what a follower keeps of its own", () => {
     succeed(laptop.run(["sync", "--apply"]), "first sync");
     expect(codexSettings()).toMatchObject({ model: "gpt-5", model_reasoning_effort: "medium" });
 
-    // Claims Canonfig could never honor are refused, and nothing is written.
-    for (const claim of ["settings/hermes#model", "settings/nope#model", "settings/codex#a..b", "settings/codex#"]) {
-      const refused = laptop.run(["overlay", "set", claim]);
-      expect(refused.status, `${claim}: ${refused.output}`).toBe(2);
-    }
-    expect(existsSync(local)).toBe(false);
-    // A claim inside a key Canonfig writes as one value is refused by the
-    // sync that would need it, before anything changes.
-    succeed(laptop.run(["overlay", "set", "settings/codex#mcp_servers.docs"]), "claim inside a value");
-    const before = read(config);
-    const split = laptop.run(["sync", "--apply"]);
-    expect(split.status, split.output).toBe(2);
-    expect(split.output).toContain("claim mcp_servers instead");
-    expect(read(config)).toBe(before);
-    succeed(laptop.run(["overlay", "remove", "settings/codex#mcp_servers.docs"]), "remove claim inside a value");
-
-    // The laptop edits `model` in Codex's own file. Unclaimed, that is drift.
-    write(config, read(config).replace('model = "gpt-5"', 'model = "laptop-model"'));
-    expect(laptop.run(["sync", "--apply"]).status).toBe(4);
-    expect(succeed(laptop.run(["overlay", "set", "settings/codex#model"]), "claim").data).toMatchObject({ overlays: ["settings/codex#model"] });
-    expect(succeed(laptop.run(["overlay", "list"]), "overlay list").data).toEqual({
-      overlays: [{ kind: "claim", item: "settings/codex#model", harness: "codex", key: "model" }],
-    });
-    expect(succeed(laptop.run(["sync", "--apply"]), "claimed sync").data).toMatchObject({ outcome: { outcome: "Converged" } });
+    write(local, JSON.stringify({ settings: { codex: { model: "laptop-model" } } }));
+    const shadowed = succeed(laptop.run(["sync", "--apply"]), "shadowed setting sync");
+    expect(JSON.stringify(shadowed.data)).toContain("LOCAL_SHADOWS_PUBLISHED");
     expect(codexSettings()).toMatchObject({ model: "laptop-model", model_reasoning_effort: "medium" });
 
-    // A new revision changes both keys: the claimed one stays the laptop's,
-    // the other one updates, and the claim never reaches the Source.
+    // A new revision changes both keys: the local setting stays the laptop's,
+    // the other one updates, and the local file never reaches the Source.
     write(join(source.folder, "canonfig.jsonc"), JSON.stringify({
       version: 1,
       profile: { id: "team", name: "Team" },
@@ -576,16 +547,9 @@ describe("what a follower keeps of its own", () => {
     expect(existsSync(join(source.folder, "local"))).toBe(false);
     expect(read(join(laptop.folder, "canonfig.jsonc"))).not.toContain("laptop-model");
 
-    // An edit of a key the laptop did not claim is still Follower Drift.
-    write(config, read(config).replace('model_reasoning_effort = "high"', 'model_reasoning_effort = "low"'));
-    expect(laptop.run(["sync", "--apply"]).status).toBe(4);
-    expect(codexSettings()).toMatchObject({ model: "laptop-model", model_reasoning_effort: "low" });
-    write(config, read(config).replace('model_reasoning_effort = "low"', 'model_reasoning_effort = "high"'));
-
-    // Removing the claim gives the key back to the Source: the next sync
-    // writes the published value.
-    expect(succeed(laptop.run(["overlay", "remove", "settings/codex#model"]), "unclaim").data).toMatchObject({ overlays: [] });
-    expect(succeed(laptop.run(["sync", "--apply"]), "unclaimed sync").data).toMatchObject({ outcome: { outcome: "Converged" } });
+    // Removing the local setting gives the key back to the Source.
+    write(local, "{}");
+    expect(succeed(laptop.run(["sync", "--apply"]), "restored published setting").data).toMatchObject({ outcome: { outcome: "Converged" } });
     expect(codexSettings()).toMatchObject({ model: "gpt-6", model_reasoning_effort: "high" });
   }, 600_000);
 

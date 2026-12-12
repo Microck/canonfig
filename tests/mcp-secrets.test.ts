@@ -60,7 +60,7 @@ const fixture = async () => {
   const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: dataDir, LOCALAPPDATA: dataDir,
     CANONFIG_LOG_FILE: join(folder, "canonfig.log"), PATH: dirname(process.execPath) };
   const writeConfig = (mcp: Record<string, ConfigValue>) => writeFileSync(join(folder, "canonfig.jsonc"), JSON.stringify({
-    version: 1, harnesses: [], local: { allow: ["mcp"] }, mcp,
+    version: 1, harnesses: [], mcp,
   }));
   return { root, home, folder, credentials, machine, token, reference, env, writeConfig };
 };
@@ -282,11 +282,11 @@ describe("canonfig mcp run", () => {
     expect(await launchMcp({ command: process.execPath, args: ["-e", "process.exit(17)"], env: {} }, "win32")).toBe(17);
   });
 
-  it("reads an allowed local overlay instead of the published definition", async () => {
+  it("reads a local override instead of the published definition", async () => {
     const f = await fixture();
     f.writeConfig({ echo: { ...hashServer, command: "must-not-start" } });
     mkdirSync(join(f.folder, "local"));
-    writeFileSync(join(f.folder, "local", "local.jsonc"), JSON.stringify({ overlays: ["mcp/echo"], mcp: { echo: hashServer } }));
+    writeFileSync(join(f.folder, "local", "local.jsonc"), JSON.stringify({ mcp: { echo: hashServer } }));
     const child = invoke(f.env);
     expect(child.status).toBe(7);
     expect(child.stdout).toBe("");
@@ -479,7 +479,7 @@ describe("canonfig mcp proxy", () => {
       const configPath = join(f.folder, "canonfig.jsonc");
       const pendingConfigPath = join(f.root, "pending-config.jsonc");
       writeFileSync(configPath, JSON.stringify({
-        version: 1, harnesses: ["codex", "claude-code"], local: { allow: ["mcp"] },
+        version: 1, harnesses: ["codex", "claude-code"],
         tools: { probe: { executable: "probe-tool", recipes: [] } },
         mcp: {
           remote: proxied,
@@ -492,10 +492,9 @@ describe("canonfig mcp proxy", () => {
       mkdirSync(join(f.folder, "local"));
       const writeOverlay = (path: string, preserveMcp = false, secretName = "github.token") =>
         writeFileSync(join(f.folder, "local", "local.jsonc"), JSON.stringify({
-          overlays: ["mcp/remote"],
           mcp: { remote: { ...proxied, url: `${url}${path}`,
             headers: { ...remote.headers, Authorization: { fromSecret: secretName } } } },
-          preserveMcp,
+          exclusions: { mcp: preserveMcp },
         }));
       writeOverlay("/mcp?configured=true");
       const project = async () => {

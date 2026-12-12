@@ -43,7 +43,6 @@ canonfig sync --plan --json
 canonfig doctor --no-input --timeout-ms 5000 --json
 canonfig harnesses --json
 canonfig local mcp status
-canonfig overlay list
 canonfig schedule status
 canonfig tunnel status
 canonfig secrets list
@@ -72,9 +71,9 @@ Audit the collected evidence against each class below:
 
 | # | Failure class | What to inspect | Typical category |
 | --- | --- | --- | --- |
-| 1 | **Forgotten `preserveMcp` locks** | Follower `local/local.jsonc` has `preserveMcp: true` or a harness array, leaving native MCP lists frozen while other categories sync. Confirm with `canonfig local mcp status`. | **A** (clear with `canonfig local mcp project [--harness <id>]` once approved) |
-| 2 | **Stale `"enabled": false` overlays or wrong-OS absolute paths** | `local/local.jsonc` or `canonfig.jsonc` hides a published MCP with `"enabled": false`, or carries Linux `/home/...` paths onto Windows or macOS. Confirm with `canonfig overlay list`. | **A** (fix or remove stale overlay, or make Source paths portable) |
-| 3 | **Overlays dropping `fromSecret` or embedding plaintext credentials** | A local MCP overlay omits `{ "fromSecret": "<name>" }` / `{ "fromEnv": "<NAME>" }` or embeds a literal token or API key instead of referencing Canonfig secrets. | **A** (restore `fromSecret` / `fromEnv`, store secret via stdin with `canonfig secrets set`, rotate exposed token). **B** if `source publish` accepted a literal credential it should reject. |
+| 1 | **Forgotten `exclusions.mcp` locks** | Follower `local/local.jsonc` has `exclusions.mcp: true` or a harness array, leaving native MCP lists frozen while other categories sync. Confirm with `canonfig local mcp status`. | **A** (clear with `canonfig local mcp project [--harness <id>]` once approved) |
+| 2 | **Stale `"enabled": false` local overrides or wrong-OS absolute paths** | `local/local.jsonc` or `canonfig.jsonc` hides a published MCP with `"enabled": false`, or carries Linux `/home/...` paths onto Windows or macOS. Inspect `~/.canonfig/local/local.jsonc`. | **A** (fix or remove stale local override, or make Source paths portable) |
+| 3 | **Local overrides dropping `fromSecret` or embedding plaintext credentials** | A local MCP entry omits `{ "fromSecret": "<name>" }` / `{ "fromEnv": "<NAME>" }` or embeds a literal token or API key instead of referencing Canonfig secrets. | **A** (restore `fromSecret` / `fromEnv`, store secret via stdin with `canonfig secrets set`, rotate exposed token). **B** if `source publish` accepted a literal credential it should reject. |
 | 4 | **Broken stdio MCPs or non-portable `tools` recipes** | Stdio `command` points to a nonexistent binary, omits `requires: ["tools/<id>"]`, uses a Windows `.cmd`/`.bat` shim without `node.exe` + JS entrypoint, or uses a Linux-only npm package causing `EBADPLATFORM` on macOS or Windows. | **A** (add per-platform `tools` recipes, set `requires`, or scope `mcp.<name>.harnesses` / group). **B** if Canonfig fails to run a valid declared platform recipe. |
 | 5 | **Forced CLI downgrades from stale `tools` pins** | Local installed CLI version is newer than the exact `version` pinned in `canonfig.jsonc#tools.<id>.recipes`, causing sync to downgrade the tool (for example via `apt --allow-downgrades` or pinned npm/brew/winget versions). | **A** (bump the pinned version on Source and publish) or **B** (missing minimum-version or no-downgrade policy in Canonfig). |
 | 6 | **Skill directory drift from runtime artifacts or unmanaged skills** | Projected or mirrored `skills/<name>/` triggers `drift-conflict` (exit 4) or collision (exit 3) due to `__pycache__`, `*.pyc`, `.DS_Store`, or pre-existing unmanaged skill folders. | **A** for pre-existing unmanaged skills (move into `~/.canonfig/local/skills/` or adopt on Source, or remove stray files). **B** if Canonfig fails to ignore OS/runtime caches like `.DS_Store` or bytecode it should ignore. |
@@ -97,8 +96,8 @@ remediation for A and B:
    running `sync --apply`.
 3. Apply the fix in the right place:
    - Machine-local fix: edit `local/local.jsonc` or run the native Canonfig
-     subcommand (`canonfig local mcp project`, `canonfig overlay remove`,
-     `canonfig restore`), then plan and apply.
+     subcommand (`canonfig local mcp project`, `canonfig restore`), then plan
+     and apply.
    - Shared profile fix: edit `~/.canonfig/` on the Source Machine, plan and
      apply there, then publish (`canonfig source publish --reviewer operator`).
 4. Verify Convergence on the Source and every affected Follower. Show the

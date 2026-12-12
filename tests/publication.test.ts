@@ -73,7 +73,7 @@ const baseConfig = {
   credentials: { "docs-token": { reference: "DOCS_MCP_TOKEN" } },
   groups: { work: ["mcp/docs", "skills/deploy"] },
   scheduleDefault: "daily@09:00",
-  local: { allow: ["skills", "mcp"] },
+  local: { appendLocal: ["skills"] },
 } satisfies Readonly<Record<string, ConfigValue>>;
 
 /** A Source's `~/.canonfig/` with the base config plus `config`, its files, and its state database. */

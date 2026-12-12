@@ -9,32 +9,21 @@ import { describe, expect, it } from "vitest";
 
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
-import { applySetup, approveSetup, establishSetupScope, planSetup, probeTools, runSetupPreflight, setupStatus } from "../src/setup/setup.controller.ts";
+import { applySetup, establishSetupScope, planSetup, probeTools, runSetupPreflight, setupPlanDigest, setupStatus } from "../src/setup/setup.controller.ts";
 import { EnrollmentLive } from "../src/enrollment/enrollment.layer.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
 import type { Enrollment } from "../src/enrollment/enrollment.service.ts";
 import type { StateRepository } from "../src/state/state-repository.service.ts";
-import { executeFolderScaffold, executeHarnessImport, planSourceFolder, scaffoldProfile, verifyFolderSetupItem } from "../src/setup/setup.folder.ts";
-
-import {
-  nextEligibleSetupStage,
-  setupItemDetailDigest,
-  transitionSetup,
-  setupItemVerdicts,
-  setupPlanDigest,
-  validateSetupJournal,
-} from "../src/setup/setup.plan.ts";
+import { executeHarnessImport, planSourceFolder, scaffoldProfile } from "../src/setup/setup.folder.ts";
 import {
   maxSetupDiscoveryFileBytes,
-  maxSetupJournalBytes,
-  SetupItemSummary,
-  SetupItemRecord,
+  maxSetupPlanBytes,
+  SetupItemResult,
   type SetupInventory,
   type SetupImportReview,
-  type SetupJournal,
+  type SetupPlan,
   type SetupPlanItem,
 } from "../src/setup/setup.types.ts";
-import { canonicalJson, sha256Hex } from "../src/profile/profile-codec.ts";
 import { adapterFor } from "../src/projection/adapters/index.ts";
 import { TARGET_IDS, type TargetId } from "../src/projection/model.ts";
 
@@ -45,7 +34,6 @@ import { TARGET_IDS, type TargetId } from "../src/projection/model.ts";
  */
 const besideNode = TARGET_IDS.filter((id) => {
   const { executables, genericExecutables = [] } = adapterFor(id).descriptor;
-  // Detection only accepts an executable regular file, so a plain file of the same name does not count.
   return executables.some((name) => {
     if (genericExecutables.includes(name)) return false;
     try {
@@ -108,120 +96,83 @@ const digest = setupPlanDigest({
   discoveryInputs: [],
   items,
 });
-const journal = (overrides: Partial<SetupJournal> = {}): SetupJournal => {
+
+const savedPlan = (overrides: Partial<SetupPlan> = {}): SetupPlan => {
   const currentItems = overrides.items ?? items;
   const planDigest = setupPlanDigest({
     role: "follower", scope: "full", intent: "prepare follower", exclusions: [],
     inventory, discoveryInputs: [], items: currentItems, imports: overrides.imports,
   });
   const timestamp = "2026-08-17T00:00:00.000Z";
-  const approvals = overrides.approvals ?? [{ digest: planDigest, approver: "operator", approvedAt: timestamp }];
   return {
-    schema: "canonfig.setup/v3", role: "follower", scope: "full", planDigest,
-    intent: "prepare follower", inventory, items: [...currentItems], decisions: [],
-    exclusions: [], evidence: [], approvals, catalog: [], discoveryPaths: [], discoveryInputs: [],
-    stages: [
-      { stage: "role", digest: sha256Hex(canonicalJson("follower")), completedAt: timestamp },
-      { stage: "preflight", digest: sha256Hex(canonicalJson(inventory.credentialStorage)), completedAt: timestamp },
-      { stage: "inventory", digest: sha256Hex(canonicalJson(JSON.parse(JSON.stringify(inventory)))), completedAt: timestamp },
-      { stage: "plan", digest: planDigest, completedAt: timestamp },
-      ...approvals.length === 0 ? [] : [{ stage: "approve" as const, digest: planDigest, completedAt: timestamp }],
-    ],
-    records: currentItems.map((item) => ({
-      id: item.id, status: "pending" as const, detailDigest: setupItemDetailDigest(item), updatedAt: timestamp,
-    })),
-    createdAt: timestamp, updatedAt: timestamp, ...overrides,
+    schema: "canonfig.setup/v4",
+    phase: "planned",
+    role: "follower",
+    scope: "full",
+    planDigest,
+    intent: "prepare follower",
+    inventory,
+    items: [...currentItems],
+    decisions: [],
+    exclusions: [],
+    evidence: [],
+    discoveryPaths: [],
+    discoveryInputs: [],
+    results: currentItems.map((item) => ({ id: item.id, status: "pending" as const })),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    ...overrides,
   };
 };
 
 describe("setup controller decisions", () => {
-  it("requires outcome evidence at both journal and API boundaries", () => {
-    const summary = Schema.decodeUnknownSync(SetupItemSummary, { onExcessProperty: "error" });
-    const record = Schema.decodeUnknownSync(SetupItemRecord, { onExcessProperty: "error" });
-    const fields = { id: "item", detailDigest: "digest", updatedAt: "now" };
-    for (const status of ["pending", "running"]) {
-      expect(summary({ id: "item", status })).toEqual({ id: "item", status });
-      expect(() => summary({ id: "item", status, evidence: "not an outcome" })).toThrow();
-      const started = status === "running" ? { startedAt: "now" } : {};
-      expect(() => record({ ...fields, ...started, status, evidence: "not an outcome" })).toThrow();
-    }
-    for (const status of ["interrupted", "completed", "failed"]) {
-      expect(() => summary({ id: "item", status })).toThrow();
-      const started = status === "interrupted" ? { startedAt: "now" } : {};
-      expect(() => record({ ...fields, ...started, status })).toThrow();
-      expect(summary({ id: "item", status, evidence: "observed" })).toMatchObject({ evidence: "observed" });
-    }
-    expect(summary({ id: "item", status: "skipped" })).toEqual({ id: "item", status: "skipped" });
+  it("validates SetupItemResult evidence boundaries", () => {
+    const decode = Schema.decodeUnknownSync(SetupItemResult, { onExcessProperty: "error" });
+    expect(decode({ id: "item", status: "pending" })).toEqual({ id: "item", status: "pending" });
+    expect(decode({ id: "item", status: "skipped" })).toEqual({ id: "item", status: "skipped" });
+    expect(decode({ id: "item", status: "completed", evidence: "observed" })).toEqual({ id: "item", status: "completed", evidence: "observed" });
+    expect(decode({ id: "item", status: "failed", evidence: "missing tool" })).toEqual({ id: "item", status: "failed", evidence: "missing tool" });
+    expect(() => decode({ id: "item", status: "pending", evidence: "unexpected" })).toThrow();
+    expect(() => decode({ id: "item", status: "completed" })).toThrow();
+    expect(() => decode({ id: "item", status: "failed" })).toThrow();
   });
 
-  it.each([
-    "duplicate item ids", "missing records", "stale item digests",
-    "duplicate stages", "stale stage digests", "missing planning stages", "missing terminal evidence",
-  ] as const)("refuses %s at the journal boundary without writing", async (variant) => {
-    const valid = journal();
-    const corruptions = {
-      "duplicate item ids": { items: [...valid.items, ...valid.items] },
-      "missing records": { records: [] },
-      "stale item digests": { records: valid.records.map((record) => ({ ...record, detailDigest: "stale" })) },
-      "duplicate stages": { stages: [...valid.stages, ...valid.stages] },
-      "stale stage digests": { stages: valid.stages.map((stage) => ({ ...stage, digest: "stale" })) },
-      "missing planning stages": { stages: valid.stages.filter((stage) => stage.stage !== "plan") },
-      "missing terminal evidence": { records: valid.records.map((record) => ({ ...record, status: "completed" })) },
-    };
+  it("refuses a corrupted or earlier-schema setup plan without writing", async () => {
+    const valid = savedPlan();
     const home = mkdtempSync(join(tmpdir(), "canonfig-setup-invalid-"));
     const path = join(home, "setup.json");
-    const original = JSON.stringify({ ...valid, ...corruptions[variant] });
+    const original = JSON.stringify({ ...valid, planDigest: "tampered" });
     writeFileSync(path, original);
     try {
       const failure = await Effect.runPromise(setupStatus(path).pipe(
-        Effect.flip, Effect.provide(linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }] })),
+        Effect.flip,
+        Effect.provide(linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }] })),
       ));
       expect(failure).toMatchObject({ _tag: "SetupError", category: "prerequisite" });
       expect(failure.recovery).toContain("Do not remove state.sqlite");
       expect(readFileSync(path, "utf8")).toBe(original);
-    } finally { rmSync(home, { recursive: true, force: true }); }
-  });
-
-  it("refuses approval of a digest other than the journal without writing", async () => {
-    const home = mkdtempSync(join(tmpdir(), "canonfig-setup-digest-"));
-    const path = join(home, "setup.json");
-    const original = JSON.stringify(journal({ approvals: [] }));
-    writeFileSync(path, original);
-    try {
-      const result = await Effect.runPromise(approveSetup("reviewer", path, "stale").pipe(
-        Effect.result, Effect.provide(linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }] })),
-      ));
-      expect(result._tag).toBe("Failure");
-      expect(readFileSync(path, "utf8")).toBe(original);
-    } finally { rmSync(home, { recursive: true, force: true }); }
-  });
-
-  it("refuses completing pending work or starting an item with a stale digest", async () => {
-    const pending = journal();
-    for (const event of [
-      { type: "complete" as const, id: items[0]!.id, detailDigest: setupItemDetailDigest(items[0]!), evidence: "not run" },
-      { type: "start" as const, id: items[0]!.id, detailDigest: "stale" },
-    ]) {
-      expect(await Effect.runPromise(transitionSetup(pending, event).pipe(Effect.flip)))
-        .toMatchObject({ _tag: "SetupError", category: "conflict" });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 
-  it("verifies an interrupted scaffold from its existing files without writing again", async () => {
-    const home = mkdtempSync(join(tmpdir(), "canonfig-setup-scaffold-"));
-    const item: SetupPlanItem = {
-      id: "canonfig-folder", kind: "folder-scaffold", scope: "machine", optional: false, dependsOn: [],
-      detail: { folder: join(home, ".canonfig"), harnesses: ["codex"], profile: { id: "desk", name: "Desk" } },
-    };
-    const layer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }] });
+  it("refuses apply when --expect-plan does not match the saved plan digest without writing", async () => {
+    const home = mkdtempSync(join(tmpdir(), "canonfig-setup-digest-"));
+    const path = join(home, "setup.json");
+    const original = JSON.stringify(savedPlan());
+    writeFileSync(path, original);
     try {
-      await Effect.runPromise(executeFolderScaffold(item).pipe(Effect.provide(layer)));
-      const file = join(home, ".canonfig", "canonfig.jsonc");
-      const before = readFileSync(file);
-      const verified = await Effect.runPromise(verifyFolderSetupItem(item).pipe(Effect.provide(layer)));
-      expect(verified.evidence).toContain("verified Canonical Folder");
-      expect(readFileSync(file)).toEqual(before);
-    } finally { rmSync(home, { recursive: true, force: true }); }
+      const failure = await Effect.runPromise(applySetup(path, () => undefined, "stale").pipe(
+        Effect.flip,
+        Effect.provide(EnrollmentLive),
+        Effect.provide(stateRepositoryLayer(join(home, "state.sqlite"))),
+        Effect.provide(linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }] })),
+      ));
+      expect(failure).toMatchObject({ _tag: "SetupError", category: "conflict" });
+      expect(readFileSync(path, "utf8")).toBe(original);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it.runIf(process.platform === "linux")(
@@ -314,18 +265,16 @@ describe("setup controller decisions", () => {
       mkdirSync(home);
       mkdirSync(bin, { recursive: true });
       try {
-        // A rustup shim must receive RUSTUP_AUTO_INSTALL=0 so probing does not download toolchains.
         writeFileSync(join(bin, "cargo"), [
           "#!/bin/sh",
-          "[ \"$RUSTUP_AUTO_INSTALL\" = 0 ] || mkdir -p \"$HOME/.rustup\"",
+          '[ "$RUSTUP_AUTO_INSTALL" = 0 ] || mkdir -p "$HOME/.rustup"',
           "exit 1",
           "",
         ].join("\n"));
         chmodSync(join(bin, "cargo"), 0o755);
-        // A corepack shim downloads the package manager unless network is off.
         writeFileSync(join(bin, "pnpm"), [
           "#!/bin/sh",
-          "[ \"$COREPACK_ENABLE_NETWORK\" = 0 ] || mkdir -p \"$HOME/.cache/node/corepack\"",
+          '[ "$COREPACK_ENABLE_NETWORK" = 0 ] || mkdir -p "$HOME/.cache/node/corepack"',
           "exit 1",
           "",
         ].join("\n"));
@@ -356,7 +305,7 @@ describe("setup controller decisions", () => {
     expect(error.recovery).toContain("--scope full");
   });
 
-  it("binds approval to declared intent, exclusions, inventory, and exact items", () => {
+  it("binds the plan digest to declared intent, exclusions, inventory, and exact items", () => {
     expect(setupPlanDigest({
       role: "follower",
       scope: "full",
@@ -397,72 +346,33 @@ describe("setup controller decisions", () => {
 
   it("changes the plan digest when only the structured import review changes", () => {
     const imports: SetupImportReview = { request: "offer", offered: [], present: [], skipped: [], collisions: [] };
-    const initial = journal({ imports });
+    const initial = savedPlan({ imports });
     const changed: SetupImportReview = { ...imports, skipped: [{ source: "codex", path: "~/.agents/skills/unfinished", reason: "has no SKILL.md" }] };
     expect(setupPlanDigest({ ...initial, imports: changed })).not.toBe(initial.planDigest);
-  });
-
-  it("rejects a journal whose import review differs from its approved digest", async () => {
-    const imports: SetupImportReview = { request: "offer", offered: [], present: [], skipped: [], collisions: [] };
-    const initial = journal({ imports });
-    await Effect.runPromise(validateSetupJournal(initial));
-    const failure = await Effect.runPromise(validateSetupJournal({
-      ...initial,
-      imports: { ...imports, skipped: [{ source: "codex", path: "~/.agents/skills/unfinished", reason: "has no SKILL.md" }] },
-    }).pipe(Effect.flip));
-    expect(failure).toMatchObject({ _tag: "SetupError", category: "prerequisite", message: expect.stringContaining("stale plan digest") });
-  });
-
-  it("resumes required work without blocking on an independent optional failure", () => {
-    const records = [
-      {
-        id: "optional-installer",
-        status: "failed" as const,
-        detailDigest: setupItemDetailDigest(items[0]!),
-        evidence: "installer unavailable",
-        updatedAt: "2026-08-17T00:01:00.000Z",
-      },
-      {
-        id: "required-directory",
-        status: "completed" as const,
-        detailDigest: setupItemDetailDigest(items[1]!),
-        evidence: "/home/operator/.canonfig",
-        updatedAt: "2026-08-17T00:01:00.000Z",
-      },
-    ];
-
-    expect(setupItemVerdicts(items, records).get("required-directory"))
-      .toBe("completed");
-    expect(nextEligibleSetupStage(journal({ records }))).toBe("apply");
-    expect(nextEligibleSetupStage(journal({
-      records,
-      stages: [
-        ...journal().stages,
-        {
-          stage: "apply",
-          digest,
-          completedAt: "2026-08-17T00:02:00.000Z",
-        },
-      ],
-    }))).toBe("complete");
   });
 });
 
 describe("setup diagnostic evidence", () => {
-  it("retains failure evidence in status without attaching stale evidence to a dependency skip", async () => {
+  it("reports failed and skipped results in setup status", async () => {
     const home = mkdtempSync(join(tmpdir(), "canonfig-setup-evidence-"));
     const path = join(home, "setup.json");
     try {
       const fixtureItems = [items[0]!, { ...items[1]!, dependsOn: [items[0]!.id] }];
-      writeFileSync(path, JSON.stringify(journal({ items: fixtureItems, records: [
-        { id: items[0]!.id, status: "failed", detailDigest: setupItemDetailDigest(fixtureItems[0]!), evidence: "pnpm executable is unavailable; configure an installer binding", updatedAt: "2026-08-17T00:01:00.000Z" },
-        { id: items[1]!.id, status: "completed", detailDigest: setupItemDetailDigest(fixtureItems[1]!), evidence: "stale success", updatedAt: "2026-08-17T00:01:00.000Z" },
-      ] })));
+      writeFileSync(path, JSON.stringify(savedPlan({
+        phase: "failed",
+        items: fixtureItems,
+        results: [
+          { id: items[0]!.id, status: "failed", evidence: "pnpm executable is unavailable; configure an installer binding" },
+          { id: items[1]!.id, status: "skipped" },
+        ],
+      })));
       const status = await Effect.runPromise(setupStatus(path).pipe(Effect.provide(linuxMachineStateLayer())));
+      expect(status.phase).toBe("failed");
       expect(status.items[0]).toMatchObject({ status: "failed", evidence: "pnpm executable is unavailable; configure an installer binding" });
-      expect(status.items[1]).toMatchObject({ status: "skipped" });
-      expect(status.items[1]?.evidence).toBeUndefined();
-    } finally { rmSync(home, { recursive: true, force: true }); }
+      expect(status.items[1]).toEqual({ id: items[1]!.id, status: "skipped" });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("classifies a directory discovery input as operator usage, not an internal defect", () => {
@@ -475,7 +385,9 @@ describe("setup diagnostic evidence", () => {
       expect(result.status, result.stderr || result.stdout).toBe(2);
       expect(result.stdout + result.stderr).toContain("discovery file");
       expect(result.stdout + result.stderr).not.toContain("internal-defect");
-    } finally { rmSync(home, { recursive: true, force: true }); }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("classifies an unreadable discovery file as operator usage, not an internal defect", () => {
@@ -491,7 +403,10 @@ describe("setup diagnostic evidence", () => {
       expect(result.status, result.stderr || result.stdout).toBe(2);
       expect(result.stdout + result.stderr).toContain("discovery file");
       expect(result.stdout + result.stderr).not.toContain("internal-defect");
-    } finally { chmodSync(input, 0o600); rmSync(home, { recursive: true, force: true }); }
+    } finally {
+      chmodSync(input, 0o600);
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 
@@ -499,10 +414,10 @@ describe("setup decision record", () => {
   const projectRoot = resolve(import.meta.dirname, "..");
   const runtimeEntrypoint = resolve(projectRoot, "src/runtime/main.ts");
 
-  it("records mode and discovery paths, and setup status shows them with the approver and stages", () => {
+  it("records discovery paths and applies a cli-only plan directly in two phases", () => {
     const home = mkdtempSync(join(tmpdir(), "canonfig-setup-record-"));
     const discoveryFile = join(home, "package.json");
-    writeFileSync(discoveryFile, "{\"name\":\"record\"}\n");
+    writeFileSync(discoveryFile, '{"name":"record"}\n');
     const setup = (arguments_: ReadonlyArray<string>) => {
       const result = spawnSync(
         process.execPath,
@@ -522,38 +437,27 @@ describe("setup decision record", () => {
       expect(result.status, result.stderr).toBe(0);
       return JSON.parse(result.stdout).data;
     };
-    const plan = (mode: ReadonlyArray<string>) => setup([
-      "plan", "--role", "follower", "--scope", "cli-only", ...mode,
-      "--file", discoveryFile, "--file", join(home, "missing.md"),
-    ]);
     try {
-      const planned = plan(["--mode", "advanced"]);
-      expect(planned.mode).toBe("advanced");
-      // Only files discovery actually read are recorded; the missing one is an
-      // exclusion.
+      const planned = setup([
+        "plan", "--role", "follower", "--scope", "cli-only",
+        "--file", discoveryFile, "--file", join(home, "missing.md"),
+      ]);
+      expect(planned.phase).toBe("planned");
       expect(planned.discoveryPaths).toHaveLength(1);
       expect(planned.discoveryPaths[0]).toMatch(/package\.json$/u);
-      setup(["approve", "--approver", "operator"]);
-
-      // Switching modes is not a new plan: the approval survives.
-      const switched = plan(["--mode", "simple"]);
-      expect(switched.planDigest).toBe(planned.planDigest);
-      // A re-plan without --mode keeps the recorded choice.
-      plan([]);
 
       const status = setup(["status"]);
       expect(status).toMatchObject({
+        phase: "planned",
         role: "follower",
         scope: "cli-only",
-        mode: "simple",
         discoveryPaths: planned.discoveryPaths,
         planDigest: planned.planDigest,
-        approvals: [{ approver: "operator", digest: planned.planDigest }],
       });
-      expect(status.stages.map((stage: { readonly stage: string }) => stage.stage))
-        .toEqual(["role", "preflight", "inventory", "plan", "approve"]);
-      expect(status.stages.every((stage: { readonly completedAt: string }) =>
-        !Number.isNaN(Date.parse(stage.completedAt)))).toBe(true);
+
+      const applied = setup(["apply", "--expect-plan", planned.planDigest]);
+      expect(applied.phase).toBe("applied");
+      expect(setup(["status"]).phase).toBe("applied");
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -561,7 +465,7 @@ describe("setup decision record", () => {
 });
 
 describe.runIf(process.platform === "linux" && existsSync(join(dirname(process.execPath), "npm")))(
-  "setup recipe approval boundaries",
+  "setup recipe execution boundaries",
   () => {
     const projectRoot = resolve(import.meta.dirname, "..");
     const runtimeEntrypoint = resolve(projectRoot, "src/runtime/main.ts");
@@ -603,77 +507,11 @@ describe.runIf(process.platform === "linux" && existsSync(join(dirname(process.e
         expect(result.status, result.stderr || result.stdout).toBe(0);
         return JSON.parse(result.stdout).data;
       };
-      // A full follower plan installs accepted recipes without a Source identity.
       const plan = (scope = "full") => setup([
         "plan", "--role", "follower", "--scope", scope, "--file", file,
       ]);
       return { home, bin, file, writeRecipe, invoke, setup, plan };
     };
-
-    it.each([true, false])("re-observes an interrupted installer without rerunning it (verifier present: %s)", async (verifierPresent) => {
-      const test = fixture();
-      const journalPath = join(test.home, ".canonfig", "setup.json");
-      mkdirSync(dirname(journalPath));
-      const run = <A, E>(effect: Effect.Effect<A, E, MachineState | Enrollment | StateRepository>) =>
-        Effect.runPromise(effect.pipe(
-          Effect.provide(EnrollmentLive),
-          Effect.provide(stateRepositoryLayer(join(test.home, ".canonfig", "state.sqlite"))),
-          Effect.provide(linuxMachineStateLayer({ environment: [
-            { name: "HOME", value: test.home }, { name: "PATH", value: test.bin },
-          ] })),
-        ));
-      try {
-        // This disposable executable installs only a local fixture. It prevents
-        // the following journal save, preserving the exact last durable record.
-        rmSync(join(test.bin, "npm"));
-        writeFileSync(join(test.bin, "npm"), `#!${process.execPath}
-const fs = require("node:fs");
-const path = require("node:path");
-const home = process.env.HOME;
-const [command] = process.argv.slice(2);
-if (command === "--version") { console.log("10.0.0"); process.exit(0); }
-if (command === "prefix") { console.log(path.join(home, "packages")); process.exit(0); }
-if (command !== "install") process.exit(2);
-fs.appendFileSync(path.join(home, "installer-calls"), "install\\n");
-const bin = path.join(home, "packages", "bin");
-fs.mkdirSync(bin, { recursive: true });
-fs.writeFileSync(path.join(bin, "cowsay"), "#!${process.execPath}\\nconsole.log('1.6.0');\\n", { mode: 0o755 });
-const journal = path.join(home, ".canonfig", "setup.json");
-const saved = path.join(home, "saved-setup.json");
-if (!fs.existsSync(saved)) {
-  fs.copyFileSync(journal, saved);
-  fs.unlinkSync(journal);
-  fs.mkdirSync(journal);
-  fs.writeFileSync(path.join(journal, "block-save"), "fixture");
-}
-`, { mode: 0o755 });
-        await run(planSetup({
-          roleText: "follower", files: [test.file], imports: { kind: "offer" },
-          environment: () => undefined,
-        }, journalPath));
-        await run(approveSetup("operator", journalPath));
-        const interrupted = await run(applySetup(journalPath, () => undefined).pipe(Effect.result));
-        expect(interrupted._tag).toBe("Failure");
-        expect(readFileSync(join(test.home, "installer-calls"), "utf8")).toBe("install\n");
-        rmSync(journalPath, { recursive: true });
-        writeFileSync(journalPath, readFileSync(join(test.home, "saved-setup.json")));
-        const status = await run(setupStatus(journalPath));
-        expect(status.items.find((item) => item.id === "recipe-install:cowsay")?.status).toBe("interrupted");
-        if (!verifierPresent) rmSync(join(test.home, "packages", "bin", "cowsay"));
-
-        const resumed = await run(applySetup(journalPath, () => undefined).pipe(Effect.result));
-        expect(readFileSync(join(test.home, "installer-calls"), "utf8")).toBe("install\n");
-        expect(resumed._tag, JSON.stringify(resumed)).toBe(verifierPresent ? "Success" : "Failure");
-        if (resumed._tag === "Success") {
-          expect(resumed.success.records.find((record) => record.id === "recipe-install:cowsay"))
-            .toMatchObject({ status: "completed" });
-        } else {
-          expect(resumed.failure).toMatchObject({ message: expect.stringContaining("could not be verified") });
-        }
-      } finally {
-        rmSync(test.home, { recursive: true, force: true });
-      }
-    }, 60_000);
 
     it("plans installation and its verifier for an accepted missing recipe, but not disabled or CLI-only tools", () => {
       const test = fixture();
@@ -711,8 +549,6 @@ if (!fs.existsSync(saved)) {
         symlinkSync(process.execPath, join(test.bin, "cowsay"));
         const planned = test.plan();
         expect(planned.items.some((item: SetupPlanItem) => item.kind === "recipe-install")).toBe(false);
-        expect(planned.catalog.some((entry: { readonly resource: string }) => entry.resource === "cowsay"))
-          .toBe(false);
         expect(planned.evidence.some((entry: string) => entry.includes("installed and verified cowsay")))
           .toBe(false);
       } finally {
@@ -721,12 +557,11 @@ if (!fs.existsSync(saved)) {
     }, 60_000);
 
     it.each(["changed", "missing", "oversized"] as const)(
-      "rejects %s authoring inputs before executing an approved recipe",
+      "rejects %s authoring inputs before executing a planned recipe",
       (change) => {
         const test = fixture();
         try {
           const planned = test.plan();
-          test.setup(["approve", "--approver", "operator"]);
           const before = test.setup(["status"]);
           if (change === "changed") test.writeRecipe("1.5.0");
           else if (change === "missing") rmSync(test.file);
@@ -734,18 +569,12 @@ if (!fs.existsSync(saved)) {
           const rejected = test.invoke(["apply"]);
           expect(rejected.status, rejected.stderr || rejected.stdout).toBe(3);
           const status = test.setup(["status"]);
-          expect(status.approved).toBe(false);
           expect(status.items).toEqual(before.items);
           expect(existsSync(join(test.home, "packages"))).toBe(false);
 
           test.writeRecipe("1.5.0");
           const replanned = test.plan();
           expect(replanned.planDigest).not.toBe(planned.planDigest);
-          const declined = test.invoke(["apply"]);
-          expect(declined.status, declined.stderr || declined.stdout).toBe(3);
-          expect(existsSync(join(test.home, "packages"))).toBe(false);
-          const approved = test.setup(["approve", "--approver", "operator"]);
-          expect(approved.approvals).toEqual([expect.objectContaining({ digest: replanned.planDigest })]);
         } finally {
           rmSync(test.home, { recursive: true, force: true });
         }
@@ -755,12 +584,9 @@ if (!fs.existsSync(saved)) {
   },
 );
 
-// Source setup's harnesses stage end to end through the real entrypoint: fake
-// harness executables on a temporary PATH, fake harness homes, local-file keys.
 describe.runIf(process.platform === "linux")("Source harness selection and import", () => {
   const projectRoot = resolve(import.meta.dirname, "..");
   const runtimeEntrypoint = resolve(projectRoot, "src/runtime/main.ts");
-  // Assembled at runtime so no token-shaped literal sits in the repository.
   const token = ["gh", "p_", "Zq7x".repeat(9)].join("");
   const write = (path: string, content: string, mode?: number) => {
     mkdirSync(dirname(path), { recursive: true });
@@ -777,10 +603,9 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
       oauthAccount: { emailAddress: "operator@example.invalid" },
       mcpServers: { github: { type: "stdio", command: "npx", args: ["-y", "server-github"], env: { GITHUB_TOKEN: token } } },
     }));
-    // Never-touch credentials: unreadable, so a read would fail the plan.
     write(join(home, ".claude", ".credentials.json"), JSON.stringify({ accessToken: token }), 0o000);
     write(join(home, ".codex", "auth.json"), JSON.stringify({ token }), 0o000);
-    write(join(home, ".codex", "config.toml"), "[mcp_servers.docs]\nurl = \"https://example.invalid/mcp\"\n");
+    write(join(home, ".codex", "config.toml"), '[mcp_servers.docs]\nurl = "https://example.invalid/mcp"\n');
     const invoke = (arguments_: ReadonlyArray<string>) => spawnSync(
       process.execPath,
       ["--import", "tsx", runtimeEntrypoint, "setup", ...arguments_, "--json"],
@@ -809,7 +634,6 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
     };
     const item = (plan: { readonly items: ReadonlyArray<SetupPlanItem> }, id: string) =>
       plan.items.find((entry) => entry.id === id);
-    // The ids and targets the plan's harness-import item would write.
     const imported = (plan: { readonly items: ReadonlyArray<SetupPlanItem> }) =>
       Schema.decodeUnknownSync(Schema.Struct({
         items: Schema.Array(Schema.Struct({ id: Schema.String, target: Schema.String })),
@@ -827,7 +651,7 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
 
   it("plans and reloads more than 2,000 import offers and selected candidates", async () => {
     const test = fixture();
-    const journalPath = join(test.home, ".canonfig", "setup.json");
+    const planPath = join(test.home, ".canonfig", "setup.json");
     const environment = (name: string) => name === "HOME" ? test.home : name === "PATH" ? join(test.home, "bin") : undefined;
     const run = <A, E>(effect: Effect.Effect<A, E, MachineState | Enrollment | StateRepository>) =>
       Effect.runPromise(effect.pipe(
@@ -839,24 +663,24 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
         })),
       ));
     try {
-      mkdirSync(dirname(journalPath));
+      mkdirSync(dirname(planPath));
       for (let index = 0; index < 2_000; index++) {
         const name = `many-skill-${index}`;
         write(join(test.home, ".claude", "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: Skill ${index}\n---\nUse ${name}.\n`);
       }
       const offered = await run(planSetup({
         roleText: "source", files: [], harnesses: ["claude-code"], imports: { kind: "offer" }, environment,
-      }, journalPath));
+      }, planPath));
       expect(offered.imports?.offered).toHaveLength(2_003);
-      expect(statSync(journalPath).size).toBeGreaterThan(256 * 1024);
-      expect((await run(setupStatus(journalPath))).planDigest).toBe(offered.planDigest);
+      expect(statSync(planPath).size).toBeGreaterThan(256 * 1024);
+      expect((await run(setupStatus(planPath))).planDigest).toBe(offered.planDigest);
 
       const selected = await run(planSetup({
         roleText: "source", files: [], harnesses: ["claude-code"], imports: { kind: "all" }, environment,
-      }, journalPath));
+      }, planPath));
       expect(test.imported(selected)).toHaveLength(2_003);
-      expect(statSync(journalPath).size).toBeLessThan(maxSetupJournalBytes);
-      expect((await run(setupStatus(journalPath))).planDigest).toBe(selected.planDigest);
+      expect(statSync(planPath).size).toBeLessThan(maxSetupPlanBytes);
+      expect((await run(setupStatus(planPath))).planDigest).toBe(selected.planDigest);
     } finally {
       test.cleanup();
     }
@@ -885,9 +709,6 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
           writeFileSync(join(skill, `resource-${index}.bin`), payload);
         }
       }
-      // Each large skill is 32 MiB plus its manifest, so both scan as valid
-      // individually but their combined payload exceeds the real 64 MiB cap.
-      // The fixture uses only 64 MiB of resources, never a raised test limit.
       const planned = await run(planSourceFolder({
         folder, environment, harnesses: ["claude-code"],
         imports: { kind: "some", requested: names.map((name) => `claude-code/skills/${name}`) },
@@ -914,12 +735,10 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
     }
   }, 60_000);
 
-  it("replanning a changed import review invalidates approval without changing executable items", () => {
+  it("replanning a changed import review produces a new plan digest without changing executable items", () => {
     const test = fixture();
     try {
       const planned = test.setup(["plan", "--role", "source", "--harness", "claude-code"]);
-      test.setup(["approve", "--approver", "operator"]);
-      expect(test.setup(["status"]).approved).toBe(true);
       mkdirSync(join(test.home, ".claude", "skills", "unfinished"));
       const replanned = test.setup(["plan", "--role", "source", "--harness", "claude-code"]);
       expect(replanned).toMatchObject({
@@ -931,14 +750,13 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
         source: "claude-code", path: "~/.claude/skills/unfinished", reason: "Missing SKILL.md. Add a SKILL.md file with a name and description to import this skill.",
       });
       expect(replanned.planDigest).not.toBe(planned.planDigest);
-      expect(replanned.approvals).toEqual([]);
-      expect(test.setup(["status"]).approved).toBe(false);
+      expect(test.setup(["status"]).planDigest).toBe(replanned.planDigest);
     } finally {
       test.cleanup();
     }
   }, 180_000);
 
-  it("preselects installed harnesses, ignores a generic agent without ~/.cursor, and binds approval to the list", () => {
+  it("preselects installed harnesses, ignores a generic agent without ~/.cursor, and updates the plan digest when narrowed", () => {
     const test = fixture();
     try {
       const planned = test.setup(["plan", "--role", "source"]);
@@ -946,9 +764,6 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
         harnesses: withNodeHarnesses(["codex", "claude-code"]),
         detected: withNodeHarnesses(["codex", "claude-code"]),
       });
-      expect(planned.stages.map((stage: { readonly stage: string }) => stage.stage))
-        .toEqual(["role", "preflight", "inventory", "harnesses", "plan"]);
-      // Offered for review, imported only on request.
       expect(test.item(planned, "harness-import")).toBeUndefined();
       expect(planned.imports.request).toBe("offer");
       expect(planned.imports.offered).toContainEqual(expect.objectContaining({
@@ -957,16 +772,10 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
         secrets: ["env.GITHUB_TOKEN -> fromEnv GITHUB_TOKEN"],
       }));
 
-      const approved = test.setup(["approve", "--approver", "operator"]);
-      expect(test.setup(["plan", "--role", "source"]).planDigest).toBe(approved.planDigest);
-      expect(test.setup(["status"]).approved).toBe(true);
-
       const narrowed = test.setup(["plan", "--role", "source", "--harness", "codex"]);
-      expect(narrowed.planDigest).not.toBe(approved.planDigest);
+      expect(narrowed.planDigest).not.toBe(planned.planDigest);
       expect(test.item(narrowed, "canonfig-folder")?.detail).toMatchObject({ harnesses: ["codex"] });
-      const status = test.setup(["status"]);
-      expect(status.approved).toBe(false);
-      expect(status.stage).toBe("approve");
+      expect(test.setup(["status"])).toMatchObject({ phase: "planned", planDigest: narrowed.planDigest });
 
       mkdirSync(join(test.home, ".cursor"));
       const withCursor = test.setup(["plan", "--role", "source"]);
@@ -984,14 +793,13 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
       const planned = test.setup(["plan", "--role", "source", "--import", "claude-code"]);
       expect(test.imported(planned).map((entry) => entry.target).sort())
         .toEqual(["AGENTS.md", "canonfig.jsonc#mcp.github", "skills/deploy"]);
-      test.setup(["approve", "--approver", "operator"]);
       const applied = test.setup(["apply"]);
-      expect(applied.records.every((record: { readonly status: string }) => record.status === "completed")).toBe(true);
+      expect(applied.phase).toBe("applied");
+      expect(applied.results.every((result: { readonly status: string }) => result.status === "completed")).toBe(true);
 
       const folder = join(test.home, ".canonfig");
       const config = parseJsonc(readFileSync(join(folder, "canonfig.jsonc"), "utf8"));
       expect(config.harnesses).toEqual(withNodeHarnesses(["codex", "claude-code"]));
-      // The scaffold proposes the profile `source publish` requires.
       expect(config.profile).toEqual(scaffoldProfile(hostname()));
       expect(test.item(planned, "canonfig-folder")?.detail).toMatchObject({ profile: scaffoldProfile(hostname()) });
       expect(config.mcp.github).toEqual({
@@ -1014,7 +822,6 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
   it("lists name collisions until one item is named, and reads nothing under --no-import", () => {
     const test = fixture();
     try {
-      // Codex reads skills from the shared ~/.agents/skills/.
       write(join(test.home, ".agents", "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Another deploy\n---\nDifferent.\n");
       const all = test.setup(["plan", "--role", "source", "--import-all"]);
       expect(all.imports.collisions).toContainEqual(expect.objectContaining({ kind: "candidates", target: "skills/deploy" }));

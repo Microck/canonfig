@@ -328,7 +328,7 @@ for (const state of ["succeeded", "failed"] as const) {
     const responses: Record<string, unknown> = {
       ...sourceResponses(),
       "/api/harnesses": { folder: "/tmp/review-fixture", configured: true, listed: [], excluded: [], detected: [], notInstalled: [], snapshots: 0, harnesses: [] },
-      "/api/setup": { discoveryPaths: [], stage: "approved", approved: true, approvals: [], stages: [], items: [], catalog: [], planDigest: "setup-plan" },
+      "/api/setup": { phase: "planned", discoveryPaths: [], items: [], catalog: [], planDigest: "setup-plan" },
       "/api/setup/apply": { id: "setup-operation" },
       "/api/operations/setup-operation": { id: "setup-operation", state, journal: null, ...(state === "failed" ? { failure: { category: "internal", exitCode: 1, message: "Import stopped after writing files" } } : {}) },
     };
@@ -339,8 +339,8 @@ for (const state of ["succeeded", "failed"] as const) {
     try {
       await until(() => !app.container.querySelector('[aria-busy="true"]'), "Initial profile did not load");
       await act(async () => { navigate("/source/settings/setup"); });
-      await until(() => app.container.textContent?.includes("Apply approved setup") === true && !app.container.querySelector('[aria-busy="true"]'), "Setup did not load");
-      await click("Apply approved setup");
+      await until(() => app.container.textContent?.includes("Apply setup") === true && !app.container.querySelector('[aria-busy="true"]'), "Setup did not load");
+      await click("Apply setup");
       await until(() => app.requests.includes("GET /api/operations/setup-operation") && !app.container.querySelector('[aria-busy="true"]'), "Apply did not finish");
       await act(async () => { navigate("/source/profile/harnesses"); });
       await until(() => !app.container.querySelector('[aria-busy="true"]'), "Profile did not finish refreshing");
@@ -401,11 +401,10 @@ async function fill(selector: string, value: string) {
 
 for (const category of ["mcp", "settings"]) {
   it(`local ${category} reload resets its draft and saves against the refreshed local.jsonc digest`, async () => {
-    const snapshot = (digest: string, command: string) => ({ items: [{ path: "local.jsonc", digest, files: [] }], config: { [category]: { example: { command } } }, settingsFiles: {}, canonicalConfig: { local: { allow: [category] } } });
+    const snapshot = (digest: string, command: string) => ({ items: [{ path: "local.jsonc", digest, files: [] }], config: { [category]: { example: { command } } }, settingsFiles: {}, canonicalConfig: {} });
     const responses: Record<string, unknown> = {
       "/api/status": { machineRole: { role: "follower" }, lifecycle: {}, tunnel: null },
       "/api/harnesses": { folder: "/tmp/review-fixture", configured: true, listed: [], excluded: [], detected: [], notInstalled: [], snapshots: 0, harnesses: [] },
-      "/api/local/overlays": { overlays: [] },
       "/api/local/items": snapshot("original-digest", "original"),
       "/api/local/preferences": snapshot("saved-digest", "saved"),
     };

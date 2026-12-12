@@ -17,7 +17,6 @@ import { TARGET_IDS, type TargetId } from "../../src/projection/model.ts";
 import { planFolder, rootContext } from "../../src/projection/plan.ts";
 import {
   harnessesLocal,
-  overlaysLocal,
   restoreLocal,
   synchronizeLocal,
   writeAdoptionReviews,
@@ -188,7 +187,7 @@ describe("local projection", () => {
   it("projects MCP server allowlists and removes a server from a harness when its scope narrows", async () => {
     const git = { transport: "stdio", command: "uvx", args: ["mcp-server-git"] };
     const docs = { transport: "streamable-http", url: "https://example.invalid/mcp", harnesses: ["codex"] };
-    const value = fixture(["codex", "claude-code"], { mcp: { docs, git }, local: { allow: ["mcp"] } });
+    const value = fixture(["codex", "claude-code"], { mcp: { docs, git } });
     const codex = join(value.home, ".codex", "config.toml");
     const claude = join(value.home, ".claude.json");
     write(claude, JSON.stringify({ oauthAccount: claudeJson.oauthAccount }));
@@ -206,7 +205,6 @@ describe("local projection", () => {
 
     write(join(value.folder, "local", "local.jsonc"), JSON.stringify({
       mcp: { git: { ...git, harnesses: ["claude-code"] } },
-      overlays: ["mcp/git"],
     }));
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     expect(Object.keys(parseToml(readFileSync(codex, "utf8")).mcp_servers ?? {})).toEqual(["docs"]);
@@ -220,19 +218,19 @@ describe("local projection", () => {
     const local = join(value.folder, "local", "local.jsonc");
     const native = '[mcp_servers.node_repl]\ncommand = "codex-app-v1"\nstartup_timeout_sec = 120\n';
     write(codex, native);
-    write(local, '{"preserveMcp":["codex"]}');
+    write(local, '{"exclusions":{"mcp":["codex"]}}');
     await sync(value, "apply");
     expect(readFileSync(codex, "utf8")).toBe(native);
     expect(JSON.parse(readFileSync(claude, "utf8")).mcpServers.docs.url).toBe("https://example.invalid/mcp");
     expect(takeoverRows(value).some((row) => row.harness === "codex" && row.surface === "config")).toBe(false);
 
     // Return Codex to projection, then let its app replace the owned map.
-    write(local, '{"preserveMcp":false}');
+    write(local, '{"exclusions":{"mcp":false}}');
     await sync(value, "apply");
     expect(parseToml(readFileSync(codex, "utf8")).mcp_servers).toHaveProperty("docs");
     const updated = native.replace("v1", "v2");
     write(codex, updated);
-    write(local, '{"preserveMcp":["codex"]}');
+    write(local, '{"exclusions":{"mcp":["codex"]}}');
     await sync(value, "apply");
     expect(readFileSync(codex, "utf8")).toBe(updated);
     expect(appliedRecord(value, "harness:codex:config")?.ownedKeys).toEqual([]);
@@ -246,8 +244,7 @@ describe("local projection", () => {
 
   it.each([
     {},
-    { preserveMcp: ["opencode"] },
-    { overlays: ["settings/opencode#mcp"] },
+    { exclusions: { mcp: ["opencode"] } },
   ])("retains subagent permissions for MCP servers in an unmanaged native map (%j)", async (local) => {
     const value = fixture(["codex", "opencode"], {
       mcp: { docs: { transport: "stdio", command: "docs-server", harnesses: ["codex"] } },
@@ -405,9 +402,9 @@ describe("local projection", () => {
   ] as const)("ignores command skill collisions on skills excluded from $harness projection", async ({ harness, root }) => {
     const value = fixture([harness], {
       surfaces: { [harness]: ["skills", "commands"] },
-      local: { allow: ["skills"], appendLocal: ["skills"] },
+      local: { appendLocal: ["skills"] },
     });
-    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ excludeSkills: ["command-ship"] }));
+    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ exclusions: { skills: ["command-ship"] } }));
     write(join(value.folder, "local", "skills", "command-ship", "SKILL.md"), "---\nname: command-ship\ndescription: Local skill\n---\nUse the local guide.\n");
     const skills = join(value.home, root, "skills");
     const machineSkill = join(skills, "command-ship", "SKILL.md");
@@ -427,7 +424,7 @@ describe("local projection", () => {
   ] as const)("reports a $commandIn command and $skillIn skill sharing a projected name during Source setup", async ({
     commandIn, skillIn, folderItem,
   }) => {
-    const value = fixture(["claude-code", "codex"], { local: { allow: ["commands", "skills"] } });
+    const value = fixture(["claude-code", "codex"]);
     const roots = { folder: value.folder, local: join(value.folder, "local") };
     const commandPath = join(commandIn === "harness" ? join(value.home, ".claude") : roots[commandIn], "commands", "release.md");
     const skillPath = join(skillIn === "harness" ? join(value.home, ".codex") : roots[skillIn], "skills", "command-release", "SKILL.md");
@@ -488,10 +485,9 @@ describe("local projection", () => {
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
   });
 
-  it("reports a Local Overlay conflict and skips its previously projected skill", async () => {
+  it("reports a local command override conflict and skips its previously projected skill", async () => {
     const value = fixture(["codex"], {
       surfaces: { codex: ["instructions", "commands"] },
-      local: { allow: ["commands"] },
     });
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     expect(takeoverRows(value)).toContainEqual(expect.objectContaining({ harness: "codex" }));
@@ -505,9 +501,6 @@ describe("local projection", () => {
       "---\nname: command-ship\ndescription: Native shipping skill\n---\nRead the native shipping guide.\n");
     const environment = environmentOf(value);
     write(join(value.folder, "local", "commands", "ship.md"), "---\ndescription: Local procedure\n---\nFollow the machine-local procedure.\n");
-    await Effect.runPromise(overlaysLocal(value.statePath, environment, { action: "set", item: "commands/ship" }).pipe(
-      Effect.provide(layer(value)),
-    ));
     expect(readFileSync(generated, "utf8")).toBe(publishedSkill);
 
     await Effect.runPromise(Effect.gen(function*() {
@@ -538,21 +531,19 @@ describe("local projection", () => {
   });
 
   it.each([
-    { kind: "an admitted local command", id: "inspect", overlays: [], change: "none" },
-    { kind: "a Local Overlay of a published command", id: "ship", overlays: ["commands/ship"], change: "none" },
-    { kind: "a local command edited since sync", id: "inspect", overlays: [], change: "edit" },
-    { kind: "a local command deleted since sync", id: "inspect", overlays: [], change: "delete" },
-  ])("skips skills projected from $kind during Source setup", async ({ id, overlays, change }) => {
+    { kind: "a local command", id: "inspect", change: "none" },
+    { kind: "a local command shadowing a published command", id: "ship", change: "none" },
+    { kind: "a local command edited since sync", id: "inspect", change: "edit" },
+    { kind: "a local command deleted since sync", id: "inspect", change: "delete" },
+  ])("skips skills projected from $kind during Source setup", async ({ id, change }) => {
     const value = fixture(["codex"], {
       surfaces: { codex: ["instructions", "commands", "skills"] },
-      local: { allow: ["commands", "skills"] },
     });
     const command = join(value.folder, "local", "commands", `${id}.md`);
     const localSkill = "private-guide";
     write(join(value.folder, "local", "skills", localSkill, "SKILL.md"),
       "---\nname: private-guide\ndescription: Machine-local guide\n---\nRead the private guide.\n");
     write(command, "---\ndescription: Local procedure\n---\nFollow the machine-local procedure.\n");
-    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ overlays }));
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     const skill = `command-${id}`;
     const generated = join(value.home, ".agents", "skills", skill, "SKILL.md");
@@ -628,26 +619,6 @@ describe("local projection", () => {
     expect(appliedRecord(value, "harness:codex:config")?.ownedKeys).toEqual(["approval_policy"]);
   });
 
-  it("keeps a claimed key the machine edited when the claim covers every key of the settings file", async () => {
-    const value = fixture(["codex"], { mcp: {}, settings: { codex: { model: "managed" } } });
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    const config = join(value.home, ".codex", "config.toml");
-    const edited = readFileSync(config, "utf8").replace('"managed"', '"local-choice"');
-    write(config, edited);
-    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ overlays: ["settings/codex#model"] }));
-    // The run gives the key back untouched: Canonfig keeps a record of no keys...
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(config, "utf8")).toBe(edited);
-    expect(appliedRecord(value, "harness:codex:config")?.ownedKeys).toEqual([]);
-    // ...which the next run retires without touching the file.
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(config, "utf8")).toBe(edited);
-    expect(appliedRecord(value, "harness:codex:config")).toBeUndefined();
-    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ overlays: [] }));
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(config, "utf8")).toContain('model = "managed"');
-  });
-
   it("keeps hook runtime until a drifted active plugin can be rewritten", async () => {
     const value = fixture(["amp"]);
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
@@ -691,7 +662,7 @@ describe("local projection", () => {
     const runner = runtimePath(value, "hook-runner.");
     const registry = runtimePath(value, "hooks.");
     const before = [plugin, runner, registry].map((path) => readFileSync(path, "utf8"));
-    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ excludeHarnesses: ["amp"] }));
+    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ exclusions: { harnesses: ["amp"] } }));
     editFolderConfig(value, { hooks: [] });
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     expect([plugin, runner, registry].map((path) => readFileSync(path, "utf8"))).toEqual(before);
@@ -789,7 +760,7 @@ describe("local projection", () => {
     for (const path of neverTouch) expect(readFileSync(path, "utf8"), path).toBe(before[path]);
     expect(takeoverRows(value)).toEqual([]);
     const local = JSON.parse(readFileSync(join(value.folder, "local", "local.jsonc"), "utf8"));
-    expect([...local.excludeHarnesses].sort()).toEqual([...TARGET_IDS].sort());
+    expect([...local.exclusions.harnesses].sort()).toEqual([...TARGET_IDS].sort());
 
     const afterRestore = await sync(value, "plan");
     expect(afterRestore.takeovers).toEqual([]);
@@ -1097,10 +1068,10 @@ describe("local projection", () => {
     expect(takeoverRows(value).map((row) => row.harness)).not.toContain("opencode");
   }, 60_000);
 
-  it("refuses overlay and harness exclusion edits while the run lock is held", async () => {
+  it("refuses harness exclusion edits while the run lock is held", async () => {
     const value = fixture(["codex"]);
     const localPath = join(value.folder, "local", "local.jsonc");
-    write(localPath, "// this machine's own\n{ \"overlays\": [\"skills/deploy\"] }\n");
+    write(localPath, "// this machine's own\n{ \"backups\": true }\n");
     const before = readFileSync(localPath, "utf8");
     // A restore (or another edit) holds the lock for as long as `release` is open.
     const acquired = Effect.runSync(Deferred.make<void>());
@@ -1110,23 +1081,19 @@ describe("local projection", () => {
     )));
     await Effect.runPromise(Deferred.await(acquired));
 
-    const overlay = await Effect.runPromise(overlaysLocal(value.statePath, environmentOf(value), { action: "set", item: "mcp/docs" }).pipe(
-      Effect.flip,
-      Effect.provide(layer(value)),
-    ));
     const exclusion = await Effect.runPromise(harnessesLocal(value.statePath, environmentOf(value), { action: "exclude", harness: "codex" }).pipe(
       Effect.flip,
       Effect.provide(layer(value)),
     ));
-    expect([overlay._tag, exclusion._tag]).toEqual(["RunLockHeldError", "RunLockHeldError"]);
+    expect(exclusion._tag).toBe("RunLockHeldError");
     expect(readFileSync(localPath, "utf8")).toBe(before);
 
     await Effect.runPromise(Deferred.succeed(release, undefined));
     await Effect.runPromise(Fiber.join(holder));
-    const edited = await Effect.runPromise(overlaysLocal(value.statePath, environmentOf(value), { action: "set", item: "mcp/docs" }).pipe(
+    const edited = await Effect.runPromise(harnessesLocal(value.statePath, environmentOf(value), { action: "exclude", harness: "codex" }).pipe(
       Effect.provide(layer(value)),
     ));
-    expect(edited).toMatchObject({ overlays: ["mcp/docs", "skills/deploy"] });
+    expect(edited).toMatchObject({ excluded: ["codex"] });
     expect(readFileSync(localPath, "utf8")).toContain("// this machine's own");
   });
 

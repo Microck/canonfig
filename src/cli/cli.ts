@@ -117,10 +117,6 @@ export type CliCommand =
     readonly _tag: "Harnesses";
     readonly change?: { readonly action: "include" | "exclude"; readonly harness: TargetId } | undefined;
   }
-  | {
-    readonly _tag: "Overlays";
-    readonly change?: { readonly action: "set" | "remove"; readonly item: string } | undefined;
-  }
   | { readonly _tag: "LocalPreservation"; readonly change?: LocalPreservationChange }
   | { readonly _tag: "Status"; readonly follower?: typeof FollowerId.Type | undefined }
   | {
@@ -145,14 +141,12 @@ export type CliCommand =
     readonly _tag: "SetupPlan";
     readonly role: string;
     readonly scope?: string | undefined;
-    readonly mode?: string | undefined;
     readonly files: ReadonlyArray<string>;
     readonly intent?: string | undefined;
     /** `--harness` values; undefined keeps the detected or already listed harnesses. */
     readonly harnesses?: ReadonlyArray<string> | undefined;
     readonly imports: SetupImportRequest;
   }
-  | { readonly _tag: "SetupApprove"; readonly approver: string; readonly planDigest?: string | undefined }
   | { readonly _tag: "SetupApply"; readonly planDigest?: string | undefined }
   | { readonly _tag: "SetupStatus" }
   | { readonly _tag: "ProfileList" }
@@ -247,7 +241,6 @@ const staticCommandNames = {
   TunnelStatus: "tunnel.status",
   TunnelRemove: "tunnel.remove",
   SetupPlan: "setup.plan",
-  SetupApprove: "setup.approve",
   SetupApply: "setup.apply",
   SetupStatus: "setup.status",
   AgentHarnessGet: "agent.harness.get",
@@ -262,7 +255,6 @@ const staticCommandNames = {
 export const commandName = (value: CliCommand): string => {
   switch (value._tag) {
     case "Synchronize": return `sync.${value.mode}`;
-    case "Overlays": return value.change === undefined ? "overlay.list" : `overlay.${value.change.action}`;
     case "Import": return value.dryRun ? "import.dry-run" : "import";
     case "Harnesses": return value.change === undefined ? "harnesses" : `harnesses.${value.change.action}`;
     default: return staticCommandNames[value._tag];
@@ -306,7 +298,6 @@ const executeCommand = Effect.fn("Cli.executeCommand")(function*(
     WatchEnable: () => follower.enableWatch(),
     WatchDisable: () => follower.disableWatch(),
     WatchStatus: () => follower.watchStatus(),
-    Overlays: ({ change }) => follower.overlays({ change }),
     LocalPreservation: ({ change }) => follower.localPreservation(change),
     Restore: ({ snapshot }) => follower.restore({ snapshot }),
     Export: ({ output, includeHarnesses, force }) => follower.exportArchive({ output, includeHarnesses, force }),
@@ -318,9 +309,8 @@ const executeCommand = Effect.fn("Cli.executeCommand")(function*(
     TunnelConfigure: (tunnel) => follower.configureTunnel(tunnel),
     TunnelStatus: () => follower.tunnelStatus(),
     TunnelRemove: () => follower.removeTunnel(),
-    SetupPlan: ({ role, scope, mode, files, intent, harnesses, imports }) =>
-      setup.plan({ role, scope, mode, files, intent, harnesses, imports }),
-    SetupApprove: ({ approver, planDigest }) => setup.approve({ approver, planDigest }),
+    SetupPlan: ({ role, scope, files, intent, harnesses, imports }) =>
+      setup.plan({ role, scope, files, intent, harnesses, imports }),
     SetupApply: ({ planDigest }) => setup.apply(planDigest === undefined ? undefined : { planDigest }),
     SetupStatus: () => setup.status(),
     ProfileList: () => source.listProfiles(),

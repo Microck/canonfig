@@ -78,12 +78,11 @@ const forStatus = (data: PayloadRecord | undefined): ReadonlyArray<NextStep> => 
 };
 
 const forSetup = (data: PayloadRecord | undefined, exitCode: CliExitCode) => {
-  if (exitCode !== CliExitCode.success) return [agent("setup status", "Check the current setup stage before retrying.")];
+  if (exitCode !== CliExitCode.success) return [agent("setup status", "Check the current setup status before retrying.")];
   const review = expectPlan(data?.planDigest);
   if (review === undefined) return [];
-  if (data?.stage === "apply") return [agent(`setup apply ${review}`, "The setup plan has been approved.", true)];
-  if (data?.stage === "approve" || data?.approved === false) {
-    return [agent(`setup approve --approver <name> ${review}`, "Review the setup plan before approving it.", true)];
+  if (data?.phase === "planned" || data?.phase === "failed") {
+    return [agent(`setup apply ${review}`, "Review the setup plan before applying it.", true)];
   }
   return [];
 };

@@ -3,33 +3,27 @@ import { FollowerId, GroupName } from "../../domain/brand.ts";
 import { MachineHealth } from "../../domain/fleet-update.ts";
 import { SourceLook } from "../../domain/source-look.ts";
 import {
-  SetupApproval, SetupDiscoveryInput, SetupItemSummary, SetupJournal, SetupMode,
-  SetupProvenance, SetupRequestScope, SetupRole, SetupStageRecord,
+  SetupDiscoveryInput, SetupItemResult, SetupPhase, SetupPlan,
+  SetupRequestScope, SetupRole,
 } from "../../setup/setup.types.ts";
 import { EnrollmentCredentialLifecycle } from "../../state/state-repository.types.ts";
 
-export const GuiSetupJournal = SetupJournal;
-export type GuiSetupJournal = typeof GuiSetupJournal.Type;
+export const GuiSetupPlan = SetupPlan;
+export type GuiSetupPlan = typeof GuiSetupPlan.Type;
 export const GuiSetupStatus = Schema.Struct({
+  phase: Schema.Union([SetupPhase, Schema.Literal("unplanned")]),
   role: Schema.optionalKey(SetupRole),
   scope: Schema.optionalKey(SetupRequestScope),
-  mode: Schema.optionalKey(SetupMode),
   intent: Schema.optionalKey(Schema.String),
   discoveryPaths: Schema.Array(Schema.String),
   discoveryInputs: Schema.optionalKey(Schema.Array(SetupDiscoveryInput)),
   planDigest: Schema.optionalKey(Schema.String),
-  stage: Schema.String,
-  approved: Schema.Boolean,
-  approvals: Schema.Array(SetupApproval),
-  stages: Schema.Array(SetupStageRecord),
-  items: Schema.Array(SetupItemSummary),
-  catalog: Schema.Array(SetupProvenance),
+  items: Schema.Array(SetupItemResult),
 });
 export type GuiSetupStatus = typeof GuiSetupStatus.Type;
 export const GuiSetupPlanInput = Schema.Struct({
   role: SetupRole,
   scope: SetupRequestScope,
-  mode: SetupMode,
   files: Schema.Array(Schema.String),
   intent: Schema.optionalKey(Schema.String),
   harnesses: Schema.optionalKey(Schema.Array(Schema.String)),
@@ -37,9 +31,6 @@ export const GuiSetupPlanInput = Schema.Struct({
     Schema.Struct({ kind: Schema.Literals(["offer", "none", "all"]) }),
     Schema.Struct({ kind: Schema.Literal("some"), requested: Schema.Array(Schema.String) }),
   ]),
-});
-export const GuiSetupApproveInput = Schema.Struct({
-  approver: Schema.NonEmptyString, planDigest: Schema.NonEmptyString,
 });
 export const GuiSetupApplyInput = Schema.Struct({ planDigest: Schema.NonEmptyString });
 

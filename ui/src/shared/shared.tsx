@@ -48,15 +48,7 @@ export const GLOSSARY = {
   },
   "Local folder": {
     plain: "local folder",
-    meaning: "~/.canonfig/local on one machine: items it adds for itself, within what the Source allows. Canonfig never replaces them and never sends them to the Source.",
-  },
-  "Local Overlay": {
-    plain: "local replacement",
-    meaning: "This machine's choice that its own item replaces the published one with the same name, here only. It lives in ~/.canonfig/local/local.jsonc and never goes to the Source.",
-  },
-  "Key Claim": {
-    plain: "key you set yourself",
-    meaning: "This machine's choice that one key of a harness's settings file is its own. Canonfig never writes, removes or checks that key there, and the other keys it writes in the file keep following the Source. It lives in ~/.canonfig/local/local.jsonc and never goes to the Source.",
+    meaning: "~/.canonfig/local on one machine: items it adds for itself. Local items automatically override published items of the same name here and never go to the Source.",
   },
   "Append-local": {
     plain: "kept alongside",

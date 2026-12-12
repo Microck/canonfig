@@ -3,7 +3,7 @@ import { Schema } from "effect";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
-import { CATEGORY_LABEL, type LocalCategory, type LocalItem } from "../shared/metadata";
+import { CATEGORY_LABEL, LOCAL_CATEGORIES, type LocalCategory, type LocalItem } from "../shared/metadata";
 import type { FollowerLive } from "./follower-types";
 import { DetailPanel, Field, useLeaveGuard } from "./kit";
 import { ConfirmDialog } from "./settings";
@@ -74,7 +74,7 @@ function draftSignature(draft: LocalDraft) {
 function localBaseline(live: FollowerLive, item: LocalItem | null): DraftBaseline {
   const original = live.local?.items.find((entry) => entry.path === item?.path);
   const configDigest = live.local?.items.find((entry) => entry.path === "local.jsonc")?.digest ?? null;
-  let draft = newDraft(item?.category ?? live.allowed[0] ?? "instructions");
+  let draft = newDraft(item?.category ?? "instructions");
   if (draft.kind === "config-entry" && item) draft = { ...draft, name: item.id.slice(item.category.length + 1), json: JSON.stringify(record(live.local?.config[item.category])[item.id.slice(item.category.length + 1)] ?? {}, null, 2) };
   if (draft.kind === "file-item" && original) draft = { ...draft, path: original.path, files: original.files.map(draftFile) };
   return { draft, original, configDigest, revision: !item || draft.kind === "config-entry" ? configDigest : original?.digest ?? null, signature: draftSignature(draft) };
@@ -246,7 +246,7 @@ export function LocalAuthoringEditor({ live, item, onClose }: { live: FollowerLi
     <fieldset disabled={submitting} className="min-w-0 space-y-5 p-4">
       {live.action.error && <ErrorNotice error={live.action.error} />}
       {flow.tag === "failed" && <p role="alert" className="text-sm text-bad">{flow.error}</p>}
-      {!item && <Field label="Kind" htmlFor="local-kind"><select id="local-kind" className="min-h-10 w-full rounded border border-border bg-background px-3" value={draft.category} onChange={(event) => { const selected = live.allowed.find((entry) => entry === event.target.value); if (selected) send({ type: "category", category: selected }); }}>{live.allowed.map((entry) => <option key={entry} value={entry}>{CATEGORY_LABEL[entry].label}</option>)}</select></Field>}
+      {!item && <Field label="Kind" htmlFor="local-kind"><select id="local-kind" className="min-h-10 w-full rounded border border-border bg-background px-3" value={draft.category} onChange={(event) => { const selected = LOCAL_CATEGORIES.find((entry) => entry === event.target.value); if (selected) send({ type: "category", category: selected }); }}>{LOCAL_CATEGORIES.map((entry) => <option key={entry} value={entry}>{CATEGORY_LABEL[entry].label}</option>)}</select></Field>}
       {draft.kind === "config-entry" ? <>
         <Field label={draft.category === "mcp" ? "Server name" : "Harness"} htmlFor="local-name"><Input id="local-name" value={draft.name} onChange={(event) => send({ type: "name", value: event.target.value })} /></Field>
         <Field label={draft.category === "mcp" ? "Server configuration" : "Settings keys"} htmlFor="local-value"><Textarea id="local-value" className="min-h-48 font-mono" value={draft.json} onChange={(event) => send({ type: "json", value: event.target.value })} /></Field>

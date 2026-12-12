@@ -443,7 +443,7 @@ const authorSourceFolder = (folder: string, edition: 1 | 2) => {
       ...edition === 1 ? { restricted: ["skills/restricted", "tools/human"] } : undefined,
     },
     scheduleDefault: "daily@04:30",
-    local: { allow: ["skills"] },
+    local: { appendLocal: ["skills"] },
   } satisfies Readonly<Record<string, ConfigValue>>;
   write(resolve(folder, "canonfig.jsonc"), `// The packed Source's folder\n${JSON.stringify(config, undefined, 2)}\n`);
   write(

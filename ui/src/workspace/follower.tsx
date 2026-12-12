@@ -1,18 +1,17 @@
-import type { GuiLocalItems } from "../../../src/gui/contract/synchronization";
 import type { FollowerLive, FolderWatch } from "./follower-types";
 import { ArchiveExportButton } from "./archive-transfer";
-import { collisionOf, LOCAL_ONE, overlaps, unsettledCollisions } from "./local-collisions";
+import { overlaps, shadowingOf } from "./local-collisions";
 // Shared Follower screens read machine data and operations from the workspace provider.
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { toast } from "sonner";
 import { ArrowRight, CaretRight, Check, DotsThree, HourglassMedium, Plus, X } from "@/components/icons";
 import { cn, removeKeepingFocus } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
@@ -22,14 +21,11 @@ import {
   CATEGORY_LABEL,
   DEMO,
   HARNESS_NAMES,
-  keyClaimCovers,
-  parseKeyClaim,
   LOCAL_CATEGORIES,
   PLAIN,
   SECRETS_GROUP,
   SOURCE_TEXT_END,
   SOURCE_TEXT_START,
-  type Harness,
   type HarnessId,
   type KeptSurface,
   type LocalCategory,
@@ -44,9 +40,6 @@ import {
   AnimatedRow,
   Body,
   CATEGORY_ICON,
-  Chip,
-  ChipAdd,
-  ChipRow,
   CommandBox,
   DetailPanel,
   Field,
@@ -518,7 +511,6 @@ function SyncForm() {
   const rev = ws.targetRevision;
   const steps = ws.plan;
   const held = steps.filter(isHeld).length;
-  const collisions = unsettledCollisions(ws.local, ws.overlays, ws);
   // First adoptions only exist before the run that writes them; afterwards the file holds Canonfig's section.
   const adoption = ws.phase === "plan" ? steps.find((p) => p.adoption) : undefined;
   const sideBySide = useSyncExternalStore(
@@ -579,7 +571,7 @@ function SyncForm() {
               <Button
                 size="sm"
                 variant="primary"
-                disabled={running || blocks.blocked !== null || collisions.length > 0 || (live !== undefined && !live.canApply)}
+                disabled={running || blocks.blocked !== null || (live !== undefined && !live.canApply)}
                 onClick={ws.applyPlan}
                 data-tour="sync-apply"
               >
@@ -648,9 +640,7 @@ function SyncForm() {
                 {!running && blocks.blocked
                   ? blocks.blocked
                   : ws.phase === "plan"
-                    ? collisions.length > 0
-                      ? "Settle the name collision first."
-                      : "Nothing changes until you apply."
+                    ? "Nothing changes until you apply."
                     : ws.phase === "done" && held > 0
                       ? "What you edited here stays as you left it."
                       : null}
@@ -662,11 +652,10 @@ function SyncForm() {
             {ws.progress !== undefined && <DitherProgress value={ws.progress} running={running} label={localProjection ? "Applying local changes" : `Applying revision ${rev}`} className={cn("mt-3", !running && "invisible")} />}
           </div>
         </section>
-        {(ws.humanAction || collisions.length > 0 || adoption) && (
+        {(ws.humanAction || adoption) && (
           // 14px plus Attention's own 4px row inset puts the notice text on the list's 18px line.
           <div className="px-[14px]">
             <HumanActionItem />
-            <CollisionNotice collisions={collisions} />
             {adoption && (
               <Attention
                 tone="warn"
@@ -774,8 +763,7 @@ function DriftPanel({ item, onClose }: { item: PlanItem; onClose: () => void }) 
         <ul className="grid list-disc gap-2 pl-4 text-sm text-pretty text-muted-foreground">
           <li>
             <span className="text-foreground">Keep it on this machine.</span> Add your version to <Mono>~/.canonfig/local/{item.category}</Mono>, then put this file back as
-            revision {applied} had it. Under its own name it sits next to the published one; under this name the update stops until you rename it or let yours replace the
-            published one on this machine.
+            revision {applied} had it. Under its own name it sits next to the published one; under the same name it overrides the published one on this machine.
           </li>
           <li>
             <span className="text-foreground">Share it with every machine.</span> Ask {ws.sourceMachine.hostname} to publish the change. Once a revision holds the same content, the file
@@ -800,18 +788,18 @@ const DEMO_REVIEW_ID = "6b1d0e52-94c3-4f7a-8e21-0c5f3a9d7b14";
 const proposedText = (sourceAddition: string, retainedLocal: string) => `${SOURCE_TEXT_START}\n${sourceAddition}\n${SOURCE_TEXT_END}\n\n${retainedLocal}`;
 
 /**
- * The text Canonfig owns in an instructions file: the published AGENTS.md, then this machine's local/AGENTS.md when
- * local.allow admits it (withLocalInstructions in src/projection/folder.ts), then links to the rules for harnesses
+ * The text Canonfig owns in an instructions file: the published AGENTS.md, then this machine's local/AGENTS.md
+ * (withLocalInstructions in src/projection/folder.ts), then links to the rules for harnesses
  * that read rules from their instructions file, as Amp and Codex do (instructionsText in shared-documents.ts).
  */
-function sourceSection(published: Resource[], local: LocalItem[], home: string, localAllow: LocalCategory[]): string {
+function sourceSection(published: Resource[], local: LocalItem[], home: string): string {
   const shared = published.find((r) => r.id === "instructions" && r.change !== "removed")?.detail.Body;
-  const mine = localAllow.includes("instructions") ? local.find((l) => l.id === "instructions")?.detail?.Body : undefined;
+  const mine = local.find((l) => l.id === "instructions")?.detail?.Body;
   const text = shared !== undefined && mine !== undefined ? `${shared}${shared.endsWith("\n") ? "\n" : "\n\n"}${mine}` : (shared ?? mine);
   const sections = text?.trim() ? [text.trim()] : [];
   const rules = [
     ...published.filter((r) => r.category === "rules" && r.change !== "removed").map((r) => ({ path: `${home}/.canonfig/${r.path}`, detail: r.detail })),
-    ...(localAllow.includes("rules") ? local.filter((l) => l.category === "rules").map((l) => ({ path: `${home}/.canonfig/local/${l.path}`, detail: l.detail ?? {} })) : []),
+    ...local.filter((l) => l.category === "rules").map((l) => ({ path: `${home}/.canonfig/local/${l.path}`, detail: l.detail ?? {} })),
   ];
   if (rules.length > 0) {
     const scope = (d: Record<string, string>) => {
@@ -847,7 +835,7 @@ function AdoptionPanel({ item, onClose }: { item: PlanItem; onClose: () => void 
   const reviewDir = review && reviewDirOf(review.id);
   const planned = ws.phase === "plan";
   const write = () => {
-    const sourceAddition = sourceSection(ws.resources, ws.local, ws.followerSelf.home, ws.profile.localAllow);
+    const sourceAddition = sourceSection(ws.resources, ws.local, ws.followerSelf.home);
     const files = ws.plan.flatMap((p) => (p.adoption ? [{ target: p.target, sourceAddition, retainedLocal: p.adoption.retained }] : []));
     setReview({ id: DEMO_REVIEW_ID, files });
     toast(`Wrote ${files.length} private ${files.length === 1 ? "review" : "reviews"}`, {
@@ -1052,75 +1040,12 @@ function localPath(category: LocalCategory, name: string) {
 }
 
 
-type SettingsFile = GuiLocalItems["settingsFiles"][string];
-
-/**
- * The keys Canonfig writes in a harness's settings file here: the ones its adapter always owns and the ones
- * SOURCE publishes in settings.<harness>.
- */
-function writtenKeys(settings: SettingsFile | undefined, harness: HarnessId, resources: Resource[]) {
-  return [...(settings?.owned ?? []), ...Object.keys(resources.find((r) => r.id === `settings/${harness}`)?.keys ?? {})];
-}
-
-/**
- * Why Canonfig would refuse claiming `key` in `harness`'s settings file, in its own words where it has them
- * (keyClaimIssue and buildProjection in src/projection/plan.ts, the loader in folder.ts), or null. The CLI refuses
- * a claim inside a value only at the next update; here the claim is refused up front, as the local editor refuses
- * a name collision.
- */
-function claimError(settings: SettingsFile, harness: HarnessId, key: string, overlays: string[], local: LocalItem[], resources: Resource[]): string | null {
-  if (!key) return "Enter a key, such as model.";
-  if (!/^(?:[^.\\]|\\[.\\])+(?:\.(?:[^.\\]|\\[.\\])+)*$/.test(key)) return "Use a settings path such as model or tui.theme; write \\. for a dot inside a key name.";
-  const item = `settings/${harness}#${key}`;
-  if (overlays.includes(item)) return `${key} is already yours in ${HARNESS_NAMES[harness]}'s settings.`;
-  const segments = key.split(".");
-  const reserved = settings.reserved.find((pattern) => pattern.split(".").every((part, i) => i >= segments.length || part === "*" || part === segments[i]));
-  if (reserved) return `${HARNESS_NAMES[harness]} keeps ${reserved} for itself, so Canonfig never writes it and there is nothing to claim.`;
-  const whole = writtenKeys(settings, harness, resources).find((written) => key.startsWith(`${written}.`));
-  if (whole) return `Canonfig writes ${whole} as one value, so the update would stop: “overlay ${item} claims part of ${whole}, which Canonfig writes as one value; claim ${whole} instead”. Claim ${whole} instead.`;
-  const localKey = Object.keys(local.find((l) => l.id === `settings/${harness}`)?.keys ?? {}).find((k) => overlaps(k, key));
-  if (localKey) return `Your local settings also set ${localKey} for ${harness}, so the update would stop: “local setting ${harness} ${localKey} overlaps the key claim ${item}; remove one of them”. Remove that key first.`;
-  return null;
-}
-
-/** The Sync notice for unsettled collisions: Canonfig won't choose between the two items, so the run can't start. */
-function CollisionNotice({ collisions }: { collisions: LocalItem[] }) {
-  const ws = useWorkspace();
-  return (
-    <RowPresence>
-      {collisions.length > 0 && (
-        <AnimatedRow key="collision">
-          <Attention
-            tone="act"
-            title={
-              <>
-                <Term term="Human Action Required">Needs you</Term>:{" "}
-                {collisions.length === 1 ? `${collisions[0].id} clashes with what ${ws.sourceMachine.hostname} publishes` : `${collisions.length} local items clash with what ${ws.sourceMachine.hostname} publishes`}
-              </>
-            }
-            actions={
-              <Button variant="outline" size="xs" onClick={() => ws.go("local")}>
-                Open {PLAIN.localNav}
-              </Button>
-            }
-          >
-            The update stops before it changes anything: {collisions.map((l) => `“${collisionOf(l, ws)}”`).join(" ")}. Rename or remove yours, or let it replace the published one
-            on this machine.
-          </Attention>
-        </AnimatedRow>
-      )}
-    </RowPresence>
-  );
-}
-
 export function LocalView() {
   return <LocalForm />;
 }
 
 function LocalForm() {
   const ws = useWorkspace();
-  const allowed = ws.followerLive?.allowed ?? ws.profile.localAllow;
-  const shownCategories = LOCAL_CATEGORIES.filter((c) => allowed.includes(c) || ws.local.some((l) => l.category === c));
   const selected = ws.focus;
   const adding = selected === "new";
   const current = ws.local.find((l) => l.id === selected);
@@ -1134,29 +1059,18 @@ function LocalForm() {
       description: `Saved to ~/.canonfig/local/local.jsonc.\n${on ? "The next update writes the folder into it again." : "The next update leaves it alone."}${DEMO ? "\nSaved in this demo workspace." : ""}`,
     });
   };
-  const [removingOverlay, setRemovingOverlay] = useState<string | null>(null);
   const [disableBackups, setDisableBackups] = useState(false);
   const [preservation, setPreservation] = useSharedState(preservationKey);
-  // local.jsonc keeps item overlays and key claims in one list; "Kept on this machine" shows the items, LocalHarnesses the claims.
-  const itemOverlays = ws.overlays.filter((o) => parseKeyClaim(o) === null);
-  const collisions = unsettledCollisions(ws.local, ws.overlays, ws);
-  // An item's state as `sync --plan` sees it: ignored outside local.allow, stopping on an unsettled name collision,
-  // or projected (replacing the published item when an overlay names it).
   const statusOf = (l: LocalItem): [StatusKind, string, string | undefined] => {
-    if (ws.followerLive) return [allowed.includes(l.category) ? "ok" : "warn", allowed.includes(l.category) ? "Local item; checked on the next sync" : "Not admitted by the Source", undefined];
-    if (!allowed.includes(l.category)) {
-      // The warning `canonfig sync --plan` prints for a category local.allow leaves out (src/projection/plan.ts).
-      const where = l.category === "instructions" ? "local/AGENTS.md" : l.category === "mcp" || l.category === "settings" ? `local/local.jsonc ${l.category}` : `local/${l.category}/`;
-      return ["warn", `Not used: ${ws.sourceMachine.hostname} doesn't allow local ${l.category}`, `${where} is not admitted by canonfig.jsonc local.allow and was not projected`];
+    if (ws.followerLive) return ["ok", "Local item; checked on the next sync", undefined];
+    const shadow = shadowingOf(l, ws);
+    if (shadow) {
+      return ["ok", l.category === "settings" ? `Overrides overlapping ${ws.sourceMachine.hostname} keys here` : `Overrides ${ws.sourceMachine.hostname}'s ${l.id} here`, shadow];
     }
-    const collision = collisionOf(l, ws);
-    const settings = l.category === "settings";
-    if (collision && !ws.overlays.includes(l.id)) return ["act", `${settings ? "Overlaps published keys" : "Same name as a published one"}: the update stops`, collision];
-    if (collision) return ["ok", settings ? `Replaces the ${ws.sourceMachine.hostname} keys it overlaps` : `Replaces ${ws.sourceMachine.hostname}'s ${l.id} here`, undefined];
     return ["ok", l.category === "instructions" ? "Added after the published instructions" : "Added to your harnesses", undefined];
   };
   // Harness files whose own content append-local keeps: what earlier updates kept, plus first adoptions the plan holds.
-  const lineCount = (text: string) => text.replace(/\n$/, "").split("\n").length;
+  const lineCount = (value: string) => value.replace(/\n$/, "").split("\n").length;
   const kept: (KeptSurface & { adopting?: string })[] = [
     ...ws.kept.filter((k) => ws.profile.appendLocal.includes(k.category)),
     ...ws.plan.flatMap((p) => (p.adoption ? [{ category: "instructions" as const, target: p.target, text: p.adoption.retained, adopting: ws.phase !== "done" ? p.resource : undefined }] : [])),
@@ -1172,7 +1086,7 @@ function LocalForm() {
             {/* `canonfig export` takes this machine's mirror together with its local folder. */}
             <ArchiveExportButton disabled={ws.followerLive?.action.loading} onExport={ws.followerLive?.exportArchive ?? ws.exportArchive} />
             {/* One gold action per view: while the editor is open its Save is the commit, so this steps down, like Profile's Add item. */}
-            <Button size="sm" variant={adding || current ? "outline" : "primary"} disabled={allowed.length === 0} onClick={startAdding} data-tour="local-add">
+            <Button size="sm" variant={adding || current ? "outline" : "primary"} onClick={startAdding} data-tour="local-add">
               <Plus /> Add a local item
             </Button>
           </>
@@ -1182,31 +1096,26 @@ function LocalForm() {
         ? <LocalAuthoringEditor live={ws.followerLive} key={`${adding ? "new" : selected}:${ws.followerLive.local?.items.find((entry) => entry.path === (adding || current?.category === "mcp" || current?.category === "settings" ? "local.jsonc" : current?.path))?.digest ?? ""}`} item={adding ? null : current!} onClose={() => ws.go("local")} />
         : <LocalEditor key={adding ? "new" : selected} item={adding ? null : current!} onClose={() => ws.go("local")} />)}>
         <p className="border-b border-border px-[18px] py-3 text-sm text-pretty text-muted-foreground">
-          Items in <Mono className="text-foreground">~/.canonfig/local</Mono> add to what the Source publishes and stay on this machine.
+          Items in <Mono className="text-foreground">~/.canonfig/local</Mono> stay on this machine and automatically override published items of the same name.
         </p>
-        {/* A kind the Source does not allow, with nothing in it, is a row with nothing to do; list only usable or occupied kinds. */}
-        {shownCategories.length === 0 && <EmptyState title="No local items allowed" body="The Source chooses which kinds a machine may add, in its Profile defaults." />}
-        {/* One wrapper for the list, so its sticky column header scrolls away with it instead of floating over the
-            ownership sections below. */}
         <div>
-        {shownCategories.length > 0 && <ListHead cols={cols} minWidth={colsMin} data-tour="local-list">
+        <ListHead cols={cols} minWidth={colsMin} data-tour="local-list">
           <span>Name</span>
           <span>In ~/.canonfig/local</span>
           <span>Status</span>
-        </ListHead>}
-        {shownCategories.map((c) => {
+        </ListHead>
+        {LOCAL_CATEGORIES.map((c) => {
           const items = ws.local.filter((l) => l.category === c);
-          const ok = allowed.includes(c);
           return (
             <div key={c} data-tour="local-list">
               <GroupRow
                 icon={CATEGORY_ICON[c]}
                 label={CATEGORY_LABEL[c].label}
                 count={items.length}
-                hint={ok ? `${ws.sourceMachine.hostname} allows local ${CATEGORY_LABEL[c].label.toLowerCase()}.` : `${ws.sourceMachine.hostname}'s canonfig.jsonc local.allow leaves out ${c}, so Canonfig reports these and doesn't use them.`}
+                hint={`Local ${CATEGORY_LABEL[c].label.toLowerCase()} in ~/.canonfig/local override published items of the same name on this machine.`}
                 minWidth={colsMin}
               />
-              {items.length === 0 && <p className="mx-[8px] flex h-9 items-center px-[10px] text-sm text-faint">{ok ? "None yet." : `Not allowed by ${ws.sourceMachine.hostname}.`}</p>}
+              {items.length === 0 && <p className="mx-[8px] flex h-9 items-center px-[10px] text-sm text-faint">None yet.</p>}
               <RowPresence>
                 {items.map((l) => {
                   const [kind, label, title] = statusOf(l);
@@ -1229,62 +1138,9 @@ function LocalForm() {
         })}
         </div>
 
-        {/* Machine-owned exceptions, as chips: replaced items and kept skills span harnesses, so they share one group;
-            key claims belong to one harness each, so they sit in that harness's row below. Each chip's tooltip carries
-            the explanation the old per-row paragraphs gave. */}
         <div className="px-4 pt-8 sm:px-[18px]">
           <SectionLabel>Kept on this machine</SectionLabel>
-          <div data-tour="local-overlays" className={settingsGroup}>
-            <ChipRow label={<Term label term="Local Overlay">Replaced items</Term>}>
-              {collisions.map((l) => (
-                <Button
-                  key={`collision:${l.id}`}
-                  variant="outline"
-                  size="xs"
-                  className="border-act/60"
-                  title={`${l.category === "settings" ? `Sets keys ${ws.sourceMachine.hostname} also sets` : `Same name as ${ws.sourceMachine.hostname}'s`}, so the next update stops and needs you. ${collisionOf(l, ws) ?? ""}`}
-                  onClick={() => {
-                    ws.setOverlays((prev) => [...prev, l.id]);
-                    if (ws.followerLive) return;
-                    toast.success(`Yours replaces ${ws.sourceMachine.hostname}'s ${l.id}`, {
-                      description: `Saved as an overlay in ~/.canonfig/local/local.jsonc.\nThe next update uses your ${l.id} on this machine.${DEMO ? "\nSaved in this demo workspace." : ""}`,
-                    });
-                  }}
-                >
-                  <StatusMark kind="act" /><span className="font-mono">{l.id}</span><span className="text-muted-foreground">Use mine</span>
-                </Button>
-              ))}
-              {itemOverlays.map((o) => {
-                const mine = ws.local.some((l) => l.id === o && allowed.includes(l.category));
-                const theirs = ws.followerLive ? undefined : ws.resources.some((r) => r.change !== "added" && r.id === o);
-                return (
-                  <Chip
-                    key={`overlay:${o}`}
-                    name={o}
-                    kind={mine ? (theirs ? "ok" : "off") : "warn"}
-                    removeLabel={`Remove overlay ${o}`}
-                    busy={ws.followerLive?.action.loading}
-                    onRemove={() => setRemovingOverlay(o)}
-                    note={
-                      ws.followerLive ? "The local item replaces the published item on this machine. Sync checks that both items exist." :
-                      mine
-                        ? theirs
-                          ? o.startsWith("settings/")
-                            ? `Your keys replace the ${ws.sourceMachine.hostname} keys they overlap in ${o} on this machine; the others stay.`
-                            : `Your ${o} replaces ${ws.sourceMachine.hostname}'s on this machine.`
-                          : `${ws.sourceMachine.hostname} doesn't publish ${o}, so yours is simply added.`
-                        // The plan's OVERLAY_UNUSED warning (src/projection/plan.ts), without the command it suggests.
-                        : `No local ${o} here, so ${theirs ? `${ws.sourceMachine.hostname}'s is used` : "this changes nothing"}. Add the local item, or remove this.`
-                    }
-                  />
-                );
-              })}
-              {ws.followerLive
-                ? <ChipAdd label="Local item overlay" placeholder="rules/my-rule" busy={ws.followerLive.action.loading}
-                  validate={(item) => (itemOverlays.includes(item) ? "Already replaced." : null)}
-                  onAdd={(item) => { ws.setOverlays((current) => [...current, item]); return null; }} />
-                : itemOverlays.length === 0 && collisions.length === 0 && <span className="text-sm text-faint">None</span>}
-            </ChipRow>
+          <div data-tour="local-exclusions" className={settingsGroup}>
             <LocalPreservationControls live={ws.followerLive} sharedSkills={ws.profile.appendLocal.includes("skills")} preferences={preservation} saveDemo={setPreservation} />
           </div>
         </div>
@@ -1293,7 +1149,7 @@ function LocalForm() {
           <SectionLabel>Harnesses on this machine</SectionLabel>
         </div>
         <div data-tour="local-harnesses">
-          <LocalHarnesses onToggle={toggleHarness} />
+          <HarnessTable edit="managed" onToggle={toggleHarness} />
         </div>
         {ws.followerLive?.archive && <div className="px-[18px] pt-8"><SectionLabel>Verified export</SectionLabel><div className={settingsGroup}>
           <SettingRow title="Archive checksum"><Mono className="break-all">{ws.followerLive.archive.sha256}</Mono></SettingRow>
@@ -1361,102 +1217,6 @@ function LocalForm() {
         </div>
       </Body>
       <ConfirmDialog open={disableBackups} onOpenChange={setDisableBackups} title="Turn off takeover backups?" body="When Canonfig first syncs into a harness, it will no longer back up what was there. Existing snapshots remain." confirm="Turn off backups" onConfirm={() => ws.setBackups(false)} />
-      <ConfirmDialog
-        open={removingOverlay !== null}
-        onOpenChange={(o) => !o && setRemovingOverlay(null)}
-        title={`Stop replacing ${removingOverlay}?`}
-        body={
-          ws.followerLive ? "The next sync may use the published item again or stop if a local item still conflicts." :
-          ws.local.some((l) => l.id === removingOverlay && collisionOf(l, ws) !== null)
-            ? `Canonfig removes the overlay from ~/.canonfig/local/local.jsonc. Your ${removingOverlay} stays, so the next update stops with the name collision until you rename or remove it.`
-            : `Canonfig removes the overlay from ~/.canonfig/local/local.jsonc. No local item of that name clashes with what ${ws.sourceMachine.hostname} publishes, so nothing else changes.`
-        }
-        confirm="Remove"
-        onConfirm={() => {
-          const item = removingOverlay;
-          ws.setOverlays((prev) => prev.filter((o) => o !== item));
-          if (ws.followerLive) return;
-          toast(`Removed the overlay for ${item}`, { description: `Saved to ~/.canonfig/local/local.jsonc.${DEMO ? "\nSaved in this demo workspace." : ""}` });
-        }}
-      />
-    </>
-  );
-}
-
-/**
- * The local harness checklist with each harness's key claims (ADR 0003 section 11): `settings/<harness>#<key>`
- * entries in local.jsonc `overlays`. A claimed key is this machine's own in that harness's settings file: Canonfig
- * never writes, removes or checks it there, and the other keys it writes in the file keep following SOURCE. Removing a
- * claim lets the next update write SOURCE's value again. Only a harness whose settings file Canonfig writes, and that it
- * manages here (listed, installed, not excluded), offers Add.
- */
-function LocalHarnesses({ onToggle }: { onToggle: (id: HarnessId, on: boolean) => void }) {
-  const ws = useWorkspace();
-  const settingsFiles = ws.followerLive?.local?.settingsFiles ?? ws.demoProjection?.settingsFiles;
-  const [removing, setRemoving] = useState<string | null>(null);
-  const claims = ws.overlays.flatMap((item) => {
-    const claim = parseKeyClaim(item);
-    return claim ? [{ item, ...claim }] : [];
-  });
-  const busy = ws.followerLive?.action.loading;
-  const removed = removing === null ? null : parseKeyClaim(removing);
-  const removedValue = removed && ws.resources.find((r) => r.id === `settings/${removed.harness}`)?.keys?.[removed.key];
-  const keys = (h: Harness) => {
-    const settings = settingsFiles?.[h.id];
-    return <>
-      {claims.filter((c) => c.harness === h.id).map((c) => {
-        const name = HARNESS_NAMES[c.harness];
-        const written = writtenKeys(settings, c.harness, ws.resources);
-        const whole = written.find((k) => c.key.startsWith(`${k}.`));
-        const covered = written.filter((k) => keyClaimCovers(c.key, k));
-        // The refusal buildProjection gives, and the plan's CLAIM_UNUSED warning (src/projection/plan.ts).
-        const [kind, note]: [StatusKind, string] = ws.followerLive
-          ? ["ok", "This key belongs to this machine. The next sync checks the claim against published settings."] : whole
-          ? ["act", `Canonfig writes ${whole} as one value, so the next update stops. Claim ${whole} instead.`]
-          : covered.length === 0
-            ? ["warn", `Canonfig writes no ${c.key} in ${name}'s settings file, so this changes nothing.`]
-            : ["ok", `${ws.sourceMachine.hostname} sets ${covered.join(", ")}. Here you set it in ${name}'s settings file, and Canonfig leaves it alone.`];
-        return <Chip key={c.item} name={c.item} label={c.key} kind={kind} note={note} removeLabel={`Remove claim ${c.item}`} busy={busy} onRemove={() => setRemoving(c.item)} />;
-      })}
-      {settings !== undefined && h.listed && h.installed && !h.excluded && (
-        <ChipAdd
-          label={`Claim a ${h.name} settings key`}
-          placeholder="model"
-          busy={busy}
-          validate={(key) => claimError(settings, h.id, key, ws.overlays, ws.local, ws.resources)}
-          onAdd={(key) => {
-            ws.setOverlays((prev) => [...prev, `settings/${h.id}#${key}`]);
-            if (!ws.followerLive) toast.success(`${key} is yours in ${h.name}'s settings`, {
-              description: `Saved as a key claim in ~/.canonfig/local/local.jsonc.\nThe next update stops writing it; set it in ${h.name}'s own settings file.${DEMO ? "\nSaved in this demo workspace." : ""}`,
-            });
-            return null;
-          }}
-        />
-      )}
-    </>;
-  };
-
-  return (
-    <>
-      <HarnessTable edit="managed" onToggle={onToggle} keys={{ title: <Term label term="Key Claim">Keys you set</Term>, render: keys }} />
-      <ConfirmDialog
-        open={removing !== null}
-        onOpenChange={(o) => !o && setRemoving(null)}
-        title={`Let Canonfig manage ${removed?.key} again?`}
-        body={
-          ws.followerLive ? "The next sync may write the published value to this key again." :
-          removed && writtenKeys(settingsFiles?.[removed.harness], removed.harness, ws.resources).some((k) => keyClaimCovers(removed.key, k))
-            ? `Canonfig removes the claim from ~/.canonfig/local/local.jsonc. The next update writes ${ws.sourceMachine.hostname}'s ${removed.key}${removedValue ? ` (${removedValue})` : ""} over yours in ${HARNESS_NAMES[removed.harness]}'s settings file, and an edit after that counts as a local change.`
-            : `Canonfig removes the claim from ~/.canonfig/local/local.jsonc. It writes no ${removed?.key} there, so nothing else changes.`
-        }
-        confirm="Remove"
-        onConfirm={() => {
-          const item = removing;
-          ws.setOverlays((prev) => prev.filter((o) => o !== item));
-          if (ws.followerLive) return;
-          toast(`Removed the claim on ${removed?.key}`, { description: `Saved to ~/.canonfig/local/local.jsonc.${DEMO ? "\nSaved in this demo workspace." : ""}` });
-        }}
-      />
     </>
   );
 }
@@ -1469,23 +1229,19 @@ interface KeyRow {
 
 /**
  * Add or edit one item in ~/.canonfig/local/. AGENTS.md, rules, skills, agents and commands are files; MCP servers and
- * settings are keys of local.jsonc. A name that collides with a published item, or a settings key that overlaps a
- * published one, would stop every update with Human Action Required, so saving one needs the overlay that settles it:
- * "Let mine replace" records `<category>/<name>` in local.jsonc `overlays`.
+ * settings are keys of local.jsonc. A local item or setting key that shares a name with a published one automatically
+ * overrides it on this machine with a shadowing notice during sync.
  */
 function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () => void }) {
   const ws = useWorkspace();
   const isNew = item === null;
-  const allowed = ws.profile.localAllow;
   // local/AGENTS.md is one file, so a folder that has it offers no second one.
-  const kinds = allowed.filter((c) => c !== "instructions" || !ws.local.some((l) => l.id === "instructions" && l !== item));
+  const kinds = LOCAL_CATEGORIES.filter((c) => c !== "instructions" || !ws.local.some((l) => l.id === "instructions" && l !== item));
   const initial: LocalItem = item ?? { id: "", category: kinds[0], path: "", summary: "", detail: {} };
   const [category, setCategory] = useState<LocalCategory>(initial.category);
   const [name, setName] = useState(item && item.category !== "instructions" ? item.id.slice(item.category.length + 1) : "");
   const [detail, setDetail] = useState<Record<string, string>>(initial.detail ?? {});
   const [rows, setRows] = useState<KeyRow[]>(() => Object.entries(initial.keys ?? {}).map(([key, value], id) => ({ id, key, value })));
-  const initialReplace = item !== null && ws.overlays.includes(item.id);
-  const [replace, setReplace] = useState(initialReplace);
   const [tried, setTried] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const set = (k: string, v: string) => setDetail((d) => ({ ...d, [k]: v }));
@@ -1497,9 +1253,8 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
   const published = ws.resources.find((r) => r.change !== "added" && r.id === id);
   const publishedKeys = category === "settings" ? Object.keys(ws.resources.find((r) => r.id === id)?.keys ?? {}) : [];
   const keyClash = (key: string) => publishedKeys.find((p) => overlaps(key, p));
-  // What projection would compare: only admitted categories load, and local/AGENTS.md is appended, never compared.
-  const collides =
-    allowed.includes(category) && !isInstructions && (category === "settings" ? rows.some((r) => r.key.trim() && keyClash(r.key.trim())) : published !== undefined);
+  const shadows =
+    !isInstructions && (category === "settings" ? rows.some((r) => r.key.trim() && keyClash(r.key.trim())) : published !== undefined);
 
   const nameError = isInstructions
     ? null
@@ -1511,9 +1266,7 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
         ? "Use letters, digits, - and _, starting with a letter or digit."
         : ws.local.some((l) => l.id === id && l !== item)
           ? `${id} is already in your local folder.`
-          : collides && category !== "settings" && !replace
-            ? `${ws.sourceMachine.hostname} publishes ${id} too, so the update would stop and need you: “local ${LOCAL_ONE[category]} ${trimmed} has the same name as a published one; rename or remove one of them”. Rename yours, or let it replace the published one.`
-            : null;
+          : null;
   const requiredError = isFile
     ? category !== "rules" && !detail.Description?.trim()
       ? "Enter a description."
@@ -1532,14 +1285,7 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
       : null;
   const rowError = (r: KeyRow) => {
     const key = r.key.trim();
-    if (!key) return "Name this key, or remove the row.";
-    // The loader refuses a local setting for a key this machine claims (loadCanonicalFolder in src/projection/folder.ts).
-    const claimed = ws.overlays.map(parseKeyClaim).find((c) => c?.harness === trimmed && overlaps(c.key, key));
-    if (claimed) return `You claimed ${claimed.key} for ${trimmed}, so the update would stop: “local setting ${trimmed} ${key} overlaps the key claim settings/${trimmed}#${claimed.key}; remove one of them”. Remove the key, or remove the claim under Settings keys you set yourself.`;
-    const clash = keyClash(key);
-    return clash && !replace
-      ? `${ws.sourceMachine.hostname} sets ${clash} for ${trimmed}, so the update would stop and need you: “local setting ${trimmed} ${key} overlaps published setting ${clash}; remove one of them”. Remove the key, or let yours replace the published one.`
-      : null;
+    return !key ? "Name this key, or remove the row." : null;
   };
   const badRow = category === "settings" ? rows.find((r) => rowError(r) !== null) : undefined;
 
@@ -1561,12 +1307,10 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
     detail,
     ...(category === "settings" ? { keys } : {}),
   };
-  // Compared field by field with what the panel opened on; an unnamed key row is already an edit.
   const dirty =
     trimmed !== (item && item.category !== "instructions" ? item.id.slice(item.category.length + 1) : "") ||
     JSON.stringify(detail) !== JSON.stringify(initial.detail ?? {}) ||
-    JSON.stringify(rows.map((r) => [r.key, r.value])) !== JSON.stringify(Object.entries(initial.keys ?? {})) ||
-    replace !== initialReplace;
+    JSON.stringify(rows.map((r) => [r.key, r.value])) !== JSON.stringify(Object.entries(initial.keys ?? {}));
   const { dialog: leaveDialog, leaveWithoutAsking } = useLeaveGuard(dirty, isNew ? "the new local item" : item.id);
 
   const save = () => {
@@ -1576,13 +1320,14 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
       return;
     }
     ws.setLocal((prev) => (isNew ? [...prev, next] : prev.map((l) => (l === item ? next : l))));
-    // The overlay settles a collision this item has; one it no longer needs stays, as `canonfig overlay` leaves it.
-    const overlaid = collides && replace && !ws.overlays.includes(id);
-    if (overlaid) ws.setOverlays((prev) => [...prev, id]);
     toast.success(`Saved ${id}`, {
       description: `Written to ~/.canonfig/local/${next.path}.\n${
-        isInstructions ? "The next update adds it after the published instructions in every harness." : "The next update adds it to your harnesses."
-      }${overlaid ? `\n${category === "settings" ? `Your keys replace the ${ws.sourceMachine.hostname} keys they overlap in ${id}` : `Yours replaces ${ws.sourceMachine.hostname}'s ${id} here`}: saved as an overlay in local.jsonc.` : ""}${DEMO ? "\nSaved in this demo workspace." : ""}`,
+        isInstructions
+          ? "The next update adds it after the published instructions in every harness."
+          : shadows
+            ? `Overrides ${ws.sourceMachine.hostname}'s ${id} on this machine.`
+            : "The next update adds it to your harnesses."
+      }${DEMO ? "\nSaved in this demo workspace." : ""}`,
     });
     leaveWithoutAsking(() => ws.go("local", id, { replace: isNew }));
   };
@@ -1609,7 +1354,6 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
                   : () => (
                       setDetail(initial.detail ?? {}),
                       setRows(Object.entries(initial.keys ?? {}).map(([key, value], id) => ({ id, key, value }))),
-                      setReplace(initialReplace),
                       setTried(false)
                     )
               }
@@ -1624,12 +1368,7 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
       }
     >
       <div className="grid gap-4 px-4 py-4">
-        {!allowed.includes(category) && (
-          <p className="text-sm text-pretty text-warn">
-            {ws.sourceMachine.hostname}'s canonfig.jsonc local.allow leaves out {category}, so Canonfig reports this item and doesn't use it. Ask {ws.sourceMachine.hostname} to allow local {category}, or remove it.
-          </p>
-        )}
-        <Field label="Kind" htmlFor="local-category" description={isNew ? `${ws.sourceMachine.hostname} allows ${allowed.map((c) => CATEGORY_LABEL[c].label.toLowerCase()).join(", ")}.` : undefined}>
+        <Field label="Kind" htmlFor="local-category">
           <Select
             value={category}
             disabled={!isNew}
@@ -1809,22 +1548,15 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
             })}
             {publishedKeys.length > 0 && (
               <p className="text-xs text-pretty text-faint">
-                {ws.sourceMachine.hostname} already sets {publishedKeys.join(", ")} for this harness. A local key that overlaps one of those stops the update unless yours replaces it.
+                {ws.sourceMachine.hostname} also sets {publishedKeys.join(", ")} for this harness. Overlapping local keys override published keys on this machine.
               </p>
             )}
           </div>
         )}
-        {collides && (
-          <div className="grid grid-cols-[16px_minmax(0,1fr)] items-start gap-x-2 gap-y-0.5">
-            <Checkbox id="local-replace" checked={replace} onCheckedChange={(on) => setReplace(on === true)} className="mt-0.5" />
-            <Label htmlFor="local-replace" className="cursor-pointer text-base font-normal text-pretty">
-              Let mine replace {ws.sourceMachine.hostname}'s on this machine
-            </Label>
-            <p className="col-start-2 text-sm text-pretty text-faint">
-              {category === "settings" ? `Your keys replace the published keys they overlap in ${id}; ${ws.sourceMachine.hostname}'s other keys stay.` : `Your ${id} is used here instead of ${ws.sourceMachine.hostname}'s.`}{" "}
-              Kept in local.jsonc as a <Term term="Local Overlay">local replacement</Term> and never sent to {ws.sourceMachine.hostname}.
-            </p>
-          </div>
+        {shadows && (
+          <p className="text-sm text-pretty text-muted-foreground">
+            {category === "settings" ? `Your overlapping keys override ${ws.sourceMachine.hostname}'s keys in ${id} on this machine.` : `Your ${id} automatically overrides ${ws.sourceMachine.hostname}'s on this machine.`}
+          </p>
         )}
       </div>
       {!isNew && (
@@ -1838,9 +1570,7 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
             leaveWithoutAsking(() => {
               ws.setLocal((prev) => prev.filter((l) => l !== item));
               ws.go("local");
-              toast(`Removed ${item.id}`, {
-                description: ws.overlays.includes(item.id) ? `Its overlay stays in local.jsonc and now finds no local item.\nRemove it under Replacing published items.` : undefined,
-              });
+              toast(`Removed ${item.id}`);
             })
           }
         />

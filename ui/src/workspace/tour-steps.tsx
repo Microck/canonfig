@@ -334,8 +334,8 @@ function sourceChapters(): TourChapter[] {
         },
         {
           target: ["setup-plan"],
-          title: "Setup journal",
-          body: "Setup records each step before it runs, so an interrupted setup resumes where it stopped. Approve the plan, then apply it.",
+          title: "Setup plan",
+          body: "Setup runs in two phases: plan inspects this machine and writes setup.json, then apply runs the planned steps in order.",
           route: { view: "setup" },
         },
         {
@@ -464,7 +464,7 @@ function followerChapters(): TourChapter[] {
         {
           target: ["local-add"],
           title: "Add a local item",
-          body: "Pick a kind the Source allows and a name it doesn't publish. A clashing name would stop the update until you rename one.",
+          body: "Pick any kind. A local item with the same name as a published item overrides it on this machine with a shadowing notice.",
           route: { view: "local" },
         },
         {

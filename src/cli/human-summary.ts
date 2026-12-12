@@ -534,13 +534,11 @@ const formatSetupImportExclusions = (
 ];
 
 const summarizeSetup = (data: PayloadRecord, outline: Outline): boolean => {
-  if (!isList(data.items) || !("role" in data || "stage" in data)) return false;
+  if (!isList(data.items) || !("role" in data || "phase" in data)) return false;
   const role = textOf(data.role);
   const scope = textOf(data.scope);
-  const mode = textOf(data.mode);
   outline.lines.push(
-    `setup: ${role ?? "role not chosen"}${scope === undefined ? "" : `, scope ${scope}`}`
-      + `${mode === undefined ? "" : `, mode ${mode}`}`,
+    `setup: ${role ?? "not planned"}${scope === undefined ? "" : `, scope ${scope}`}`,
   );
   const intent = textOf(data.intent);
   if (intent !== undefined) outline.lines.push(`intent: ${intent}`);
@@ -552,13 +550,8 @@ const summarizeSetup = (data: PayloadRecord, outline: Outline): boolean => {
   }
   const planDigest = textOf(data.planDigest);
   if (planDigest !== undefined) outline.lines.push(`plan digest: ${planDigest}`);
-  const stages = recordsOf(data.stages).map((stage) => textOf(stage.stage)).filter((stage) => stage !== undefined);
-  if (stages.length > 0) outline.lines.push(`completed stages: ${stages.join(", ")}`);
-  for (const approval of recordsOf(data.approvals)) {
-    outline.lines.push(`approved by ${textOf(approval.approver) ?? "?"} at ${textOf(approval.approvedAt) ?? "?"}`);
-  }
   const items = recordsOf(data.items);
-  summarizeSetupItems(items, recordsOf(data.records), outline);
+  summarizeSetupItems(items, recordsOf(data.results), outline);
   const review = objectOf(data.imports);
   const folder = textOf(objectOf(items.find((item) => item.kind === "folder-scaffold")?.detail)?.folder);
   const importExclusions = formatSetupImportExclusions(review, folder);
@@ -575,13 +568,13 @@ const summarizeSetup = (data: PayloadRecord, outline: Outline): boolean => {
     outline,
     data,
     [
-      "schema", "role", "scope", "mode", "intent", "discoveryPaths", "planDigest", "stages", "approvals", "approved",
-      "records", "items", "exclusions", "decisions", "inventory", "evidence", "catalog",
-      "createdAt", "updatedAt", "stage",
+      "schema", "phase", "role", "scope", "intent", "discoveryPaths", "discoveryInputs", "planDigest",
+      "results", "items", "exclusions", "decisions", "inventory", "evidence",
+      "createdAt", "updatedAt",
     ],
   );
-  const stage = textOf(data.stage);
-  if (stage !== undefined) outline.lines.push(`next stage: ${stage}`);
+  const phase = textOf(data.phase);
+  if (phase !== undefined) outline.lines.push(`phase: ${phase}`);
   return true;
 };
 

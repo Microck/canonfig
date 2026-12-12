@@ -31,7 +31,7 @@ export const PAGE_TIPS: Record<"source" | "follower" | "unconfigured", Partial<R
     local: {
       target: ["page-help"],
       title: "Items only this machine has",
-      body: "Everything here lives in ~/.canonfig/local and never goes to the Source. Canonfig adds it to what the Source publishes, but only in the categories the Source allows.",
+      body: "Everything here lives in ~/.canonfig/local and never goes to the Source. Local items automatically override published items of the same name on this machine.",
     },
     backups: {
       target: ["page-help"],

@@ -118,7 +118,7 @@ like a sync.
 
 When the result is `outcome: Converged`, the output names the snapshot on a
 `restored:` line and the harnesses it excluded on an `excludedHarnesses:` line.
-Restore adds those harnesses to `excludeHarnesses` in
+Restore adds those harnesses to `exclusions.harnesses` in
 `~/.canonfig/local/local.jsonc`, so the next sync does not take them over
 again.
 

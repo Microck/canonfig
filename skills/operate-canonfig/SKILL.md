@@ -63,7 +63,7 @@ installed but signed out on every other machine.
    `printf '%s' "$VALUE" | canonfig secrets set <name>`.
 2. Add a `config` resource that writes `{ "fromSecret": "<name>" }` into the
    tool's own config file. When that file's path differs by OS, add one
-   resource per OS and list the others in each machine's `excludeResources`.
+   resource per OS and list the others in each machine's `exclusions.resources`.
 3. Each Follower needs the secret: enrollment in `canonfig:secrets`, or
    `canonfig secrets set <name>` on that machine. Otherwise its sync stops on
    the missing secret.
@@ -83,12 +83,12 @@ changed.
   `canonfig local mcp status`, `canonfig local mcp preserve [--harness <id>]`,
   `canonfig local mcp project [--harness <id>]`. Report preserved MCP maps
   separately from synced config; preservation does not make them match
-  `~/.canonfig/`. Audit `canonfig local mcp status` and `canonfig overlay list`
-  whenever expected MCPs are missing so forgotten `preserveMcp` locks, stale
-  `"enabled": false` overlays, or wrong-OS paths do not mask Source updates.
+  `~/.canonfig/`. Audit `canonfig local mcp status` and `~/.canonfig/local/local.jsonc`
+  whenever expected MCPs are missing so forgotten `exclusions.mcp` locks, stale
+  `"enabled": false` overrides, or wrong-OS paths do not mask Source updates.
 - Back up `~/.canonfig/local/local.jsonc` before editing it. Keep
   `{ "fromSecret": "..." }` or `{ "fromEnv": "..." }` references intact in
-  local MCP overlays and never embed plaintext tokens or API keys.
+  local MCP overrides and never embed plaintext tokens or API keys.
 - Keep specific skills local (requires `local.appendLocal` to include
   `skills`): `canonfig local skills list|add <name>|remove <name>`. Keep
   runtime artifacts (`__pycache__`, `*.pyc`, `.DS_Store`) and unmanaged skill

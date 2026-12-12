@@ -68,7 +68,7 @@ export function useLiveMachines(backend: WorkspaceBackend, session: GuiSession, 
       hostname: source ? session.machineName : "Source", folder: source ? session.folderPath : "", endpoint,
       look: sourceLook.data?.look ?? undefined, health: sourceHealth === undefined ? undefined : healthView(sourceHealth.report),
     },
-    followerSelf: { name: session.machineName, home: "", source: endpoint, local: [], overlays: [], kept: [] },
+    followerSelf: { name: session.machineName, home: "", source: endpoint, local: [], kept: [] },
     selfFollower, endpoint, justJoined: enrollment.data?.pending ?? false,
     inviteOpen, setInviteOpen, followers,
     async revokeFollower(id) {

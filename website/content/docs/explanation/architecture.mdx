@@ -19,7 +19,7 @@ machine without enrolling it.
 | The signing key and HTTPS certificate Follower Machines trust | Its `~/.canonfig/local/` folder |
 | The list of enrolled Follower Machines and their Follower Groups | Its harness exclusions and its backup setting, in `local/local.jsonc` |
 | Shared secrets, when you opt in | Its schedule, agent policy, and agent harness |
-| Which categories `local/` may add to (`local.allow`) | Every harness file and key outside Canonfig's owned surfaces |
+| Which surfaces keep machine-local content (`local.appendLocal`) | Every harness file and key outside Canonfig's owned surfaces |
 
 A Follower Machine never publishes. To change something on every machine,
 edit `~/.canonfig/` on the Source Machine and run `canonfig source publish`.
@@ -122,11 +122,10 @@ and undo the edit, then run `canonfig sync --apply` again.
   separate, opt-in channel; see
   [Opt-in shared secrets](/docs/reference/security#opt-in-shared-secrets).
 - **The local folder.** Publishing leaves `~/.canonfig/local/` out of the
-  revision, and Follower sync leaves it in place. Projection adds its items
-  within the Source Machine's `local.allow`. A Local Overlay lets a local
-  item take precedence over a published item with the same name. Without an
-  overlay, Canonfig reports Human Action Required. See
-  [Replace a published item on one machine](/docs/how-to/use-local-overlays).
+  revision, and Follower sync leaves it in place. Projection always includes
+  local items, and a local item with the same name automatically shadows the
+  published one on this machine. See
+  [Add items to one machine only](/docs/how-to/add-machine-local-items).
 - **Keys Canonfig does not own.** In a shared file, every key outside
   Canonfig's owned set stays the machine's own, with no declaration needed.
 - **Snapshots and journals.** They are never published or sent anywhere.

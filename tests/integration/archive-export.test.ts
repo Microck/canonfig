@@ -115,7 +115,7 @@ describe("export refuses what must not leave the machine", () => {
 describe("export publishes without replacing", () => {
   it("exports fromSecret references but excludes the machine's credential material", async () => {
     const target = home();
-    const config = { version: 1, harnesses: [], local: { allow: ["mcp"] }, mcp: {
+    const config = { version: 1, harnesses: [], mcp: {
       github: { transport: "streamable-http", url: "https://example.invalid/mcp", headers: { Authorization: { fromSecret: "github.token" } } },
     } };
     write(join(target.folder, "canonfig.jsonc"), JSON.stringify(config));

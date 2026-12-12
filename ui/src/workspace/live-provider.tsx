@@ -29,7 +29,7 @@ export function livePageResources(session: GuiSession, route: WorkspaceRoute): r
     secrets: session.role === "source" ? ["/api/secrets", "/api/machines"] : ["/api/secrets", "/api/tunnel"],
     sync: session.role === "follower" ? ["/api/tunnel", "/api/watch"] : ["/api/watch"],
     schedule: ["/api/schedule"],
-    local: ["/api/local/items", "/api/harnesses", "/api/local/overlays"],
+    local: ["/api/local/items", "/api/harnesses"],
     backups: ["/api/backups", ...(session.role === "follower" ? ["/api/local/items"] : [])],
     tunnel: ["/api/tunnel", "/api/enrollment"],
     machine: ["/api/enrollment", "/api/tunnel", "/api/local/items"],

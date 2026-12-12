@@ -1,7 +1,7 @@
 import { toast } from "sonner";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Schema } from "effect";
-import { HARNESS_NAMES, LOCAL_CATEGORIES, APPEND_LOCAL_CATEGORIES, SURFACE_CATEGORIES, type HarnessId, type SurfaceCategory } from "@/shared/metadata";
+import { HARNESS_NAMES, APPEND_LOCAL_CATEGORIES, SURFACE_CATEGORIES, type HarnessId, type SurfaceCategory } from "@/shared/metadata";
 import { GuiProfileSnapshot, GuiProfileSaved, GuiProfileValidation, GuiRevisions, GuiRevisionInspection, GuiScanReview, GuiSkills, GuiTrackedSkill, GuiSkillChecks, profileEndpoints, type GuiProfileConfigWrite, type GuiSkillCheck } from "../../../../src/gui/contract/profile";
 import { GuiArchiveDownload, GuiSecrets, GuiSecretSummary, GuiSecretRemoval } from "../../../../src/gui/contract/synchronization";
 import { GuiOperationTicket } from "../../../../src/gui/contract/operations";
@@ -119,7 +119,7 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
   const config = items.data?.config ?? {};
   const profileConfig = object(config.profile), localConfig = object(config.local);
   const resources = useMemo(() => items.data ? authoredItems(items.data).map((entry) => entry.resource) : [], [items.data]);
-  const profile = { id: typeof profileConfig.id === "string" ? profileConfig.id : "", name: typeof profileConfig.name === "string" ? profileConfig.name : "", groups: Object.keys(object(config.groups)).map((name) => ({ name, description: "" })), localAllow: LOCAL_CATEGORIES.filter((category) => strings(localConfig.allow).includes(category)), appendLocal: APPEND_LOCAL_CATEGORIES.filter((category) => strings(localConfig.appendLocal).includes(category)) };
+  const profile = { id: typeof profileConfig.id === "string" ? profileConfig.id : "", name: typeof profileConfig.name === "string" ? profileConfig.name : "", groups: Object.keys(object(config.groups)).map((name) => ({ name, description: "" })), appendLocal: APPEND_LOCAL_CATEGORIES.filter((category) => strings(localConfig.appendLocal).includes(category)) };
   // Keep every stored history visible. Publication time orders histories; sequence only orders a profile's own revisions.
   const published = (revisions.data?.revisions ?? []).toSorted((left, right) => right.publishedAt.localeCompare(left.publishedAt) || right.sequence - left.sequence);
   const listed = (Object.keys(HARNESS_NAMES) as HarnessId[]).filter((id) => strings(config.harnesses).includes(id));

@@ -72,7 +72,7 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
   const local = useLiveResource(backend, "/api/local/items", GuiLocalItems, session.role !== "unconfigured");
   const schedule = useLiveResource(backend, "/api/schedule", GuiScheduleStatus, follower);
   const backups = useLiveResource(backend, "/api/backups", GuiBackups, true);
-  const overlays = useLiveResource(backend, "/api/local/overlays", GuiSynchronizationResult, session.role !== "unconfigured");
+
   const tunnel = useLiveResource(backend, "/api/tunnel", GuiSynchronizationResult, follower);
   const enrollment = useLiveResource(backend, "/api/enrollment", GuiEnrollment, follower);
   const secrets = useLiveResource(backend, "/api/secrets", GuiSecrets, follower);
@@ -101,7 +101,6 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
   const config = local.data?.config ?? {};
   const configItem = local.data?.items.find((item) => item.path === "local.jsonc");
   const excluded = [...(harnesses.data?.excluded ?? [])];
-  const overlayItems = strings(config.overlays);
   const items = localItems(local.data);
   const run = async (action: (signal: AbortSignal) => Promise<unknown>) => {
     let succeeded = false;
@@ -155,7 +154,6 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
   const live: FollowerLive = {
     action: { loading: actions.state.loading || inspectionActions.state.loading || uncertain, error: command.kind === "ObservationLost" ? command.error : actions.state.error ?? inspectionActions.state.error }, operation, operationName, command,
     canApply: planDigest !== undefined, resumeObservation, local: local.data,
-    allowed: LOCAL_CATEGORIES.filter((category) => strings(record(local.data?.canonicalConfig.local).allow).includes(category)),
     schedule: schedule.data, tunnel: tunnel.data, enrollment: enrollment.data, secrets: secrets.data?.secrets ?? [],
     check, createReview: () => start("/api/sync/reviews", "review", "Private adoption review"),
     saveSchedule: (draft) => mutation("/api/schedule", "PUT", draft.cadence === "default" ? { profileDefault: true } : {
@@ -200,9 +198,9 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
     followerLive: live,
     followerState: resourceState([tunnel, enrollment, secrets, actionError]),
     followerStates: {
-      harnesses: resourceState([harnesses, actionError]), local: resourceState([harnesses, local, overlays, actionError]),
+      harnesses: resourceState([harnesses, actionError]), local: resourceState([harnesses, local, actionError]),
       schedule: resourceState([schedule, actionError]), backups: resourceState([backups, actionError]),
-      overlays: resourceState([overlays, actionError]), tunnel: resourceState([tunnel, enrollment, actionError]),
+      tunnel: resourceState([tunnel, enrollment, actionError]),
     },
     followerSchedule: kind === "daily" || kind === "weekly" || kind === "custom" ? {
       cadence: kind === "weekly" ? "days" : kind, time: text(savedSchedule.localTime) ?? "", days: WEEK.filter((day) => strings(savedSchedule.weekdays).includes(day)),
@@ -229,11 +227,7 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
       const changes = removed.flatMap((item) => { const file = local.data?.items.find((entry) => entry.path === item.path); return file ? [{ path: file.path, expectedDigest: file.digest, files: [] }] : []; });
       if (changes.length) await backend.request("/api/local/items", GuiLocalItems, signal, { method: "PUT", body: { changes } });
     }); },
-    overlays: overlayItems, setOverlays: (update) => { const next = typeof update === "function" ? update(overlayItems) : update; void run(async (signal) => {
-      for (const item of new Set([...overlayItems, ...next])) {
-        if (overlayItems.includes(item) !== next.includes(item)) await backend.request("/api/local/overlays", GuiSynchronizationResult, signal, { method: next.includes(item) ? "PUT" : "DELETE", body: { item } });
-      }
-    }); }, kept: [],
+    kept: [],
     unenrollOpen, setUnenrollOpen, unenrolled,
     unenroll: () => { void run(async (signal) => {
       await backend.request("/api/enrollment", Schema.Json, signal, { method: "DELETE", body: {} });

@@ -1,5 +1,5 @@
 // The harness list and takeover backups page share the active workspace's reports and restore action.
-import { useRef, useState, type ReactNode } from "react";
+import { useRef, useState } from "react";
 import { CaretDown } from "@/components/icons";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
@@ -125,11 +125,9 @@ function SurfacesMenu({ harness }: { harness: Harness }) {
  * "listed" edits canonfig.jsonc `harnesses` (the Source's Profile), "managed" edits only this machine's
  * exclusions in local/local.jsonc (Local settings), independently of whether a harness is listed.
  */
-export function HarnessTable({ edit, onToggle, keys }: {
+export function HarnessTable({ edit, onToggle }: {
   edit?: "listed" | "managed";
   onToggle?: (id: HarnessId, on: boolean) => void;
-  /** An extra last column (Local settings' key claims), rendered per harness. */
-  keys?: { title: ReactNode; render: (harness: Harness) => ReactNode };
 }) {
   const ws = useWorkspace();
   const showRoot = ws.harnesses.some((h) => h.root);
@@ -137,11 +135,10 @@ export function HarnessTable({ edit, onToggle, keys }: {
   // The Source's 120px Gets minimum keeps its menu inside a 390px viewport.
   const cols = `${edit ? "24px " : ""}minmax(180px,240px) ${edit === "listed" ? "minmax(120px,200px) " : ""}minmax(170px,1fr)`
     + (showRoot ? " minmax(140px,220px)" : "")
-    + (showBackup ? " minmax(150px,220px)" : "")
-    + (keys ? " minmax(200px,2fr)" : "");
+    + (showBackup ? " minmax(150px,220px)" : "");
   const minWidth = 180 + 170 + 12 + 20
     + (edit ? 24 + 12 : 0) + (edit === "listed" ? 120 + 12 : 0)
-    + (showRoot ? 140 + 12 : 0) + (showBackup ? 150 + 12 : 0) + (keys ? 200 + 12 : 0);
+    + (showRoot ? 140 + 12 : 0) + (showBackup ? 150 + 12 : 0);
   return (
     <>
       <ListHead cols={cols} minWidth={minWidth} data-tour="harness-list">
@@ -156,15 +153,13 @@ export function HarnessTable({ edit, onToggle, keys }: {
         <span>On this machine</span>
         {showRoot && <span>Root</span>}
         {showBackup && <span>Backup</span>}
-        {keys && <span>{keys.title}</span>}
       </ListHead>
       {ws.harnesses.map((h) => {
         const status = harnessStatus(h);
         const checked = edit === "listed" ? h.listed : !h.excluded;
         const id = `harness-${edit}-${h.id}`;
         return (
-          // Chips in the keys column can wrap, so those rows grow instead of keeping the fixed list height.
-          <ListRow key={h.id} cols={cols} minWidth={minWidth} data-tour="harness-list" className={keys && "h-auto min-h-[44px] py-1.5"}>
+          <ListRow key={h.id} cols={cols} minWidth={minWidth} data-tour="harness-list">
             {edit && <Checkbox
               id={id}
               checked={checked}
@@ -185,7 +180,6 @@ export function HarnessTable({ edit, onToggle, keys }: {
             {/* Later syncs refuse any folder other than the recorded root. */}
             {showRoot && <Mono className="truncate">{h.root}</Mono>}
             {showBackup && <Mono className="truncate">{h.snapshot}</Mono>}
-            {keys && <span className="flex min-w-0 flex-wrap items-center gap-1.5">{keys.render(h)}</span>}
           </ListRow>
         );
       })}

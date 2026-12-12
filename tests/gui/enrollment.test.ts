@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Effect, Schema } from "effect";
 import { withRunLock } from "../../src/synchronization/run-lock.ts";
 import { GuiOperation } from "../../src/gui/contract/operations.ts";
-import { GuiSetupJournal, GuiSetupStatus } from "../../src/gui/contract/enrollment.ts";
+import { GuiSetupPlan, GuiSetupStatus } from "../../src/gui/contract/enrollment.ts";
 
 const entry = resolve(import.meta.dirname, "../../src/runtime/main.ts");
 const homes: string[] = [];
@@ -80,35 +80,34 @@ afterEach(async () => {
 });
 
 describe("real enrollment and setup endpoints", () => {
-  it("explains the preserved 7.1.0 setup journal shape in both clients without changing it", async () => {
+  it("explains an earlier setup.json format in both clients and replaces it on plan", async () => {
     const machine = fixture();
     mkdirSync(join(machine.home, ".codex"), { recursive: true });
     writeFileSync(join(machine.home, ".codex", "AGENTS.md"), "Keep these instructions.\n");
     const server = await gui(machine.env);
-    const input = { role: "source", scope: "full", mode: "simple", files: [], harnesses: ["codex"], imports: { kind: "offer" } };
+    const input = { role: "source", scope: "full", files: [], harnesses: ["codex"], imports: { kind: "offer" } };
     const planned = await server.request("/api/setup/plan", input);
     expect(planned.status).toBe(200);
-    const journal = Schema.decodeUnknownSync(GuiSetupJournal)(planned.body);
-    if (!journal.imports) throw new Error("Source plan did not contain an import review");
-    // The preserved 7.1.0 repro has only request, offered and present, with four fields per offer.
-    const legacy = JSON.stringify({ ...journal, schema: "canonfig.setup/v2", imports: {
-      request: "offer", present: [], offered: journal.imports.offered.map(({ id, target, secrets, notes }) => ({ id, target, secrets, notes })),
+    const plan = Schema.decodeUnknownSync(GuiSetupPlan)(planned.body);
+    if (!plan.imports) throw new Error("Source plan did not contain an import review");
+    const legacy = JSON.stringify({ ...plan, schema: "canonfig.setup/v2", imports: {
+      request: "offer", present: [], offered: plan.imports.offered.map(({ id, target, secrets, notes }) => ({ id, target, secrets, notes })),
     } });
     const path = join(machine.home, ".canonfig", "setup.json");
     writeFileSync(path, legacy);
-    for (const [endpoint, body] of [["/api/setup", undefined], ["/api/setup/plan", input]] as const) {
-      const response = await server.request(endpoint, body);
-      expect(response.status).toBe(400);
-      expect(response.body).toMatchObject({ category: "human-action-required", exitCode: 3 });
-      expect(response.body.message).toContain(`The setup journal at ${path} was written by an earlier Canonfig`);
-      expect(response.body.message).toContain("move it aside and start setup again");
-      expect(readFileSync(path, "utf8")).toBe(legacy);
-    }
+    const response = await server.request("/api/setup");
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({ category: "human-action-required", exitCode: 3 });
+    expect(response.body.message).toContain(`The setup file at ${path} was written by an earlier Canonfig`);
+    expect(response.body.message).toContain("Run setup plan again to replace it");
+    expect(readFileSync(path, "utf8")).toBe(legacy);
     const cli = machine.invoke(["setup", "status"]);
     expect(cli.status).toBe(3);
     expect(cli.stderr).toContain("was written by an earlier Canonfig");
-    expect(cli.stderr).toContain("move it aside and start setup again");
+    expect(cli.stderr).toContain("Run setup plan again to replace it");
     expect(readFileSync(path, "utf8")).toBe(legacy);
+    const replaced = await server.request("/api/setup/plan", input);
+    expect(replaced.status).toBe(200);
   }, 60_000);
 
   it.runIf(process.platform === "linux")("does not read existing tool configuration when planning with no-import", async () => {
@@ -118,7 +117,7 @@ describe("real enrollment and setup endpoints", () => {
     writeFileSync(instructions, "Private instructions must not be read without import consent.\n");
     utimesSync(instructions, new Date(0), new Date());
     const server = await gui(machine.env);
-    const input = { role: "source", scope: "full", mode: "simple", files: [], harnesses: ["codex"] };
+    const input = { role: "source", scope: "full", files: [], harnesses: ["codex"] };
     const skipped = await server.request("/api/setup/plan", { ...input, imports: { kind: "none" } });
     expect(skipped.status).toBe(200);
     expect(skipped.body.imports).toEqual({ request: "none", offered: [], present: [], skipped: [], collisions: [] });
@@ -142,7 +141,7 @@ describe("real enrollment and setup endpoints", () => {
     }
     const server = await gui(machine.env);
     const plan = await server.request("/api/setup/plan", {
-      role: "source", scope: "full", mode: "simple", files: [],
+      role: "source", scope: "full", files: [],
       harnesses: ["codex", "claude-code"], imports: { kind: "offer" },
     });
     expect(plan.status).toBe(200);
@@ -177,7 +176,6 @@ describe("real enrollment and setup endpoints", () => {
     const original = readFileSync(journalPath, "utf8");
     await Effect.runPromise(withRunLock(journalPath, "test setup journal owner", Effect.sync(() => {
       for (const args of [
-        ["setup", "approve", "--approver", "reviewer"],
         ["setup", "apply"],
         ["setup", "plan", "--role", "follower", "--scope", "cli-only", "--intent", "different"],
       ]) {
@@ -201,34 +199,28 @@ describe("real enrollment and setup endpoints", () => {
       expect(response.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
       expect(response.body.message).not.toContain(envelope);
     }
-    const unknown = await server.request("/api/setup/approve", { approver: "reviewer", planDigest: "stale", extra: true });
+    const unknown = await server.request("/api/setup/apply", { planDigest: "stale", extra: true });
     expect(unknown.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }, 60_000);
 
-  it("lists real import offers, requires approval, detects stale review and applies the real setup journal", async () => {
+  it("lists real import offers, detects stale digests, and applies the real setup plan", async () => {
     const machine = fixture();
     mkdirSync(join(machine.home, ".codex"), { recursive: true });
     writeFileSync(join(machine.home, ".codex", "AGENTS.md"), "Keep this real instruction.\n");
     const server = await gui(machine.env);
-    expect((await server.request("/api/setup")).body).toMatchObject({ stage: "role", approved: false });
-    const input = { role: "source", scope: "full", mode: "simple", files: [], harnesses: ["codex"], imports: { kind: "offer" } };
+    expect((await server.request("/api/setup")).body).toMatchObject({ phase: "unplanned" });
+    const input = { role: "source", scope: "full", files: [], harnesses: ["codex"], imports: { kind: "offer" } };
     const plan = await server.request("/api/setup/plan", input);
     expect(plan.status).toBe(200);
     expect(plan.body.imports.offered.length).toBeGreaterThan(0);
-    const refused = await server.request("/api/setup/apply", { planDigest: plan.body.planDigest });
-    expect(refused.status, JSON.stringify(refused.body)).toBe(202);
-    const refusal = await finish(server, refused.body);
-    expect(refusal).toMatchObject({ state: "failed", failure: { category: "human-action-required", exitCode: 3 } });
     const selected = plan.body.imports.offered.map((offer: { id: string }) => offer.id);
     const revised = await server.request("/api/setup/plan", { ...input, imports: { kind: "some", requested: selected } });
     expect(revised.body.planDigest).not.toBe(plan.body.planDigest);
-    expect((await server.request("/api/setup/approve", { approver: "reviewer", planDigest: plan.body.planDigest })).body).toMatchObject({ category: "conflict-or-drift", exitCode: 4 });
     const staleApply = await server.request("/api/setup/apply", { planDigest: plan.body.planDigest });
     expect(staleApply.status).toBe(202);
     expect(await finish(server, staleApply.body)).toMatchObject({
       state: "failed", failure: { category: "conflict-or-drift", exitCode: 4 },
     });
-    expect((await server.request("/api/setup/approve", { approver: "reviewer", planDigest: revised.body.planDigest })).body.approvals).toEqual(expect.arrayContaining([expect.objectContaining({ approver: "reviewer", digest: revised.body.planDigest })]));
     const apply = await server.request("/api/setup/apply", { planDigest: revised.body.planDigest });
     expect(apply.status).toBe(202);
     let statusPolls = 0;

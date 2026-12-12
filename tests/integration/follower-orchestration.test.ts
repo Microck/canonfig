@@ -1306,7 +1306,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(original).toContain("rules/style.md");
     const executable = join(root, "rule-follower", "bin", "amp");
     const local = join(follower.folder, "local", "local.jsonc");
-    if (held === "excluded") write(local, JSON.stringify({ excludeHarnesses: ["amp"] }));
+    if (held === "excluded") write(local, JSON.stringify({ exclusions: { harnesses: ["amp"] } }));
     else rmSync(executable);
     rmSync(join(source.folder, "rules", "style.md"));
     await source.publish();

@@ -65,7 +65,7 @@ export const GuiHarnessReport = Schema.Struct({
   })),
 });
 export interface GuiHarnessReport extends Schema.Schema.Type<typeof GuiHarnessReport> {}
-export const GuiOverlayRequest = Schema.Struct({ item: Schema.NonEmptyString });
+
 export const GuiRestoreRequest = Schema.Struct({ snapshot: Schema.NonEmptyString });
 export const GuiBackups = Schema.Struct({ snapshots: Schema.Array(Schema.String) });
 export interface GuiBackups extends Schema.Schema.Type<typeof GuiBackups> {}

@@ -96,7 +96,7 @@ import {
   folderOf,
   harnessesLocal,
   importLocal,
-  overlaysLocal,
+
   restoreLocal,
   synchronizeLocal,
 } from "../projection/sync.ts";
@@ -1392,10 +1392,7 @@ const followerCommandsLayer = (
           Effect.provideService(StateRepository, repository),
           Effect.provideService(MachineState, machine),
         )).pipe(Effect.map(payload)),
-      overlays: (input) =>
-        mapFailure(overlaysLocal(statePath, (name) => process.env[name], input.change).pipe(
-          Effect.provideService(MachineState, machine),
-        )).pipe(Effect.map(payload)),
+
       localPreservation: (change) => mapFailure(localPreservation({
         folder: dirname(statePath), scope: "local", statePath,
       }, change).pipe(Effect.provideService(MachineState, machine))).pipe(Effect.map(payload)),

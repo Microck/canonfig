@@ -12,8 +12,8 @@
   machines.
 - [`debug-canonfig`](debug-canonfig/SKILL.md): cross-machine diagnosis and
   A-vs-B triage. Inspect Source and Follower state, catch common profile and
-  local-machine misconfigurations (such as stale `preserveMcp` locks, broken
-  overlays, non-portable paths or tool recipes, and skill drift), fix operator
+  local-machine misconfigurations (such as stale `exclusions.mcp` locks, broken
+  local overrides, non-portable paths or tool recipes, and skill drift), fix operator
   errors safely, and file focused GitHub issues for Canonfig product bugs.
 
 Start with `Use $setup-canonfig to set up Canonfig on this computer`.

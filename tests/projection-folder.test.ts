@@ -15,7 +15,6 @@ import {
   type FolderResourceInput,
   type FolderTool,
   loadCanonicalFolder,
-  LocalItemCollisionError,
 } from "../src/projection/folder.ts";
 import { nativeTools } from "../src/projection/adapters/tools.ts";
 import type { RootContext } from "../src/projection/harness.ts";
@@ -58,23 +57,23 @@ describe("Canonical Folder loader", () => {
     [true, TARGET_IDS],
     [["codex"], ["codex"]],
     [["pi", "codex", "codex"], ["codex", "pi"]],
-  ])("normalizes MCP preservation %j into harness membership", async (preserveMcp, expected) => {
-    const root = folder({ "canonfig.jsonc": minimal, "local/local.jsonc": JSON.stringify({ preserveMcp }) });
+  ])("normalizes MCP preservation %j into harness membership", async (mcp, expected) => {
+    const root = folder({ "canonfig.jsonc": minimal, "local/local.jsonc": JSON.stringify(mcp === undefined ? {} : { exclusions: { mcp } }) });
     const loaded = await loadCanonicalFolder(root);
     expect([...loaded.local.preserveMcp]).toEqual(expected);
   });
 
   it.each([[], ["not-a-harness"], ["codex", false], "codex", null].map((value) => ({ value })))("rejects invalid MCP preservation $value", async ({ value }) => {
-    const root = folder({ "canonfig.jsonc": minimal, "local/local.jsonc": JSON.stringify({ preserveMcp: value }) });
-    await expect(loadCanonicalFolder(root)).rejects.toThrow(/preserveMcp/u);
+    const root = folder({ "canonfig.jsonc": minimal, "local/local.jsonc": JSON.stringify({ exclusions: { mcp: value } }) });
+    await expect(loadCanonicalFolder(root)).rejects.toThrow(/exclusions.*mcp/u);
   });
 
   it("includes normalized MCP membership in the plan input digest", async () => {
-    const root = folder({ "canonfig.jsonc": minimal, "local/local.jsonc": '{"preserveMcp":["pi","codex","codex"]}' });
+    const root = folder({ "canonfig.jsonc": minimal, "local/local.jsonc": '{"exclusions":{"mcp":["pi","codex","codex"]}}' });
     const first = await loadCanonicalFolder(root);
-    writeFileSync(join(root, "local/local.jsonc"), '{"preserveMcp":["codex","pi"]}');
+    writeFileSync(join(root, "local/local.jsonc"), '{"exclusions":{"mcp":["codex","pi"]}}');
     expect((await loadCanonicalFolder(root)).digest).toBe(first.digest);
-    writeFileSync(join(root, "local/local.jsonc"), '{"preserveMcp":["codex"]}');
+    writeFileSync(join(root, "local/local.jsonc"), '{"exclusions":{"mcp":["codex"]}}');
     expect((await loadCanonicalFolder(root)).digest).not.toBe(first.digest);
   });
 
@@ -160,60 +159,55 @@ describe("Canonical Folder loader", () => {
     expect(loaded.model.instructions).toBe("Be brief.\n");
   });
 
-  it("adds allowed local items, ignores the rest, and stops on a name collision", async () => {
+  it("always loads local items, automatically shadows published items, and applies local exclusions", async () => {
     const root = folder({
-      "canonfig.jsonc": "{ \"version\": 1, \"harnesses\": [\"codex\", \"qwen\"], \"local\": { \"allow\": [\"skills\"] } }",
+      "canonfig.jsonc": "{ \"version\": 1, \"harnesses\": [\"codex\", \"qwen\"] }",
       "local/skills/mine/SKILL.md": "---\nname: mine\ndescription: Mine\n---\nMine.\n",
       "local/commands/extra.md": "---\ndescription: Extra\n---\nExtra.\n",
-      "local/local.jsonc": "{ \"excludeHarnesses\": [\"qwen\"], \"backups\": false }",
+      "local/local.jsonc": "{ \"exclusions\": { \"harnesses\": [\"qwen\"] }, \"backups\": false }",
     });
     const loaded = await loadCanonicalFolder(root);
     expect(loaded.model.skills.map((skill) => skill.name)).toEqual(["mine"]);
-    expect(loaded.model.commands).toEqual([]);
-    expect(loaded.ignoredLocal).toEqual(["local/commands/"]);
+    expect(loaded.model.commands.map((command) => command.id)).toEqual(["extra"]);
     expect(loaded.model.harnesses).toEqual(["codex"]);
+    expect(loaded.shadowed).toEqual([]);
 
     mkdirSync(join(root, "skills", "mine"), { recursive: true });
     writeFileSync(join(root, "skills", "mine", "SKILL.md"), "---\nname: mine\ndescription: Published\n---\nP.\n");
-    await expect(loadCanonicalFolder(root)).rejects.toBeInstanceOf(LocalItemCollisionError);
+    const shadowed = await loadCanonicalFolder(root);
+    expect(shadowed.model.skills).toHaveLength(1);
+    expect(shadowed.model.skills[0]?.description).toBe("Mine");
+    expect(shadowed.shadowed).toEqual([expect.objectContaining({ category: "skills", item: "skills/mine" })]);
   });
 
-  it("reads key claims from the overlays list and refuses ones that cannot apply", async () => {
-    const claimed = (overlays: ReadonlyArray<string>, settings?: Readonly<Record<string, Readonly<Record<string, string>>>>) => folder({
-      "canonfig.jsonc": "{ \"version\": 1, \"harnesses\": [\"codex\"], \"local\": { \"allow\": [\"settings\"] } }",
-      "local/local.jsonc": JSON.stringify({ overlays, settings }),
+  it("merges local settings over overlapping published settings keys and records shadowing", async () => {
+    const root = folder({
+      "canonfig.jsonc": JSON.stringify({
+        version: 1,
+        harnesses: ["codex"],
+        settings: { codex: { model: "published", "tui.theme": "light", approval: "auto" } },
+      }),
+      "local/local.jsonc": JSON.stringify({
+        settings: { codex: { model: "local-override", tui: { theme: "dark" } } },
+      }),
     });
-    const loaded = await loadCanonicalFolder(claimed(["settings/codex#model", "settings/codex#tui.theme"]));
-    expect(loaded.local.claims).toEqual([{ harness: "codex", key: "model" }, { harness: "codex", key: "tui.theme" }]);
-    expect(loaded.overlays).toEqual([
-      { kind: "claim", item: "settings/codex#model", harness: "codex", key: "model" },
-      { kind: "claim", item: "settings/codex#tui.theme", harness: "codex", key: "tui.theme" },
+    const loaded = await loadCanonicalFolder(root);
+    expect(loaded.model.settings.codex).toEqual([
+      { path: "approval", value: "auto" },
+      { path: "model", value: "local-override" },
+      { path: "tui", value: { theme: "dark" } },
     ]);
-    for (const overlays of [["settings/nope#model"], ["settings/codex#a..b"], ["settings/codex#"]]) {
-      await expect(loadCanonicalFolder(claimed(overlays)), overlays[0]).rejects.toBeInstanceOf(CanonicalFolderError);
-    }
-    // A local setting for a claimed key would ask Canonfig to write it after all.
-    await expect(loadCanonicalFolder(claimed(["settings/codex#tui"], { codex: { "tui.theme": "dark" } })))
-      .rejects.toThrow("overlaps the key claim settings/codex#tui");
+    expect(loaded.shadowed).toEqual([
+      expect.objectContaining({ category: "settings", item: "settings/codex" }),
+      expect.objectContaining({ category: "settings", item: "settings/codex" }),
+    ]);
   });
 
-  it("only warns about a local category that is not allowed, whatever it holds", async () => {
+  it("validates local skill directories strictly because local items always load", async () => {
     const root = folder({
       "canonfig.jsonc": minimal,
       "local/skills/example/notes.txt": "no SKILL.md here\n",
-      "local/rules/Not A Rule.txt": "not a document\n",
     });
-    const outside = folder({ "secret.md": "---\ndescription: x\n---\nsecret\n" });
-    mkdirSync(join(root, "local", "agents"), { recursive: true });
-    symlinkSync(join(outside, "secret.md"), join(root, "local", "agents", "leak.md"));
-    mkdirSync(join(root, "local", "commands"));
-    const loaded = await loadCanonicalFolder(root);
-    expect(loaded.model.skills).toEqual([]);
-    expect(loaded.model.rules).toEqual([]);
-    expect(loaded.model.agents).toEqual([]);
-    expect(loaded.ignoredLocal).toEqual(["local/rules/", "local/skills/", "local/agents/"]);
-
-    writeFileSync(join(root, "canonfig.jsonc"), "{ \"version\": 1, \"harnesses\": [], \"local\": { \"allow\": [\"skills\"] } }");
     await expect(loadCanonicalFolder(root)).rejects.toThrow("has no SKILL.md");
   });
 

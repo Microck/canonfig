@@ -4,7 +4,7 @@ import type { GuiEnrollment, GuiEnrollmentTunnelInput, GuiInvitationInspection }
 import type { GuiOperation } from "../../../src/gui/contract/operations";
 import type { Schedule } from "./schedule";
 import type { ResourceState } from "./workspace-types";
-import type { LocalCategory } from "../shared/metadata";
+
 import type { GuiRequestError } from "../gui-client";
 
 export type FollowerCommand = "plan" | "apply" | "review" | "restore" | "recover" | "abandon" | "tunnel-configure";
@@ -33,7 +33,6 @@ export interface FollowerLive extends FolderWatch {
   canApply: boolean;
   resumeObservation: () => void;
   local: GuiLocalItems | null;
-  allowed: LocalCategory[];
   schedule: GuiScheduleStatus | null;
   tunnel: Record<string, Schema.Json> | null;
   enrollment: GuiEnrollment | null;

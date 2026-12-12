@@ -10,7 +10,7 @@ import { commandFailure, failureBody } from "../src/gui/routing.ts";
 
 const homes: string[] = [];
 afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }); });
-const fixture = (config = '{\n  // Keep this explanation.\n  "version": 1,\n  "harnesses": ["codex"],\n  "local": { "allow": ["instructions", "skills", "mcp"] }\n}\n') => {
+const fixture = (config = '{\n  // Keep this explanation.\n  "version": 1,\n  "harnesses": ["codex"]\n}\n') => {
   const home = mkdtempSync(join(tmpdir(), "canonfig-authoring-"));
   homes.push(home);
   const folder = join(home, ".canonfig");
@@ -23,35 +23,33 @@ const fixture = (config = '{\n  // Keep this explanation.\n  "version": 1,\n  "h
 const file = (path: string, text: string) => ({ path, content: new TextEncoder().encode(text), executable: false });
 
 describe("shared folder authoring", () => {
-  it("validates candidate-local presence without consulting the disk", async () => {
+  it("validates candidate-local items in memory without consulting the disk", async () => {
     const { target } = fixture();
     const candidate = new Map([
       ["canonfig.jsonc", file("canonfig.jsonc", '{"version":1,"harnesses":[]}')],
-      ["local/skills/ignored/SKILL.md", file("local/skills/ignored/SKILL.md", "not decoded")],
+      ["local/skills/valid/SKILL.md", file("local/skills/valid/SKILL.md", "---\nname: valid\ndescription: Valid\n---\nBody.\n")],
     ]);
     const loaded = await loadCanonicalFiles(target.folder, candidate);
-    expect(loaded.ignoredLocal).toEqual(["local/skills/"]);
+    expect(loaded.model.skills.map((skill) => skill.name)).toEqual(["valid"]);
   });
 
-  it("saves local preservation preferences before the first mirror without admitting unapproved local MCP", async () => {
+  it("saves local preservation preferences before the first mirror", async () => {
     const { target, layer } = fixture();
     rmSync(join(target.folder, "canonfig.jsonc"));
     const local: AuthoringTarget = { ...target, scope: "local" };
     await Effect.runPromise(Effect.gen(function*() {
       yield* editAuthoringConfig(local, null, [
-        { path: ["preserveMcp"], value: true },
+        { path: ["exclusions", "mcp"], value: true },
         { path: ["backups"], value: true },
       ]);
       const saved = yield* readAuthoringItem(local, "local.jsonc");
-      const before = readFileSync(join(target.folder, "local/local.jsonc"), "utf8");
       const refused = yield* editAuthoringConfig(local, saved.digest, [{
-        path: ["mcp", "unapproved"], value: { transport: "stdio", command: "unapproved-server" },
+        path: ["unknownKey"], value: true,
       }]).pipe(Effect.flip);
       expect(refused._tag).toBe("AuthoringInvalid");
-      expect(readFileSync(join(target.folder, "local/local.jsonc"), "utf8")).toBe(before);
     }).pipe(Effect.provide(layer)));
     expect(JSON.parse(readFileSync(join(target.folder, "local/local.jsonc"), "utf8"))).toEqual({
-      preserveMcp: true, backups: true,
+      exclusions: { mcp: true }, backups: true,
     });
     expect(readdirSync(target.folder)).toEqual(["local"]);
   });
@@ -70,10 +68,10 @@ describe("shared folder authoring", () => {
       expect(bad._tag).toBe("AuthoringInvalid");
       const original = yield* readAuthoringItem(local, "local.jsonc");
       const path = join(target.folder, "local/local.jsonc");
-      writeFileSync(path, '{"preserveMcp":true}');
-      const stale = yield* editAuthoringConfig(local, original.digest, [{ path: ["excludeSkills"], value: ["deploy"] }]).pipe(Effect.flip);
+      writeFileSync(path, '{"exclusions":{"mcp":true}}');
+      const stale = yield* editAuthoringConfig(local, original.digest, [{ path: ["exclusions", "skills"], value: ["deploy"] }]).pipe(Effect.flip);
       expect(stale._tag).toBe("AuthoringConflict");
-      expect(readFileSync(path, "utf8")).toBe('{"preserveMcp":true}');
+      expect(readFileSync(path, "utf8")).toBe('{"exclusions":{"mcp":true}}');
     }).pipe(Effect.provide(layer)));
   });
 
@@ -83,9 +81,9 @@ describe("shared folder authoring", () => {
     await Effect.runPromise(Effect.gen(function*() {
       const denied = yield* localPreservation(local, { skill: "deploy", action: "add" }).pipe(Effect.flip);
       expect(denied.message).toContain("local.appendLocal");
-      const direct = yield* editAuthoringConfig(local, null, [{ path: ["excludeSkills"], value: ["deploy"] }]).pipe(Effect.flip);
+      const direct = yield* editAuthoringConfig(local, null, [{ path: ["exclusions", "skills"], value: ["deploy"] }]).pipe(Effect.flip);
       expect(direct.message).toContain("local.appendLocal");
-      const bad = yield* editAuthoringConfig(local, null, [{ path: ["excludeSkills"], value: ["../bad"] }]).pipe(Effect.flip);
+      const bad = yield* editAuthoringConfig(local, null, [{ path: ["exclusions", "skills"], value: ["../bad"] }]).pipe(Effect.flip);
       expect(bad._tag).toBe("AuthoringInvalid");
       expect(readdirSync(target.folder)).toEqual(["canonfig.jsonc"]);
     }).pipe(Effect.provide(layer)));
@@ -243,7 +241,7 @@ describe("shared folder authoring", () => {
   it("validates every authored resource even when locally excluded", async () => {
     const { target, layer } = fixture();
     mkdirSync(join(target.folder, "local"));
-    writeFileSync(join(target.folder, "local/local.jsonc"), '{"excludeResources":["private"]}');
+    writeFileSync(join(target.folder, "local/local.jsonc"), '{"exclusions":{"resources":["private"]}}');
     const before = readFileSync(join(target.folder, "canonfig.jsonc"), "utf8");
     await Effect.runPromise(Effect.gen(function*() {
       const config = yield* readAuthoringItem(target, "canonfig.jsonc");
@@ -257,38 +255,18 @@ describe("shared folder authoring", () => {
   });
 
 
-  it("uses the same writer for local items and refuses categories outside local.allow", async () => {
+  it("uses the same writer for any local item category without requiring local.allow", async () => {
     const fixtureValue = fixture();
     const target = { ...fixtureValue.target, scope: "local" as const };
     await Effect.runPromise(Effect.gen(function*() {
       yield* writeAuthoringItems(target, [{ path: "AGENTS.md", expectedDigest: null, files: [file("AGENTS.md", "My instructions\n")] }]);
-      const denied = yield* writeAuthoringItems(target, [{ path: "rules/private.md", expectedDigest: null, files: [file("rules/private.md", "My rule\n")] }]).pipe(Effect.flip);
-      expect(denied._tag).toBe("AuthoringInvalid");
+      yield* writeAuthoringItems(target, [{ path: "rules/private.md", expectedDigest: null, files: [file("rules/private.md", "My rule\n")] }]);
       yield* editAuthoringConfig(target, null, [{ path: ["mcp", "docs"], value: { transport: "stdio", command: "docs" } }]);
       const localConfig = yield* readAuthoringItem(target, "local.jsonc");
-      const settings = yield* editAuthoringConfig(target, localConfig.digest, [{ path: ["settings"], value: { codex: { model: "mine" } } }]).pipe(Effect.flip);
-      expect(settings._tag).toBe("AuthoringInvalid");
+      yield* editAuthoringConfig(target, localConfig.digest, [{ path: ["settings"], value: { codex: { model: "mine" } } }]);
       expect(readFileSync(join(target.folder, "local/AGENTS.md"), "utf8")).toBe("My instructions\n");
+      expect(readFileSync(join(target.folder, "local/rules/private.md"), "utf8")).toBe("My rule\n");
     }).pipe(Effect.provide(fixtureValue.layer)));
-  });
-  it.each(["mcp", "settings"])("retains unchanged disallowed local %s during permitted saves", async (category) => {
-    const { target: canonical, layer } = fixture('{"version":1,"harnesses":[],"local":{"allow":["instructions"]}}');
-    const target = { ...canonical, scope: "local" as const };
-    const entries = category === "mcp" ? { docs: { transport: "stdio", command: "docs" } } : { codex: { model: "mine" } };
-    mkdirSync(join(target.folder, "local"));
-    writeFileSync(join(target.folder, "local/local.jsonc"), JSON.stringify({ [category]: entries }));
-    await Effect.runPromise(Effect.gen(function*() {
-      yield* writeAuthoringItems(target, [{ path: "AGENTS.md", expectedDigest: null, files: [file("AGENTS.md", "Allowed")] }]);
-      const config = yield* readAuthoringItem(target, "local.jsonc");
-      yield* editAuthoringConfig(target, config.digest, [{ path: ["backups"], value: false }]);
-      const updated = yield* readAuthoringItem(target, "local.jsonc");
-      const refused = yield* editAuthoringConfig(target, updated.digest, [
-        { path: [category, category === "mcp" ? "docs" : "codex", category === "mcp" ? "command" : "model"], value: "changed" },
-      ]).pipe(Effect.flip);
-      expect(refused._tag).toBe("AuthoringInvalid");
-      yield* editAuthoringConfig(target, updated.digest, [{ path: [category], value: undefined }]);
-    }).pipe(Effect.provide(layer)));
-    expect(readFileSync(join(target.folder, "local/AGENTS.md"), "utf8")).toBe("Allowed");
   });
 
 

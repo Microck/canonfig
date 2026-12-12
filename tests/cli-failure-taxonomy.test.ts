@@ -91,7 +91,6 @@ it("pins the classified error tags exposed in CLI JSON", () => {
       "InvitationExpiredError",
       "InvitationNotFoundError",
       "InvitationReplayError",
-      "LocalItemCollisionError",
       "MachineFilesystemError",
       "MachineRoleConflictError",
       "MalformedEnrollmentRequestError",
