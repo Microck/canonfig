@@ -8,6 +8,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 - Canonfig now uses local SQLite state format 10 alongside v2 fleet sidecars (`state.sqlite.fleet-update.v2.json`, `state.sqlite.fleet-follower.v2.json`) and v3 on-demand tunnel configuration, refusing earlier state databases at startup until users finish or recover any unfinished runs on v7.11.0, move `~/.canonfig/state.sqlite` aside, and run `canonfig setup plan` (or enroll the Follower again with a new invitation).
 
+### Antigravity CLI
+
+- Canonfig now detects the Antigravity CLI bundled with T3 Code, so selected skills sync even when `agy` is missing from `PATH`.
+
 ### Two-Phase Setup and Simplified Local Overrides
 
 - Collapsed the seven-stage `setup` journal and separate approval gate into a two-phase `canonfig setup plan` -> `canonfig setup apply` workflow backed by `canonfig.setup/v4`, removing `canonfig setup approve`, `--mode`, `--approver`, and `POST /api/setup/approve`.
