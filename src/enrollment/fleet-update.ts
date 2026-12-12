@@ -41,7 +41,11 @@ import { regular, syncDirectory } from "../runtime/update/core.ts";
 import type { StateRepository } from "../state/state-repository.service.ts";
 import { stateFormatVersion } from "../state/state-schema.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
-import { EnrollmentConfigurationError, type EnrollmentError } from "./enrollment.errors.ts";
+import {
+  EnrollmentConfigurationError,
+  MalformedEnrollmentRequestError,
+  type EnrollmentError,
+} from "./enrollment.errors.ts";
 import type { AuthenticatedFollower, SourceCredentials } from "./enrollment.types.ts";
 
 export const fleetPath = (state: string): string => `${state}.fleet-update.v2.json`;
@@ -365,11 +369,15 @@ export function fleetSource(dependencies: {
         Effect.gen(function*() {
           const rollout = yield* read(path);
           if (rollout === null || rollout.id !== report.rollout) {
-            return yield* failure({ message: "Unknown or superseded rollout report" });
+            return yield* new MalformedEnrollmentRequestError({
+              message: "Unknown or superseded rollout report",
+            });
           }
           const follower = rollout.followers.find((entry) => entry.id === authenticated.follower.id);
           if (follower === undefined || follower.attempt !== report.attempt) {
-            return yield* failure({ message: "Follower is not awaiting this rollout report" });
+            return yield* new MalformedEnrollmentRequestError({
+              message: "Follower is not awaiting this rollout report",
+            });
           }
           if (follower.status === "healthy") {
             if (
@@ -380,7 +388,9 @@ export function fleetSource(dependencies: {
             ) {
               return;
             }
-            return yield* failure({ message: "Follower already reported healthy for this rollout attempt" });
+            return yield* new MalformedEnrollmentRequestError({
+              message: "Follower already reported healthy for this rollout attempt",
+            });
           }
           if (report.status === "healthy") {
             const health = report.health;
@@ -391,11 +401,15 @@ export function fleetSource(dependencies: {
               || health.outcome !== "Converged"
               || Date.parse(health.recordedAt) < Date.parse(rollout.startedAt)
             ) {
-              return yield* failure({ message: "Healthy report requires fresh target-version Convergence" });
+              return yield* new MalformedEnrollmentRequestError({
+                message: "Healthy report requires fresh target-version Convergence",
+              });
             }
             const revisionId = Schema.decodeUnknownOption(ProfileRevisionId)(health.revision);
             if (revisionId._tag === "None") {
-              return yield* failure({ message: "Healthy report references an invalid revision" });
+              return yield* new MalformedEnrollmentRequestError({
+                message: "Healthy report references an invalid revision",
+              });
             }
             const known = yield* repository.findRevision(revisionId.value).pipe(
               Effect.mapError((cause) =>
@@ -403,7 +417,9 @@ export function fleetSource(dependencies: {
               ),
             );
             if (known === undefined) {
-              return yield* failure({ message: "Healthy report references an unknown revision" });
+              return yield* new MalformedEnrollmentRequestError({
+                message: "Healthy report references an unknown revision",
+              });
             }
           }
           const followers = rollout.followers.map((entry) =>

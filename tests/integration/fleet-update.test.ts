@@ -256,7 +256,8 @@ it("reports the published Source revision after a real follower projection conve
     const rollout = await source.runtime.runPromise(control.controller.fleetStatus());
     expect(rollout).toMatchObject({ status: "complete", followers: [{ status: "healthy", health: { revision: control.revision.id, run: receipt?.run } }] });
 
-    // An unacknowledged report from a superseded/stopped rollout is retired so subsequent syncs proceed.
+    // An unacknowledged report from a superseded/stopped rollout is retired so subsequent syncs poll and complete a fresh rollout.
+    await source.runtime.runPromise(control.controller.startFleetUpdate({ apply: true }));
     writeFleetRecord(followerFleetPath(follower.state), {
       signed: directive,
       startedAt: second,
@@ -265,6 +266,11 @@ it("reports the published Source revision after a real follower projection conve
     });
     const afterSuperseded = await syncFromCli();
     expect(afterSuperseded.exitCode).toBe(0);
+    expect(afterSuperseded.output).not.toContain("Fleet Update check deferred");
+    expect(await source.runtime.runPromise(control.controller.fleetStatus())).toMatchObject({
+      status: "complete",
+      followers: [{ id: configuration.follower.id, status: "healthy" }],
+    });
 
     // An unreachable Source defers the fleet check cleanly.
     await control.server.close();
