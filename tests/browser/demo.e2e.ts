@@ -130,7 +130,7 @@ test("the public demo retires projections when a surface or harness is unlisted"
 
 test("the public demo shows automatic local shadowing and applies without blocking", async ({ app, screen }) => {
   await app.open("/demo/source/local-settings");
-  await expect(screen.getByText("Overrides atlas's mcp/docs here", { exact: true })).toBeVisible();
+  await expect(screen.getByRole("button", /Overrides atlas's mcp\/docs here/)).toBeVisible();
 
   const localSync = screen.getByRole("link", { name: "Local sync", exact: true });
   await localSync.tap();

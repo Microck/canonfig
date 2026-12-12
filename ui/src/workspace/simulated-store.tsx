@@ -9,6 +9,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { demoProjection } from "./demo-projection";
+import { effectiveRules, effectiveSettingsKeys } from "./local-collisions";
 import {
   DEMO,
   APP_VERSION,
@@ -154,24 +155,35 @@ const SEED_RUNS: Run[] = [
 
 type SourceProjectionItem = { step: PlanItem; content: string };
 
-/** The Source demo projects sample rules and settings into Claude Code. */
-function sourceLocalChanges(resources: Resource[], listed: boolean, surfaces: SurfaceCategory[] | undefined, applied: Map<string, SourceProjectionItem>) {
+/** The Source demo projects sample rules and settings into Claude Code, with local items shadowing published ones. */
+function sourceLocalChanges(resources: Resource[], local: LocalItem[], listed: boolean, surfaces: SurfaceCategory[] | undefined, applied: Map<string, SourceProjectionItem>) {
   const rules = listed && (surfaces?.includes("rules") ?? true);
   const settings = listed && (surfaces?.includes("settings") ?? true);
   const desired = new Map<string, SourceProjectionItem>();
-  for (const item of resources) {
-    if (item.change === "removed") continue;
-    let step: PlanItem;
-    let content: string;
-    if (rules && item.category === "rules") {
-      step = { resource: item.id, category: "rules", target: `~/.claude/${item.path}`, action: "write", reason: "Projects this machine's rule to Claude Code." };
-      content = JSON.stringify(item.detail);
-    } else if (settings && item.id === "settings/claude-code") {
-      step = { resource: item.id, category: "settings", target: "~/.claude/settings.json", action: "merge", reason: "Applies Canonical Folder keys that this machine lets Canonfig manage." };
-      const keys = Object.entries(item.keys ?? {});
-      content = JSON.stringify(keys);
-    } else continue;
-    desired.set(item.id, { step, content });
+  if (rules) {
+    for (const rule of effectiveRules(resources, local)) {
+      const reason = rule.origin === "local"
+        ? "Projects this machine's local rule to Claude Code (shadows any published rule with the same name)."
+        : "Projects this machine's rule to Claude Code.";
+      const step: PlanItem = { resource: rule.id, category: "rules", target: `~/.claude/${rule.path}`, action: "write", reason };
+      desired.set(rule.id, { step, content: JSON.stringify({ origin: rule.origin, detail: rule.detail }) });
+    }
+  }
+  if (settings) {
+    const published = resources.find((item) => item.change !== "removed" && item.id === "settings/claude-code");
+    const localSettings = local.find((item) => item.id === "settings/claude-code");
+    if (published || localSettings) {
+      const merged = effectiveSettingsKeys(published?.keys, localSettings?.keys);
+      const keys = Object.entries(merged).sort(([a], [b]) => a.localeCompare(b));
+      const step: PlanItem = {
+        resource: "settings/claude-code",
+        category: "settings",
+        target: "~/.claude/settings.json",
+        action: "merge",
+        reason: "Applies Canonical Folder keys that this machine lets Canonfig manage.",
+      };
+      desired.set("settings/claude-code", { step, content: JSON.stringify(keys) });
+    }
   }
 
   const changes: { step: PlanItem; desired: SourceProjectionItem | null }[] = [];
@@ -290,8 +302,8 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   const sourceChanges = useMemo(() => {
     // Local exclusion and temporary non-detection hold ownership. Unlisting retires it.
     if (role !== "source" || !claude || claude.excluded || (claude.listed && !claude.installed)) return [];
-    return sourceLocalChanges(resources, claude.listed, surfaces["claude-code"], appliedSourceItems);
-  }, [role, claude, resources, surfaces, appliedSourceItems]);
+    return sourceLocalChanges(resources, local, claude.listed, surfaces["claude-code"], appliedSourceItems);
+  }, [role, claude, resources, local, surfaces, appliedSourceItems]);
   const snapshots = fresh ? [] : seedSnapshots;
 
   // Follower state. One that just joined has downloaded revision 7 and applied nothing: no runs,

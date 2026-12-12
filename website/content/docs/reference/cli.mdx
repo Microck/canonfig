@@ -420,7 +420,7 @@ canonfig local mcp project --harness codex --harness claude-code
 
 These commands work on Sources and Followers and edit only
 `~/.canonfig/local/local.jsonc`. Concurrent edits are refused; read the current
-settings before retrying. The list and status commands report `exclusions.skills`,
+settings before retrying. The list and status commands report `excludeSkills` (stored under `exclusions.skills` in `local/local.jsonc`),
 `preserveMcp` (true only when every harness is preserved), and
 `preservedMcpHarnesses` (the preserved harness ids).
 

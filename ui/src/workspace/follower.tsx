@@ -1,6 +1,6 @@
 import type { FollowerLive, FolderWatch } from "./follower-types";
 import { ArchiveExportButton } from "./archive-transfer";
-import { overlaps, shadowingOf } from "./local-collisions";
+import { effectiveRules, overlaps, shadowingOf } from "./local-collisions";
 // Shared Follower screens read machine data and operations from the workspace provider.
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { toast } from "sonner";
@@ -797,10 +797,10 @@ function sourceSection(published: Resource[], local: LocalItem[], home: string):
   const mine = local.find((l) => l.id === "instructions")?.detail?.Body;
   const text = shared !== undefined && mine !== undefined ? `${shared}${shared.endsWith("\n") ? "\n" : "\n\n"}${mine}` : (shared ?? mine);
   const sections = text?.trim() ? [text.trim()] : [];
-  const rules = [
-    ...published.filter((r) => r.category === "rules" && r.change !== "removed").map((r) => ({ path: `${home}/.canonfig/${r.path}`, detail: r.detail })),
-    ...local.filter((l) => l.category === "rules").map((l) => ({ path: `${home}/.canonfig/local/${l.path}`, detail: l.detail ?? {} })),
-  ];
+  const rules = effectiveRules(published, local).map((rule) => ({
+    path: rule.origin === "local" ? `${home}/.canonfig/local/${rule.path}` : `${home}/.canonfig/${rule.path}`,
+    detail: rule.detail,
+  }));
   if (rules.length > 0) {
     const scope = (d: Record<string, string>) => {
       const paths = (d.Paths ?? "").split(",").map((p) => p.trim()).filter(Boolean);
