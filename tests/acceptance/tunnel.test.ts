@@ -21,8 +21,7 @@ import {
   readInvitationEnvelope,
 } from "../../src/enrollment/invitation-envelope.ts";
 import { invitationEnvelopeEof } from "../../src/enrollment/invitation-envelope-format.ts";
-import { TunnelLive } from "../../src/enrollment/tunnel.layer.ts";
-import { Tunnel } from "../../src/enrollment/tunnel.service.ts";
+import { configureTunnel, removeTunnel, tunnelStatus, withTunnel } from "../../src/enrollment/tunnel.ts";
 import type { EnrollmentInvitationGrant } from "../../src/enrollment/enrollment.types.ts";
 import {
   TunnelRecordSchema,
@@ -140,9 +139,7 @@ describe("on-demand ephemeral SSH tunnel", () => {
       ["-F", "/tmp/ssh_config"],
     ]) {
       const error = await Effect.runPromise(
-        Effect.flip(Effect.flatMap(Tunnel, (tunnel) => tunnel.configureTunnel({ ...base, sshArguments }))).pipe(
-          Effect.provide(TunnelLive),
-        ),
+        Effect.flip(configureTunnel({ ...base, sshArguments })),
       );
       expect(error._tag).toBe("TunnelHostKeyBypassError");
     }
@@ -152,7 +149,7 @@ describe("on-demand ephemeral SSH tunnel", () => {
     const root = await temporaryRoot();
     expect(sshHostKeyFingerprint(hostKey)).toMatch(/^SHA256:/u);
     const error = await Effect.runPromise(
-      Effect.flip(Effect.flatMap(Tunnel, (tunnel) => tunnel.configureTunnel({
+      Effect.flip(configureTunnel({
         sshHost: "source.example",
         sshPort: 22,
         sshUser: "operator",
@@ -162,7 +159,7 @@ describe("on-demand ephemeral SSH tunnel", () => {
         tlsFingerprint: fingerprint,
         sourceFingerprint,
         stateDirectory: root,
-      }))).pipe(Effect.provide(TunnelLive)),
+      })),
     );
     expect(error._tag).toBe("TunnelConfigurationError");
   });
@@ -176,13 +173,13 @@ describe("on-demand ephemeral SSH tunnel", () => {
 
     // Initially unconfigured
     const initial = await Effect.runPromise(
-      Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory })).pipe(Effect.provide(TunnelLive)),
+      tunnelStatus({ stateDirectory }),
     );
     expect(initial.configured).toBe(false);
 
     // Configure verifies connectivity through a one-shot ephemeral tunnel and tears down the child process
     const configured = await Effect.runPromise(
-      Effect.flatMap(Tunnel, (tunnel) => tunnel.configureTunnel({
+      configureTunnel({
         sshHost: "source.example",
         sshPort: 2222,
         sshUser: "operator",
@@ -193,7 +190,7 @@ describe("on-demand ephemeral SSH tunnel", () => {
         sourceFingerprint,
         stateDirectory,
         sshExecutable,
-      })).pipe(Effect.provide(TunnelLive)),
+      }),
     );
     expect(configured).toMatchObject({
       configured: true,
@@ -221,7 +218,7 @@ describe("on-demand ephemeral SSH tunnel", () => {
     let ephemeralEndpoint = "";
     let withTunnelPid = 0;
     const probed = await Effect.runPromise(
-      Effect.flatMap(Tunnel, (tunnel) => tunnel.withTunnel(
+      withTunnel(
         { stateDirectory, sourceEndpoint: `https://127.0.0.1:${source.port}` },
         (endpoint) => Effect.tryPromise(async () => {
           ephemeralEndpoint = endpoint;
@@ -231,7 +228,7 @@ describe("on-demand ephemeral SSH tunnel", () => {
           process.kill(withTunnelPid, 0);
           return endpoint;
         }),
-      )).pipe(Effect.provide(TunnelLive)),
+      ),
     );
     expect(probed).toBe(ephemeralEndpoint);
     expect(ephemeralEndpoint).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/u);
@@ -241,20 +238,20 @@ describe("on-demand ephemeral SSH tunnel", () => {
 
     // withTunnel passes through directly when sourceEndpoint does not match configured remote
     const direct = await Effect.runPromise(
-      Effect.flatMap(Tunnel, (tunnel) => tunnel.withTunnel(
+      withTunnel(
         { stateDirectory, sourceEndpoint: "https://other.tailnet.ts.net:17342" },
         (endpoint) => Effect.succeed(endpoint),
-      )).pipe(Effect.provide(TunnelLive)),
+      ),
     );
     expect(direct).toBe("https://other.tailnet.ts.net:17342");
 
     // removeTunnel deletes saved config
     const removed = await Effect.runPromise(
-      Effect.flatMap(Tunnel, (tunnel) => tunnel.removeTunnel({ stateDirectory })).pipe(Effect.provide(TunnelLive)),
+      removeTunnel({ stateDirectory }),
     );
     expect(removed).toEqual({ removed: true });
     const afterRemove = await Effect.runPromise(
-      Effect.flatMap(Tunnel, (tunnel) => tunnel.tunnelStatus({ stateDirectory })).pipe(Effect.provide(TunnelLive)),
+      tunnelStatus({ stateDirectory }),
     );
     expect(afterRemove.configured).toBe(false);
   });
@@ -269,7 +266,7 @@ describe("on-demand ephemeral SSH tunnel", () => {
     await cleanups.pop()?.();
 
     const error = await Effect.runPromise(
-      Effect.flip(Effect.flatMap(Tunnel, (tunnel) => tunnel.configureTunnel({
+      Effect.flip(configureTunnel({
         sshHost: "source.example",
         sshPort: 22,
         sshUser: "operator",
@@ -281,7 +278,7 @@ describe("on-demand ephemeral SSH tunnel", () => {
         stateDirectory,
         sshExecutable,
         timeoutMilliseconds: 3_000,
-      }))).pipe(Effect.provide(TunnelLive)),
+      })),
     );
     expect(error._tag).toBe("TunnelReadinessError");
     expect(error.message).toContain("could not be probed");
@@ -296,7 +293,7 @@ describe("on-demand ephemeral SSH tunnel", () => {
     await chmod(failingSsh, 0o700);
 
     const error = await Effect.runPromise(
-      Effect.flip(Effect.flatMap(Tunnel, (tunnel) => tunnel.configureTunnel({
+      Effect.flip(configureTunnel({
         sshHost: "source.example",
         sshPort: 22,
         sshUser: "operator",
@@ -307,7 +304,7 @@ describe("on-demand ephemeral SSH tunnel", () => {
         sourceFingerprint,
         stateDirectory,
         sshExecutable: failingSsh,
-      }))).pipe(Effect.provide(TunnelLive)),
+      })),
     );
     expect(error._tag).toBe("TunnelHostKeyError");
     expect(error.message).toContain("SSH host key verification failed");

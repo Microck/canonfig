@@ -19,7 +19,7 @@ import {
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { synchronizationReviewDigest } from "../synchronization/planner.ts";
 import { SynchronizationPlanChangedError } from "../synchronization/synchronization.errors.ts";
-import { Synchronization } from "../synchronization/synchronization.service.ts";
+import { runSynchronization } from "../synchronization/synchronization.ts";
 import type {
   PlannedSynchronization,
   PlanningLocalRevision,
@@ -259,13 +259,12 @@ const runArchiveProjection = (
   backupEntries: ReadonlyArray<string>,
 ) => Effect.gen(function*() {
   const repository = yield* StateRepository;
-  const synchronization = yield* Synchronization;
   const run = newRunId();
   const backups = backupsOf(statePath);
   yield* repository.recordLocalRevision(planned.revision, new Date().toISOString());
   const { backup, outcome, pending } = yield* Effect.gen(function*() {
     const backup = yield* snapshotFolderEntries(statePath, run, backupEntries);
-    const result = yield* synchronization.run({
+    const result = yield* runSynchronization({
       id: run,
       plan: planned.plan,
       revision: planned.revision,
@@ -311,7 +310,6 @@ export interface ProjectionRunInput {
 export const runProjection = (input: ProjectionRunInput) =>
   Effect.gen(function*() {
     const repository = yield* StateRepository;
-    const synchronization = yield* Synchronization;
     const planned = input.planned;
     const backups = backupsOf(input.statePath);
     const run = newRunId();
@@ -332,7 +330,7 @@ export const runProjection = (input: ProjectionRunInput) =>
       backup: snapshot === undefined ? { _tag: "Disabled" as const } : { _tag: "Snapshot" as const, id: snapshot },
     })));
     const attemptedMutations = new Set<ResourceId>();
-    const outcome = yield* synchronization.run({
+    const outcome = yield* runSynchronization({
       id: run,
       plan: planned.plan,
       revision: planned.revision,

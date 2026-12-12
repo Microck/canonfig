@@ -28,19 +28,14 @@ import {
   InvalidAgentTaskError,
 } from "../src/agent/agent-resolution.errors.ts";
 import {
-  AgentResolutionLive,
-  makeAgentResolutionLayer,
-  type ControlledExecutor,
-} from "../src/agent/agent-resolution.layer.ts";
-import {
-  AgentResolution,
-  derivedCapabilities,
-} from "../src/agent/agent-resolution.service.ts";
-import {
   authorizeAction,
+  defaultAgentResolver,
+  derivedCapabilities,
   isNestedCommandLauncher,
+  makeAgentResolver,
   pathWithin,
-} from "../src/agent/agent-resolution.service.ts";
+  type ControlledExecutor,
+} from "../src/agent/agent-resolution.ts";
 import type {
   AgentActionProposal,
   AgentHarnessConfiguration,
@@ -200,15 +195,12 @@ const resolveWith = (
 ) => {
   const recording = new RecordingExecutor(proposed);
   const selected = executor === recording.execute ? recording.execute : executor;
-  return Effect.gen(function*() {
-    const service = yield* AgentResolution;
-    return yield* service.resolve({
+  return makeAgentResolver(selected).resolve({
       policy,
       task: task(input),
       harness: harness(input),
       scheduled: true,
     });
-  }).pipe(Effect.provide(makeAgentResolutionLayer(selected)));
 };
 
 describe("agent resolution", () => {
@@ -312,14 +304,11 @@ describe("agent resolution", () => {
   it("adds --model only to built-ins and gives a custom harness exactly its own arguments", async () => {
     const argumentsFor = async (overrides: Partial<AgentHarnessConfiguration>) => {
       const recording = new RecordingExecutor(proposal(action()));
-      await Effect.runPromise(Effect.gen(function*() {
-        const service = yield* AgentResolution;
-        return yield* service.resolve({
+      await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
           policy: "agent-propose",
           task: task(directory),
           harness: { ...harness(directory), ...overrides },
-        });
-      }).pipe(Effect.provide(makeAgentResolutionLayer(recording.execute))));
+        }));
       return recording.invocations[0]?.arguments;
     };
     expect(await argumentsFor({ harness: "codex", model: "gpt-5-codex" }))
@@ -346,14 +335,11 @@ describe("agent resolution", () => {
 
   it("records a proposal without applying it under agent-propose", async () => {
     const recording = new RecordingExecutor(proposal(action()));
-    const result = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const result = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-propose",
         task: task(directory),
         harness: { ...harness(directory), harness: "claude" },
-      });
-    }).pipe(Effect.provide(makeAgentResolutionLayer(recording.execute))));
+      }));
     expect(result.outcome).toBe("proposed");
     expect(recording.invocations).toHaveLength(1);
     expect(recording.invocations[0]?.arguments).toContain("--print");
@@ -362,17 +348,7 @@ describe("agent resolution", () => {
   it("resolves symbolic secrets only into the harness process environment", async () => {
     const recording = new RecordingExecutor(proposal(action()));
     const secret = "rotated-native-secret-value";
-    const result = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
-        policy: "agent-propose",
-        task: task(directory),
-        harness: {
-          ...harness(directory),
-          secretBindings: [{ name: "MCP_TOKEN", secret: "shared-mcp-token" }],
-        },
-      });
-    }).pipe(Effect.provide(makeAgentResolutionLayer(
+    const result = await Effect.runPromise(makeAgentResolver(
       recording.execute,
       (bindings) => {
         expect(bindings).toEqual([{
@@ -381,7 +357,14 @@ describe("agent resolution", () => {
         }]);
         return Effect.succeed([{ name: "MCP_TOKEN", value: secret }]);
       },
-    ))));
+    ).resolve({
+        policy: "agent-propose",
+        task: task(directory),
+        harness: {
+          ...harness(directory),
+          secretBindings: [{ name: "MCP_TOKEN", secret: "shared-mcp-token" }],
+        },
+      }));
 
     expect(result.outcome).toBe("proposed");
     expect(recording.invocations).toHaveLength(1);
@@ -394,18 +377,14 @@ describe("agent resolution", () => {
 
   it("rejects symbolic bindings that collide with literal harness environment", async () => {
     const recording = new RecordingExecutor(proposal(action()));
-    const error = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const error = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-propose",
         task: task(directory),
         harness: {
           ...harness(directory),
           secretBindings: [{ name: "PATH", secret: "shared-path" }],
         },
-      });
-    }).pipe(
-      Effect.provide(makeAgentResolutionLayer(recording.execute)),
+      }).pipe(
       Effect.flip,
     ));
 
@@ -415,14 +394,11 @@ describe("agent resolution", () => {
 
   it("applies bounded actions then verifies with an independent observer", async () => {
     const recording = new RecordingExecutor(proposal(action()));
-    const result = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const result = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-apply",
         task: task(directory),
         harness: { ...harness(directory), harness: "custom" },
-      });
-    }).pipe(Effect.provide(makeAgentResolutionLayer(recording.execute))));
+      }));
     expect(result.outcome).toBe("applied");
     expect(recording.invocations.map((entry) => entry.executable)).toEqual([
       process.execPath,
@@ -441,15 +417,11 @@ describe("agent resolution", () => {
     ["reboot", action({ capabilities: ["reboot"] })],
   ])("denies undeclared %s capability before execution", async (capability, denied) => {
     const recording = new RecordingExecutor(proposal(denied));
-    const error = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const error = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-apply",
         task: task(directory),
         harness: harness(directory),
-      });
-    }).pipe(
-      Effect.provide(makeAgentResolutionLayer(recording.execute)),
+      }).pipe(
       Effect.flip,
     ));
     expect(error).toBeInstanceOf(DeniedAgentCapabilityError);
@@ -464,15 +436,11 @@ describe("agent resolution", () => {
     ["omitted login capability", ["login"], "login"],
   ])("derives and denies %s before execution", async (_name, arguments_, capability) => {
     const recording = new RecordingExecutor(proposal(action({ arguments: arguments_ })));
-    const error = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const error = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-apply",
         task: task(directory),
         harness: harness(directory),
-      });
-    }).pipe(
-      Effect.provide(makeAgentResolutionLayer(recording.execute)),
+      }).pipe(
       Effect.flip,
     ));
     expect(error).toMatchObject({ capability });
@@ -486,17 +454,13 @@ describe("agent resolution", () => {
       const recording = new RecordingExecutor(proposal(action({
         arguments: [join("escape", "prospective-output")],
       })));
-      const error = await Effect.runPromise(Effect.gen(function*() {
-        const service = yield* AgentResolution;
-        return yield* service.resolve({
+      const error = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
           policy: "agent-apply",
           task: task(directory),
           harness: harness(directory),
-        });
-      }).pipe(
-        Effect.provide(makeAgentResolutionLayer(recording.execute)),
-        Effect.flip,
-      ));
+        }).pipe(
+      Effect.flip,
+    ));
       expect(error).toMatchObject({ capability: "path" });
       expect(recording.invocations).toHaveLength(1);
     } finally {
@@ -553,9 +517,7 @@ describe("agent resolution", () => {
     const boundedTask = task(directory, {
       allowedExecutables: [shadow, join(directory, "verify")],
     });
-    const result = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const result = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-apply",
         task: boundedTask,
         harness: {
@@ -565,8 +527,7 @@ describe("agent resolution", () => {
             value: `${first}${delimiter}${second}${delimiter}${directory}`,
           }],
         },
-      });
-    }).pipe(Effect.provide(makeAgentResolutionLayer(recording.execute))));
+      }));
     expect(result.outcome).toBe("applied");
     expect(recording.invocations[1]?.executable).toBe(shadow);
   });
@@ -594,9 +555,7 @@ describe("agent resolution", () => {
     const boundedTask = task(directory, {
       allowedExecutables: ["tool", "verify"],
     });
-    const result = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const result = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-apply",
         task: boundedTask,
         harness: {
@@ -606,8 +565,7 @@ describe("agent resolution", () => {
             value: `.${delimiter}${trustedRoot}`,
           }],
         },
-      });
-    }).pipe(Effect.provide(makeAgentResolutionLayer(recording.execute))));
+      }));
     expect(result.outcome).toBe("applied");
     expect(recording.invocations[1]?.executable).toBe(trusted);
     expect(recording.invocations[1]?.executable).not.toBe(attacker);
@@ -632,9 +590,7 @@ describe("agent resolution", () => {
         arguments: arguments_,
         capabilities: capabilities.filter((capability) => capability !== omitted),
       })));
-      const error = await Effect.runPromise(Effect.gen(function*() {
-        const service = yield* AgentResolution;
-        return yield* service.resolve({
+      const error = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
           policy: "agent-apply",
           task: bounded,
           harness: {
@@ -643,11 +599,9 @@ describe("agent resolution", () => {
               capability !== omitted
             ),
           },
-        });
-      }).pipe(
-        Effect.provide(makeAgentResolutionLayer(recording.execute)),
-        Effect.flip,
-      ));
+        }).pipe(
+      Effect.flip,
+    ));
       expect(error).toMatchObject({ capability: omitted });
       expect(recording.invocations).toHaveLength(1);
     }
@@ -661,9 +615,7 @@ describe("agent resolution", () => {
       executable: "sudo",
       arguments: ["sh", "-c", "su - root"],
     })));
-    const error = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const error = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-apply",
         task: task(directory, {
           forbidden: [],
@@ -681,9 +633,7 @@ describe("agent resolution", () => {
           }],
           allowedCapabilities: ["elevation", "login", "restart", "reboot"],
         },
-      });
-    }).pipe(
-      Effect.provide(makeAgentResolutionLayer(recording.execute)),
+      }).pipe(
       Effect.flip,
     ));
     expect(error).toMatchObject({ capability: "nested-command-launcher" });
@@ -864,9 +814,7 @@ describe("agent resolution", () => {
       executable: launcher,
       arguments: arguments_,
     })));
-    const error = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const error = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-apply",
         task: task(directory, {
           allowedExecutables,
@@ -876,9 +824,7 @@ describe("agent resolution", () => {
           ...harness(directory, allowedExecutables),
           executableAuthorizations,
         },
-      });
-    }).pipe(
-      Effect.provide(makeAgentResolutionLayer(recording.execute)),
+      }).pipe(
       Effect.flip,
     ));
     expect(error).toMatchObject({ capability });
@@ -891,9 +837,7 @@ describe("agent resolution", () => {
     await chmod(launcher, 0o755);
     const classified = [{ executable: launcher, behavior: "leaf" as const }];
     const recording = new RecordingExecutor(proposal(action()));
-    const error = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const error = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-apply",
         task: task(directory, {
           allowedExecutables: [launcher, join(directory, "verify")],
@@ -903,9 +847,7 @@ describe("agent resolution", () => {
           ],
         }),
         harness: harness(directory, [launcher, join(directory, "verify")]),
-      });
-    }).pipe(
-      Effect.provide(makeAgentResolutionLayer(recording.execute)),
+      }).pipe(
       Effect.flip,
     ));
     expect(error).toBeInstanceOf(InvalidAgentTaskError);
@@ -915,14 +857,11 @@ describe("agent resolution", () => {
 
   it("applies an explicitly classified direct leaf operation", async () => {
     const recording = new RecordingExecutor(proposal(action()));
-    const result = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const result = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-apply",
         task: task(directory),
         harness: harness(directory),
-      });
-    }).pipe(Effect.provide(makeAgentResolutionLayer(recording.execute))));
+      }));
     expect(result.outcome).toBe("applied");
     expect(recording.invocations[1]?.executable).toBe(join(directory, "tool"));
   });
@@ -953,9 +892,7 @@ describe("agent resolution", () => {
     ]);
     await chmod(manager, 0o755);
     const allowedExecutables = [manager, verify];
-    const result = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const result = await Effect.runPromise(defaultAgentResolver.resolve({
         policy: "agent-apply",
         task: task(directory, {
           allowedExecutables,
@@ -969,8 +906,7 @@ describe("agent resolution", () => {
           executable: process.execPath,
           arguments: [harnessScript],
         },
-      });
-    }).pipe(Effect.provide(AgentResolutionLive)));
+      }));
     expect(result.outcome).toBe("applied");
     await expect(access(marker)).rejects.toThrow();
   });
@@ -1146,9 +1082,7 @@ describe("agent resolution", () => {
     await chmod(launcher, 0o755);
     const allowedExecutables = [launcher];
     const recording = new RecordingExecutor({ summary: "no action", actions: [] });
-    const error = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const error = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-apply",
         task: task(directory, {
           allowedExecutables,
@@ -1159,9 +1093,7 @@ describe("agent resolution", () => {
           ...harness(directory, allowedExecutables),
           executableAuthorizations: [],
         },
-      });
-    }).pipe(
-      Effect.provide(makeAgentResolutionLayer(recording.execute)),
+      }).pipe(
       Effect.flip,
     ));
     expect(error).toMatchObject({
@@ -1191,9 +1123,7 @@ describe("agent resolution", () => {
       executable: verify,
       behavior: "leaf" as const,
     }];
-    const error = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const error = await Effect.runPromise(defaultAgentResolver.resolve({
         policy: "agent-apply",
         task: task(directory, {
           allowedExecutables,
@@ -1207,9 +1137,7 @@ describe("agent resolution", () => {
           arguments: [harnessScript],
           executableAuthorizations,
         },
-      });
-    }).pipe(
-      Effect.provide(AgentResolutionLive),
+      }).pipe(
       Effect.flip,
     ));
     expect(error).toMatchObject({ capability: "nested-command-launcher" });
@@ -1234,9 +1162,7 @@ describe("agent resolution", () => {
       ),
     ]);
     const allowedExecutables = [process.execPath, join(directory, "verify")];
-    const error = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const error = await Effect.runPromise(defaultAgentResolver.resolve({
         policy: "agent-apply",
         task: task(directory, { allowedExecutables }),
         harness: {
@@ -1246,9 +1172,7 @@ describe("agent resolution", () => {
           executable: process.execPath,
           arguments: [harnessScript],
         },
-      });
-    }).pipe(
-      Effect.provide(AgentResolutionLive),
+      }).pipe(
       Effect.flip,
     ));
     expect(error).toMatchObject({
@@ -1332,17 +1256,14 @@ describe("agent resolution", () => {
       summary: `resolved with ${secret}`,
       actions: [],
     });
-    const result = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const result = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
         policy: "agent-propose",
         task: task(directory, {
           observedEvidence: [`token=${secret}`],
         }),
         harness: harness(directory),
         secrets: [secret],
-      });
-    }).pipe(Effect.provide(makeAgentResolutionLayer(recording.execute))));
+      }));
     expect(result.outcome).toBe("proposed");
     if (result.outcome !== "proposed") return;
     expect(result.task.observedEvidence).toEqual(["token=[REDACTED]"]);
@@ -1374,16 +1295,12 @@ describe("agent resolution", () => {
         stderr: "",
       });
     };
-    const error = await Effect.runPromise(Effect.gen(function*() {
-      const service = yield* AgentResolution;
-      return yield* service.resolve({
+    const error = await Effect.runPromise(makeAgentResolver(executor).resolve({
         policy: "agent-apply",
         task: task(directory, { outputLimitBytes: 400 }),
         harness: harness(directory),
         secrets: [secret],
-      });
-    }).pipe(
-      Effect.provide(makeAgentResolutionLayer(executor)),
+      }).pipe(
       Effect.flip,
     ));
     expect(error).toBeInstanceOf(AgentOutputLimitError);
@@ -1410,17 +1327,13 @@ describe("real controlled subprocess", () => {
       // `tool` and `verify` must resolve inside the sandbox.
       await Promise.all(["tool", "verify"].map((name) => writeFile(join(root, name), "#!/bin/sh\n")));
       await Promise.all(["my-agent", "tool", "verify"].map((name) => chmod(join(root, name), 0o755)));
-      const resolve = (args: ReadonlyArray<string>) => Effect.runPromise(Effect.gen(function*() {
-        const service = yield* AgentResolution;
-        return yield* service.resolve({
+      const resolve = (args: ReadonlyArray<string>) => Effect.runPromise(defaultAgentResolver.resolve({
           policy: "agent-propose",
           task: task(root),
           harness: { ...harness(root), harness: "custom", executable: agent, arguments: args },
-        });
-      }).pipe(
-        Effect.provide(AgentResolutionLive),
-        Effect.match({ onFailure: (error) => ({ outcome: "error", error }), onSuccess: (outcome) => outcome }),
-      ));
+        }).pipe(
+      Effect.match({ onFailure: (error) => ({ outcome: "error", error }), onSuccess: (outcome) => outcome }),
+    ));
 
       const ok = await resolve(["run", "--plan"]);
       expect(ok).toMatchObject({ outcome: "proposed", proposal: { summary: "bounded resolution" } });

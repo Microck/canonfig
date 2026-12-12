@@ -371,11 +371,6 @@ export const failureTaxonomy = {
     "usage-or-configuration",
     (error) => `resource ${text(error.resource)} cannot publish source ${text(error.path)}: ${text(error.reason)}`,
   ),
-  PublicationNotConfiguredError: describe(
-    "usage-or-configuration",
-    (error) =>
-      `${text(error.operation)} needs a configured Source Machine; run 'canonfig source init' first`,
-  ),
   PublicationSigningError: describe(
     "usage-or-configuration",
     (error) =>

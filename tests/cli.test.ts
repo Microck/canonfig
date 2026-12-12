@@ -3,12 +3,13 @@ import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, 
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   evaluateCli,
-  runCli,
+  runCliWithCommands,
+  type CliCommandHandlers,
   type CliIo,
 } from "../src/cli/cli.ts";
 import { issueReportingPath } from "../src/runtime/issue-reporting-preference.ts";
@@ -17,23 +18,16 @@ import {
   CliExitCode,
   type CliFailureCategory,
 } from "../src/cli/exit-codes.ts";
-import {
-  FollowerCommands,
-  type FollowerCommandsService,
-} from "../src/cli/follower-commands.ts";
+import type { FollowerCommandsService } from "../src/cli/follower-commands.ts";
 import {
   renderCliResult,
 } from "../src/cli/render.ts";
 import {
   CliCommandFailure,
-  SourceCommands,
   type CliPayload,
   type SourceCommandsService,
 } from "../src/cli/source-commands.ts";
-import {
-  SetupCommands,
-  type SetupCommandsService,
-} from "../src/cli/setup-commands.ts";
+import type { SetupCommandsService } from "../src/cli/setup-commands.ts";
 import { clientReviewSteps, plannedFileChanges } from "../src/synchronization/client-review.ts";
 import { PlannedAction } from "../src/domain/synchronization.ts";
 
@@ -52,11 +46,11 @@ const invitation = Buffer.from(JSON.stringify({
   expiresAt: "2026-08-16T00:00:00.000Z",
 })).toString("base64url");
 
-const recordingLayers = (
+const recordingCommands = (
   invocations: Array<Invocation>,
   failure?: CliFailureCategory,
   synchronize?: FollowerCommandsService["synchronize"],
-) => {
+): CliCommandHandlers => {
   const invoke = (
     route: string,
     input?: CliPayload,
@@ -72,6 +66,9 @@ const recordingLayers = (
   };
   const source: SourceCommandsService = {
     initialize: () => invoke("source.init"),
+    fleetStatus: () => invoke("source.update.status"),
+    startFleetUpdate: (input) => invoke("source.update", input),
+    stopFleetUpdate: (apply) => invoke("source.update.stop", { apply }),
     scan: (input) => invoke("source.scan", input),
     publish: (input) => invoke("source.publish", input),
     serve: (input) => invoke("source.serve", input),
@@ -88,6 +85,8 @@ const recordingLayers = (
     unenroll: () => invoke("follower.unenroll"),
     synchronize: synchronize ?? ((input) => invoke("sync", input)),
     restore: (input) => invoke("restore", input),
+    exportArchive: (input) => invoke("export", input),
+    importArchive: (input) => invoke("import", input),
     harnesses: (input) => invoke("harnesses", input),
     localPreservation: (input) => invoke("local.preservation", input),
     status: (input) => invoke("status", input),
@@ -113,11 +112,7 @@ const recordingLayers = (
     apply: () => invoke("setup.apply"),
     status: () => invoke("setup.status"),
   };
-  return Layer.mergeAll(
-    Layer.succeed(SourceCommands, SourceCommands.of(source)),
-    Layer.succeed(FollowerCommands, FollowerCommands.of(follower)),
-    Layer.succeed(SetupCommands, SetupCommands.of(setup)),
-  );
+  return { source, follower, setup };
 };
 
 const execute = async (
@@ -135,9 +130,7 @@ const execute = async (
     setExitCode: (code) => exitCodes.push(code),
   };
   await Effect.runPromise(
-    runCli(arguments_, io).pipe(
-      Effect.provide(recordingLayers(invocations, failure, synchronize)),
-    ),
+    runCliWithCommands(arguments_, io, recordingCommands(invocations, failure, synchronize)),
   );
   return {
     stdout: stdout.join(""),
@@ -522,19 +515,19 @@ describe("typed CLI command boundary", () => {
     // result, because runCli turns every failure into an exit code rather than
     // into a failed effect.
     const succeeded = await Effect.runPromise(
-      runCli(["source", "serve"], {
+      runCliWithCommands(["source", "serve"], {
         writeStdout: () => {},
         writeStderr: () => {},
         setExitCode: () => {},
-      }).pipe(Effect.provide(recordingLayers([]))),
+      }, recordingCommands([])),
     );
     expect(succeeded).toBe(CliExitCode.success);
     const failed = await Effect.runPromise(
-      runCli(["source", "serve"], {
+      runCliWithCommands(["source", "serve"], {
         writeStdout: () => {},
         writeStderr: () => {},
         setExitCode: () => {},
-      }).pipe(Effect.provide(recordingLayers([], "transport"))),
+      }, recordingCommands([], "transport")),
     );
     expect(failed).toBe(CliExitCode.transport);
   });

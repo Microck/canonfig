@@ -1,20 +1,16 @@
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Layer, ManagedRuntime, Schema } from "effect";
+import { Effect, ManagedRuntime, Schema } from "effect";
 import { expect, it } from "vitest";
 import { runCli } from "../../src/cli/cli.ts";
-import { FollowerCommands } from "../../src/cli/follower-commands.ts";
-import { SourceCommands } from "../../src/cli/source-commands.ts";
 import { GroupName } from "../../src/domain/brand.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
 import { GuiOperation, GuiOperationTicket, GuiSyncApplyRequest } from "../../src/gui/contract.ts";
 import { runGui } from "../../src/gui/server.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
-import { MachineState } from "../../src/machine/machine-state.service.ts";
-import { runtimeLayer } from "../../src/runtime/layers.ts";
+import { createRuntimeCommands, runtimeLayer } from "../../src/runtime/layers.ts";
 import { listSecrets, SECRET_SHARE_GROUP, storeSecret } from "../../src/secrets/secret-store.ts";
 import { resolveSecretBindings } from "../../src/secrets/secret-bindings.ts";
 
@@ -25,12 +21,7 @@ function machineRuntime(home: string) {
     environment: [{ name: "HOME", value: home }, { name: "PATH", value: "/usr/bin:/bin" }],
     credentialDirectory: join(home, "credentials"),
   });
-  // Enrollment shares the runtime's own StateRepository. runtimeLayer creates the state folder before opening
-  // the database, while Layer.merge builds siblings concurrently, so a second bare repository layer could open
-  // state.sqlite before the folder exists ("unable to open database file"). A layer reference is built once per
-  // runtime, so this also keeps one connection to the database.
-  const runtime = runtimeLayer({ statePath }, machine);
-  return ManagedRuntime.make(Layer.merge(runtime, EnrollmentLive.pipe(Layer.provide(runtime))));
+  return { statePath, runtime: ManagedRuntime.make(runtimeLayer({ statePath }, machine)) };
 }
 
 it("refreshes newly shared secrets before a GUI apply succeeds and preserves refresh failures", async () => {
@@ -38,30 +29,32 @@ it("refreshes newly shared secrets before a GUI apply succeeds and preserves ref
   const sourceHome = join(root, "source");
   const followerHome = join(root, "follower");
   await mkdir(sourceHome); await mkdir(followerHome);
-  const source = machineRuntime(sourceHome);
-  const follower = machineRuntime(followerHome);
+  const { statePath: sourceStatePath, runtime: source } = machineRuntime(sourceHome);
+  const { statePath: followerStatePath, runtime: follower } = machineRuntime(followerHome);
+  const sourceCommands = await source.runPromise(createRuntimeCommands({ statePath: sourceStatePath }));
+  const followerCommands = await follower.runPromise(createRuntimeCommands({ statePath: followerStatePath }));
   const controller = new AbortController();
   let gui: Promise<unknown> | undefined;
   let closeSource: (() => Promise<void>) | undefined;
   try {
-    await source.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.initialize()));
+    await source.runPromise(sourceCommands.source.initialize());
     await writeFile(join(sourceHome, ".canonfig", "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "secrets", name: "Secrets" }, harnesses: [] }));
-    await source.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.publish({ reviewer: "test" })));
+    await source.runPromise(sourceCommands.source.publish({ reviewer: "test" }));
     const server = await source.runPromise(startSourceServer({ hostname: "127.0.0.1" }));
     closeSource = server.close;
-    const invitation = await source.runPromise(Effect.flatMap(Enrollment, (enrollment) => enrollment.createInvitation({
+    const invitation = await source.runPromise(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.createInvitation({
       endpoint: server.endpoint, expiresInMilliseconds: 60_000,
       groups: [Schema.decodeUnknownSync(GroupName)(SECRET_SHARE_GROUP)],
     })));
-    await follower.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.enroll({ invitation, followerName: "GUI follower", replace: false })));
+    await follower.runPromise(followerCommands.follower.enroll({ invitation, followerName: "GUI follower", replace: false }));
     expect(await follower.runPromise(listSecrets())).toEqual([]);
     await source.runPromise(storeSecret("after-enrollment", "synthetic-private-value"));
-    const plan = await follower.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode: "plan", noInput: false })));
+    const plan = await follower.runPromise(followerCommands.follower.synchronize({ mode: "plan", noInput: false }));
     expect(await follower.runPromise(listSecrets())).toEqual([]);
     const ready = Promise.withResolvers<string>();
     gui = follower.runPromise(runGui({ port: 0, open: false, host: "127.0.0.1", origin: undefined }, {
       writeStdout: (text) => ready.resolve(text.trim()), writeStderr: () => {}, setExitCode: () => {},
-    }), { signal: controller.signal });
+    }, followerCommands), { signal: controller.signal });
     void gui.catch(ready.reject);
     const url = await ready.promise;
     const origin = new URL(url).origin;
@@ -130,14 +123,14 @@ it("refreshes newly shared secrets before a GUI apply succeeds and preserves ref
     const stderr: string[] = [];
     expect(await follower.runPromise(runCli(["sync", "--apply", "--json"], {
       writeStdout: (text) => stdout.push(text), writeStderr: (text) => stderr.push(text), setExitCode: () => {},
-    }))).toBe(0);
+    }, followerCommands))).toBe(0);
     expect(stderr).toEqual([]);
     expect(JSON.parse(stdout.join(""))).toMatchObject({ command: "sync.apply", status: "success", exitCode: 0 });
     expect((await follower.runPromise(listSecrets())).map(({ name }) => name)).toContain("cli-after-gui");
     // A locally owned name cannot be silently replaced by a later shared secret.
     await follower.runPromise(storeSecret("collision", "local-value"));
     await source.runPromise(storeSecret("collision", "source-value"));
-    const freshPlan = await follower.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode: "plan", noInput: false })));
+    const freshPlan = await follower.runPromise(followerCommands.follower.synchronize({ mode: "plan", noInput: false }));
     const failed = await apply(Schema.decodeUnknownSync(GuiSyncApplyRequest)(freshPlan));
     expect(failed.state).toBe("failed");
     expect(failed.failure).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });

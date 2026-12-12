@@ -1,16 +1,13 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Layer, ManagedRuntime } from "effect";
+import { Effect, ManagedRuntime } from "effect";
 import { afterEach, expect, it, vi } from "vitest";
-import { FollowerCommands } from "../../src/cli/follower-commands.ts";
-import { SourceCommands } from "../../src/cli/source-commands.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import { machineHealthDirectory, readMachineHealth, recordMachineHealth } from "../../src/enrollment/fleet-update.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
-import { runtimeLayer } from "../../src/runtime/layers.ts";
+import { createRuntimeCommands, runtimeLayer } from "../../src/runtime/layers.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
 
 // Doctor runs in-process and reads process.env for harness roots, so the runner's own
@@ -29,13 +26,14 @@ const machineRuntime = (home: string, name: string) => {
     environment: [{ name: "HOME", value: directory }, { name: "PATH", value: join(directory, "bin") }],
     credentialDirectory: join(directory, "credentials"),
   });
-  const base = runtimeLayer({ statePath: state }, machine);
-  return { directory, state, runtime: ManagedRuntime.make(Layer.merge(base, EnrollmentLive.pipe(Layer.provide(base)))) };
+  return { directory, state, runtime: ManagedRuntime.make(runtimeLayer({ statePath: state }, machine)) };
 };
 
 /** Doctor fails on a fixture machine (no schedule, no harnesses), so read the report from either outcome. */
-const doctorReport = (runtime: ReturnType<typeof machineRuntime>["runtime"]) =>
-  runtime.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.doctor({ noInput: true, timeoutMilliseconds: 5_000 })).pipe(
+const doctorReport = (host: ReturnType<typeof machineRuntime>) =>
+  host.runtime.runPromise(Effect.flatMap(createRuntimeCommands({ statePath: host.state }), (commands) =>
+    commands.follower.doctor({ noInput: true, timeoutMilliseconds: 5_000 }),
+  ).pipe(
     Effect.match({ onSuccess: (payload) => payload, onFailure: (failure) => "details" in failure ? failure.details : undefined }),
   ));
 
@@ -44,24 +42,26 @@ it.skipIf(process.platform === "win32")("collects each machine's doctor report o
   for (const name of HARNESS_ROOT_VARIABLES) vi.stubEnv(name, undefined);
   const source = machineRuntime(home, "source");
   const follower = machineRuntime(home, "follower");
+  const sourceCommands = await source.runtime.runPromise(createRuntimeCommands({ statePath: source.state }));
+  const followerCommands = await follower.runtime.runPromise(createRuntimeCommands({ statePath: follower.state }));
   let close: (() => Promise<void>) | undefined;
   try {
-    await source.runtime.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.initialize()));
+    await source.runtime.runPromise(sourceCommands.source.initialize());
     writeFileSync(join(source.directory, ".canonfig", "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "health", name: "Health" }, harnesses: [] }));
-    await source.runtime.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.publish({ reviewer: "health-test" })));
+    await source.runtime.runPromise(sourceCommands.source.publish({ reviewer: "health-test" }));
     const control = await source.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       const server = yield* startSourceServer({ hostname: "127.0.0.1" });
       const invitation = yield* enrollment.createInvitation({ endpoint: server.endpoint, expiresInMilliseconds: 60_000 });
       return { enrollment, server, invitation };
     }));
     close = control.server.close;
-    await follower.runtime.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.enroll({ invitation: control.invitation, followerName: "laptop", replace: false })));
+    await follower.runtime.runPromise(followerCommands.follower.enroll({ invitation: control.invitation, followerName: "laptop", replace: false }));
     const configuration = await follower.runtime.runPromise(Effect.flatMap(StateRepository, (repository) => repository.getFollowerSynchronizationConfiguration()));
     if (configuration === undefined) throw new Error("Follower enrollment missing");
 
-    expect(await doctorReport(follower.runtime)).toMatchObject({ sourceReport: { status: "sent" } });
-    expect(await doctorReport(source.runtime)).toMatchObject({ sourceReport: { status: "recorded" } });
+    expect(await doctorReport(follower)).toMatchObject({ sourceReport: { status: "sent" } });
+    expect(await doctorReport(source)).toMatchObject({ sourceReport: { status: "recorded" } });
 
     const { machines } = readMachineHealth(source.state);
     const laptop = machines[configuration.follower.id];

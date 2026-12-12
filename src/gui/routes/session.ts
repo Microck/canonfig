@@ -1,5 +1,4 @@
 import { Effect, Schema } from "effect";
-import { FollowerCommands } from "../../cli/follower-commands.ts";
 import { nextSteps, objectOf } from "../../cli/next-steps.ts";
 import { sanitizeCliData } from "../../cli/render.ts";
 import { CliCommandFailure } from "../../cli/source-commands.ts";
@@ -8,17 +7,13 @@ import {
 } from "../../runtime/issue-reporting-preference.ts";
 import { RunLockHeldError } from "../../synchronization/synchronization.errors.ts";
 import { GuiStatus, guiEndpoints } from "../contract/session.ts";
-import { GuiQueries } from "../queries.ts";
-import { EmptyBody, mutationRoute, queryRoute } from "../routing.ts";
+import { EmptyBody, mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
 const preferenceFailure = () => new CliCommandFailure({
   category: "usage-or-configuration", message: issueReportingPreferenceError,
 });
 
-export const sessionRoutes = Effect.gen(function*() {
-  const commands = yield* FollowerCommands;
-  const queries = yield* GuiQueries;
-  return [
+export const sessionRoutes = ({ follower: commands, queries }: GuiRouteDependencies): ReadonlyArray<GuiRoute> => [
     queryRoute(guiEndpoints.session, queries.session),
     queryRoute(guiEndpoints.issueReporting, () => Effect.tryPromise({
       try: readIssueReportingPreference, catch: preferenceFailure,
@@ -42,5 +37,4 @@ export const sessionRoutes = Effect.gen(function*() {
         category: "internal", message: "The status service returned an invalid browser response.",
       })),
     )),
-  ];
-});
+];

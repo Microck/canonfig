@@ -30,15 +30,14 @@ import { DatabaseSync } from "node:sqlite";
 import { Effect, Layer, ManagedRuntime, Redacted, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { AgentResolution } from "../../src/agent/agent-resolution.service.ts";
+import type { AgentResolver } from "../../src/agent/agent-resolution.ts";
 import type { AgentResolutionInput } from "../../src/agent/agent-resolution.types.ts";
 import {
   GroupName,
   SourceSignature,
 } from "../../src/domain/brand.ts";
 import type { ConfigValue } from "../../src/domain/resource.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import {
   enrollFollower,
   getRevisionMetadata,
@@ -59,8 +58,7 @@ import { windowsMachineStateLayer } from "../../src/machine/windows.layer.ts";
 import { makePublication, type ProfileRevisionSigner } from "../../src/profile/publication.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
 import type { LocalSyncOptions } from "../../src/projection/sync.ts";
-import { scheduleManagerLayer } from "../../src/schedule/schedule-manager.layer.ts";
-import { ScheduleManager } from "../../src/schedule/schedule-manager.service.ts";
+import { makeScheduleManager } from "../../src/schedule/schedule-manager.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
 import {
@@ -70,7 +68,6 @@ import {
 import {
   synchronizeFollower,
 } from "../../src/synchronization/follower-orchestration.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
 
 const decode = Schema.decodeUnknownSync;
 const roots: Array<string> = [];
@@ -292,10 +289,7 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
     // mirror goes. It authors nothing before enrolling.
     mkdirSync(followerMachine.folder, { recursive: true });
     const followerDatabase = join(followerMachine.folder, "state.sqlite");
-    const sourceLayer = EnrollmentLive.pipe(
-      Layer.provideMerge(stateRepositoryLayer(sourceDatabase)),
-      Layer.provideMerge(sourceMachine.layer),
-    );
+    const sourceLayer = Layer.merge(stateRepositoryLayer(sourceDatabase), sourceMachine.layer);
     const sourceRuntime = ManagedRuntime.make(sourceLayer);
     runtimes.push(sourceRuntime);
 
@@ -374,7 +368,7 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
     write(join(sourceFolder, "hooks", "format.sh"), "#!/bin/sh\nexit 0\n", 0o755);
 
     const revision = await sourceRuntime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       const machine = yield* MachineState;
       const repository = yield* StateRepository;
       const source = yield* enrollment.initializeSource();
@@ -401,7 +395,7 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
     const server = await sourceRuntime.runPromise(startSourceServer());
     servers.push(server);
     const invitation = await sourceRuntime.runPromise(
-      Effect.flatMap(Enrollment, (enrollment) =>
+      Effect.flatMap(makeEnrollment(), (enrollment) =>
         enrollment.createInvitation({
           endpoint: server.endpoint,
           expiresInMilliseconds: 60_000,
@@ -473,7 +467,7 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
     // Set to stop the run the way an operator's interrupt would while the
     // agent works; the next resolution then installs the tool.
     let interruptNextResolution = false;
-    const agent = AgentResolution.of({
+    const agent: AgentResolver = {
       resolve: (input) =>
         Effect.gen(function*() {
           agentInputs.push(input);
@@ -505,29 +499,23 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
             },
           };
         }),
-    });
-    const synchronization = SynchronizationLive.pipe(
-      Layer.provide(Layer.merge(followerRepository, followerMachine.layer)),
-    );
-    const schedules = scheduleManagerLayer.pipe(
-      Layer.provide(followerMachine.layer),
-    );
-    const application = Layer.mergeAll(
-      followerRepository,
-      followerMachine.layer,
-      schedules,
-      synchronization,
-      Layer.succeed(AgentResolution, agent),
-    );
+    };
+    const application = Layer.merge(followerRepository, followerMachine.layer);
     const projection: LocalSyncOptions = {
       noBackup: false,
       environment: (name) => followerMachine.environment[name],
     };
     const sync = (mode: "plan" | "apply") =>
       Effect.runPromise(
-        synchronizeFollower(followerDatabase, mode, projection).pipe(
-          Effect.provide(application),
-        ),
+        synchronizeFollower(
+          followerDatabase,
+          mode,
+          projection,
+          undefined,
+          false,
+          undefined,
+          { agentResolution: agent },
+        ).pipe(Effect.provide(application)),
       );
 
     const metadata = await Effect.runPromise(
@@ -711,13 +699,10 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
     expect(await readFile(projectedSkill, "utf8")).toContain("Accept.");
     await writeFile(join(mirrorSkill, "SKILL.md"), skillContent);
 
-    const scheduleLayer = scheduleManagerLayer.pipe(
-      Layer.provide(followerMachine.layer),
-    );
     const installedSchedule = await Effect.runPromise(
-      Effect.flatMap(ScheduleManager, (manager) =>
+      Effect.flatMap(makeScheduleManager(), (manager) =>
         manager.install({ executable: process.execPath })
-      ).pipe(Effect.provide(scheduleLayer)),
+      ).pipe(Effect.provide(followerMachine.layer)),
     );
     // CF-47: a converged apply never installs the profile scheduleDefault, so
     // this explicit install creates the first native job.
@@ -732,9 +717,9 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
     );
     expect(scheduler.installs).toBe(1);
     const unchangedSchedule = await Effect.runPromise(
-      Effect.flatMap(ScheduleManager, (manager) =>
+      Effect.flatMap(makeScheduleManager(), (manager) =>
         manager.install({ executable: process.execPath })
-      ).pipe(Effect.provide(scheduleLayer)),
+      ).pipe(Effect.provide(followerMachine.layer)),
     );
     expect(unchangedSchedule.change).toBe("unchanged");
     expect(scheduler.installs).toBe(1);

@@ -18,7 +18,6 @@ import { adapterFor } from "../src/projection/adapters/index.ts";
 import { TARGET_IDS } from "../src/projection/model.ts";
 import { doctorProbeNames, machineHealthOf, runDoctorProbes, schedulerProbe } from "../src/runtime/doctor.ts";
 import { credentialReadiness, describeUnattendedRuns, scheduledDefinitionReadiness } from "../src/runtime/readiness.ts";
-import { scheduleManagerLayer } from "../src/schedule/schedule-manager.layer.ts";
 import type { ScheduleStatus } from "../src/schedule/schedule-manager.types.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
 
@@ -292,11 +291,7 @@ describe("doctor source probe response lifecycle", () => {
         credentialReference: "fixture:credential",
       },
     }).pipe(
-      Effect.provide(Layer.mergeAll(
-        machine,
-        state,
-        scheduleManagerLayer.pipe(Layer.provide(machine)),
-      )),
+      Effect.provide(Layer.merge(machine, state)),
     ));
     const elapsed = Date.now() - started;
 
@@ -338,11 +333,7 @@ describe("doctor local credential evidence", () => {
       environment: () => undefined,
       source: unreachableSource,
     }).pipe(
-      Effect.provide(Layer.mergeAll(
-        machine,
-        stateRepositoryLayer(statePath),
-        scheduleManagerLayer.pipe(Layer.provide(machine)),
-      )),
+      Effect.provide(Layer.merge(machine, stateRepositoryLayer(statePath))),
     ));
   };
   const probe = (

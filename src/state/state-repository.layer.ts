@@ -28,7 +28,6 @@ import { ProfileRevision, ProfileRevisionSchema } from "../domain/profile.ts";
 import {
   AppliedResourceRecordSchema,
   localProjectionFollower,
-  PlanningLocalRevisionSchema,
   SynchronizationOutcomeSchema,
   type AppliedResourceRecord,
   type SynchronizationOutcome,
@@ -1623,17 +1622,6 @@ const makeRepository = Effect.gen(function*() {
     },
   );
 
-  const getLocalRevision = Effect.fn("StateRepository.getLocalRevision")(
-    function*(revision: ProfileRevisionIdType): Effect.fn.Return<PlanningLocalRevision, StateRepositoryError> {
-      const rows = yield* sql`
-        SELECT revision_json FROM local_revisions WHERE id = ${revision}
-      `.pipe(Effect.mapError(sqlError("load local revision")));
-      const row = (yield* decodeRows(RevisionJsonRow, rows, "local revision row", revision))[0];
-      if (row === undefined) return yield* new RevisionNotFoundError({ revision });
-      return yield* parseJson(PlanningLocalRevisionSchema, row.revision_json, "local revision", revision);
-    },
-  );
-
   const loadHarnessTakeovers = Effect.fn("StateRepository.loadHarnessTakeovers")(
     function*(): Effect.fn.Return<ReadonlyArray<HarnessTakeover>, StateRepositoryError> {
       const rows = yield* sql`
@@ -1687,14 +1675,6 @@ const makeRepository = Effect.gen(function*() {
       });
       yield* sql.withTransaction(transaction).pipe(
         Effect.mapError((error) => error._tag === "SqlError" ? sqlError("record harness takeovers")(error) : error),
-      );
-    },
-  );
-
-  const removeRunTakeovers = Effect.fn("StateRepository.removeRunTakeovers")(
-    function*(run: RunIdType): Effect.fn.Return<void, StateRepositoryError> {
-      yield* sql`DELETE FROM harness_takeovers WHERE run_id = ${run}`.pipe(
-        Effect.mapError(sqlError("remove run takeovers")),
       );
     },
   );
@@ -2205,10 +2185,8 @@ const makeRepository = Effect.gen(function*() {
     readRevisionBlobs,
     loadAppliedResources,
     recordLocalRevision,
-    getLocalRevision,
     loadHarnessTakeovers,
     recordHarnessTakeovers,
-    removeRunTakeovers,
     recordArchiveEvent,
     releaseTakeovers,
     adoptLocalProjection,

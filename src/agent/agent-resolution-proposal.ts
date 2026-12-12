@@ -1,4 +1,4 @@
-import { Context, Effect, Schema } from "effect";
+import { Effect, Schema } from "effect";
 
 import type {
   AgentTask,
@@ -45,11 +45,11 @@ export {
   resolvedExecutableIdentity,
 } from "./authorization-bounds.ts";
 
-export class AgentResolution extends Context.Service<AgentResolution, {
+export interface AgentResolver {
   readonly resolve: (
     input: AgentResolutionInput,
   ) => Effect.Effect<AgentResolutionOutcome, AgentResolutionError>;
-}>()("canonfig/agent/AgentResolution") {}
+}
 
 const ProcessActionSchema = Schema.Struct({
   kind: Schema.Literal("process"),

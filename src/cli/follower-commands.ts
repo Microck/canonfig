@@ -1,4 +1,4 @@
-import { Context, type Effect } from "effect";
+import type { Effect } from "effect";
 
 import type { AgentPolicy } from "../domain/identity.ts";
 import type { FollowerId } from "../domain/brand.ts";
@@ -178,7 +178,3 @@ export interface FollowerCommandsService {
   readonly removeTunnel: () => Effect.Effect<CliPayload, CliCommandFailure>;
 }
 
-export class FollowerCommands extends Context.Service<
-  FollowerCommands,
-  FollowerCommandsService
->()("canonfig/cli/FollowerCommands") {}

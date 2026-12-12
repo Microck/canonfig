@@ -9,7 +9,7 @@ import {
 } from "../domain/brand.ts";
 import { classifyTextOwnership, planTextWriteTransition, type ActionDetail, type ObservedDirectoryFile, type PlannedActionKind, type TextWriteTransition } from "../domain/synchronization.ts";
 import type { AutomaticRecipeMethod, BuildPolicy } from "../domain/resource.ts";
-import { isNestedCommandLauncher } from "../agent/agent-resolution.service.ts";
+import { isNestedCommandLauncher } from "../agent/agent-resolution.ts";
 import {
   directoryEntriesDigest,
   sha256Hex,

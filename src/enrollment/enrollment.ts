@@ -1,4 +1,4 @@
-import { fleetSource } from "./fleet-update.ts";
+import { fleetSource, type FleetSource } from "./fleet-update.ts";
 import { RunLockHeldError } from "../synchronization/synchronization.errors.ts";
 import { acquireRunLockScoped } from "../synchronization/run-lock.ts";
 import {
@@ -14,7 +14,7 @@ import {
 } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 
-import { Effect, Layer, Redacted, Schema } from "effect";
+import { Effect, Redacted, Schema, type Scope } from "effect";
 import { sourceEndpointUrl } from "./tailnet.ts";
 import { defaultMaximumBundleBytes, defaultMaximumMetadataBytes } from "../domain/transport-limits.ts";
 
@@ -26,7 +26,6 @@ import {
   FollowerId,
   GroupName,
   InvitationCode,
-  ProfileRevisionId,
   Timestamp,
 } from "../domain/brand.ts";
 import { FollowerIdentity, sourceCredentialRecovery, SourceCredentialMismatchError, SourceIdentity } from "../domain/identity.ts";
@@ -64,13 +63,73 @@ import {
   TransportResourceNotFoundError,
   type EnrollmentError,
 } from "./enrollment.errors.ts";
-import { Enrollment } from "./enrollment.service.ts";
+export type EnrollmentService = FleetSource & {
+  /** Exclusively own Source serving and recover abandoned prepares until scope close. */
+  readonly startServerSession: () => Effect.Effect<void, EnrollmentError, Scope.Scope>;
+  readonly initializeSource: (
+  ) => Effect.Effect<SourceEnrollmentMaterial, EnrollmentError>;
+  readonly source: (
+  ) => Effect.Effect<SourceEnrollmentMaterial, EnrollmentError>;
+  /**
+   * Load the Source's keys and certificate from the native store, verified
+   * against the recorded fingerprints. Loading does not change credentials.
+   */
+  readonly sourceCredentials: (
+  ) => Effect.Effect<SourceCredentials, EnrollmentError>;
+  readonly createInvitation: (
+    input: CreateInvitationInput,
+  ) => Effect.Effect<EnrollmentInvitationGrant, EnrollmentError>;
+  readonly removeInvitation: (
+    code: string,
+  ) => Effect.Effect<void, EnrollmentError>;
+  readonly enrollFollower: (
+    request: EnrollFollowerRequest,
+  ) => Effect.Effect<EnrollFollowerResponse, EnrollmentError>;
+  readonly finalizeFollower: (
+    credential: string,
+  ) => Effect.Effect<void, EnrollmentError>;
+  readonly cancelPendingEnrollment: (
+    credential: string,
+  ) => Effect.Effect<void, EnrollmentError>;
+  readonly revokeAuthenticatedFollower: (
+    credential: string,
+  ) => Effect.Effect<void, EnrollmentError>;
+  readonly authenticate: (
+    credential: string,
+  ) => Effect.Effect<AuthenticatedFollower, EnrollmentError>;
+  readonly listAuthorizedRevisions: (
+    credential: string,
+  ) => Effect.Effect<RevisionList, EnrollmentError>;
+  readonly getAuthorizedRevision: (
+    credential: string,
+    revisionId: string,
+    limits?: {
+      readonly maximumMetadataBytes?: number | undefined;
+      readonly maximumBundleBytes?: number | undefined;
+    },
+  ) => Effect.Effect<RevisionBundle, EnrollmentError>;
+  readonly revokeFollower: (
+    follower: FollowerId,
+  ) => Effect.Effect<void, EnrollmentError>;
+  readonly updateFollowerGroups: (
+    follower: FollowerId,
+    groups: ReadonlyArray<GroupName>,
+  ) => Effect.Effect<void, EnrollmentError>;
+  readonly getFollower: (
+    follower: FollowerId,
+  ) => Effect.Effect<FollowerIdentity, EnrollmentError>;
+};
+
 import { TransportPublishedResourceSchema } from "./enrollment.types.ts";
 import { refuseOnFollower } from "../state/machine-role.ts";
 import type {
+  AuthenticatedFollower,
   CreateInvitationInput,
   EnrollFollowerRequest,
+  EnrollFollowerResponse,
   EnrollmentInvitationGrant,
+  RevisionBundle,
+  RevisionList,
   RevisionMetadata,
   SourceCredentials,
   SourceEnrollmentMaterial,
@@ -338,7 +397,7 @@ const validateEndpoint = (
       }),
   });
 
-const makeEnrollment = Effect.gen(function*() {
+export const makeEnrollment = (): Effect.Effect<EnrollmentService, never, MachineState | StateRepository> => Effect.gen(function*() {
   const repository = yield* StateRepository;
   const machine = yield* MachineState;
   const retireCredentials = Effect.fn("Enrollment.retireCredentials")(function*() {
@@ -1118,7 +1177,7 @@ const makeEnrollment = Effect.gen(function*() {
     return stored.follower;
   });
 
-  return Enrollment.of({
+  return {
     ...fleetSource({ repository, credentials: sourceCredentials, authenticate }),
     startServerSession,
     initializeSource,
@@ -1136,7 +1195,5 @@ const makeEnrollment = Effect.gen(function*() {
     revokeFollower,
     updateFollowerGroups,
     getFollower,
-  });
+  };
 });
-
-export const EnrollmentLive = Layer.effect(Enrollment, makeEnrollment);

@@ -121,7 +121,6 @@ it("pins the classified error tags exposed in CLI JSON", () => {
       "ProcessStartError",
       "ProcessTimeoutError",
       "ProjectionHumanActionError",
-      "PublicationNotConfiguredError",
       "PublicationSigningError",
       "PublicationSourceError",
       "RepositoryDecodeError",

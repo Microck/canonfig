@@ -74,11 +74,11 @@ Platform gotchas to watch for:
 - **Linux:** Keep `XDG_DATA_HOME` consistent between interactive shells and user services if customized.
 - **macOS:** LaunchAgents require the logged-in desktop session (`gui/<uid>`).
 - **Windows:** Task Scheduler inherits no shell env vars; persist required
-  overrides with `setx`. When an SSH session cannot reach DPAPI or Credential
-  Manager, trigger the scheduled task (`\Canonfig\canonfig-sync`) with
-  `canonfig schedule run --timeout-ms 600000 --json` instead of weakening
-  storage. It exits 3 until a schedule is set. A timeout exits 7 and leaves the
-  task running, so inspect `canonfig status` before retrying.
+  overrides with `setx`. To trigger the scheduled task
+  (`\Canonfig\canonfig-sync`) on demand, run
+  `canonfig schedule run --timeout-ms 600000 --json`. It exits 3 until a
+  schedule is set. A timeout exits 7 and leaves the task running, so inspect
+  `canonfig status` before retrying.
 - **Pinned harness roots:** Canonfig pins the harness root resolved at first
   takeover (for example `CODEX_HOME`). A later run resolving a different root
   stops with Human Action Required (exit 3) rather than projecting into a

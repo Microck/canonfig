@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { Effect, Schema } from "effect";
-import { CliCommandFailure, SourceCommands } from "../../cli/source-commands.ts";
+import { CliCommandFailure } from "../../cli/source-commands.ts";
 import { ProfileRevisionId } from "../../domain/brand.ts";
 import type { ProfileRevision } from "../../domain/profile.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
@@ -17,18 +17,13 @@ import { projectionProfileMetadata } from "../../projection/layout-metadata.ts";
 import { describeSkillFailure } from "../../skills/errors.ts";
 import { listSkills, trackSkill, checkSkills, updateSkills, skillUpdateOperations } from "../../skills/manager.ts";
 import { GuiProfileConfigWrite, GuiProfileValidationRequest, GuiProfileWrite, GuiPublicationRequest, GuiRevisionSelection, GuiScanAcceptance, GuiSkillSelection, GuiSkillTrack, GuiSkillUpdate, profileEndpoints } from "../contract/profile.ts";
-import { GuiOperations } from "../operations.ts";
-import { GuiQueries } from "../queries.ts";
-import { EmptyBody, commandFailure, maximumAuthoringBodyBytes, mutationRoute, queryRoute, type GuiRoute } from "../routing.ts";
+import { EmptyBody, commandFailure, maximumAuthoringBodyBytes, mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
 const changesFrom = (changes: typeof GuiProfileWrite.Type.changes): AuthoringChange[] => changes.map((change) => ({ ...change, files: change.files.map((file) => ({ path: file.path, executable: file.executable, content: Buffer.from(file.base64, "base64") })) }));
 
-export const profileRoutes = Effect.gen(function*() {
-  const source = yield* SourceCommands;
-  const queries = yield* GuiQueries;
+export const profileRoutes = ({ source, queries, operations }: GuiRouteDependencies) => Effect.gen(function*() {
   const machine = yield* MachineState;
   const repository = yield* StateRepository;
-  const operations = yield* GuiOperations;
   const target = Effect.gen(function*() {
     const session = yield* queries.session();
     if (session.role !== "source") return yield* Effect.fail(new CliCommandFailure({ category: "usage-or-configuration", message: "Profile authoring requires a Source Machine. A follower's Canonical Folder is its Source's mirror." }));

@@ -13,8 +13,7 @@ import {
   InvalidScheduleError,
   ScheduleHumanActionRequiredError,
 } from "../../src/schedule/schedule-manager.errors.ts";
-import { scheduleManagerLayer } from "../../src/schedule/schedule-manager.layer.ts";
-import { ScheduleManager } from "../../src/schedule/schedule-manager.service.ts";
+import { makeScheduleManager } from "../../src/schedule/schedule-manager.ts";
 import type { SyncSchedule } from "../../src/schedule/schedule-manager.types.ts";
 
 export interface ScheduleManagerContractAdapter {
@@ -124,12 +123,11 @@ class RecordingScheduler implements SchedulerBackend {
 const managerLayer = (
   adapter: ScheduleManagerContractAdapter,
   scheduler: SchedulerBackend,
-): Layer.Layer<ScheduleManager> =>
-  scheduleManagerLayer.pipe(Layer.provide(adapter.layer(scheduler)));
+): Layer.Layer<MachineState> => adapter.layer(scheduler);
 
 const runWith = <Value, Error>(
-  layer: Layer.Layer<ScheduleManager>,
-  effect: Effect.Effect<Value, Error, ScheduleManager>,
+  layer: Layer.Layer<MachineState>,
+  effect: Effect.Effect<Value, Error, MachineState>,
 ): Promise<Value> => Effect.runPromise(effect.pipe(Effect.provide(layer)));
 
 const statusFor = (
@@ -138,10 +136,10 @@ const statusFor = (
 ): Effect.Effect<
   RenderedSchedulerJob,
   unknown,
-  ScheduleManager
+  MachineState
 > =>
   Effect.gen(function*() {
-    const manager = yield* ScheduleManager;
+    const manager = yield* makeScheduleManager();
     const status = yield* manager.status({ executable, schedule });
     return status.definition;
   });
@@ -162,7 +160,7 @@ export const scheduleManagerContract = (
       const scheduler = new RecordingScheduler();
       const layer = managerLayer(adapter, scheduler);
       const error = await runWith(layer, Effect.gen(function*() {
-        const manager = yield* ScheduleManager;
+        const manager = yield* makeScheduleManager();
         return yield* Effect.flip(manager.install({ executable: "/bin/false" }));
       }));
 
@@ -185,7 +183,7 @@ export const scheduleManagerContract = (
         const error = await runWith(
           layer,
           Effect.gen(function*() {
-            const manager = yield* ScheduleManager;
+            const manager = yield* makeScheduleManager();
             return yield* Effect.flip(manager.status({
               executable: adapter.executable,
               schedule,
@@ -207,7 +205,7 @@ export const scheduleManagerContract = (
         const error = await runWith(
           layer,
           Effect.gen(function*() {
-            const manager = yield* ScheduleManager;
+            const manager = yield* makeScheduleManager();
             return yield* Effect.flip(manager.status({
               executable: adapter.executable,
               schedule: custom,
@@ -225,21 +223,21 @@ export const scheduleManagerContract = (
         executable: adapter.executable,
         schedule: { kind: "daily", localTime: "06:05" } as const,
       };
-      await runWith(layer, Effect.flatMap(ScheduleManager, (manager) => manager.install(input)));
+      await runWith(layer, Effect.flatMap(makeScheduleManager(), (manager) => manager.install(input)));
       scheduler.timezoneChangedSinceBoot = true;
 
-      const status = await runWith(layer, Effect.flatMap(ScheduleManager, (manager) => manager.status(input)));
+      const status = await runWith(layer, Effect.flatMap(makeScheduleManager(), (manager) => manager.status(input)));
       expect(status.state).toBe("timezone-changed");
       expect(status.nextRun).toBeUndefined();
       expect(status.detail).toContain("Reboot the Mac");
-      const error = await runWith(layer, Effect.flatMap(ScheduleManager, (manager) =>
+      const error = await runWith(layer, Effect.flatMap(makeScheduleManager(), (manager) =>
         Effect.flip(manager.install(input))
       ));
       expect(error).toBeInstanceOf(ScheduleHumanActionRequiredError);
       expect(scheduler.installs).toBe(1);
 
       scheduler.timezoneChangedSinceBoot = false;
-      expect((await runWith(layer, Effect.flatMap(ScheduleManager, (manager) => manager.status(input))))
+      expect((await runWith(layer, Effect.flatMap(makeScheduleManager(), (manager) => manager.status(input))))
         .state).toBe("current");
     });
 
@@ -320,14 +318,14 @@ export const scheduleManagerContract = (
       const first = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           return yield* manager.install(input);
         }),
       );
       const second = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           return yield* manager.install(input);
         }),
       );
@@ -339,7 +337,7 @@ export const scheduleManagerContract = (
       const drifted = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           return yield* manager.inspect(input);
         }),
       );
@@ -348,7 +346,7 @@ export const scheduleManagerContract = (
       const updated = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           return yield* manager.update(input);
         }),
       );
@@ -360,7 +358,7 @@ export const scheduleManagerContract = (
       const disabled = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           return yield* manager.status(input);
         }),
       );
@@ -369,14 +367,14 @@ export const scheduleManagerContract = (
       const removed = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           return yield* manager.remove(input);
         }),
       );
       const removedAgain = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           return yield* manager.remove(input);
         }),
       );
@@ -395,7 +393,7 @@ export const scheduleManagerContract = (
       const prior = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           yield* manager.install(input);
           return yield* manager.snapshot(input);
         }),
@@ -405,7 +403,7 @@ export const scheduleManagerContract = (
       await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           yield* manager.update({
             ...input,
             schedule: { kind: "daily", localTime: "02:30" },
@@ -416,7 +414,7 @@ export const scheduleManagerContract = (
       const restored = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           return yield* manager.snapshot(input);
         }),
       );
@@ -425,7 +423,7 @@ export const scheduleManagerContract = (
       const absent = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           yield* manager.remove(input);
           return yield* manager.snapshot(input);
         }),
@@ -434,7 +432,7 @@ export const scheduleManagerContract = (
       await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           yield* manager.restore(input, absent);
         }),
       );
@@ -442,7 +440,7 @@ export const scheduleManagerContract = (
         runWith(
           layer,
           Effect.gen(function*() {
-            const manager = yield* ScheduleManager;
+            const manager = yield* makeScheduleManager();
             return yield* manager.snapshot(input);
           }),
         ),
@@ -455,7 +453,7 @@ export const scheduleManagerContract = (
       const input = { executable: adapter.executable, schedule: { kind: "daily", localTime: "01:15" } as const };
       scheduler.native = Buffer.from('<Task><RegistrationInfo><Date>2026-09-01T00:00:00Z</Date><Description>keep</Description></RegistrationInfo><Actions><Exec><Command>keep.exe</Command></Exec></Actions></Task>').toString("base64");
       await runWith(layer, Effect.gen(function*() {
-        const manager = yield* ScheduleManager;
+        const manager = yield* makeScheduleManager();
         yield* manager.install(input);
         const prior = yield* manager.snapshot(input);
         yield* manager.restore(input, prior);
@@ -477,7 +475,7 @@ export const scheduleManagerContract = (
       const layer = managerLayer(adapter, scheduler);
       const schedule = { kind: "weekly", weekdays: supplied, localTime: "01:15" } as const;
       await runWith(layer, Effect.gen(function*() {
-        const manager = yield* ScheduleManager;
+        const manager = yield* makeScheduleManager();
         const input = { executable: adapter.executable, schedule };
         const installed = yield* manager.install(input);
         const saved = yield* manager.snapshot(input);
@@ -494,7 +492,7 @@ export const scheduleManagerContract = (
       const invalidTime = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           return yield* Effect.flip(manager.status({
             executable: adapter.executable,
             schedule: { kind: "daily", localTime: "24:00" },
@@ -504,7 +502,7 @@ export const scheduleManagerContract = (
       const invalidTimezone = await runWith(
         layer,
         Effect.gen(function*() {
-          const manager = yield* ScheduleManager;
+          const manager = yield* makeScheduleManager();
           return yield* Effect.flip(manager.status({
             executable: adapter.executable,
             schedule: {
@@ -527,19 +525,19 @@ export const scheduleManagerContract = (
       const scheduler = new RecordingScheduler();
       const layer = managerLayer(adapter, scheduler);
       const input = { executable: adapter.executable } as const;
-      await runWith(layer, Effect.flatMap(ScheduleManager, (manager) => manager.install(input)));
+      await runWith(layer, Effect.flatMap(makeScheduleManager(), (manager) => manager.install(input)));
       scheduler.active = false;
 
       const stopped = await runWith(
         layer,
-        Effect.flatMap(ScheduleManager, (manager) => manager.status(input)),
+        Effect.flatMap(makeScheduleManager(), (manager) => manager.status(input)),
       );
       expect(stopped.state).toBe("inactive");
       expect(stopped.detail).toContain("automation disabled outside Canonfig");
 
       const set = await runWith(
         layer,
-        Effect.flatMap(ScheduleManager, (manager) => manager.install(input)),
+        Effect.flatMap(makeScheduleManager(), (manager) => manager.install(input)),
       );
       expect(set.change).toBe("updated");
       expect(set.status.state).toBe("current");
@@ -552,8 +550,8 @@ export const scheduleManagerContract = (
       const layer = managerLayer(adapter, scheduler);
       const input = { executable: adapter.executable } as const;
       const reconcile = () =>
-        runWith(layer, Effect.flatMap(ScheduleManager, (manager) => manager.reconcile(input)));
-      await runWith(layer, Effect.flatMap(ScheduleManager, (manager) => manager.install(input)));
+        runWith(layer, Effect.flatMap(makeScheduleManager(), (manager) => manager.reconcile(input)));
+      await runWith(layer, Effect.flatMap(makeScheduleManager(), (manager) => manager.install(input)));
 
       scheduler.active = false;
       expect(await reconcile()).toMatchObject({ action: "left-as-is", status: { state: "inactive" } });
@@ -573,17 +571,17 @@ export const scheduleManagerContract = (
       const scheduler = new RecordingScheduler();
       const layer = managerLayer(adapter, scheduler);
       const input = { executable: adapter.executable } as const;
-      await runWith(layer, Effect.flatMap(ScheduleManager, (manager) => manager.install(input)));
+      await runWith(layer, Effect.flatMap(makeScheduleManager(), (manager) => manager.install(input)));
       scheduler.definition = { ...scheduler.definition!, service: `${scheduler.definition!.service}#old` };
 
       const drifted = await runWith(
         layer,
-        Effect.flatMap(ScheduleManager, (manager) => manager.status(input)),
+        Effect.flatMap(makeScheduleManager(), (manager) => manager.status(input)),
       );
       expect(drifted).toMatchObject({ state: "drifted", drift: "binding" });
       const reconciled = await runWith(
         layer,
-        Effect.flatMap(ScheduleManager, (manager) => manager.reconcile(input)),
+        Effect.flatMap(makeScheduleManager(), (manager) => manager.reconcile(input)),
       );
       expect(reconciled).toMatchObject({ action: "updated", status: { state: "current" } });
       expect(scheduler.installs).toBe(2);
@@ -593,18 +591,18 @@ export const scheduleManagerContract = (
       const scheduler = new RecordingScheduler();
       const layer = managerLayer(adapter, scheduler);
       const input = { executable: adapter.executable } as const;
-      await runWith(layer, Effect.flatMap(ScheduleManager, (manager) => manager.install(input)));
+      await runWith(layer, Effect.flatMap(makeScheduleManager(), (manager) => manager.install(input)));
       scheduler.overrides = ["/home/follower/.config/systemd/user/canonfig-sync.timer.d/override.conf"];
 
       const status = await runWith(
         layer,
-        Effect.flatMap(ScheduleManager, (manager) => manager.status(input)),
+        Effect.flatMap(makeScheduleManager(), (manager) => manager.status(input)),
       );
       expect(status.state).toBe("overridden");
       expect(status.detail).toContain("override.conf");
       const error = await runWith(
         layer,
-        Effect.flatMap(ScheduleManager, (manager) => Effect.flip(manager.install(input))),
+        Effect.flatMap(makeScheduleManager(), (manager) => Effect.flip(manager.install(input))),
       );
       expect(error).toBeInstanceOf(ScheduleHumanActionRequiredError);
     });

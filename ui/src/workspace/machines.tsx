@@ -98,14 +98,14 @@ export function nextStep(f: Follower): { title: string; body: ReactNode; command
       };
     case "offline":
       return {
-        title: `Restart the tunnel on ${f.name}`,
-        body: <>{f.name} reaches this machine through an SSH tunnel that's down. Run this on {f.name}.</>,
-        command: "canonfig tunnel start",
+        title: `Check the tunnel on ${f.name}`,
+        body: <>{f.name} reaches this machine through an on-demand SSH tunnel that could not connect. Run this on {f.name}.</>,
+        command: "canonfig tunnel status",
       };
     case "failed":
       return {
         title: `Look at the failed update on ${f.name}`,
-        body: <>Canonfig put back what it changed. Run this on {f.name} to see what it would do next.</>,
+        body: <>The sync stopped at the failing item. Run this on {f.name} to see what it would do next.</>,
         command: demoSynchronizationStep("Failed"),
       };
     default:
@@ -691,7 +691,7 @@ const LOOPBACK = ["127.0.0.1", "localhost", "[::1]"];
 /** Why a loopback endpoint works for another machine; the port is the one in that endpoint. */
 function tunnelNote(url: URL) {
   // URL drops a port equal to the scheme's default, so an https address without one uses 443.
-  return `${url.hostname} works because the other machine connects through Canonfig's SSH tunnel, which forwards its own port ${url.port || "443"} to this machine.`;
+  return `${url.hostname} works because the other machine connects through Canonfig's on-demand SSH tunnel, which forwards a local port to port ${url.port || "443"} on this machine during sync.`;
 }
 
 /** An invitation exactly as submitted. The ready screen reads only this, never the still-editable form fields. */
@@ -1028,8 +1028,8 @@ function InviteForm() {
                     note={<>The tunnel checks this key every time it connects, so it only ever talks to the real {ws.machineName}.</>}
                   />
                   <Step
-                    title={<>Still on {host}, start the SSH tunnel to {ws.machineName}:</>}
-                    command={`canonfig tunnel start --invitation ${shq(`~/${resultFileName}`)} --ssh-host ${shq(sshHost)} --ssh-user ${ws.createInvitation ? "<ssh-user>" : "maria"} --ssh-host-key-file ./source-host-key.pub`}
+                    title={<>Still on {host}, configure the SSH tunnel to {ws.machineName}:</>}
+                    command={`canonfig tunnel configure --invitation ${shq(`~/${resultFileName}`)} --ssh-host ${shq(sshHost)} --ssh-user ${ws.createInvitation ? "<ssh-user>" : "maria"} --ssh-host-key-file ./source-host-key.pub`}
                     note={tunnelNote(result.url)}
                   />
                 </>

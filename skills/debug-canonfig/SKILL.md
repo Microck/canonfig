@@ -13,8 +13,8 @@ strictly as **Category A** (operator, profile, or local machine error) or
 ## Safety rules
 
 - Never print, echo, log, or paste secret values, tokens, API keys, invitation
-  envelopes, `~/.canonfig/secrets.json`, or files under
-  `~/.canonfig/credentials/` into chat, command arguments, or GitHub issues.
+  envelopes, `~/.canonfig/secrets.json`, or files in private credential storage
+  outside `~/.canonfig/` into chat, command arguments, or GitHub issues.
 - Back up `~/.canonfig/local/local.jsonc` (for example to
   `~/.canonfig/local/local.jsonc.bak.<timestamp>`) before editing it.
 - Never delete `~/.canonfig/state.sqlite`, lock files of active PIDs, or
@@ -78,7 +78,7 @@ Audit the collected evidence against each class below:
 | 5 | **Forced CLI downgrades from stale `tools` pins** | Local installed CLI version is newer than the exact `version` pinned in `canonfig.jsonc#tools.<id>.recipes`, causing sync to downgrade the tool (for example via `apt --allow-downgrades` or pinned npm/brew/winget versions). | **A** (bump the pinned version on Source and publish) or **B** (missing minimum-version or no-downgrade policy in Canonfig). |
 | 6 | **Skill directory drift from runtime artifacts or unmanaged skills** | Projected or mirrored `skills/<name>/` triggers `drift-conflict` (exit 4) or collision (exit 3) due to `__pycache__`, `*.pyc`, `.DS_Store`, or pre-existing unmanaged skill folders. | **A** for pre-existing unmanaged skills (move into `~/.canonfig/local/skills/` or adopt on Source, or remove stray files). **B** if Canonfig fails to ignore OS/runtime caches like `.DS_Store` or bytecode it should ignore. |
 | 7 | **Unconfigured authenticated CLIs** | `tools.<id>` installs and passes `executable-present` verification, but the CLI still fails because its own config has no credentials or login state (missing `login: { "required": true, "howTo": "..." }`). | **A** (complete interactive login on the machine and add `login` metadata to `canonfig.jsonc`). **B** if Canonfig ignores declared `login.required` or misreports verification. |
-| 8 | **Duplicate/stale reverse-tunnel units or Windows ACL rollback timeout** | Stray manual systemd/launchd/SSH tunnel units fight Canonfig's managed tunnel on loopback, or `canonfig schedule run` on Windows times out (exit 7) during slow NTFS ACL rollbacks without stopping the task. | **A** for duplicate manual tunnel units (remove stale unit, use `canonfig tunnel status` / `start`). **B** if Canonfig's NTFS ACL rollback or tunnel supervision wedges or times out under normal load. |
+| 8 | **Duplicate/stale reverse-tunnel units or Windows NTFS ACL / schedule timeout** | Stray manual systemd/launchd/SSH tunnel units conflict with Canonfig's on-demand tunnel or Source port on loopback, Windows private credential NTFS ACLs (`icacls`) fail verification, or `canonfig schedule run` times out (exit 7) while the scheduled task is still running. | **A** for duplicate manual tunnel units (remove stale unit, use `canonfig tunnel status` / `configure`). **B** if Canonfig's NTFS ACL enforcement or on-demand tunnel setup wedges or times out under normal load. |
 
 ## 3. Classify every finding: Category A vs Category B
 

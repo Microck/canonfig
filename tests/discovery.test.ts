@@ -11,8 +11,6 @@ import {
   DiscoveryParseError,
   InvalidDiscoveryInputError,
 } from "../src/profile/profile-catalog.errors.ts";
-import { ProfileCatalogLive } from "../src/profile/profile-catalog.layer.ts";
-import { ProfileCatalog } from "../src/profile/profile-catalog.service.ts";
 
 describe("profile discovery", () => {
   let directory = "";
@@ -684,18 +682,13 @@ describe("profile discovery", () => {
     ]);
   });
 
-  it("scans the Canonical Folder through the ProfileCatalog layer without writing", async () => {
+  it("scans the Canonical Folder without writing", async () => {
     const folder = join(directory, ".canonfig");
     await mkdir(join(folder, "skills", "search"), { recursive: true });
     const config = "// my folder\n{\n  \"version\": 1,\n  \"harnesses\": [] // none yet\n}\n";
     await writeFile(join(folder, "canonfig.jsonc"), config);
     await writeFile(join(folder, "skills", "search", "SKILL.md"), "---\nname: search\ndescription: Search\n---\n```sh\nrg --version\n```\n");
-    const result = await Effect.runPromise(
-      Effect.gen(function*() {
-        const catalog = yield* ProfileCatalog;
-        return yield* catalog.scan({ folder, write: false, path: fixtureBin });
-      }).pipe(Effect.provide(ProfileCatalogLive)),
-    );
+    const result = await Effect.runPromise(scanFolder({ folder, write: false, path: fixtureBin }));
 
     expect(result.tools.map((tool) => tool.id)).toEqual(["rg"]);
     expect(result.scannedPaths).toEqual([join(folder, "canonfig.jsonc"), join(folder, "skills", "search", "SKILL.md")]);

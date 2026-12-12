@@ -4,7 +4,7 @@ import { dirname, join, posix, win32 } from "node:path";
 import { Effect, Schema } from "effect";
 
 import type { SetupImportRequest } from "../cli/setup-commands.ts";
-import { Enrollment } from "../enrollment/enrollment.service.ts";
+import { makeEnrollment, type EnrollmentService } from "../enrollment/enrollment.ts";
 import { detectTailnet } from "../enrollment/tailnet.ts";
 import type { MachineStateError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
@@ -380,7 +380,7 @@ export const probeTools = (
   });
 
 const probeTransport = (
-  enrollment: Enrollment["Service"],
+  enrollment: EnrollmentService,
 ): Effect.Effect<SetupInventory["transport"], SetupError> =>
   enrollment.source().pipe(
     Effect.map((material) => ({
@@ -747,13 +747,13 @@ const refuseOtherRole = (
 export const planSetup = (
   input: SetupPlanInput,
   planPath: string,
-): Effect.Effect<SetupPlan, SetupError, MachineState | Enrollment | StateRepository> =>
+): Effect.Effect<SetupPlan, SetupError, MachineState | StateRepository> =>
   withSetupLock(planPath, "setup plan", Effect.gen(function*() {
     const machine = yield* MachineState;
     const role = yield* establishSetupRole(input.roleText);
     yield* refuseOtherRole(role, planPath, "setup plan");
     const requestScope = yield* establishSetupScope(input.scopeText ?? "full");
-    const transport = yield* probeTransport(yield* Enrollment);
+    const transport = yield* probeTransport(yield* makeEnrollment());
     const preflight = yield* runSetupPreflight(role, requestScope);
     const partial = yield* collectSetupInventory(preflight, transport);
     const discovery = yield* runSetupDiscovery(input.files, partial.tools);
@@ -885,12 +885,12 @@ const executeSetupItem = (
   item: SetupPlanItem,
   completedIds: ReadonlySet<string>,
   environment: (name: string) => string | undefined,
-): Effect.Effect<{ readonly evidence: string }, SetupError | MachineRoleConflictError, MachineState | Enrollment> =>
+): Effect.Effect<{ readonly evidence: string }, SetupError | MachineRoleConflictError, MachineState | StateRepository> =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
     switch (item.kind) {
       case "source-init": {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         const material = yield* enrollment.initializeSource().pipe(
           Effect.mapError((cause) =>
             cause instanceof MachineRoleConflictError
@@ -1002,7 +1002,7 @@ export const applySetup = (
   planPath: string,
   environment: (name: string) => string | undefined,
   expectedDigest?: string,
-): Effect.Effect<SetupPlan, SetupError, MachineState | Enrollment | StateRepository> =>
+): Effect.Effect<SetupPlan, SetupError, MachineState | StateRepository> =>
   withSetupLock(planPath, "setup apply", Effect.gen(function*() {
     const machine = yield* MachineState;
     const stored = yield* readPlan(machine, planPath);

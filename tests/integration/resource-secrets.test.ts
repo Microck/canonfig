@@ -6,21 +6,17 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 
-import { Effect, Layer, ManagedRuntime, Schema } from "effect";
+import { Effect, ManagedRuntime, Schema } from "effect";
 import { parse as parseToml } from "smol-toml";
 import { parse as parseYaml } from "yaml";
 import { expect, it } from "vitest";
 
-import { FollowerCommands } from "../../src/cli/follower-commands.ts";
-import { SourceCommands } from "../../src/cli/source-commands.ts";
 import { GroupName } from "../../src/domain/brand.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
-import { MachineState } from "../../src/machine/machine-state.service.ts";
 import type { FolderResourceInput } from "../../src/projection/folder.ts";
-import { runtimeLayer } from "../../src/runtime/layers.ts";
+import { createRuntimeCommands, runtimeLayer } from "../../src/runtime/layers.ts";
 import { prepareToolRun } from "../../src/runtime/tool-run.ts";
 import { SECRET_SHARE_GROUP, storeSecret } from "../../src/secrets/secret-store.ts";
 
@@ -41,8 +37,7 @@ const machineRuntime = (home: string) => {
       { name: "PATH", value: "/usr/bin:/bin" },
     ],
   });
-  const runtime = runtimeLayer({ statePath }, machine);
-  return ManagedRuntime.make(Layer.merge(runtime, EnrollmentLive.pipe(Layer.provide(runtime))));
+  return { statePath, runtime: ManagedRuntime.make(runtimeLayer({ statePath }, machine)) };
 };
 
 /** Every file under `root` except the credential store and `targets`, as text. */
@@ -64,8 +59,10 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
   const followerHome = join(root, "follower");
   await mkdir(sourceHome);
   await mkdir(followerHome);
-  const source = machineRuntime(sourceHome);
-  const follower = machineRuntime(followerHome);
+  const { statePath: sourceStatePath, runtime: source } = machineRuntime(sourceHome);
+  const { statePath: followerStatePath, runtime: follower } = machineRuntime(followerHome);
+  const sourceCommands = await source.runPromise(createRuntimeCommands({ statePath: sourceStatePath }));
+  const followerCommands = await follower.runPromise(createRuntimeCommands({ statePath: followerStatePath }));
   let closeSource: (() => Promise<void>) | undefined;
   const values = { kagi: "synthetic-kagi-value-1", firecrawl: "synthetic-firecrawl-value", parallel: "synthetic-parallel-value" };
   const rotated = "synthetic-kagi-value-2";
@@ -86,22 +83,22 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
     join(sourceHome, ".canonfig", "canonfig.jsonc"),
     JSON.stringify({ version: 1, profile: { id: "cli-auth", name: "CLI auth" }, harnesses: [], tools, resources: { ...resources, ...extra } }),
   );
-  const publish = () => source.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.publish({ reviewer: "test" })));
+  const publish = () => source.runPromise(sourceCommands.source.publish({ reviewer: "test" }));
   const sync = (mode: "plan" | "apply") =>
-    follower.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode, noInput: false })));
+    follower.runPromise(followerCommands.follower.synchronize({ mode, noInput: false }));
   const leaks = (text: string) => [...Object.values(values), rotated].filter((value) => text.includes(value));
   try {
-    await source.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.initialize()));
+    await source.runPromise(sourceCommands.source.initialize());
     for (const [name, value] of Object.entries(values)) await source.runPromise(storeSecret(name, value));
     await profile();
     const published = await publish();
     const server = await source.runPromise(startSourceServer({ hostname: "127.0.0.1" }));
     closeSource = server.close;
-    const invitation = await source.runPromise(Effect.flatMap(Enrollment, (enrollment) => enrollment.createInvitation({
+    const invitation = await source.runPromise(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.createInvitation({
       endpoint: server.endpoint, expiresInMilliseconds: 60_000,
       groups: [Schema.decodeUnknownSync(GroupName)(SECRET_SHARE_GROUP)],
     })));
-    await follower.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.enroll({ invitation, followerName: "laptop", replace: false })));
+    await follower.runPromise(followerCommands.follower.enroll({ invitation, followerName: "laptop", replace: false }));
     // An existing file keeps its other keys and is made owner-only.
     await mkdir(join(followerHome, ".config", "kagi-cli"), { recursive: true });
     await writeFile(kagi, "[ui]\ntheme = \"dark\"\n", { mode: 0o644 });
@@ -112,7 +109,7 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
     // The follower holds no secret yet. A plan reads only this machine's
     // store, so it names the missing secret; an apply refreshes shared
     // secrets before the file run, so one apply materializes every file.
-    const unplanned = await follower.runPromise(Effect.flip(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode: "plan", noInput: false }))));
+    const unplanned = await follower.runPromise(Effect.flip(followerCommands.follower.synchronize({ mode: "plan", noInput: false })));
     expect(unplanned.message).toContain("which is missing on this machine. Run canonfig secrets sync on a follower enrolled in canonfig:secrets");
     const applied = await sync("apply");
     const planned = await sync("plan");
@@ -160,7 +157,7 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
 
     // The Source projects its own folder from its own store the same way.
     const sourceTargets = [kagi, firecrawl, parallel].map((path) => path.replace(followerHome, sourceHome));
-    expect(JSON.stringify(await source.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode: "apply", noInput: false })))))
+    expect(JSON.stringify(await source.runPromise(sourceCommands.follower.synchronize({ mode: "apply", noInput: false }))))
       .toContain("Converged");
     expect(JSON.parse(readFileSync(sourceTargets[1]!, "utf8"))).toEqual({ apiKey: values.firecrawl, keys: ["static", values.firecrawl] });
     for (const path of sourceTargets) expect(owner(path), path).toBe(0o600);
@@ -193,7 +190,7 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
       collision: { ...resources.parallel, target: { linux: resources.parallel.target.linux } },
     });
     await publish();
-    const blocked = await follower.runPromise(Effect.flip(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode: "apply", noInput: false }))));
+    const blocked = await follower.runPromise(Effect.flip(followerCommands.follower.synchronize({ mode: "apply", noInput: false })));
     expect(blocked.message).toContain("still owned by harness:resources:parallel");
     expect(readFileSync(parallel, "utf8")).toBe(localEdit);
 
@@ -207,7 +204,7 @@ it.runIf(process.platform === "linux")("materializes fromSecret config resources
     await profile({ gitquarry: { kind: "config", target: "~/.config/gitquarry/credentials.toml", format: "toml", keys: { token: { fromSecret: "gitquarry" } } } });
     await publish();
     const before = [kagi, firecrawl, parallel].map((path) => readFileSync(path, "utf8"));
-    const missing = await follower.runPromise(Effect.flip(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode: "apply", noInput: false }))));
+    const missing = await follower.runPromise(Effect.flip(followerCommands.follower.synchronize({ mode: "apply", noInput: false })));
     expect(missing.message).toContain("resources.gitquarry needs secret gitquarry, which is missing on this machine");
     expect(missing.message).toContain("canonfig secrets set gitquarry");
     expect(leaks(JSON.stringify(missing))).toEqual([]);

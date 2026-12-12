@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Schema } from "effect";
 
 import { probeSourceDescriptor } from "../enrollment/follower-client.ts";
 import { detectTailnet, tailnetBinding } from "../enrollment/tailnet.ts";
@@ -20,12 +20,25 @@ import {
   type RenderedNativeService,
   writeAtomically,
 } from "../machine/native-service.ts";
-import { SourceService } from "./source-service.service.ts";
+
 import type {
+  SourceServiceChange,
   SourceServiceIdentity,
   SourceServiceInput,
+  SourceServiceRemoval,
   SourceServiceStatus,
 } from "./source-service.types.ts";
+
+export interface SourceServiceClient {
+  readonly install: (
+    input: SourceServiceInput,
+    identity: SourceServiceIdentity,
+  ) => Effect.Effect<SourceServiceChange, NativeServiceError>;
+  readonly status: (
+    identity: SourceServiceIdentity | undefined,
+  ) => Effect.Effect<SourceServiceStatus, NativeServiceError>;
+  readonly remove: () => Effect.Effect<SourceServiceRemoval, NativeServiceError>;
+}
 
 /** The supervised `canonfig source serve`. */
 const sourceServiceName: NativeServiceName = {
@@ -34,7 +47,7 @@ const sourceServiceName: NativeServiceName = {
   description: "Canonfig Source server",
 };
 
-export interface SourceServiceLayerOptions {
+export interface SourceServiceOptions {
   /** Canonfig's state directory; the installed host and port are recorded here. */
   readonly stateDirectory: string;
   readonly platform?: MachinePlatform | undefined;
@@ -101,12 +114,10 @@ const endpointOf = (input: SourceServiceInput, tailnet: TailnetReport): string =
     ? tailnet.dnsName === undefined ? "" : `https://${tailnet.dnsName}:${input.port}`
     : `https://${input.hostname === "::1" ? "[::1]" : input.hostname}:${input.port}`;
 
-export const sourceServiceLayer = (
-  options: SourceServiceLayerOptions,
-): Layer.Layer<SourceService, never, MachineState> =>
-  Layer.effect(
-    SourceService,
-    Effect.gen(function*() {
+export const makeSourceService = (
+  options: SourceServiceOptions,
+): Effect.Effect<SourceServiceClient, never, MachineState> =>
+  Effect.gen(function*() {
       const readinessTimeout = options.readinessTimeoutMilliseconds ?? 20_000;
       const recordPath = join(options.stateDirectory, recordFileName);
       const host = yield* nativeServiceHost({
@@ -340,6 +351,5 @@ export const sourceServiceLayer = (
       });
       const remove = () => withRegistrationLock(removeOperation());
 
-      return SourceService.of({ install, status, remove });
-    }),
-  );
+      return { install, status, remove };
+    });

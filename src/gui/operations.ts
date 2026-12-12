@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { Context, Effect, Schema, Scope } from "effect";
+import { Effect, Schema, Scope } from "effect";
 import { CliCommandFailure } from "../cli/source-commands.ts";
 import { GuiOperation, type GuiOperationTicket } from "./contract.ts";
 import { failureBody, type GuiRoute } from "./routing.ts";
 
-export class GuiOperations extends Context.Service<GuiOperations, {
+export interface GuiOperationsService {
   readonly start: (
     operation: Effect.Effect<Schema.Json, CliCommandFailure>,
     journal: () => Effect.Effect<Schema.Json, CliCommandFailure>,
     onDelivered?: () => void,
   ) => Effect.Effect<GuiOperationTicket, CliCommandFailure>;
-}>()("canonfig/gui/GuiOperations") {}
+}
 
 interface OperationRecord {
   snapshot: GuiOperation;

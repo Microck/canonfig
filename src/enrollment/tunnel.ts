@@ -5,7 +5,9 @@ import { connect as netConnect, createServer as createNetServer } from "node:net
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { Effect, Layer, Option, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
+
+import type { CertificateFingerprint } from "../domain/brand.ts";
 
 import { probeSourceDescriptor } from "./follower-client.ts";
 import {
@@ -16,12 +18,21 @@ import {
   TunnelReadinessError,
   type TunnelError,
 } from "./tunnel.errors.ts";
-import {
-  Tunnel,
-  type TunnelRemoveResult,
-  type TunnelStateInput,
-  type WithTunnelInput,
-} from "./tunnel.service.ts";
+export interface TunnelStateInput {
+  readonly stateDirectory: string;
+}
+
+export interface TunnelRemoveResult {
+  readonly removed: boolean;
+}
+
+export interface WithTunnelInput {
+  readonly stateDirectory: string;
+  readonly sourceEndpoint: string;
+  readonly tlsFingerprint?: CertificateFingerprint | undefined;
+  readonly sourceFingerprint?: CertificateFingerprint | undefined;
+  readonly timeoutMilliseconds?: number | undefined;
+}
 import {
   remoteSourceEndpoint,
   sshHostKeyFingerprint,
@@ -477,8 +488,7 @@ const unconfiguredStatus: TunnelStatusReport = {
   detail: "no SSH tunnel is configured; Source requests connect directly",
 };
 
-const makeTunnel = Tunnel.of({
-  configureTunnel: (rawInput: TunnelConfigureInput) =>
+export const configureTunnel = (rawInput: TunnelConfigureInput): Effect.Effect<TunnelStatusReport, TunnelError> =>
     Effect.gen(function*() {
       const parsed = yield* Schema.decodeUnknownEffect(TunnelConfigureInputSchema)(rawInput).pipe(
         Effect.mapError((cause) =>
@@ -498,14 +508,14 @@ const makeTunnel = Tunnel.of({
       );
       yield* writeTunnelConfig(stateDirectory, config);
       return statusReportOf(config, identity);
-    }),
+    });
 
-  tunnelStatus: ({ stateDirectory }: TunnelStateInput) =>
-    readTunnelConfig(stateDirectory).pipe(
-      Effect.map((config) => config === undefined ? unconfiguredStatus : statusReportOf(config)),
-    ),
+export const tunnelStatus = ({ stateDirectory }: TunnelStateInput): Effect.Effect<TunnelStatusReport, TunnelError> =>
+  readTunnelConfig(stateDirectory).pipe(
+    Effect.map((config) => config === undefined ? unconfiguredStatus : statusReportOf(config)),
+  );
 
-  removeTunnel: ({ stateDirectory }: TunnelStateInput): Effect.Effect<TunnelRemoveResult, TunnelError> =>
+export const removeTunnel = ({ stateDirectory }: TunnelStateInput): Effect.Effect<TunnelRemoveResult, TunnelError> =>
     Effect.tryPromise({
       try: async () => {
         try {
@@ -521,9 +531,9 @@ const makeTunnel = Tunnel.of({
           operation: "remove tunnel configuration",
           message: `could not remove the saved SSH tunnel configuration at ${stateFilePath(stateDirectory)}`,
         }),
-    }),
+    });
 
-  withTunnel: <A, E, R>(
+export const withTunnel = <A, E, R>(
     input: WithTunnelInput,
     use: (endpoint: string) => Effect.Effect<A, E, R>,
   ): Effect.Effect<A, E | TunnelError, R> =>
@@ -540,7 +550,4 @@ const makeTunnel = Tunnel.of({
         (active) => use(active.endpoint),
         closeEphemeralTunnel,
       );
-    }),
-});
-
-export const TunnelLive = Layer.succeed(Tunnel, makeTunnel);
+    });

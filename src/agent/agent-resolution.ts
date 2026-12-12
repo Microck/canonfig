@@ -1,4 +1,4 @@
-import { Effect, Layer } from "effect";
+import { Effect } from "effect";
 
 import type { ProcessEnvironmentEntry } from "../machine/machine-state.types.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
@@ -10,14 +10,14 @@ import { SecretTransferError } from "../secrets/secret-store.ts";
 
 import {
   failedVerification,
-  AgentResolution,
   decodeAgentProposal,
   nonzeroProcessError,
   redactAgentTask,
   resolvedExecutableIdentity,
   resolveAuthorizedProposal,
   validateAgentTask,
-} from "./agent-resolution.service.ts";
+  type AgentResolver,
+} from "./agent-resolution-proposal.ts";
 import type { AgentResolutionError } from "./agent-resolution.errors.ts";
 import {
   AgentExecutionCancelledError,
@@ -341,15 +341,14 @@ const redactResolutionError = (
   }
 };
 
-const makeAgentResolution = (
+export const makeAgentResolver = (
   executor: ControlledExecutor,
-  resolveBindings: SecretBindingResolver,
-): AgentResolution["Service"] =>
-  AgentResolution.of({
-    resolve: (input) => runResolution(executor, resolveBindings, input).pipe(
-      Effect.mapError((error) => redactResolutionError(error, input.secrets ?? [])),
-    ),
-  });
+  resolveBindings: SecretBindingResolver = noSecretBindings,
+): AgentResolver => ({
+  resolve: (input) => runResolution(executor, resolveBindings, input).pipe(
+    Effect.mapError((error) => redactResolutionError(error, input.secrets ?? [])),
+  ),
+});
 
 const noSecretBindings: SecretBindingResolver = (bindings) =>
   bindings.length === 0
@@ -360,28 +359,35 @@ const noSecretBindings: SecretBindingResolver = (bindings) =>
       message: "secret bindings require a configured machine credential store",
     }));
 
-export const makeAgentResolutionLayer = (
-  executor: ControlledExecutor,
-  resolveBindings: SecretBindingResolver = noSecretBindings,
-) => Layer.succeed(
-  AgentResolution,
-  makeAgentResolution(executor, resolveBindings),
-);
-
-export const AgentResolutionWithSecretsLive = Layer.effect(
-  AgentResolution,
+export const makeAgentResolverWithSecrets = (): Effect.Effect<AgentResolver, never, MachineState> =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
-    return makeAgentResolution(
+    return makeAgentResolver(
       executeControlledProcess,
       (bindings) =>
         resolveSecretBindings(bindings).pipe(
           Effect.provideService(MachineState, machine),
         ),
     );
-  }),
-);
+  });
 
-export const AgentResolutionLive = makeAgentResolutionLayer(
+export const defaultAgentResolver: AgentResolver = makeAgentResolver(
   executeControlledProcess,
 );
+
+export {
+  authorizeAction,
+  decodeAgentProposal,
+  derivedCapabilities,
+  executableAllowed,
+  failedVerification,
+  isNestedCommandLauncher,
+  nonzeroProcessError,
+  pathWithin,
+  redactAgentTask,
+  resolveAuthorizedProposal,
+  resolvedExecutableIdentity,
+  validateAgentTask,
+  validateProposal,
+  type AgentResolver,
+} from "./agent-resolution-proposal.ts";

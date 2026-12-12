@@ -89,9 +89,8 @@ single-use URL yourself. stop it with Ctrl-C.
 
 on a Source, author the profile, choose harnesses and groups, validate and publish
 revisions, manage secrets, export the profile, and invite followers. on a Follower,
-inspect and apply sync plans, recover or abandon interrupted runs, edit allowed
-local items and overlays, manage harness exclusions, restore backups, refresh
-secrets, and set the schedule. both roles show real status and settings.
+inspect and apply sync plans, edit local items, manage harness exclusions,
+restore backups, refresh secrets, and set the schedule. both roles show real status and settings.
 errors keep the CLI's diagnostics. map names and appearance stay in this browser.
 the Source card on a Follower shows "Source" and its endpoint because enrollment
 does not store the Source machine's name.

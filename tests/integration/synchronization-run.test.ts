@@ -22,7 +22,6 @@ import { DatabaseSync } from "node:sqlite";
 import { Effect, Fiber, Layer, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { AgentResolution } from "../../src/agent/agent-resolution.service.ts";
 import { describeRuntimeError } from "../../src/cli/failure-taxonomy.ts";
 import { temporaryEntryName } from "../../src/machine/temporary-entries.ts";
 import {
@@ -82,8 +81,7 @@ import {
   verifyResource,
   type ResourceExecutionContext,
 } from "../../src/synchronization/resource-executors.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
-import { Synchronization } from "../../src/synchronization/synchronization.service.ts";
+import { runSynchronization } from "../../src/synchronization/synchronization.ts";
 import type {
   DesiredResource,
   PlanningProfileRevision,
@@ -353,10 +351,7 @@ const applicationLayer = (
   fixture: Fixture,
   machine = machineLayer(fixture.root),
 ) =>
-  SynchronizationLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(fixture.database)),
-    Layer.provideMerge(machine),
-  );
+  Layer.merge(stateRepositoryLayer(fixture.database), machine);
 
 const seedAndRun = (
   fixture: Fixture,
@@ -373,8 +368,7 @@ const seedAndRun = (
         ...persistableRevision
       } = fixture.revision;
       yield* repository.publishRevision({ revision: persistableRevision });
-      const synchronization = yield* Synchronization;
-      return yield* synchronization.run(fixture.input);
+      return yield* runSynchronization(fixture.input);
     }).pipe(
       Effect.provide(applicationLayer(fixture, machine)),
     ),
@@ -1540,7 +1534,7 @@ process.exit(1);
       yield* repository.registerFollower({ follower });
       const { desired: _, blobs: __, ...persistable } = fixture.revision;
       yield* repository.publishRevision({ revision: persistable });
-      return yield* (yield* Synchronization).run(input);
+      return yield* runSynchronization(input);
     }).pipe(Effect.provide(applicationLayer(fixture)))));
 
     expect(error).toMatchObject({ _tag: "InsufficientDiskError", path: fixture.target });
@@ -2511,7 +2505,7 @@ process.exit(1);
       yield* repository.registerFollower({ follower });
       const { desired: _, blobs: __, ...persistable } = fixture.revision;
       yield* repository.publishRevision({ revision: persistable });
-      return yield* (yield* Synchronization).run(fixture.input);
+      return yield* runSynchronization(fixture.input);
     }).pipe(Effect.provide(applicationLayer(fixture, pathLimitMachine(root, { maximum: 260, longPathsEnabled: false }))))));
 
     // The staging directory beside the target is the first path to break the

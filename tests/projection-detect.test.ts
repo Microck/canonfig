@@ -10,7 +10,6 @@ import { detectHarnesses } from "../src/projection/detect.ts";
 import { rootContext } from "../src/projection/plan.ts";
 import { harnessesLocal, synchronizeLocal } from "../src/projection/sync.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
-import { SynchronizationLive } from "../src/synchronization/synchronization.layer.ts";
 
 /**
  * Harness detection and selection with a real temporary HOME, real SQLite and
@@ -44,10 +43,7 @@ const fixture = () => {
     credentialDirectory: join(home, "credentials"),
   });
   const statePath = join(folder, "state.sqlite");
-  const layer = SynchronizationLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(statePath)),
-    Layer.provideMerge(machine),
-  );
+  const layer = Layer.merge(stateRepositoryLayer(statePath), machine);
   const lookup = (name: string) => environment.get(name);
   return {
     home,

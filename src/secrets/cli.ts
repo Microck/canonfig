@@ -13,8 +13,7 @@ import {
 } from "../cli/exit-codes.ts";
 import type { MachineState } from "../machine/machine-state.service.ts";
 import { dirname, join } from "node:path";
-import { TunnelLive } from "../enrollment/tunnel.layer.ts";
-import { Tunnel } from "../enrollment/tunnel.service.ts";
+import { withTunnel } from "../enrollment/tunnel.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
 import {
   decodeSecretName,
@@ -481,18 +480,15 @@ export const runSecretsCli = (
       );
       const result = configuration === undefined || stateFile === undefined
         ? yield* synchronizeSharedSecrets()
-        : yield* Effect.flatMap(Tunnel, (tunnel) =>
-          tunnel.withTunnel(
-            {
-              stateDirectory: join(dirname(stateFile), "tunnel"),
-              sourceEndpoint: configuration.source.endpoint,
-              tlsFingerprint: configuration.source.tlsFingerprint,
-              sourceFingerprint: configuration.source.signingFingerprint,
-            },
-            (endpoint) => synchronizeSharedSecrets(endpoint),
-          )
+        : yield* withTunnel(
+          {
+            stateDirectory: join(dirname(stateFile), "tunnel"),
+            sourceEndpoint: configuration.source.endpoint,
+            tlsFingerprint: configuration.source.tlsFingerprint,
+            sourceFingerprint: configuration.source.signingFingerprint,
+          },
+          (endpoint) => synchronizeSharedSecrets(endpoint),
         ).pipe(
-          Effect.provide(TunnelLive),
           Effect.mapError((error) =>
             error instanceof SecretTransferError
               ? error

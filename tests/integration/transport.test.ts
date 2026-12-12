@@ -45,8 +45,7 @@ import { SourceVersionMismatchError } from "../../src/enrollment/enrollment.erro
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import { buildIdentity } from "../../src/runtime/build-identity.ts";
 import { peerVersionCompatible } from "../../src/enrollment/version-handshake.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import {
   enrollFollower,
   atomicCacheWrite,
@@ -92,7 +91,7 @@ interface SourceRuntime {
     effect: Effect.Effect<
       Value,
       Failure,
-      Enrollment | MachineState | StateRepository
+      MachineState | StateRepository
     >,
   ) => Promise<Value>;
   readonly dispose: () => Promise<void>;
@@ -119,10 +118,7 @@ const sourceLayer = (
   database: string,
   machine: ReturnType<typeof linuxMachineStateLayer>,
 ) =>
-  EnrollmentLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(database)),
-    Layer.provideMerge(machine),
-  );
+  Layer.merge(stateRepositoryLayer(database), machine);
 
 const fixture = (): Fixture => {
   const root = mkdtempSync(join(tmpdir(), "canonfig-transport-"));
@@ -152,7 +148,7 @@ const publishFixtureRevision = (
   readonly blobBytes: ReadonlyArray<number>;
 }> =>
   setup.runtime.runPromise(Effect.gen(function*() {
-    const enrollment = yield* Enrollment;
+    const enrollment = yield* makeEnrollment();
     const machine = yield* MachineState;
     const repository = yield* StateRepository;
     const source = yield* enrollment.initializeSource();
@@ -351,7 +347,7 @@ const enroll = async (
 ): Promise<FollowerEnrollment> => {
   const invitation = await setup.runtime.runPromise(
     Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       return yield* enrollment.createInvitation({
         endpoint: server.endpoint,
         expiresInMilliseconds: 60_000,
@@ -677,7 +673,7 @@ describe("authenticated content-addressed transport", () => {
     ]);
 
     await setup.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.updateFollowerGroups(enrolled.follower.id, []);
     }));
     const listed = await runFollower(setup, listRevisions(input));
@@ -710,7 +706,7 @@ describe("authenticated content-addressed transport", () => {
     expect(metadata.resources).toHaveLength(2);
 
     await setup.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.updateFollowerGroups(enrolled.follower.id, []);
     }));
     const updated = await runFollower(setup, getRevisionMetadata({
@@ -726,7 +722,7 @@ describe("authenticated content-addressed transport", () => {
     expect(Object.keys(updatedBundle.blobs)).toEqual([published.blobs[0]]);
 
     await setup.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.revokeFollower(enrolled.follower.id);
     }));
     const revoked = await Effect.runPromise(Effect.flip(
@@ -953,18 +949,15 @@ it("rejects oversized revision bundles before reading blob bytes from storage", 
       return repo.readRevisionBlobs(ids);
     },
   }))).pipe(Layer.provide(stateRepositoryLayer(setup.database)));
-  const guardedEnrollment = EnrollmentLive.pipe(
-    Layer.provide(guardedRepo),
-    Layer.provide(setup.sourceMachine),
-  );
+  const guardedLayer = Layer.merge(guardedRepo, setup.sourceMachine);
   const failure = await Effect.runPromise(
-    Effect.flatMap(Enrollment, (enrollment) =>
+    Effect.flatMap(makeEnrollment(), (enrollment) =>
       enrollment.getAuthorizedRevision(
         Redacted.value(credential),
         published.revision.id,
         { maximumBundleBytes: 4096 },
       )
-    ).pipe(Effect.flip, Effect.provide(guardedEnrollment)),
+    ).pipe(Effect.flip, Effect.provide(guardedLayer)),
   );
   expect(failure).toBeInstanceOf(TransportSizeLimitError);
   expect(blobReads).toBe(0);

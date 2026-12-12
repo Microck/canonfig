@@ -154,18 +154,12 @@ export class StateRepository extends Context.Service<StateRepository, {
     revision: PlanningLocalRevision,
     recordedAt: string,
   ) => Effect.Effect<void, StateRepositoryError>;
-  readonly getLocalRevision: (
-    revision: ProfileRevisionId,
-  ) => Effect.Effect<PlanningLocalRevision, StateRepositoryError>;
   readonly loadHarnessTakeovers: () => Effect.Effect<
     ReadonlyArray<HarnessTakeover>,
     StateRepositoryError
   >;
   readonly recordHarnessTakeovers: (
     takeovers: ReadonlyArray<HarnessTakeover>,
-  ) => Effect.Effect<void, StateRepositoryError>;
-  readonly removeRunTakeovers: (
-    run: RunId,
   ) => Effect.Effect<void, StateRepositoryError>;
   readonly recordArchiveEvent: (
     event: ArchiveEvent,

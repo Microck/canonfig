@@ -27,14 +27,14 @@ or removing them. Also check for pre-existing unmanaged skill directories in
 harness skill folders before first sync so they do not collide with projected
 skills.
 
-Before creating any `local/local.jsonc` overlay, keep `{ "fromSecret": ... }`
+Before creating any `local/local.jsonc` entry, keep `{ "fromSecret": ... }`
 or `{ "fromEnv": ... }` references instead of plaintext tokens, use native OS
 paths for this machine, and check that no duplicate manual reverse-tunnel unit
 already occupies the Source loopback port.
 
 ## 2. Connect and enroll
 
-For a remote Source with a loopback invitation, start Canonfig's managed tunnel
+For a remote Source with a loopback invitation, configure Canonfig's managed tunnel
 first using the Source's SSH host public key read from the Source itself:
 
 ```bash

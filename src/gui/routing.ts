@@ -3,9 +3,24 @@ import { Effect, Schema } from "effect";
 import { exitCodeForFailure, type CliFailureCategory } from "../cli/exit-codes.ts";
 import { describeRuntimeError, type TaggedRuntimeError } from "../cli/failure-taxonomy.ts";
 import { redactText } from "../cli/redaction.ts";
-import { CliCommandFailure } from "../cli/source-commands.ts";
+import type { FollowerCommandsService } from "../cli/follower-commands.ts";
+import type { SetupCommandsService } from "../cli/setup-commands.ts";
+import { CliCommandFailure, type SourceCommandsService } from "../cli/source-commands.ts";
 import { maximumAuthoringBytes } from "../projection/authoring.ts";
 import type { GuiError } from "./contract.ts";
+import type { GuiOperationsService } from "./operations.ts";
+import type { GuiQueriesService } from "./queries.ts";
+
+export interface GuiCommands {
+  readonly source: SourceCommandsService;
+  readonly follower: FollowerCommandsService;
+  readonly setup: SetupCommandsService;
+  readonly queries: GuiQueriesService;
+}
+
+export interface GuiRouteDependencies extends GuiCommands {
+  readonly operations: GuiOperationsService;
+}
 
 export const EmptyBody = Schema.Record(Schema.String, Schema.Never);
 

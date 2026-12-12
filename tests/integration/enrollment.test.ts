@@ -30,8 +30,7 @@ import {
   type EnrollmentError,
 } from "../../src/enrollment/enrollment.errors.ts";
 import { CredentialStorageError } from "../../src/machine/machine-state.errors.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import {
   authenticateFollower,
   cancelFollowerEnrollment,
@@ -83,7 +82,7 @@ interface Fixture {
 
 interface SourceRuntime {
   readonly runPromise: <Value, Failure>(
-    effect: Effect.Effect<Value, Failure, Enrollment | MachineState>,
+    effect: Effect.Effect<Value, Failure, MachineState | StateRepository>,
   ) => Promise<Value>;
   readonly dispose: () => Promise<void>;
 }
@@ -101,10 +100,7 @@ const sourceApplicationLayer = (
   database: string,
   machine: ReturnType<typeof linuxMachineStateLayer>,
 ) =>
-  EnrollmentLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(database)),
-    Layer.provideMerge(machine),
-  );
+  Layer.merge(stateRepositoryLayer(database), machine);
 
 const fixture = (): Fixture => {
   const root = mkdtempSync(join(tmpdir(), "canonfig-enrollment-"));
@@ -127,7 +123,7 @@ const fixture = (): Fixture => {
 
 const runSource = <Value, Failure>(
   setup: Fixture,
-  effect: Effect.Effect<Value, Failure, Enrollment | MachineState>,
+  effect: Effect.Effect<Value, Failure, MachineState | StateRepository>,
 ): Promise<Value> => setup.sourceRuntime.runPromise(effect);
 
 const runFollower = <Value, Failure>(
@@ -143,7 +139,7 @@ const start = async (
   const server = await runSource(
     setup,
     Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.initializeSource();
       return yield* startSourceServer({ hostname, hold });
     }),
@@ -161,7 +157,7 @@ const invitation = (
   runSource(
     setup,
     Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       return yield* enrollment.createInvitation({
         endpoint: server.endpoint,
         expiresInMilliseconds,
@@ -236,14 +232,14 @@ describe("loopback HTTPS enrollment", () => {
 
   it("allows concurrent Source initialization to publish only one immutable identity", async () => {
     const setup = fixture();
-    const attempts = await runSource(setup, Effect.flatMap(Enrollment, (enrollment) =>
+    const attempts = await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) =>
       Effect.all([
         Effect.result(enrollment.initializeSource()),
         Effect.result(enrollment.initializeSource()),
       ], { concurrency: 2 })));
     const winners = attempts.flatMap((attempt) => attempt._tag === "Success" ? [attempt.success] : []);
     expect(winners.length).toBeGreaterThanOrEqual(1);
-    const stored = await runSource(setup, Effect.flatMap(Enrollment, (enrollment) => enrollment.source()));
+    const stored = await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.source()));
     expect(winners.every((winner) => winner.source.publicKeyFingerprint === stored.source.publicKeyFingerprint)).toBe(true);
     expect(readdirSync(join(setup.root, "source", "credentials"))).toHaveLength(3);
   });
@@ -253,7 +249,7 @@ describe("loopback HTTPS enrollment", () => {
     const valid = await runSource(
       setup,
       Effect.gen(function*() {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         yield* enrollment.initializeSource();
         return yield* startSourceServer({ hostname: "LOCALHOST" });
       }),
@@ -272,7 +268,7 @@ describe("loopback HTTPS enrollment", () => {
       const invalid = await runSource(
         setup,
         Effect.gen(function*() {
-          const enrollment = yield* Enrollment;
+          const enrollment = yield* makeEnrollment();
           yield* enrollment.initializeSource();
           return yield* startSourceServer({ hostname }).pipe(Effect.flip);
         }),
@@ -320,21 +316,20 @@ describe("loopback HTTPS enrollment", () => {
     const otherRuntime = ManagedRuntime.make(sourceApplicationLayer(setup.sourceDatabase, setup.sourceMachine));
     sourceRuntimes.push(otherRuntime);
     if (operation === "inspect") {
-      await otherRuntime.runPromise(Effect.flatMap(Enrollment, (enrollment) => enrollment.source()));
+      await otherRuntime.runPromise(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.source()));
     } else if (operation === "separate process") {
       const moduleUrl = (file: string) => JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "../../src", file)).href);
       const code = `import { Effect, Layer, ManagedRuntime } from "effect";
-        import { EnrollmentLive } from ${moduleUrl("enrollment/enrollment.layer.ts")};
-        import { Enrollment } from ${moduleUrl("enrollment/enrollment.service.ts")};
+        import { makeEnrollment } from ${moduleUrl("enrollment/enrollment.ts")};
         import { stateRepositoryLayer } from ${moduleUrl("state/state-repository.layer.ts")};
         import { linuxMachineStateLayer } from ${moduleUrl("machine/linux.layer.ts")};
         const machine = linuxMachineStateLayer({ environment: [
           {name:"HOME",value:${JSON.stringify(join(setup.root, "source", "home"))}},
           {name:"PATH",value:${JSON.stringify(join(setup.root, "source", "bin"))}}
         ], credentialDirectory:${JSON.stringify(join(setup.root, "source", "credentials"))} });
-        const runtime = ManagedRuntime.make(EnrollmentLive.pipe(
-          Layer.provideMerge(stateRepositoryLayer(${JSON.stringify(setup.sourceDatabase)})), Layer.provideMerge(machine)));
-        try { await runtime.runPromise(Effect.flatMap(Enrollment, service => service.source())); }
+        const runtime = ManagedRuntime.make(Layer.merge(
+          stateRepositoryLayer(${JSON.stringify(setup.sourceDatabase)}), machine));
+        try { await runtime.runPromise(Effect.flatMap(makeEnrollment(), service => service.source())); }
         finally { await runtime.dispose(); }`;
       const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", code], {
         cwd: resolve(import.meta.dirname, "../.."), encoding: "utf8", timeout: 30000,
@@ -386,14 +381,14 @@ describe("loopback HTTPS enrollment", () => {
     const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
     const started = new Promise<void>((resolveStarted) => { entered = resolveStarted; });
     const server = await runSource(setup, Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.initializeSource();
       const delayed = { ...enrollment, enrollFollower: (input: Parameters<typeof enrollment.enrollFollower>[0]) => Effect.gen(function*() {
         entered();
         yield* Effect.promise(() => gate);
         return yield* enrollment.enrollFollower(input);
       }) };
-      return yield* startSourceServer().pipe(Effect.provideService(Enrollment, delayed));
+      return yield* startSourceServer({}, delayed);
     }));
     openServers.push(server);
     const pending = runFollower(setup, enrollFollower({ invitation: await invitation(setup, server), followerName: "Slow credential store", finalize: false })).then(() => "completed" as const, () => "disconnected" as const);
@@ -427,7 +422,7 @@ describe("loopback HTTPS enrollment", () => {
     const first = fixture();
     const occupied = await start(first);
     const setup = fixture();
-    await runSource(setup, Effect.flatMap(Enrollment, (enrollment) => enrollment.initializeSource()));
+    await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.initializeSource()));
     const failed = await runSource(setup, Effect.result(startSourceServer({ port: Number(new URL(occupied.endpoint).port) })));
     expect(failed._tag).toBe("Failure");
     const server = await start(setup);
@@ -458,7 +453,7 @@ describe("loopback HTTPS enrollment", () => {
     );
     const beforeRestart = await runSource(
       setup,
-      Effect.flip(Effect.flatMap(Enrollment, (enrollment) =>
+      Effect.flip(Effect.flatMap(makeEnrollment(), (enrollment) =>
         enrollment.authenticate(Redacted.value(preparedCredential))
       )),
     );
@@ -477,7 +472,7 @@ describe("loopback HTTPS enrollment", () => {
     const restartedServer = await runSource(
       restartedSetup,
       Effect.gen(function*() {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         yield* enrollment.initializeSource();
         return yield* startSourceServer({ port });
       }),
@@ -544,7 +539,7 @@ describe("loopback HTTPS enrollment", () => {
       invitation: duplicateGrant, followerName: "Primary Host",
     }).pipe(Effect.provide(setup.followerMachine)));
     expect(duplicate).toBeInstanceOf(DuplicateFollowerIdentityError);
-    const authenticated = await runSource(setup, Effect.flatMap(Enrollment, (enrollment) =>
+    const authenticated = await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) =>
       enrollment.authenticate(Redacted.value(primaryCredential))));
     expect(authenticated.follower).toEqual(primary.follower);
     // Rejection does not spend the invitation; a distinct name can use it.
@@ -605,7 +600,7 @@ describe("loopback HTTPS enrollment", () => {
           invitation: grant, followerName: "Cleanup Retry", finalize: false,
         }).pipe(Effect.result))
         : operation === "revoke"
-        ? await runSource(setup, Effect.flatMap(Enrollment, (enrollment) =>
+        ? await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) =>
           enrollment.revokeFollower(prepared.follower.id)).pipe(Effect.result))
         : await runSource(setup, startSourceServer({ hostname: "127.0.0.1" }).pipe(Effect.result));
       expect(failed._tag).toBe("Failure");
@@ -672,7 +667,7 @@ describe("loopback HTTPS enrollment", () => {
 
     await runSource(
       setup,
-      Effect.flatMap(Enrollment, (enrollment) => enrollment.revokeFollower(enrolled.follower.id)),
+      Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.revokeFollower(enrolled.follower.id)),
     );
     expect(readdirSync(sourceCredentials)).toHaveLength(3);
   });
@@ -727,7 +722,7 @@ describe("loopback HTTPS enrollment", () => {
     sourceRuntimes.push(runtime);
 
     const refused = await runtime.runPromise(Effect.flip(
-      Effect.flatMap(Enrollment, (enrollment) => enrollment.initializeSource()),
+      Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.initializeSource()),
     ));
 
     expect(refused).toBeInstanceOf(CredentialStorageError);
@@ -791,7 +786,7 @@ describe("loopback HTTPS enrollment", () => {
     await runSource(
       setup,
       Effect.gen(function*() {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         yield* enrollment.updateFollowerGroups(enrolled.follower.id, updatedGroups);
       }),
     );
@@ -808,7 +803,7 @@ describe("loopback HTTPS enrollment", () => {
     await runSource(
       setup,
       Effect.gen(function*() {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         yield* enrollment.revokeFollower(enrolled.follower.id);
       }),
     );
@@ -824,7 +819,7 @@ describe("loopback HTTPS enrollment", () => {
     const follower = await runSource(
       setup,
       Effect.gen(function*() {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         return yield* enrollment.getFollower(decode(FollowerId)(enrolled.follower.id));
       }),
     );
@@ -850,7 +845,7 @@ describe("loopback HTTPS enrollment", () => {
     );
     await runSource(
       setup,
-      Effect.flatMap(Enrollment, (enrollment) =>
+      Effect.flatMap(makeEnrollment(), (enrollment) =>
         enrollment.revokeFollower(first.follower.id)
       ),
     );
@@ -877,14 +872,14 @@ describe("loopback HTTPS enrollment", () => {
 
     const oldCredentialError = await runSource(
       setup,
-      Effect.flip(Effect.flatMap(Enrollment, (enrollment) =>
+      Effect.flip(Effect.flatMap(makeEnrollment(), (enrollment) =>
         enrollment.authenticate(Redacted.value(firstCredential))
       )),
     );
     expect(oldCredentialError).toBeInstanceOf(InvalidFollowerCredentialError);
     const authenticated = await runSource(
       setup,
-      Effect.flatMap(Enrollment, (enrollment) =>
+      Effect.flatMap(makeEnrollment(), (enrollment) =>
         enrollment.authenticate(Redacted.value(secondCredential))
       ),
     );
@@ -1013,7 +1008,7 @@ describe("Source credentials shared by one OS account", () => {
   interface StateDirectory {
     readonly path: string;
     readonly run: <Value, Failure>(
-      effect: Effect.Effect<Value, Failure, Enrollment | MachineState | StateRepository>,
+      effect: Effect.Effect<Value, Failure, MachineState | StateRepository>,
     ) => Promise<Value>;
   }
 
@@ -1076,7 +1071,7 @@ describe("Source credentials shared by one OS account", () => {
 
   const credentialsOf = (directory: StateDirectory) =>
     directory.run(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.initializeSource();
       return yield* enrollment.sourceCredentials();
     }));
@@ -1123,7 +1118,7 @@ describe("Source credentials shared by one OS account", () => {
     const references = await writeLegacySource(legacy, original);
     const itemsBefore = readdirSync(account.credentialDirectory).sort();
 
-    const refused = await legacy.run(Effect.flip(Effect.flatMap(Enrollment, (enrollment) =>
+    const refused = await legacy.run(Effect.flip(Effect.flatMap(makeEnrollment(), (enrollment) =>
       enrollment.sourceCredentials()
     )));
     expect(refused).toBeInstanceOf(SourceCredentialMismatchError);
@@ -1232,7 +1227,7 @@ describe("Source credentials shared by one OS account", () => {
     } finally {
       database.close();
     }
-    const refused = await firstDirectory.run(Effect.flip(Effect.flatMap(Enrollment, (enrollment) =>
+    const refused = await firstDirectory.run(Effect.flip(Effect.flatMap(makeEnrollment(), (enrollment) =>
       enrollment.sourceCredentials()
     )));
     expect(refused).toBeInstanceOf(SourceCredentialMismatchError);

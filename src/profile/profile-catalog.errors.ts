@@ -36,13 +36,6 @@ export type ProfileCatalogScanError =
   | DiscoveryParseError
   | InvalidDiscoveryInputError;
 
-export class PublicationNotConfiguredError extends TaggedError<PublicationNotConfiguredError>()(
-  "PublicationNotConfiguredError",
-  {
-    operation: Schema.Literals(["publish", "getRevision"]),
-  },
-) {}
-
 export class InvalidPublicationResourcesError extends Error {
   readonly errors: ReadonlyArray<ProfileValidationError>;
 
@@ -86,7 +79,6 @@ export class PublicationSourceError extends TaggedError<PublicationSourceError>(
 ) {}
 
 export type ProfileCatalogPublishError =
-  | PublicationNotConfiguredError
   | PublicationSourceError
   | InvalidPublicationResourcesError
   | InvalidPublicationInputError
@@ -99,5 +91,4 @@ export type ProfileCatalogPublishError =
   | SourceCredentialMismatchError;
 
 export type ProfileCatalogRevisionError =
-  | PublicationNotConfiguredError
   | StateRepositoryError;

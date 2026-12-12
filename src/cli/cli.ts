@@ -5,7 +5,7 @@ import { Effect, Match } from "effect";
 import type { FollowerId, GroupName, ProfileRevisionId } from "../domain/brand.ts";
 import type { AgentPolicy } from "../domain/identity.ts";
 import type { EnrollmentInvitationGrant } from "../enrollment/enrollment.types.ts";
-import type { GuiQueries } from "../gui/queries.ts";
+import type { GuiQueriesService } from "../gui/queries.ts";
 import { runGui } from "../gui/server.ts";
 import type { MachineState } from "../machine/machine-state.service.ts";
 import type { LocalPreservationChange } from "../projection/authoring.ts";
@@ -25,7 +25,10 @@ import {
   exitCodeForFailure,
   type CliExitCode as CliExitCodeValue,
 } from "./exit-codes.ts";
-import { FollowerCommands, type SynchronizationExecution } from "./follower-commands.ts";
+import type {
+  FollowerCommandsService,
+  SynchronizationExecution,
+} from "./follower-commands.ts";
 import { helpOrVersion, type HelpOrVersionOutcome } from "./help.ts";
 import { evaluateCommand, invalid } from "./parse.ts";
 import {
@@ -33,12 +36,22 @@ import {
   renderUsageFailure,
   type CliOutputFormat,
 } from "./render.ts";
-import { SetupCommands, type SetupImportRequest } from "./setup-commands.ts";
+import type { SetupCommandsService, SetupImportRequest } from "./setup-commands.ts";
 import {
   CliCommandFailure,
-  SourceCommands,
   type CliPayload,
+  type SourceCommandsService,
 } from "./source-commands.ts";
+
+export interface CliCommandHandlers {
+  readonly source: SourceCommandsService;
+  readonly follower: FollowerCommandsService;
+  readonly setup: SetupCommandsService;
+}
+
+export interface RuntimeCliCommands extends CliCommandHandlers {
+  readonly queries: GuiQueriesService;
+}
 
 export type CliCommand =
   | { readonly _tag: "Ui"; readonly port: number; readonly open: boolean; readonly host: string; readonly origin: string | undefined }
@@ -261,18 +274,12 @@ export const commandName = (value: CliCommand): string => {
   }
 };
 
-const executeCommand = Effect.fn("Cli.executeCommand")(function*(
+const executeCommand = <Requirements = never>(
   value: Exclude<CliCommand, { readonly _tag: "Ui" }>,
-  executeSynchronization?: SynchronizationExecution<MachineState | StateRepository>,
-): Effect.fn.Return<
-  CliPayload,
-  CliCommandFailure,
-  SourceCommands | FollowerCommands | SetupCommands | MachineState | StateRepository
-> {
-  const source = yield* SourceCommands;
-  const follower = yield* FollowerCommands;
-  const setup = yield* SetupCommands;
-  return yield* Match.valueTags(value, {
+  { source, follower, setup }: CliCommandHandlers,
+  executeSynchronization?: SynchronizationExecution<Requirements>,
+): Effect.Effect<CliPayload, CliCommandFailure, Requirements> =>
+  Match.valueTags(value, {
     SourceInit: () => source.initialize(),
     SourceScan: ({ write }) => source.scan({ write }),
     SourcePublish: ({ reviewer }) => source.publish({ reviewer }),
@@ -326,20 +333,118 @@ const executeCommand = Effect.fn("Cli.executeCommand")(function*(
     ScheduleRun: ({ timeoutMilliseconds }) => follower.runSchedule({ timeoutMilliseconds }),
     ScheduleRemove: () => follower.removeSchedule(),
   });
-});
 
 export interface RunCliOptions {
   readonly fleetUpdate?: boolean | undefined;
 }
 
+const watchCommand = (
+  follower: FollowerCommandsService,
+  name: string,
+  format: CliOutputFormat,
+  io: CliIo,
+) =>
+  follower.watch({
+    report: (pass) => {
+      const rendered = renderCliResult({
+        command: name,
+        message: `${pass.at} ${pass.message}`,
+        data: format === "json" ? { ...pass } : undefined,
+        exitCode: pass.outcome === "applied" ? CliExitCode.success : exitCodeForFailure(pass.category),
+      }, format);
+      if (pass.outcome === "applied") io.writeStdout(rendered);
+      else io.writeStderr(rendered);
+    },
+  });
+
+const finishCliExecution = <Requirements>(
+  outcome: Extract<CliOutcome, { readonly _tag: "Command" }>,
+  io: CliIo,
+  execution: Effect.Effect<CliPayload, CliCommandFailure, Requirements>,
+  deferredFleetCheck?: () => string | undefined,
+): Effect.Effect<number, never, Requirements> =>
+  Effect.gen(function*() {
+    const name = commandName(outcome.command);
+    const withFleetCheck = (message: string, check?: string) => check === undefined
+      ? message
+      : `${message}\nFleet Update check deferred: ${check}`;
+    const result = yield* execution.pipe(
+      Effect.match({
+        onFailure: (failure) => ({
+          command: name,
+          message: withFleetCheck(failure.message, failure.deferredFleetCheck),
+          data: failure.details,
+          code: failure.code,
+          exitCode: exitCodeForFailure(failure.category),
+        }),
+        onSuccess: (data) => ({
+          command: name,
+          message: withFleetCheck(`${name} completed`, deferredFleetCheck?.()),
+          data,
+          exitCode: CliExitCode.success,
+        }),
+      }),
+    );
+    yield* Effect.sync(() => {
+      const quietScheduledSuccess = result.exitCode === CliExitCode.success
+        && deferredFleetCheck?.() === undefined
+        && outcome.format === "human"
+        && outcome.command._tag === "Synchronize"
+        && outcome.command.mode === "apply"
+        && outcome.command.noInput;
+      if (!quietScheduledSuccess) {
+        const rendered = renderCliResult(result, outcome.format);
+        if (result.exitCode === CliExitCode.success) io.writeStdout(rendered);
+        else io.writeStderr(rendered);
+      }
+      io.setExitCode(result.exitCode);
+    });
+    return result.exitCode;
+  });
+
+/** Pure CLI dispatch for callers supplying direct command handlers without the full runtime. */
+export const runCliWithCommands = Effect.fn("runCliWithCommands")(function*(
+  arguments_: ReadonlyArray<string>,
+  io: CliIo,
+  commands: CliCommandHandlers,
+): Effect.fn.Return<number> {
+  const outcome = evaluateCli(arguments_);
+  if (outcome._tag === "Help" || outcome._tag === "Version") {
+    yield* Effect.sync(() => {
+      io.writeStdout(`${outcome.text}\n`);
+      io.setExitCode(outcome.exitCode);
+    });
+    return outcome.exitCode;
+  }
+  if (outcome._tag === "InvalidInput") {
+    yield* Effect.sync(() => {
+      io.writeStderr(renderUsageFailure(outcome.message, outcome.format));
+      io.setExitCode(outcome.exitCode);
+    });
+    return outcome.exitCode;
+  }
+  const name = commandName(outcome.command);
+  const execution: Effect.Effect<CliPayload, CliCommandFailure> =
+    outcome.command._tag === "Ui"
+      ? Effect.fail(new CliCommandFailure({
+        category: "internal",
+        message: "The browser UI requires the full Canonfig runtime.",
+      }))
+      : outcome.command._tag === "Watch"
+        ? watchCommand(commands.follower, name, outcome.format, io)
+        : executeCommand(outcome.command, commands);
+  return yield* finishCliExecution(outcome, io, execution);
+});
+
 export const runCli = Effect.fn("runCli")(function*(
   arguments_: ReadonlyArray<string>,
   io: CliIo,
+  commands: RuntimeCliCommands,
   options?: RunCliOptions,
 ): Effect.fn.Return<
   number,
   never,
-  SourceCommands | FollowerCommands | SetupCommands | GuiQueries | MachineState | StateRepository
+  MachineState | StateRepository
 > {
   const outcome = evaluateCli(arguments_);
   if (outcome._tag === "Help" || outcome._tag === "Version") {
@@ -359,32 +464,15 @@ export const runCli = Effect.fn("runCli")(function*(
   const name = commandName(outcome.command);
 
   let fleetSync: FleetSyncStart | undefined;
-  const withFleetCheck = (message: string, deferredFleetCheck?: string) => deferredFleetCheck === undefined
-    ? message
-    : `${message}\nFleet Update check deferred: ${deferredFleetCheck}`;
   const root = fileURLToPath(new URL("../../", import.meta.url));
-  const execution: Effect.Effect<CliPayload, CliCommandFailure, SourceCommands | FollowerCommands | SetupCommands | GuiQueries | MachineState | StateRepository> = Effect.gen(function*() {
-    if (outcome.command._tag === "Ui") return yield* runGui(outcome.command, io);
-    if (outcome.command._tag === "Watch") {
-      const follower = yield* FollowerCommands;
-      return yield* follower.watch({
-        report: (pass) => {
-          const rendered = renderCliResult({
-            command: name,
-            message: `${pass.at} ${pass.message}`,
-            data: outcome.format === "json" ? { ...pass } : undefined,
-            exitCode: pass.outcome === "applied" ? CliExitCode.success : exitCodeForFailure(pass.category),
-          }, outcome.format);
-          if (pass.outcome === "applied") io.writeStdout(rendered);
-          else io.writeStderr(rendered);
-        },
-      });
-    }
+  const execution: Effect.Effect<CliPayload, CliCommandFailure, MachineState | StateRepository> = Effect.gen(function*() {
+    if (outcome.command._tag === "Ui") return yield* runGui(outcome.command, io, commands);
+    if (outcome.command._tag === "Watch") return yield* watchCommand(commands.follower, name, outcome.format, io);
     if (outcome.command._tag !== "Synchronize" || outcome.command.mode !== "apply" || options?.fleetUpdate !== true) {
-      return yield* executeCommand(outcome.command);
+      return yield* executeCommand(outcome.command, commands);
     }
     // Scheduled invocation bookkeeping must include failed checks, not just the file run.
-    return yield* executeCommand(outcome.command, (synchronize, endpointOverride) => Effect.gen(function*() {
+    return yield* executeCommand(outcome.command, commands, (synchronize, endpointOverride) => Effect.gen(function*() {
       const started = yield* prepareFleetSync(root, { endpointOverride });
       fleetSync = started;
       if (started.restart) return { payload: null };
@@ -404,14 +492,18 @@ export const runCli = Effect.fn("runCli")(function*(
     Effect.match({
       onFailure: (failure) => ({
         command: name,
-        message: withFleetCheck(failure.message, failure.deferredFleetCheck),
+        message: failure.deferredFleetCheck === undefined
+          ? failure.message
+          : `${failure.message}\nFleet Update check deferred: ${failure.deferredFleetCheck}`,
         data: failure.details,
         code: failure.code,
         exitCode: exitCodeForFailure(failure.category),
       }),
       onSuccess: (data) => ({
         command: name,
-        message: withFleetCheck(`${name} completed`, fleetSync?.deferredCheck),
+        message: fleetSync?.deferredCheck === undefined
+          ? `${name} completed`
+          : `${name} completed\nFleet Update check deferred: ${fleetSync.deferredCheck}`,
         data,
         exitCode: CliExitCode.success,
       }),
