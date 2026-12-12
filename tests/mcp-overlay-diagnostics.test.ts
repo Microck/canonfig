@@ -20,9 +20,7 @@ import {
 import { TARGET_IDS, type TargetId } from "../src/projection/model.ts";
 import { synchronizeLocal } from "../src/projection/sync.ts";
 import { runDoctorProbes } from "../src/runtime/doctor.ts";
-import { scheduleManagerLayer } from "../src/schedule/schedule-manager.layer.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
-import { SynchronizationLive } from "../src/synchronization/synchronization.layer.ts";
 
 const projectRoot = resolve(import.meta.dirname, "..");
 const runtimeEntrypoint = resolve(projectRoot, "src/runtime/main.ts");
@@ -410,11 +408,7 @@ describe("end-to-end sync --plan and doctor MCP diagnostics", () => {
       environment: Object.entries(environment).map(([name, value]) => ({ name, value })),
       credentialDirectory: join(home, "credentials"),
     });
-    const layer = SynchronizationLive.pipe(
-      Layer.provideMerge(stateRepositoryLayer(statePath)),
-      Layer.provideMerge(machine),
-      Layer.provideMerge(scheduleManagerLayer.pipe(Layer.provide(machine))),
-    );
+    const layer = Layer.merge(stateRepositoryLayer(statePath), machine);
     return { root, home, folder, bin, statePath, environment, layer };
   };
 

@@ -1,24 +1,20 @@
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Layer, ManagedRuntime, Schema } from "effect";
+import { Effect, ManagedRuntime, Schema } from "effect";
 import { expect, it } from "vitest";
 import { fakeSsh, stopFakeSsh } from "../fixtures/tunnel-forwarder.ts";
 import { runCli } from "../../src/cli/cli.ts";
-import { SourceCommands } from "../../src/cli/source-commands.ts";
-import { FollowerCommands } from "../../src/cli/follower-commands.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
 import { requestFleetUpdate } from "../../src/enrollment/follower-client.ts";
 import { fleetPath, fleetSource, verifyFleetDirective, writeFleetRecord } from "../../src/enrollment/fleet-update.ts";
 import { finishFleetSync, followerFleetPath, prepareFleetSync } from "../../src/runtime/follower-fleet-update.ts";
 import { SignedFleetDirective, type FleetReport } from "../../src/domain/fleet-update.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Tunnel } from "../../src/enrollment/tunnel.service.ts";
-import { TunnelLive } from "../../src/enrollment/tunnel.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
+import { configureTunnel } from "../../src/enrollment/tunnel.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
-import { runtimeLayer } from "../../src/runtime/layers.ts";
+import { createRuntimeCommands, runtimeLayer } from "../../src/runtime/layers.ts";
 import { buildIdentity } from "../../src/runtime/build-identity.ts";
 
 it("admits all active enrolled followers immediately, binds directives to each identity, and halts on failure", async () => {
@@ -29,14 +25,15 @@ it("admits all active enrolled followers immediately, binds directives to each i
     environment: [{ name: "HOME", value: home }, { name: "PATH", value: join(home, "bin") }],
     credentialDirectory: join(home, "credentials"),
   });
-  const base = runtimeLayer({ statePath: join(folder, "state.sqlite") }, machine);
-  const runtime = ManagedRuntime.make(Layer.merge(base, EnrollmentLive.pipe(Layer.provide(base))));
+  const statePath = join(folder, "state.sqlite");
+  const runtime = ManagedRuntime.make(runtimeLayer({ statePath }, machine));
+  const commands = await runtime.runPromise(createRuntimeCommands({ statePath }));
   try {
-    await runtime.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.initialize()));
+    await runtime.runPromise(commands.source.initialize());
     writeFileSync(join(folder, "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "fleet", name: "Fleet" }, harnesses: [] }));
-    await runtime.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.publish({ reviewer: "fleet-test" })));
+    await runtime.runPromise(commands.source.publish({ reviewer: "fleet-test" }));
     const { enrollment, controller, revision } = await runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       const repository = yield* StateRepository;
       return {
         enrollment,
@@ -142,12 +139,13 @@ it("reports the published Source revision after a real follower projection conve
       environment: [{ name: "HOME", value: directory }, { name: "PATH", value: join(directory, "bin") }],
       credentialDirectory: join(directory, "credentials"),
     });
-    const base = runtimeLayer({ statePath: state }, machine);
-    return { directory, state, runtime: ManagedRuntime.make(Layer.merge(base, EnrollmentLive.pipe(Layer.provide(base)))) };
+    return { directory, state, runtime: ManagedRuntime.make(runtimeLayer({ statePath: state }, machine)) };
   };
   const source = machineRuntime("source");
   const follower = machineRuntime("follower");
-  mkdirSync(follower.directory);
+  mkdirSync(follower.directory, { recursive: true });
+  const sourceCommands = await source.runtime.runPromise(createRuntimeCommands({ statePath: source.state }));
+  const followerCommands = await follower.runtime.runPromise(createRuntimeCommands({ statePath: follower.state }));
   let close: (() => Promise<void>) | undefined;
   const tunnelDirectory = join(follower.directory, ".canonfig", "tunnel");
   const syncFromCli = async (scheduled = false) => {
@@ -159,17 +157,18 @@ it("reports the published Source revision after a real follower projection conve
         writeStderr: (text) => { output += text; },
         setExitCode: () => undefined,
       },
+      followerCommands,
       { fleetUpdate: true },
     ));
     return { exitCode, output };
   };
   try {
-    await source.runtime.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.initialize()));
+    await source.runtime.runPromise(sourceCommands.source.initialize());
     writeFileSync(join(source.directory, ".canonfig", "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "fleet-health", name: "Fleet health" }, harnesses: [] }));
     writeFileSync(join(source.directory, ".canonfig", "AGENTS.md"), "Published instructions.\n");
-    await source.runtime.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.publish({ reviewer: "fleet-test" })));
+    await source.runtime.runPromise(sourceCommands.source.publish({ reviewer: "fleet-test" }));
     const control = await source.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       const repository = yield* StateRepository;
       const controller = fleetSource({
         repository,
@@ -181,32 +180,29 @@ it("reports the published Source revision after a real follower projection conve
           tarball: "fixture-only",
         }),
       });
-      const server = yield* startSourceServer({ hostname: "127.0.0.1" }).pipe(Effect.provideService(Enrollment, { ...enrollment, ...controller }));
+      const server = yield* startSourceServer({ hostname: "127.0.0.1" }, { ...enrollment, ...controller });
       close = server.close;
       const credentials = yield* enrollment.sourceCredentials();
       if (process.platform !== "win32") {
-        yield* Effect.gen(function*() {
-          const tunnel = yield* Tunnel;
-          const sshExecutable = yield* Effect.promise(() => fakeSsh(follower.directory));
-          yield* tunnel.configureTunnel({
-            sshHost: "source.example",
-            sshPort: 22,
-            sshUser: "operator",
-            sshHostKey: `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`,
-            remoteHost: "127.0.0.1",
-            remotePort: Number(new URL(server.endpoint).port),
-            tlsFingerprint: credentials.material.tlsFingerprint,
-            sourceFingerprint: credentials.material.source.publicKeyFingerprint,
-            stateDirectory: tunnelDirectory,
-            sshExecutable,
-          });
-        }).pipe(Effect.provide(TunnelLive));
+        const sshExecutable = yield* Effect.promise(() => fakeSsh(follower.directory));
+        yield* configureTunnel({
+          sshHost: "source.example",
+          sshPort: 22,
+          sshUser: "operator",
+          sshHostKey: `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`,
+          remoteHost: "127.0.0.1",
+          remotePort: Number(new URL(server.endpoint).port),
+          tlsFingerprint: credentials.material.tlsFingerprint,
+          sourceFingerprint: credentials.material.source.publicKeyFingerprint,
+          stateDirectory: tunnelDirectory,
+          sshExecutable,
+        });
       }
       const invitation = yield* enrollment.createInvitation({ endpoint: server.endpoint, expiresInMilliseconds: 60_000 });
       return { controller, server, invitation, revision: (yield* repository.listRevisions())[0]! };
     }));
 
-    await follower.runtime.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.enroll({ invitation: control.invitation, followerName: "health", replace: false })));
+    await follower.runtime.runPromise(followerCommands.follower.enroll({ invitation: control.invitation, followerName: "health", replace: false }));
     const configuration = await follower.runtime.runPromise(Effect.flatMap(StateRepository, (repository) => repository.getFollowerSynchronizationConfiguration()));
     if (configuration === undefined) throw new Error("Follower enrollment missing");
 
@@ -244,7 +240,7 @@ it("reports the published Source revision after a real follower projection conve
     // Overlapping syncs: older finish must not overwrite a newer rollout attempt record.
     const first = new Date().toISOString();
     writeFleetRecord(followerFleetPath(follower.state), { signed: directive, startedAt: first, report: null, reported: false });
-    const sync = () => follower.runtime.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.synchronize({ mode: "apply", noInput: true })));
+    const sync = () => follower.runtime.runPromise(followerCommands.follower.synchronize({ mode: "apply", noInput: true }));
     await sync();
     const second = new Date().toISOString();
     writeFleetRecord(followerFleetPath(follower.state), { signed: directive, startedAt: second, report: null, reported: false });

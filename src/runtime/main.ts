@@ -255,8 +255,11 @@ if (early !== undefined) {
           });
         }
         return Effect.promise(() => import("./layers.ts")).pipe(
-          Effect.flatMap(({ runtimeLayer }) =>
-            runCli(invocation, nodeCliIo).pipe(Effect.provide(runtimeLayer()))
+          Effect.flatMap(({ createRuntimeCommands, runtimeLayer }) =>
+            createRuntimeCommands().pipe(
+              Effect.flatMap((commands) => runCli(invocation, nodeCliIo, commands)),
+              Effect.provide(runtimeLayer()),
+            )
           ),
           Effect.asVoid,
         );
@@ -271,8 +274,11 @@ if (early !== undefined) {
   if (outcome._tag === "Command") {
     await runMain((effect) =>
       effect.Effect.promise(() => import("./layers.ts")).pipe(
-        effect.Effect.flatMap(({ runtimeLayer }) =>
-          runCli(originalArguments, nodeCliIo, { fleetUpdate: true }).pipe(
+        effect.Effect.flatMap(({ createRuntimeCommands, runtimeLayer }) =>
+          createRuntimeCommands().pipe(
+            effect.Effect.flatMap((commands) =>
+              runCli(originalArguments, nodeCliIo, commands, { fleetUpdate: true })
+            ),
             // `source serve` is the one command that outlives its own effect:
             // it returns once the loopback server is listening and the process
             // must then stay up to serve. Waiting on the exit code rather than

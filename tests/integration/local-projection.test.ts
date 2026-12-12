@@ -29,7 +29,6 @@ import type { ConfigValue } from "../../src/domain/resource.ts";
 import { localProjectionFollower } from "../../src/domain/synchronization.ts";
 import { executeFolderScaffold, executeHarnessImport, planSourceFolder } from "../../src/setup/setup.folder.ts";
 import { withRunLock } from "../../src/synchronization/run-lock.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
 
 /**
  * Local projection end to end: a real temporary HOME, real SQLite and the
@@ -96,10 +95,7 @@ const machineLayer = (value: Fixture) =>
   });
 
 const layer = (value: Fixture, machine: Layer.Layer<MachineState> = machineLayer(value)) =>
-  SynchronizationLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(value.statePath)),
-    Layer.provideMerge(machine),
-  );
+  Layer.merge(stateRepositoryLayer(value.statePath), machine);
 
 const environmentOf = (value: Fixture) => (name: string) => value.environment[name];
 

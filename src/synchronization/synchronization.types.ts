@@ -26,7 +26,7 @@ import type {
 } from "../domain/resource.ts";
 import type { RecipeVersionPolicy } from "../domain/recipe-versions.ts";
 import type { AgentHarnessConfiguration } from "../agent/agent-resolution.types.ts";
-import type { AgentResolution } from "../agent/agent-resolution.service.ts";
+import type { AgentResolver } from "../agent/agent-resolution.ts";
 
 /** Transfer metadata is deliberately separate from a resource's Apply Policy. */
 export interface AvailableBlob {
@@ -284,7 +284,7 @@ export interface SynchronizationRunInput {
    * part of the persisted plan and is never consulted during planning.
    */
   readonly agent?: SynchronizationAgentConfiguration | undefined;
-  readonly agentResolution?: AgentResolution["Service"] | undefined;
+  readonly agentResolution?: AgentResolver | undefined;
   /** Called immediately before an action begins mutating disk for a resource. */
   readonly onMutationStarted?: ((resource: ResourceId) => void) | undefined;
 }

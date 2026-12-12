@@ -150,7 +150,7 @@ The sync exits 3 and the message names the step only you can take:
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| "another canonfig process (PID 48211) has been running 'sync --apply' for this follower since `<time>`; wait for it to finish, then retry. If PID 48211 is not a canonfig process, delete `<lock path>` and retry" | `sync --apply`, `restore`, and the edits of `overlay set`, `overlay remove`, `harnesses include`, and `harnesses exclude` run one at a time. Canonfig takes over a lock whose process has exited. | Wait for the other run to finish, for example a scheduled run. See the warning below before you delete the lock. |
+| "another canonfig process (PID 48211) has been running 'sync --apply' for this follower since `<time>`; wait for it to finish, then retry. If PID 48211 is not a canonfig process, delete `<lock path>` and retry" | `sync --apply`, `restore`, `harnesses include`, and `harnesses exclude` run one at a time. Canonfig takes over a lock whose process has exited. | Wait for the other run to finish, for example a scheduled run. See the warning below before you delete the lock. |
 | A resource shows `drift-conflict` | Follower Drift. | [Resolve Follower Drift](#resolve-follower-drift). |
 
 <Callout title="Check the PID before you delete the lock" type="warning">

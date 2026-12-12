@@ -35,7 +35,8 @@ import {
   TransportUnauthorizedError,
   type EnrollmentError,
 } from "./enrollment.errors.ts";
-import { Enrollment } from "./enrollment.service.ts";
+import { makeEnrollment, type EnrollmentService } from "./enrollment.ts";
+import type { StateRepository } from "../state/state-repository.service.ts";
 import {
   type AuthenticatedFollower,
   type EnrollFollowerResponse,
@@ -213,10 +214,11 @@ export const asEnrollmentError = (error: Error): EnrollmentError => {
 const startSourceServerScoped = (
   input: StartSourceServerInput,
   scope: Scope.Closeable,
+  enrollmentOverride?: EnrollmentService,
 ): Effect.Effect<
   SourceServerHandle,
   EnrollmentConfigurationError | CredentialStorageError | SourceCredentialMismatchError,
-  Enrollment | MachineState | Scope.Scope
+  MachineState | StateRepository | Scope.Scope
 > =>
   Effect.gen(function*() {
     const maximumMetadataBytes = input.maximumMetadataBytes ?? defaultMaximumMetadataBytes;
@@ -228,7 +230,7 @@ const startSourceServerScoped = (
         message: `maximumMetadataBytes must be a safe integer of at least ${defaultMaximumMetadataBytes} bytes, matching publication admission.`,
       });
     }
-    const enrollment = yield* Enrollment;
+    const enrollment = enrollmentOverride ?? (yield* makeEnrollment());
     const machine = yield* MachineState;
     // Verify the TLS key and certificate against the recorded fingerprint
     // before serving. Preserve the credential store's recovery text.
@@ -587,11 +589,12 @@ const startSourceServerScoped = (
 
 export const startSourceServer = (
   input: StartSourceServerInput = {},
+  enrollmentOverride?: EnrollmentService,
 ): Effect.Effect<SourceServerHandle,
   EnrollmentConfigurationError | CredentialStorageError | SourceCredentialMismatchError,
-  Enrollment | MachineState> => Effect.gen(function*() {
+  MachineState | StateRepository> => Effect.gen(function*() {
   const scope = yield* Scope.make();
-  return yield* startSourceServerScoped(input, scope).pipe(
+  return yield* startSourceServerScoped(input, scope, enrollmentOverride).pipe(
     Scope.provide(scope),
     Effect.onExit((exit) => Exit.isFailure(exit) ? Scope.close(scope, exit) : Effect.void),
   );

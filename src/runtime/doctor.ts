@@ -38,7 +38,7 @@ import {
   type MachineStateError,
 } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import { ScheduleManager } from "../schedule/schedule-manager.service.ts";
+import { makeScheduleManager, type ScheduleManagerService } from "../schedule/schedule-manager.ts";
 import {
   type SyncSchedule,
   unmanagedScheduleDetail,
@@ -484,7 +484,7 @@ const withTunnelEvidence = (
 };
 
 export const schedulerProbe = (
-  schedules: Pick<ScheduleManager["Service"], "status">,
+  schedules: Pick<ScheduleManagerService, "status">,
   input: Pick<DoctorInput, "schedule" | "unscheduledDetail" | "fires">,
 ): Effect.Effect<DoctorProbe, object> => {
   if (input.schedule === undefined) {
@@ -713,10 +713,10 @@ export const runDoctorProbes = Effect.fn("runDoctorProbes")(function*(
 ): Effect.fn.Return<
   DoctorReport,
   never,
-  MachineState | ScheduleManager | StateRepository
+  MachineState | StateRepository
 > {
   const machine = yield* MachineState;
-  const schedules = yield* ScheduleManager;
+  const schedules = yield* makeScheduleManager();
   const repository = yield* StateRepository;
   const timeout = input.timeoutMilliseconds;
   const mcpPerServerMilliseconds = Math.max(timeout, MCP_STARTUP_TIMEOUT_MILLISECONDS);

@@ -1,7 +1,7 @@
 import { installedBindingProblem, type InstalledSchedulerCommand } from "../machine/installed-scheduler-command.ts";
 import { userInfo } from "node:os";
 import { dirname } from "node:path";
-import { Clock, Effect, Layer, Schedule } from "effect";
+import { Clock, Effect, Schedule } from "effect";
 
 import { MachineState } from "../machine/machine-state.service.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
@@ -27,12 +27,44 @@ import {
   ScheduleRunTimeoutError,
   ScheduleVerificationError,
 } from "./schedule-manager.errors.ts";
-import { ScheduleManager } from "./schedule-manager.service.ts";
+export type ScheduleManagerService = {
+  readonly run: (
+    input?: RunScheduleInput,
+  ) => Effect.Effect<Exclude<ScheduledInvocation, { readonly _tag: "Running" }>, ScheduleManagerError, StateRepository>;
+  readonly install: (
+    input?: SetScheduleInput,
+  ) => Effect.Effect<ScheduleChange, ScheduleManagerError>;
+  readonly inspect: (
+    input?: SetScheduleInput,
+  ) => Effect.Effect<ScheduleStatus, ScheduleManagerError>;
+  readonly update: (
+    input?: SetScheduleInput,
+  ) => Effect.Effect<ScheduleChange, ScheduleManagerError>;
+  /** Post-apply convergence that never undoes an out-of-band disable or delete. */
+  readonly reconcile: (
+    input?: SetScheduleInput,
+  ) => Effect.Effect<ScheduleReconciliation, ScheduleManagerError>;
+  readonly status: (
+    input?: SetScheduleInput,
+  ) => Effect.Effect<ScheduleStatus, ScheduleManagerError>;
+  readonly snapshot: (
+    input?: SetScheduleInput,
+  ) => Effect.Effect<ScheduleSnapshot, ScheduleManagerError>;
+  readonly restore: (
+    input: SetScheduleInput | undefined,
+    snapshot: ScheduleSnapshot,
+  ) => Effect.Effect<void, ScheduleManagerError>;
+  readonly remove: (
+    input?: SetScheduleInput,
+  ) => Effect.Effect<RemoveScheduleResult, ScheduleManagerError>;
+};
+
 import {
   defaultScheduleRunTimeoutMilliseconds,
   type RunScheduleInput,
   defaultSyncSchedule,
   orderScheduleWeekdays,
+  type RemoveScheduleResult,
   type ScheduleChange,
   type ScheduleReconciliation,
   type ScheduleSnapshot,
@@ -305,10 +337,8 @@ export const snapshotsEqual = (
   return JSON.stringify(comparable(left)) === JSON.stringify(comparable(right));
 };
 
-export const scheduleManagerLayer: Layer.Layer<ScheduleManager, never, MachineState> =
-  Layer.effect(
-    ScheduleManager,
-    Effect.gen(function*() {
+export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, never, MachineState> =>
+  Effect.gen(function*() {
       const machine = yield* MachineState;
       const verifyCustomExecutable = (
         rawPath: string,
@@ -578,7 +608,7 @@ export const scheduleManagerLayer: Layer.Layer<ScheduleManager, never, MachineSt
         },
       );
 
-      return ScheduleManager.of({
+      return {
         run,
         install: upsert,
         inspect,
@@ -588,6 +618,5 @@ export const scheduleManagerLayer: Layer.Layer<ScheduleManager, never, MachineSt
         reconcile,
         status: inspect,
         remove,
-      });
-    }),
-  );
+      };
+    });

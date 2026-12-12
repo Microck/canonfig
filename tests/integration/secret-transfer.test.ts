@@ -12,19 +12,15 @@ import { Cause, Effect, Exit, Layer, ManagedRuntime, Redacted, Schema } from "ef
 import { afterEach, describe, expect, it } from "vitest";
 
 import { fakeSsh, freePort, stopFakeSsh } from "../fixtures/tunnel-forwarder.ts";
-import { FollowerCommands } from "../../src/cli/follower-commands.ts";
-import { SourceCommands } from "../../src/cli/source-commands.ts";
 import {
   CertificateFingerprint,
   CredentialReference,
   GroupName,
 } from "../../src/domain/brand.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import { enrollFollower } from "../../src/enrollment/follower-client.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
-import { TunnelLive } from "../../src/enrollment/tunnel.layer.ts";
-import { Tunnel } from "../../src/enrollment/tunnel.service.ts";
+import { configureTunnel } from "../../src/enrollment/tunnel.ts";
 import type {
   FollowerEnrollment,
   SourceServerHandle,
@@ -38,7 +34,7 @@ import {
 } from "../../src/machine/machine-state.errors.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
 import { windowsMachineStateLayer } from "../../src/machine/windows.layer.ts";
-import { runtimeLayer } from "../../src/runtime/layers.ts";
+import { createRuntimeCommands, runtimeLayer } from "../../src/runtime/layers.ts";
 import {
   applyTransferredSecrets,
   clearTransferredSecrets,
@@ -74,7 +70,7 @@ interface SourceRuntime {
     effect: Effect.Effect<
       Value,
       Failure,
-      Enrollment | MachineState | StateRepository
+      MachineState | StateRepository
     >,
   ) => Promise<Value>;
   readonly dispose: () => Promise<void>;
@@ -162,10 +158,7 @@ const fixture = (): Fixture => {
   const source = machineLayer(join(root, "source"));
   const follower = machineLayer(join(root, "follower"));
   const runtime = ManagedRuntime.make(
-    EnrollmentLive.pipe(
-      Layer.provideMerge(stateRepositoryLayer(join(root, "source.sqlite"))),
-      Layer.provideMerge(source.layer),
-    ),
+    Layer.merge(stateRepositoryLayer(join(root, "source.sqlite")), source.layer),
   );
   runtimes.push(runtime);
   return {
@@ -185,7 +178,7 @@ const start = async (
   hostname = "127.0.0.1",
 ): Promise<SourceServerHandle> => {
   await setup.runtime.runPromise(Effect.gen(function*() {
-    const enrollment = yield* Enrollment;
+    const enrollment = yield* makeEnrollment();
     yield* enrollment.initializeSource();
   }));
   const server = await setup.runtime.runPromise(startSourceServer({ hostname }));
@@ -199,7 +192,7 @@ const enroll = async (
   groups: ReadonlyArray<typeof GroupName.Type>,
 ): Promise<FollowerEnrollment> => {
   const invitation = await setup.runtime.runPromise(Effect.gen(function*() {
-    const enrollment = yield* Enrollment;
+    const enrollment = yield* makeEnrollment();
     return yield* enrollment.createInvitation({
       endpoint: server.endpoint,
       expiresInMilliseconds: 60_000,
@@ -319,19 +312,22 @@ describe("secure secret transfer", () => {
     "syncs shared secrets over an on-demand ephemeral SSH tunnel (drop mid-transfer: %s)",
     async (dropSecretTransfer) => {
       const setup = fixture();
-      const sourceLayer = runtimeLayer({ statePath: join(setup.sourceHome, ".canonfig", "state.sqlite") }, setup.sourceMachine);
-      const source = ManagedRuntime.make(Layer.merge(sourceLayer, EnrollmentLive.pipe(Layer.provide(sourceLayer))));
+      const sourceStatePath = join(setup.sourceHome, ".canonfig", "state.sqlite");
+      const source = ManagedRuntime.make(runtimeLayer({ statePath: sourceStatePath }, setup.sourceMachine));
       const followerFolder = join(setup.followerHome, ".canonfig");
-      const follower = ManagedRuntime.make(runtimeLayer({ statePath: join(followerFolder, "state.sqlite") }, setup.followerMachine));
+      const followerStatePath = join(followerFolder, "state.sqlite");
+      const follower = ManagedRuntime.make(runtimeLayer({ statePath: followerStatePath }, setup.followerMachine));
+      const sourceCommands = await source.runPromise(createRuntimeCommands({ statePath: sourceStatePath }));
+      const followerCommands = await follower.runPromise(createRuntimeCommands({ statePath: followerStatePath }));
       const tunnelDirectory = join(followerFolder, "tunnel");
       await mkdir(tunnelDirectory, { recursive: true });
       let server: SourceServerHandle | undefined;
       try {
         const sourceFolder = join(setup.sourceHome, ".canonfig");
-        await source.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.initialize()));
+        await source.runPromise(sourceCommands.source.initialize());
         await writeFile(join(sourceFolder, "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "secrets", name: "Secrets" }, harnesses: [] }));
         await writeFile(join(sourceFolder, "AGENTS.md"), "Published instructions.\n");
-        await source.runPromise(Effect.flatMap(SourceCommands, (commands) => commands.publish({ reviewer: "test" })));
+        await source.runPromise(sourceCommands.source.publish({ reviewer: "test" }));
         await source.runPromise(storeSecret("tunnel-token", "synthetic-shared-value"));
         const manifest = Schema.decodeUnknownSync(Schema.fromJsonString(SecretManifestReferenceSchema))(
           await readFile(join(sourceFolder, "secrets.json"), "utf8"),
@@ -340,7 +336,7 @@ describe("secure secret transfer", () => {
         if (reference === undefined) throw new Error("No shared credential was stored");
         let dropConnections = false;
         const { invitation } = await source.runPromise(Effect.gen(function*() {
-          const enrollment = yield* Enrollment;
+          const enrollment = yield* makeEnrollment();
           const machine = yield* MachineState;
           const credentials = yield* enrollment.sourceCredentials();
           const started = yield* startSourceServer({ hostname: "127.0.0.1" }).pipe(
@@ -354,25 +350,25 @@ describe("secure secret transfer", () => {
           );
           server = started;
           const sshExecutable = yield* Effect.promise(() => fakeSsh(tunnelDirectory));
-          const configured = yield* Effect.flatMap(Tunnel, (service) => service.configureTunnel({
+          const configured = yield* configureTunnel({
             sshHost: "source.example", sshPort: 22, sshUser: "operator",
             sshHostKey: `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`,
             remoteHost: "127.0.0.1", remotePort: Number(new URL(started.endpoint).port),
             tlsFingerprint: credentials.material.tlsFingerprint,
             sourceFingerprint: credentials.material.source.publicKeyFingerprint,
             stateDirectory: tunnelDirectory, sshExecutable,
-          })).pipe(Effect.provide(TunnelLive));
+          });
           expect(configured.configured).toBe(true);
           const invitation = yield* enrollment.createInvitation({
             endpoint: started.endpoint, expiresInMilliseconds: 60_000, groups: [group(SECRET_SHARE_GROUP)],
           });
           return { invitation };
         }));
-        await follower.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.enroll({ invitation, followerName: "Secret Follower", replace: false })));
+        await follower.runPromise(followerCommands.follower.enroll({ invitation, followerName: "Secret Follower", replace: false }));
         dropConnections = true;
         const receipt = { outcome: { outcome: "Converged" } };
-        const synchronized = await follower.runPromise(Effect.exit(Effect.flatMap(FollowerCommands, (commands) =>
-          commands.synchronize({ mode: "apply", noInput: true, scheduled: true }))));
+        const synchronized = await follower.runPromise(Effect.exit(
+          followerCommands.follower.synchronize({ mode: "apply", noInput: true, scheduled: true })));
         if (!dropSecretTransfer) {
           expect(synchronized).toMatchObject({ _tag: "Success", value: receipt });
           expect(await follower.runPromise(listSecrets())).toEqual([{ name: "tunnel-token", origin: "source" }]);
@@ -499,7 +495,7 @@ describe("secure secret transfer", () => {
     expect(await storedValue(setup, "revoked-token")).toBe("remove-me");
 
     await setup.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.updateFollowerGroups(enrolled.follower.id, []);
     }));
     const revoked = await runFollower(setup, fetchSharedSecrets({
@@ -529,7 +525,7 @@ describe("secure secret transfer", () => {
     await runFollower(setup, applyTransferredSecrets(fetched.payload));
 
     await setup.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.revokeFollower(enrolled.follower.id);
     }));
     await expect(

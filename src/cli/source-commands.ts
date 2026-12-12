@@ -1,4 +1,4 @@
-import { Context, Data, type Effect } from "effect";
+import { Data, type Effect } from "effect";
 
 import type { FleetStart } from "../domain/fleet-update.ts";
 import type {
@@ -84,7 +84,3 @@ export interface SourceCommandsService {
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
 }
 
-export class SourceCommands extends Context.Service<
-  SourceCommands,
-  SourceCommandsService
->()("canonfig/cli/SourceCommands") {}

@@ -1,10 +1,9 @@
 import { FleetStart } from "../../domain/fleet-update.ts";
 import { fileURLToPath } from "node:url";
 import { Effect, Schema } from "effect";
-import { isNestedCommandLauncher } from "../../agent/agent-resolution.service.ts";
+import { isNestedCommandLauncher } from "../../agent/agent-resolution.ts";
 import { agentHarnessOriginProblem } from "../../domain/agent-harness-bounds.ts";
-import { FollowerCommands } from "../../cli/follower-commands.ts";
-import { CliCommandFailure, SourceCommands, type CliPayload } from "../../cli/source-commands.ts";
+import { CliCommandFailure, type CliPayload } from "../../cli/source-commands.ts";
 import { sanitizeCliData } from "../../cli/render.ts";
 import { asJson as toJson } from "../../profile/profile-codec.ts";
 import { buildIdentity } from "../../runtime/build-identity.ts";
@@ -15,9 +14,7 @@ import {
   GuiAgentHarness, GuiAgentPolicy, type GuiAgentHarnessRead,
   GuiDoctorInput, GuiSourceServiceInput,
 } from "../contract/administration.ts";
-import { GuiQueries } from "../queries.ts";
-import { EmptyBody, commandFailure, failureBody, mutationRoute, queryRoute, type GuiRoute } from "../routing.ts";
-import { GuiOperations } from "../operations.ts";
+import { EmptyBody, commandFailure, failureBody, mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
 const report = (operation: Effect.Effect<CliPayload, CliCommandFailure>) => operation.pipe(
   Effect.map((value) => ({ report: toJson(value), error: null })),
@@ -37,15 +34,12 @@ const harnessResponse = (value: CliPayload) => {
 };
 
 export const administrationRoutes = (
+  { source, follower, queries, operations }: GuiRouteDependencies,
   onActivated: () => void,
   onDelivered: () => void,
   onSettled: () => void,
 ) => Effect.gen(function*() {
-  const source = yield* SourceCommands;
-  const follower = yield* FollowerCommands;
-  const queries = yield* GuiQueries;
   const repository = yield* StateRepository;
-  const operations = yield* GuiOperations;
   const sourceOnly = <A>(operation: Effect.Effect<A, CliCommandFailure>) => Effect.gen(function*() {
     if ((yield* queries.session()).role !== "source") return yield* new CliCommandFailure({
       category: "usage-or-configuration", message: "Source service settings require a Source Machine.",

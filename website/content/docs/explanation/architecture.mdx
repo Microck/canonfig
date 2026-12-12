@@ -190,10 +190,9 @@ filesystem and on its cache, and refuses the run when either is too small.
 | `~/.canonfig/state.sqlite` | Enrollment, published Profile Revisions (Source Machine), run records, Applied Resource Records, and the export and import journal |
 | `~/.canonfig/cache/` | Downloaded Profile Revision files, reused across runs |
 | `~/.canonfig/canonfig.log` | Command log: command name, time, duration, exit code |
-| `~/.canonfig/setup.json` | The `canonfig setup` plan, approval, and progress |
-| `~/.canonfig/tunnel/` | The managed SSH tunnel record |
-| `~/.canonfig/installers/` | Installer bindings for this machine |
-| Native credential store | Source Machine keys, the Follower Identity, and shared secrets |
+| `~/.canonfig/setup.json` | The `canonfig setup` plan and applied status |
+| `~/.canonfig/tunnel/` | The on-demand SSH tunnel record |
+| Private credential storage | Source Machine keys, the Follower Identity, and shared secrets (stored outside `~/.canonfig/`) |
 
 The user cache directory is `~/.cache` (or `$XDG_CACHE_HOME`) on Linux,
 `~/Library/Caches` on macOS, and `%LOCALAPPDATA%` on Windows.

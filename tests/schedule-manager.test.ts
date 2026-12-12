@@ -3,7 +3,7 @@ import { scheduledDefinitionReadiness } from "../src/runtime/readiness.ts";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -14,8 +14,11 @@ import type { SchedulerBackend, SchedulerInspection } from "../src/machine/machi
 import { windowsMachineStateLayer } from "../src/machine/windows.layer.ts";
 import { scheduleManagerContract } from "./contract/schedule-manager.contract.ts";
 import { ScheduleHumanActionRequiredError } from "../src/schedule/schedule-manager.errors.ts";
-import { scheduleManagerLayer, validateSchedule } from "../src/schedule/schedule-manager.layer.ts";
-import { ScheduleManager } from "../src/schedule/schedule-manager.service.ts";
+import {
+  makeScheduleManager,
+  validateSchedule,
+  type ScheduleManagerService,
+} from "../src/schedule/schedule-manager.ts";
 import {
   SyncScheduleSchema,
   desiredScheduleInput,
@@ -246,8 +249,8 @@ describe("Windows logged-on-only task status", () => {
       environment: windowsEnvironment,
       schedulerBackend: scheduler,
     });
-    return Effect.runPromise(Effect.flatMap(ScheduleManager, (manager) => manager.status(input)).pipe(
-      Effect.provide(scheduleManagerLayer.pipe(Layer.provide(machine))),
+    return Effect.runPromise(Effect.flatMap(makeScheduleManager(), (manager) => manager.status(input)).pipe(
+      Effect.provide(machine),
     ));
   };
 
@@ -379,10 +382,9 @@ exit 0
         { name: "CANONFIG_LOGINCTL", value: loginctl },
       ],
     });
-    const layer = scheduleManagerLayer.pipe(Layer.provide(machine));
     const run = <Value, Error>(
-      effect: (manager: ScheduleManager["Service"]) => Effect.Effect<Value, Error>,
-    ) => Effect.runPromise(Effect.flatMap(ScheduleManager, effect).pipe(Effect.provide(layer)));
+      effect: (manager: ScheduleManagerService) => Effect.Effect<Value, Error>,
+    ) => Effect.runPromise(Effect.flatMap(makeScheduleManager(), effect).pipe(Effect.provide(machine)));
     return { home, state, run, machine };
   };
   const input = { executable: linuxFixture, schedule: { kind: "daily", localTime: "04:00" } } as const;

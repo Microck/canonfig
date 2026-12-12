@@ -3,7 +3,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { Effect, Schema } from "effect";
-import { FollowerCommands } from "../../cli/follower-commands.ts";
 import { redactText } from "../../cli/redaction.ts";
 import { CliCommandFailure, type CliPayload } from "../../cli/source-commands.ts";
 import { RunId } from "../../domain/brand.ts";
@@ -18,8 +17,7 @@ import { rootContext } from "../../projection/plan.ts";
 import { listSnapshots } from "../../projection/takeover.ts";
 import { synchronizeSharedSecrets } from "../../secrets/secret-client.ts";
 import { listSecrets, storeSecret, removeSecret, type SecretTransferError } from "../../secrets/secret-store.ts";
-import { TunnelLive } from "../../enrollment/tunnel.layer.ts";
-import { Tunnel } from "../../enrollment/tunnel.service.ts";
+import { withTunnel } from "../../enrollment/tunnel.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
 import {
   GuiScheduleRequest, GuiSynchronizationResult, GuiHarnessRequest, GuiRestoreRequest,
@@ -27,9 +25,7 @@ import {
   GuiArchiveImportInput, GuiArchiveImportApply,
   type GuiLocalItem,
 } from "../contract/synchronization.ts";
-import { GuiOperations } from "../operations.ts";
-import { GuiQueries } from "../queries.ts";
-import { EmptyBody, commandFailure, maximumAuthoringBodyBytes, mutationRoute, queryRoute, type GuiRoute } from "../routing.ts";
+import { EmptyBody, commandFailure, maximumAuthoringBodyBytes, mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
 const invalid = (message: string) => new CliCommandFailure({ category: "usage-or-configuration", message });
 const printable = <Value>(value: Value): Schema.Json => Schema.decodeUnknownSync(Schema.Json)(JSON.parse(redactText(JSON.stringify(value))));
@@ -54,12 +50,9 @@ const privateRequest = (route: GuiRoute, message = "Invalid secret request. Supp
       : error)),
 });
 
-export const synchronizationRoutes = Effect.gen(function*() {
-  const commands = yield* FollowerCommands;
-  const queries = yield* GuiQueries;
+export const synchronizationRoutes = ({ follower: commands, queries, operations }: GuiRouteDependencies) => Effect.gen(function*() {
   const machine = yield* MachineState;
   const repository = yield* StateRepository;
-  const operations = yield* GuiOperations;
   const role = (allowed: ReadonlyArray<"source" | "follower" | "unconfigured">) => queries.session().pipe(
     Effect.flatMap((session) => allowed.includes(session.role)
       ? Effect.succeed(session)
@@ -189,18 +182,15 @@ export const synchronizationRoutes = Effect.gen(function*() {
       const configuration = yield* repository.getFollowerSynchronizationConfiguration().pipe(Effect.mapError(commandFailure));
       const stateFile = yield* repository.databaseFile().pipe(Effect.mapError(commandFailure));
       if (configuration === undefined) return yield* secrets(synchronizeSharedSecrets());
-      return yield* Effect.flatMap(Tunnel, (tunnel) =>
-        tunnel.withTunnel(
-          {
-            stateDirectory: join(dirname(stateFile), "tunnel"),
-            sourceEndpoint: configuration.source.endpoint,
-            tlsFingerprint: configuration.source.tlsFingerprint,
-            sourceFingerprint: configuration.source.signingFingerprint,
-          },
-          (endpoint) => secrets(synchronizeSharedSecrets(endpoint)),
-        )
+      return yield* withTunnel(
+        {
+          stateDirectory: join(dirname(stateFile), "tunnel"),
+          sourceEndpoint: configuration.source.endpoint,
+          tlsFingerprint: configuration.source.tlsFingerprint,
+          sourceFingerprint: configuration.source.signingFingerprint,
+        },
+        (endpoint) => secrets(synchronizeSharedSecrets(endpoint)),
       ).pipe(
-        Effect.provide(TunnelLive),
         Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)),
       );
     }))),

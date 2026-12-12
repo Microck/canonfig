@@ -10,9 +10,7 @@ import { describe, expect, it } from "vitest";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
 import { applySetup, establishSetupScope, planSetup, probeTools, runSetupPreflight, setupPlanDigest, setupStatus } from "../src/setup/setup.controller.ts";
-import { EnrollmentLive } from "../src/enrollment/enrollment.layer.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
-import type { Enrollment } from "../src/enrollment/enrollment.service.ts";
 import type { StateRepository } from "../src/state/state-repository.service.ts";
 import { executeHarnessImport, planSourceFolder, scaffoldProfile } from "../src/setup/setup.folder.ts";
 import {
@@ -164,7 +162,6 @@ describe("setup controller decisions", () => {
     try {
       const failure = await Effect.runPromise(applySetup(path, () => undefined, "stale").pipe(
         Effect.flip,
-        Effect.provide(EnrollmentLive),
         Effect.provide(stateRepositoryLayer(join(home, "state.sqlite"))),
         Effect.provide(linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }] })),
       ));
@@ -653,9 +650,8 @@ describe.runIf(process.platform === "linux")("Source harness selection and impor
     const test = fixture();
     const planPath = join(test.home, ".canonfig", "setup.json");
     const environment = (name: string) => name === "HOME" ? test.home : name === "PATH" ? join(test.home, "bin") : undefined;
-    const run = <A, E>(effect: Effect.Effect<A, E, MachineState | Enrollment | StateRepository>) =>
+    const run = <A, E>(effect: Effect.Effect<A, E, MachineState | StateRepository>) =>
       Effect.runPromise(effect.pipe(
-        Effect.provide(EnrollmentLive),
         Effect.provide(stateRepositoryLayer(join(test.home, ".canonfig", "state.sqlite"))),
         Effect.provide(linuxMachineStateLayer({
           environment: [{ name: "HOME", value: test.home }, { name: "PATH", value: join(test.home, "bin") }],

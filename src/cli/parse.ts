@@ -1,6 +1,6 @@
 import { Option, Schema } from "effect";
 
-import { isNestedCommandLauncher } from "../agent/agent-resolution.service.ts";
+import { isNestedCommandLauncher } from "../agent/agent-resolution.ts";
 import {
   AgentModelToken,
   AgentSecretBindingSchema,

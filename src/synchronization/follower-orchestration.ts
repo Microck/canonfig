@@ -1,19 +1,19 @@
 import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, sep } from "node:path";
 
-import { Effect, Option, Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { sourceEndpointUrl } from "../enrollment/tailnet.ts";
 
 import {
-  AgentResolution,
   executableAllowed,
   isNestedCommandLauncher,
+  makeAgentResolverWithSecrets,
   pathWithin,
-} from "../agent/agent-resolution.service.ts";
+  type AgentResolver,
+} from "../agent/agent-resolution.ts";
 import type { AgentResolutionOutcome } from "../agent/agent-resolution.types.ts";
 import {
   ContentDigest,
-  type FollowerId,
   parseSurfaceResourceId,
   ProfileId,
   ProfileRevisionId,
@@ -55,7 +55,7 @@ import {
   writeAdoptionReviews,
   type LocalSyncOptions,
 } from "../projection/sync.ts";
-import { ScheduleManager } from "../schedule/schedule-manager.service.ts";
+import { makeScheduleManager, type ScheduleManagerService } from "../schedule/schedule-manager.ts";
 import {
   desiredScheduleInput,
   scheduleAvailableDetail,
@@ -69,7 +69,6 @@ import {
   sha256Hex,
 } from "../profile/profile-codec.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
-import { Synchronization } from "./synchronization.service.ts";
 import { renderConfigDocument } from "./config-codec.ts";
 import {
   defaultLocalExecution,
@@ -710,7 +709,7 @@ const reconcileSchedule = Effect.fn(
 )(function*(
   configuration: FollowerSynchronizationConfiguration,
   scheduleDefault: RevisionMetadata["scheduleDefault"],
-  scheduleManager: ScheduleManager["Service"] | undefined,
+  scheduleManager: ScheduleManagerService | undefined,
 ): Effect.fn.Return<ScheduleSyncReport | undefined> {
   const override = configuration.scheduleOverride;
   // `schedule remove` already removed the job; anything there now is the user's.
@@ -784,6 +783,7 @@ export const resolveAgentTasks = Effect.fn("FollowerOrchestration.resolveAgentTa
     scheduled: boolean,
     signal?: AbortSignal,
     planning = false,
+    agentOverride?: AgentResolver,
   ) {
     const noResolutions: ReadonlyArray<AgentResolutionOutcome> = [];
     if (
@@ -819,7 +819,7 @@ export const resolveAgentTasks = Effect.fn("FollowerOrchestration.resolveAgentTa
         agentResolutions: noResolutions,
       };
     }
-    const agent = yield* AgentResolution;
+    const agent = agentOverride ?? (yield* makeAgentResolverWithSecrets());
     const resolutions: Array<AgentResolutionOutcome> = [];
     const replacements = new Map<string, "resolved" | "human">();
     const reasons = new Map<string, string>();
@@ -917,15 +917,17 @@ export const synchronizeFollower = Effect.fn(
   signal?: AbortSignal,
   scheduled = false,
   endpointOverride?: string,
+  overrides?: {
+    readonly agentResolution?: AgentResolver | undefined;
+    readonly scheduleManager?: ScheduleManagerService | null | undefined;
+  },
 ) {
   const repository = yield* StateRepository;
   const machine = yield* MachineState;
-  const agentResolution = Option.getOrUndefined(
-    yield* Effect.serviceOption(AgentResolution),
-  );
-  const scheduleManager = Option.getOrUndefined(
-    yield* Effect.serviceOption(ScheduleManager),
-  );
+  const agentResolution = overrides?.agentResolution ?? (yield* makeAgentResolverWithSecrets());
+  const scheduleManager = overrides?.scheduleManager === null
+    ? undefined
+    : overrides?.scheduleManager ?? (yield* makeScheduleManager());
   const configuration = yield* loadFollowerSynchronizationConfiguration(
     stateLocation,
   );
@@ -977,11 +979,12 @@ export const synchronizeFollower = Effect.fn(
       scheduled,
       signal,
       mode === "plan",
+      agentResolution,
     )
     : { plan: followerPlan.plan, agentResolutions: noAgentResolutions };
   const appliedAgentResolutions: Array<AgentResolutionOutcome> = [];
-  const journaledAgentResolution = mode === "apply" && agentResolution !== undefined
-    ? AgentResolution.of({
+  const journaledAgentResolution: AgentResolver | undefined = mode === "apply"
+    ? {
       resolve: (input) =>
         agentResolution.resolve(input).pipe(
           Effect.tap((outcome) =>
@@ -990,7 +993,7 @@ export const synchronizeFollower = Effect.fn(
             })
           ),
         ),
-    })
+    }
     : undefined;
   const base = {
     mode,

@@ -20,7 +20,6 @@ import {
   defaultScheduledInvocation,
   FollowerSynchronizationConfiguration,
 } from "../../src/synchronization/follower-sync-config.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
 
 /**
  * Hand-built archives that a Canonfig export never produces, imported with
@@ -114,10 +113,7 @@ const machine = (wrap: (base: Layer.Layer<MachineState>) => Layer.Layer<MachineS
     environment: [{ name: "HOME", value: home }, { name: "XDG_CACHE_HOME", value: join(home, ".cache") }],
     credentialDirectory: join(home, "credentials"),
   }));
-  const layer = SynchronizationLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(statePath)),
-    Layer.provideMerge(machineLayer),
-  );
+  const layer = Layer.merge(stateRepositoryLayer(statePath), machineLayer);
   const importing = (archive: string) =>
     Effect.runPromise(importLocal(statePath, archive, "apply", false, undefined).pipe(Effect.flip, Effect.provide(layer)));
   const withArchive = (bytes: Uint8Array) => {

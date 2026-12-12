@@ -20,9 +20,8 @@ import type { ProfileRevision } from "../src/domain/profile.ts";
 import type { ConfigValue } from "../src/domain/resource.ts";
 import { sourceTextEnd } from "../src/domain/text-composition.ts";
 import { InvalidPublicationInputError, PublicationSourceError } from "../src/profile/profile-catalog.errors.ts";
-import { profileCatalogLayer } from "../src/profile/profile-catalog.layer.ts";
-import { ProfileCatalog } from "../src/profile/profile-catalog.service.ts";
-import { compileFolder, compileReviewedFolder, type ProfileRevisionSigner } from "../src/profile/publication.ts";
+import { compileFolder, compileReviewedFolder, makePublication, type ProfileRevisionSigner } from "../src/profile/publication.ts";
+import { StateRepository } from "../src/state/state-repository.service.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { readAuthoringItems } from "../src/projection/authoring.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
@@ -121,21 +120,15 @@ const publishAt = (
   publishedAt = "2026-11-03T12:00:00Z",
 ): Promise<ProfileRevision> =>
   Effect.runPromise(Effect.gen(function*() {
-    const catalog = yield* ProfileCatalog;
-    return yield* catalog.publish({ folder: fixture.folder, reviewer: "reviewer@example.test", publishedAt });
-  }).pipe(
-    Effect.provide(profileCatalogLayer(signer)),
-    Effect.provide(stateRepositoryLayer(fixture.database)),
-  ));
+    const repository = yield* StateRepository;
+    return yield* makePublication(signer, repository).publish({ folder: fixture.folder, reviewer: "reviewer@example.test", publishedAt });
+  }).pipe(Effect.provide(stateRepositoryLayer(fixture.database))));
 
 const publishFailure = (fixture: Workspace, signer: ProfileRevisionSigner) =>
   Effect.runPromise(Effect.gen(function*() {
-    const catalog = yield* ProfileCatalog;
-    return yield* Effect.flip(catalog.publish({ folder: fixture.folder, reviewer: "reviewer@example.test", publishedAt: "2026-11-03T12:00:00Z" }));
-  }).pipe(
-    Effect.provide(profileCatalogLayer(signer)),
-    Effect.provide(stateRepositoryLayer(fixture.database)),
-  ));
+    const repository = yield* StateRepository;
+    return yield* Effect.flip(makePublication(signer, repository).publish({ folder: fixture.folder, reviewer: "reviewer@example.test", publishedAt: "2026-11-03T12:00:00Z" }));
+  }).pipe(Effect.provide(stateRepositoryLayer(fixture.database))));
 
 /** Rows publication would have written; a refused publish leaves all of them empty. */
 const persisted = (database: string) => {
@@ -386,9 +379,9 @@ describe("publishing the Canonical Folder", () => {
     const signing = makeSigner();
     const review = () => Effect.runPromise(compileFolder(fixture.folder)).then(({ encoded }) => encoded.digest);
     const publishReviewed = (reviewedDigest: string) => Effect.runPromise(Effect.gen(function*() {
-      const catalog = yield* ProfileCatalog;
-      return yield* Effect.result(catalog.publish({ folder: fixture.folder, reviewer: "reviewer@example.test", reviewedDigest, publishedAt: "2026-11-03T12:00:00Z" }));
-    }).pipe(Effect.provide(profileCatalogLayer(signing.signer)), Effect.provide(stateRepositoryLayer(fixture.database))));
+      const repository = yield* StateRepository;
+      return yield* Effect.result(makePublication(signing.signer, repository).publish({ folder: fixture.folder, reviewer: "reviewer@example.test", reviewedDigest, publishedAt: "2026-11-03T12:00:00Z" }));
+    }).pipe(Effect.provide(stateRepositoryLayer(fixture.database))));
 
     const reviewed = await review();
     write(join(fixture.folder, "AGENTS.md"), "# Edited after review\n");

@@ -1,4 +1,4 @@
-import { Context, type Effect } from "effect";
+import type { Effect } from "effect";
 
 import type {
   CliCommandFailure,
@@ -33,7 +33,3 @@ export interface SetupCommandsService {
   readonly status: () => Effect.Effect<CliPayload, CliCommandFailure>;
 }
 
-export class SetupCommands extends Context.Service<
-  SetupCommands,
-  SetupCommandsService
->()("canonfig/cli/SetupCommands") {}

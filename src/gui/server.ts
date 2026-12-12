@@ -11,8 +11,8 @@ import { Deferred, Effect, Schema } from "effect";
 import type { CliIo } from "../cli/cli.ts";
 import { CliCommandFailure } from "../cli/source-commands.ts";
 import { guiMutationHeader, guiMutationValue } from "./contract.ts";
-import { failureBody } from "./routing.ts";
-import { GuiOperations, makeGuiOperations } from "./operations.ts";
+import { failureBody, type GuiCommands, type GuiRouteDependencies } from "./routing.ts";
+import { makeGuiOperations } from "./operations.ts";
 import { sessionRoutes } from "./routes/session.ts";
 import { profileRoutes } from "./routes/profile.ts";
 import { enrollmentRoutes } from "./routes/enrollment.ts";
@@ -160,7 +160,7 @@ const serveAsset = async (root: string, pathname: string, request: IncomingMessa
 };
 
 /** The HTTP scope owns sockets and requests. */
-export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: CliIo) {
+export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: CliIo, commands: GuiCommands) {
   const tailnet = options.host === "tailnet"
     ? yield* detectTailnet().pipe(Effect.flatMap((report) => Effect.try({
       try: () => {
@@ -176,22 +176,26 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
   let installedRestartRequired = false;
   const updateSettled = () => { if (!installedRestartRequired) updating = false; };
   const operations = yield* makeGuiOperations();
+  const deps: GuiRouteDependencies = { ...commands, operations };
   // Area registration is complete here. Area owners only fill their own modules.
-  const routes = (yield* Effect.all([
-    sessionRoutes,
-    profileRoutes,
-    enrollmentRoutes,
-    synchronizationRoutes,
-    administrationRoutes(
-      () => {
-        installedRestartRequired = true;
-      },
-      () => {
-        Effect.runSync(Deferred.succeed(stopped, undefined));
-      },
-      updateSettled,
-    ),
-  ]).pipe(Effect.provideService(GuiOperations, operations))).flat();
+  const routes = [
+    ...sessionRoutes(deps),
+    ...(yield* Effect.all([
+      profileRoutes(deps),
+      enrollmentRoutes(deps),
+      synchronizationRoutes(deps),
+      administrationRoutes(
+        deps,
+        () => {
+          installedRestartRequired = true;
+        },
+        () => {
+          Effect.runSync(Deferred.succeed(stopped, undefined));
+        },
+        updateSettled,
+      ),
+    ])).flat(),
+  ];
   routes.push(operations.route);
   const root = yield* Effect.tryPromise({
     try: async () => {

@@ -9,8 +9,7 @@ import { Effect, Fiber, Layer, ManagedRuntime, Redacted, Schema } from "effect";
 import { parse as parseJsonc } from "jsonc-parser";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { AgentResolutionLive } from "../../src/agent/agent-resolution.layer.ts";
-import { AgentResolution } from "../../src/agent/agent-resolution.service.ts";
+import type { AgentResolver } from "../../src/agent/agent-resolution.ts";
 import { DeniedAgentCapabilityError } from "../../src/agent/agent-resolution.errors.ts";
 import {
   ActionId,
@@ -24,8 +23,7 @@ import {
 } from "../../src/domain/brand.ts";
 import type { ProfileRevision } from "../../src/domain/profile.ts";
 import type { ConfigValue } from "../../src/domain/resource.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import { enrollFollower } from "../../src/enrollment/follower-client.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
 import type { FollowerEnrollment, SourceServerHandle } from "../../src/enrollment/enrollment.types.ts";
@@ -37,8 +35,7 @@ import { adapterFor } from "../../src/projection/adapters/index.ts";
 import type { TargetId } from "../../src/projection/model.ts";
 import { canonicalJson, sha256Hex } from "../../src/profile/profile-codec.ts";
 import { makePublication, type ProfileRevisionSigner } from "../../src/profile/publication.ts";
-import { scheduleManagerLayer } from "../../src/schedule/schedule-manager.layer.ts";
-import { ScheduleManager } from "../../src/schedule/schedule-manager.service.ts";
+import { makeScheduleManager, type ScheduleManagerService } from "../../src/schedule/schedule-manager.ts";
 import { SyncScheduleSchema, type SyncSchedule } from "../../src/schedule/schedule-manager.types.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
@@ -51,7 +48,6 @@ import {
   synchronizeFollower,
 } from "../../src/synchronization/follower-orchestration.ts";
 import { parseConfigDocument } from "../../src/synchronization/config-codec.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
 import { followerConvergence } from "../../src/synchronization/run-status.ts";
 
 /**
@@ -131,7 +127,7 @@ interface SourceMachine {
   readonly folder: string;
   readonly server: SourceServerHandle;
   /** Run an effect against the Source's enrollment, machine and state. */
-  readonly run: <Value, Error>(effect: Effect.Effect<Value, Error, Enrollment | MachineState | StateRepository>) => Promise<Value>;
+  readonly run: <Value, Error>(effect: Effect.Effect<Value, Error, MachineState | StateRepository>) => Promise<Value>;
   /** `canonfig source publish`: compile and sign the folder as it is now. */
   readonly publish: () => Promise<ProfileRevision>;
 }
@@ -140,14 +136,14 @@ interface SourceMachine {
 const startSource = async (root: string, author: (folder: string) => void): Promise<SourceMachine> => {
   const folder = join(root, "source", "home", ".canonfig");
   author(folder);
-  const layer = EnrollmentLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(join(folder, "state.sqlite"))),
-    Layer.provideMerge(machineLayer(join(root, "source"))),
+  const layer = Layer.merge(
+    stateRepositoryLayer(join(folder, "state.sqlite")),
+    machineLayer(join(root, "source")),
   );
   const runtime = ManagedRuntime.make(layer);
   runtimes.push(runtime);
   const run: SourceMachine["run"] = (effect) => runtime.runPromise(effect);
-  const source = await run(Effect.flatMap(Enrollment, (enrollment) => enrollment.initializeSource()));
+  const source = await run(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.initializeSource()));
   // The signer `source publish` builds from the Source's enrolled signing key.
   const privateKey = createPrivateKey(Redacted.value(
     await run(Effect.flatMap(MachineState, (machine) => machine.loadCredential({ reference: source.signingKeyReference }))),
@@ -179,8 +175,6 @@ const startSource = async (root: string, author: (folder: string) => void): Prom
   return { folder, server, run, publish };
 };
 
-type MachineLayer = Layer.Layer<MachineState>;
-
 interface FollowerOptions {
   readonly name: string;
   readonly groups?: ReadonlyArray<string>;
@@ -189,8 +183,8 @@ interface FollowerOptions {
   /** More PATH entries after the follower's own `bin`. */
   readonly path?: ReadonlyArray<string>;
   readonly schedulerBackend?: SchedulerBackend;
-  /** The ScheduleManager a sync reconciles through; none skips schedule reconciliation. */
-  readonly schedules?: (machine: MachineLayer) => Layer.Layer<ScheduleManager>;
+  /** The ScheduleManager a sync reconciles through; true uses the real manager, none skips schedule reconciliation. */
+  readonly schedules?: true | ScheduleManagerService;
   /** Follower-owned settings saved with the enrollment configuration. */
   readonly configuration?: Partial<FollowerSynchronizationConfiguration>;
 }
@@ -213,7 +207,7 @@ const enroll = async (root: string, source: SourceMachine, options: FollowerOpti
     write(join(bin, adapterFor(harness).descriptor.executables[0]!), "#!/bin/sh\nexit 0\n", 0o755);
   }
   const machine = machineLayer(machineRoot, { path: options.path, schedulerBackend: options.schedulerBackend });
-  const invitation = await source.run(Effect.flatMap(Enrollment, (enrollment) => enrollment.createInvitation({
+  const invitation = await source.run(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.createInvitation({
     endpoint: source.server.endpoint,
     expiresInMilliseconds: 60_000,
     groups: options.groups?.map((group) => decode(GroupName)(group)),
@@ -255,19 +249,25 @@ const enroll = async (root: string, source: SourceMachine, options: FollowerOpti
       });
     }));
   await configure();
-  const application = Layer.mergeAll(
-    repository,
-    machine,
-    AgentResolutionLive,
-    SynchronizationLive.pipe(Layer.provide(Layer.merge(repository, machine))),
-  );
-  const schedules = options.schedules?.(machine);
-  const sync = (mode: "plan" | "apply") => {
-    const synchronized = synchronizeFollower(state, mode, { environment: () => undefined, noBackup: false });
-    return Effect.runPromise(schedules === undefined
-      ? synchronized.pipe(Effect.provide(application))
-      : synchronized.pipe(Effect.provide(Layer.merge(application, schedules))));
-  };
+  const application = Layer.merge(repository, machine);
+  const scheduleOverride: ScheduleManagerService | null | undefined =
+    options.schedules === undefined
+      ? null
+      : options.schedules === true
+      ? undefined
+      : options.schedules;
+  const sync = (mode: "plan" | "apply") =>
+    Effect.runPromise(
+      synchronizeFollower(
+        state,
+        mode,
+        { environment: () => undefined, noBackup: false },
+        undefined,
+        false,
+        undefined,
+        { scheduleManager: scheduleOverride },
+      ).pipe(Effect.provide(application)),
+    );
   // Only a plan-mode run carries `plan`.
   const plan = async () => {
     const planned = await sync("plan");
@@ -275,7 +275,7 @@ const enroll = async (root: string, source: SourceMachine, options: FollowerOpti
     return planned;
   };
   return {
-    home, bin, folder, state, machine, application, schedules, enrolled, follower,
+    home, bin, folder, state, machine, application, enrolled, follower,
     configure, withRepository, plan, apply: () => sync("apply"),
   };
 };
@@ -591,11 +591,11 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     const follower = await enroll(root, source, {
       name: "Schedule follower",
       schedulerBackend: scheduler,
-      schedules: (machine) => scheduleManagerLayer.pipe(Layer.provide(machine)),
+      schedules: true,
       configuration: { scheduleOverride: { kind: "schedule", schedule: operatorSchedule } },
     });
-    const withSchedules = <Value, Error>(effect: Effect.Effect<Value, Error, ScheduleManager>) =>
-      Effect.runPromise(effect.pipe(Effect.provide(follower.schedules!)));
+    const withSchedules = <Value, Error>(effect: (manager: ScheduleManagerService) => Effect.Effect<Value, Error>) =>
+      Effect.runPromise(Effect.flatMap(makeScheduleManager(), effect).pipe(Effect.provide(follower.machine)));
     // The job as an earlier renderer bound it: the operator's cadence, but a
     // binding the current renderer no longer produces. The stale executable
     // is a real probe-passing script: the set-time probe runs `<executable>
@@ -603,9 +603,9 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     // refuse install instead of seeding the stale job (Microck/canonfig#132).
     const staleExecutable = join(follower.bin, "old-canonfig");
     write(staleExecutable, "#!/bin/sh\nexit 0\n", 0o755);
-    await withSchedules(Effect.flatMap(ScheduleManager, (manager) => manager.install({ schedule: operatorSchedule, executable: staleExecutable })));
+    await withSchedules((manager) => manager.install({ schedule: operatorSchedule, executable: staleExecutable }));
     const staleJob = installedJob!;
-    const status = () => withSchedules(Effect.flatMap(ScheduleManager, (manager) => manager.status({ schedule: operatorSchedule })));
+    const status = () => withSchedules((manager) => manager.status({ schedule: operatorSchedule }));
     const drifted = await status();
     expect(drifted.state).toBe("drifted");
 
@@ -648,11 +648,11 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     const follower = await enroll(root, source, {
       name: "Consent follower",
       schedulerBackend: scheduler,
-      schedules: (machine) => scheduleManagerLayer.pipe(Layer.provide(machine)),
+      schedules: true,
     });
-    const installDefault = () => Effect.runPromise(Effect.flatMap(ScheduleManager, (manager) => manager.install({
+    const installDefault = () => Effect.runPromise(Effect.flatMap(makeScheduleManager(), (manager) => manager.install({
       schedule: { kind: "daily", localTime: "04:30" },
-    })).pipe(Effect.provide(follower.schedules!)));
+    })).pipe(Effect.provide(follower.machine)));
 
     // CF-47: the follower never ran `schedule set`, so the default is only offered.
     expect((await follower.plan()).schedule).toMatchObject({ action: "available" });
@@ -767,7 +767,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
       scheduledInvocation: defaultScheduledInvocation,
       updatedAt: "2026-08-16T00:00:01Z",
     });
-    const recordingAgent = AgentResolution.of({
+    const recordingAgent: AgentResolver = {
       resolve: (input) => Effect.succeed({
         outcome: "applied" as const,
         task: input.task,
@@ -790,11 +790,9 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
           matched: true,
         },
       }),
-    });
+    };
     const applied = await Effect.runPromise(
-      resolveAgentTasks(baseConfiguration, plan, false).pipe(
-        Effect.provideService(AgentResolution, recordingAgent),
-      ),
+      resolveAgentTasks(baseConfiguration, plan, false, undefined, false, recordingAgent),
     );
     expect(applied.plan.actions[0]).toMatchObject({
       kind: "no-op",
@@ -810,7 +808,10 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
         },
         plan,
         true,
-      ).pipe(Effect.provideService(AgentResolution, recordingAgent)),
+        undefined,
+        false,
+        recordingAgent,
+      ),
     );
     expect(missingHarness.plan.actions[0]).toMatchObject({
       kind: "human-action",
@@ -837,7 +838,10 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
         },
         plan,
         true,
-      ).pipe(Effect.provideService(AgentResolution, recordingAgent)),
+        undefined,
+        false,
+        recordingAgent,
+      ),
     );
     expect(launcherClassified.plan.actions[0]).toMatchObject({
       kind: "human-action",
@@ -852,7 +856,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     // used to compute this and discard it, so the agent task showed unchanged
     // with an empty agentResolutions and no reason at all, while the same
     // failure during apply ended the run.
-    const refusingAgent = AgentResolution.of({
+    const refusingAgent: AgentResolver = {
       resolve: () =>
         Effect.fail(
           new DeniedAgentCapabilityError({
@@ -860,11 +864,9 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
             value: "/tmp/canonfig-agent",
           }),
         ),
-    });
+    };
     const refused = await Effect.runPromise(
-      resolveAgentTasks(baseConfiguration, plan, false, undefined, true).pipe(
-        Effect.provideService(AgentResolution, refusingAgent),
-      ),
+      resolveAgentTasks(baseConfiguration, plan, false, undefined, true, refusingAgent),
     );
     expect(refused.agentResolutions).toEqual([
       expect.objectContaining({
@@ -912,7 +914,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     };
     // A fixture ScheduleManager holding one job that exists without any
     // decision of this follower.
-    const profileScheduleManager = ScheduleManager.of({
+    const profileScheduleManager: ScheduleManagerService = {
       install: () => Effect.die("unused"),
       run: () => Effect.die("unused"),
       inspect: () => Effect.die("unused"),
@@ -957,11 +959,11 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
         profileSchedule = undefined;
         return { change: "removed" as const };
       }),
-    });
+    };
     const follower = await enroll(root, source, {
       name: "Production follower",
       harnesses: ["claude-code"],
-      schedules: () => Layer.succeed(ScheduleManager, profileScheduleManager),
+      schedules: profileScheduleManager,
     });
     const { folder, home } = follower;
     expect(follower.enrolled.authorizedProfiles?.map((entry) => entry.profileId)).toEqual([profileId]);
@@ -1010,7 +1012,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
 
     // Joining `alpha` widens the view of the same revision: only the new
     // grouped blobs are written into the local cache.
-    await source.run(Effect.flatMap(Enrollment, (enrollment) =>
+    await source.run(Effect.flatMap(makeEnrollment(), (enrollment) =>
       enrollment.updateFollowerGroups(follower.follower.id, [decode(GroupName)("alpha")])
     ));
     const alphaViewSync = await follower.apply();
@@ -1023,7 +1025,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(read(join(folder, "rules", "alpha-only.md"))).toBe("alpha-only content\n");
     expect(read(join(home, ".claude", "rules", "alpha-only.md"))).toContain("alpha-only content");
 
-    await source.run(Effect.flatMap(Enrollment, (enrollment) => enrollment.updateFollowerGroups(follower.follower.id, [])));
+    await source.run(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.updateFollowerGroups(follower.follower.id, [])));
     const publicViewAgain = await follower.apply();
     expect(publicViewAgain).toMatchObject({
       revision: revision.id,
@@ -1073,7 +1075,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(read(join(folder, "AGENTS.md"))).toBe("local drift\n");
     expect(read(join(home, ".claude", "CLAUDE.md"))).toContain("canonical follower content");
 
-    await source.run(Effect.flatMap(Enrollment, (enrollment) => enrollment.revokeFollower(follower.follower.id)));
+    await source.run(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.revokeFollower(follower.follower.id)));
     const revoked = await Effect.runPromise(Effect.flip(
       synchronizeFollower(follower.state, "apply", { environment: () => undefined, noBackup: false })
         .pipe(Effect.provide(follower.application)),
@@ -1235,8 +1237,6 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
         Effect.provide(Layer.mergeAll(
           repository,
           failing,
-          AgentResolutionLive,
-          SynchronizationLive.pipe(Layer.provide(Layer.merge(repository, failing))),
         )),
       ),
     );

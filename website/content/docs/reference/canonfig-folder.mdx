@@ -25,7 +25,7 @@ in each harness is in the [harness reference](/docs/reference/harnesses).
   local/                  this machine's own items, never published
   .backups/               takeover snapshots
   .runtime/               the generated hook runner
-  state.sqlite  setup.json  canonfig.log  installers/  skills-sources.json  tunnel/  cache/
+  state.sqlite  setup.json  canonfig.log  skills-sources.json  tunnel/  cache/
 ```
 
 The first eight entries are the **authoring allowlist**. Publication reads only
@@ -47,7 +47,6 @@ it.
 | `state.sqlite` | No | Enrollment, Profile Revisions, run journal, Applied Resource Records, and the export and import journal. |
 | `setup.json` | No | The `canonfig setup` plan and apply results. |
 | `canonfig.log` | No | The command log. |
-| `installers/` | No | Installer bindings. |
 | `skills-sources.json` | No | Where tracked upstream skills came from. |
 | `tunnel/`, `cache/` | No | The managed SSH tunnel record and downloaded revision files. |
 
