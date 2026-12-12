@@ -180,7 +180,7 @@ describe("Canonfig foundation CLI", () => {
   it("renders the package version with a successful outcome", () => {
     expect(evaluateCli(["--version"])).toEqual({
       _tag: "Version",
-      text: "7.11.0",
+      text: "8.0.0",
       exitCode: 0,
     });
   });
@@ -208,7 +208,7 @@ describe("Canonfig foundation CLI", () => {
     expect(help.stdout).toContain("Usage: canonfig");
     expect(help.stderr).toBe("");
     expect(version.status).toBe(0);
-    expect(version.stdout.trim()).toBe("7.11.0");
+    expect(version.stdout.trim()).toBe("8.0.0");
     expect(version.stderr).toBe("");
   }, 60_000);
 
