@@ -2,7 +2,11 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
-## Unreleased
+## v8.0.0 - 2026-12-12
+
+### Upgrading from v7.x
+
+- Canonfig now uses local SQLite state format 10 alongside v2 fleet sidecars (`state.sqlite.fleet-update.v2.json`, `state.sqlite.fleet-follower.v2.json`) and v3 on-demand tunnel configuration, refusing earlier state databases at startup until users finish or recover any unfinished runs on v7.11.0, move `~/.canonfig/state.sqlite` aside, and run `canonfig setup plan` (or enroll the Follower again with a new invitation).
 
 ### Two-Phase Setup and Simplified Local Overrides
 
@@ -15,7 +19,6 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Replaced the persistent supervised SSH tunnel daemon (`canonfig tunnel start|stop`) with an ephemeral on-demand SSH tunnel (`canonfig tunnel configure|status|remove`) that allocates a free loopback port per command and tears down cleanly when finished.
 - Unified standalone updates under `canonfig update` (`status|check|apply|preflight`) with automatic npm discovery and a single updater lock, removing `canonfig self-update`, `enable|disable|auto`, `--npm-cli`, `--confirm-idle`, reader leases, and Sigstore verification.
 - Simplified `canonfig source update` so all active enrolled followers update on their next `sync --apply` without a canary queue or 1-hour admission deadline.
-- Canonfig now uses local SQLite state format 10 alongside v2 fleet sidecars (`state.sqlite.fleet-update.v2.json`, `state.sqlite.fleet-follower.v2.json`) and v3 on-demand tunnel configuration.
 
 ### Credentials and Platform Runtime
 
@@ -26,14 +29,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 - Synchronization now relies on atomic writes, per-action Applied Resource Record commits, and Takeover Snapshots instead of a crash-recoverable rollback journal, removing `canonfig recover`, `canonfig abandon`, `/api/recovery`, and rollback staging caches.
 - Follower revision fetches now download signed revision bundles directly from `GET /v1/transport/revisions/:id` bounded by `maximumBundleBytes`, removing the chunked binary `/blobs/:id` HTTP range protocol, blob transfer checkpoints, and transfer progress reporting.
-- Canonfig now uses local SQLite state format 9 after dropping the action journal and multi-phase run lifecycle columns.
 
 ### Tool Installation, Agent Policy, and MCP Check
 
 - Tool installation now delegates directly to `npm`, `pnpm`, `bun`, `uv`, `cargo`, `brew`, `winget`, and `apt` on `PATH` and resolves Windows `npm.cmd`/`pnpm.cmd` shims to `node.exe` automatically, removing `canonfig installer`, the browser Installers view, custom npm tarball downloading, `uv` staging venvs, and `mcp-qualification` receipts.
 - Configuration Agent execution now enforces coarse executable, path, origin, and capability bounds alongside non-interactive, script-safe package-manager environment flags and independent verification, replacing per-CLI flag-grammar parsers and `requirements.txt` parsers.
 - `canonfig mcp check` now inherits the current session environment for stdio MCP servers instead of filtering against a hardcoded Codex environment variable list.
-- Canonfig now uses local SQLite state format 8 after removing qualified-tool ownership and MCP qualification receipt storage, refusing format-7 databases at startup until users finish or recover unfinished runs with the previous build, move `~/.canonfig/state.sqlite` aside, and run setup again.
 
 ### Hooks
 
