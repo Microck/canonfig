@@ -193,14 +193,10 @@ const summarizeCompletionReceipt = (receipt: PayloadRecord | undefined, outline:
       `  build: ${textOf(build.packageVersion) ?? "unknown"} (${textOf(build.identity) ?? "unknown"}, state format ${textOf(build.stateFormat) ?? "unknown"})`,
     );
   }
-  const qualifications = receipt.mcpQualifications;
-  if (isList(qualifications) && qualifications.length > 0) {
-    outlineValue(outline, "  ", "MCP qualifications: ", qualifications, 2);
-  }
   outlineRest(
     outline,
     receipt,
-    [...receiptOrder, "revision", "secondRunNoOp", "build", "mcpQualifications"],
+    [...receiptOrder, "revision", "secondRunNoOp", "build"],
     "  ",
   );
 };

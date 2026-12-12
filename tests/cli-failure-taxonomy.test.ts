@@ -109,7 +109,6 @@ it("pins the classified error tags exposed in CLI JSON", () => {
       "NativeServiceConfigurationError",
       "NativeServiceManagerError",
       "NativeServiceVerificationError",
-      "NpmArtifactError",
       "PathTooLongError",
       "PlannerConflictingResourcePathError",
       "PlannerDependencyCycleError",

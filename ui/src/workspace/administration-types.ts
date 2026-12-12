@@ -1,7 +1,7 @@
 import { failingDetailPrefix, warningDetailPrefix, type FleetUpdate } from "../../../src/domain/fleet-update";
 import type { Schema } from "effect";
 import type { UpdateLifecycle } from "./live/self-update";
-import type { GuiAgentHarness, GuiAgentPolicy, GuiInstallerMethod, GuiSourceServiceStatus, GuiSelfUpdateCheck, GuiSelfUpdateStatus, GuiSelfUpdateProgress } from "../../../src/gui/contract/administration";
+import type { GuiAgentHarness, GuiAgentPolicy, GuiSourceServiceStatus, GuiSelfUpdateCheck, GuiSelfUpdateStatus, GuiSelfUpdateProgress } from "../../../src/gui/contract/administration";
 import type { GuiRequestError } from "../gui-client";
 
 export interface AdministrationResource<T> {
@@ -10,12 +10,6 @@ export interface AdministrationResource<T> {
   busy: boolean;
   error: GuiRequestError | null;
   reload: () => void;
-}
-
-export interface InstallerChoice {
-  method: typeof GuiInstallerMethod.Type;
-  executable: string;
-  arguments: readonly string[];
 }
 
 interface HarnessBounds {
@@ -107,18 +101,6 @@ export interface AdministrationSlice {
     saveState: PolicySave;
     save: (policy: SavedPolicy) => Promise<boolean>;
     harnessLabels: Readonly<Record<string, string>>;
-  };
-  installers: AdministrationResource<readonly {
-    name: string; path: string; status: "bound" | "not on this platform"; arguments: readonly string[];
-  }[]> & {
-    checking: string | null;
-    checked: string | null;
-    /** Unbound methods whose executable PATH provides, ready to add in one click. */
-    detected: readonly InstallerChoice[];
-    check: (method: string) => void;
-    /** Records a binding after the same --version check `canonfig installer set` runs; resolves true on success. */
-    add: (choice: InstallerChoice) => Promise<boolean>;
-    remove: (method: string) => void;
   };
   doctor: AdministrationResource<readonly DoctorCheck[]> & {
     status: string | null;

@@ -1008,7 +1008,7 @@ it("routes an explicit plan digest and the global noninteractive flag", () => {
     .toMatchObject({ command: { configuration: { arguments: ["--"] } } });
 });
 
-it.each(["skills", "secrets", "installer", "self-update", "report-issue"])("answers %s JSON help in the entrypoint", (area) => {
+it.each(["skills", "secrets", "self-update", "report-issue"])("answers %s JSON help in the entrypoint", (area) => {
   const home = mkdtempSync(join(tmpdir(), "canonfig-help-"));
   try {
     const check = spawnSync(process.execPath, ["--import", "tsx", "src/runtime/main.ts", "--no-input", area, "--help", "--json"], {

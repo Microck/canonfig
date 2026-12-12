@@ -11,7 +11,6 @@ import { Schema } from "effect";
 import { request, type WorkspaceBackend } from "../gui-client";
 import { GuiOperation, GuiSession, GuiStatus } from "../../../src/gui/contract";
 import { GuiSkillSelection, GuiSkillUpdate, type GuiSkillCheck } from "../../../src/gui/contract/profile";
-import { installerMethods } from "../../../src/domain/installer-method";
 import { useWorkspace } from "../workspace/store";
 import { navigate, useAppRoute } from "../workspace/routes";
 
@@ -26,7 +25,7 @@ const { RevisionsView, SecretsView } = await import("../workspace/source");
 const { FollowerOperationEvidence } = await import("../workspace/follower-evidence");
 const { SetupJournal } = await import("../onboarding/enrollment-controller");
 const { TooltipProvider } = await import("../components/ui/tooltip");
-const { AgentPolicyView, InstallersView, VersionView } = await import("../workspace/settings");
+const { AgentPolicyView, VersionView } = await import("../workspace/settings");
 after(async () => { await GlobalRegistrator.unregister(); });
 
 function Probe() {
@@ -71,7 +70,6 @@ function Fixture({ backend, session }: { backend: WorkspaceBackend; session: Gui
     {route.view === "secrets" && <SecretsView />}
     {route.view === "revisions" && <RevisionsView />}
     {route.view === "agent" && <AgentPolicyView />}
-    {route.view === "installers" && <InstallersView />}
     {route.view === "version" && <VersionView />}
     {route.view === "sync" ? <SyncView /> : route.role === "follower" && <FollowerOperationEvidence />}
   </LiveWorkspaceProvider></TooltipProvider>;
@@ -779,26 +777,6 @@ it("a failed harness save retains the committed policy as an explicit partial su
     assert.equal(app.container.textContent?.split("Policy saved. Harness has not been saved.").length, 2);
     assert.equal(app.container.querySelector('[data-testid="policy"]')?.textContent, "agent-propose");
   } finally { await app.close(); }
-});
-
-it("offers the domain installer methods in Settings", async () => {
-  const app = await fixture("/source/settings/installers", {
-    ...sourceResponses(),
-    "/api/installers": { bindings: [], detected: [] },
-  });
-  try {
-    await until(() => app.container.textContent?.includes("No installers set up") === true, "Installers did not load");
-    await click("Add installer");
-    const trigger = document.querySelector("#installer-method");
-    assert.ok(trigger);
-    await act(async () => {
-      trigger.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-    });
-    const choices = [...document.querySelectorAll('[role="option"]')].map((option) => option.textContent);
-    assert.deepEqual(choices, installerMethods);
-  } finally {
-    await app.close();
-  }
 });
 
 it("reviews and saves complete harness bounds while deterministic-only stays selected", async () => {

@@ -131,18 +131,7 @@ const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine
       process.platform === "win32" ? undefined : 0o755,
     );
   }
-  // Windows has no npm Canonfig can run from PATH: npm.cmd needs a shell. A
-  // Windows operator binds npm to Node and npm-cli.js instead, and this is
-  // the document `canonfig installer set npm` records for that binding.
-  if (process.platform === "win32") {
-    write(resolve(home, ".canonfig", "installers", "npm.json"), `${JSON.stringify({
-      schema: "canonfig.installer/v1",
-      method: "npm",
-      platform: "windows",
-      executable: process.execPath,
-      arguments: [npmCli!],
-    })}\n`);
-  }
+  // Windows npm is exposed in fixtureBin alongside node.exe and node_modules/npm.
   // A systemd user manager of this machine's own: enabling the timer writes a
   // marker that `show` then reports. Canonfig runs systemctl with no
   // environment, not even PATH, so the script names the marker by absolute
@@ -511,11 +500,20 @@ esac
 `, 0o700);
   write(failingSystemctl, "#!/bin/sh\nexit 42\n", 0o700);
   // The real node and npm, as every follower's tools see them. npm also makes
-  // the doctor's package-manager probe pass; on Windows each machine binds it
-  // instead (`machine`).
+  // the doctor's package-manager probe pass. On Windows, expose npm.cmd next
+  // to node.exe and node_modules/npm so resolveInstallerInvocation unwraps it
+  // directly to node.exe + npm-cli.js without a shell.
   symlinkSync(process.execPath, resolve(fixtureBin, executableName("node")));
   if (process.platform !== "win32") {
     symlinkSync(resolve(dirname(process.execPath), "npm"), resolve(fixtureBin, "npm"));
+  } else if (npmCli !== undefined) {
+    write(resolve(fixtureBin, "npm.cmd"), "@echo off\r\n");
+    mkdirSync(resolve(fixtureBin, "node_modules"), { recursive: true });
+    symlinkSync(
+      dirname(dirname(npmCli)),
+      resolve(fixtureBin, "node_modules", "npm"),
+      "junction",
+    );
   }
   // The `probe` tool verifies like node, except that while the crash marker
   // is armed (not empty) it disarms it and kills the canonfig process

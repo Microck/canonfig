@@ -4,7 +4,7 @@ import { Effect, Option, Schema } from "effect";
 
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { MachinePath, ProcessEnvironmentEntry } from "../machine/machine-state.types.ts";
-import { resolveInstallerInvocation } from "./installer-bindings.ts";
+import { resolveInstallerInvocation } from "./tool-installer.ts";
 
 /**
  * Asking an installer what it has installed. Presence of the executable says
@@ -72,51 +72,8 @@ const compareSemver = (left: string, right: string): number | undefined => {
   return leftIds.length - rightIds.length;
 };
 
-/** dpkg's character order: `~` before everything, then the end, then letters, then other symbols. */
-const debianCharacterOrder = (character: string | undefined): number =>
-  character === undefined || /\d/u.test(character) ? 0
-  : /[A-Za-z]/u.test(character) ? character.charCodeAt(0)
-  : character === "~" ? -1
-  : character.charCodeAt(0) + 256;
-
-/** dpkg's `verrevcmp`: alternate non-digit runs (by the order above) and digit runs (numerically). */
-const compareDebianPart = (left: string, right: string): number => {
-  let i = 0;
-  let j = 0;
-  const digit = (value: string, index: number) => index < value.length && /\d/u.test(value[index]!);
-  while (i < left.length || j < right.length) {
-    while ((i < left.length && !digit(left, i)) || (j < right.length && !digit(right, j))) {
-      const order = debianCharacterOrder(left[i]) - debianCharacterOrder(right[j]);
-      if (order !== 0) return order;
-      i += 1;
-      j += 1;
-    }
-    let leftEnd = i;
-    while (digit(left, leftEnd)) leftEnd += 1;
-    let rightEnd = j;
-    while (digit(right, rightEnd)) rightEnd += 1;
-    const order = compareDigits(left.slice(i, leftEnd) || "0", right.slice(j, rightEnd) || "0");
-    if (order !== 0) return order;
-    i = leftEnd;
-    j = rightEnd;
-  }
-  return 0;
-};
-
-const debianVersion = /^(?:(\d+):)?([0-9][0-9A-Za-z.+~:-]*?)(?:-([0-9A-Za-z.+~]+))?$/u;
-
-/** Debian policy order: epoch, then upstream version, then Debian revision. */
-const compareDebian = (left: string, right: string): number | undefined => {
-  const a = debianVersion.exec(left);
-  const b = debianVersion.exec(right);
-  if (a === null || b === null) return undefined;
-  return compareDigits(a[1] ?? "0", b[1] ?? "0")
-    || compareDebianPart(a[2]!, b[2]!)
-    || compareDebianPart(a[3] ?? "", b[3] ?? "");
-};
-
 /**
- * Dot-separated numbers, as uv and winget report most releases. A missing
+ * Dot-separated numeric versions (e.g. uv, winget, brew). A missing trailing
  * component is zero, so `1.2` equals `1.2.0`.
  */
 const compareNumericDotted = (left: string, right: string): number | undefined => {
@@ -131,31 +88,32 @@ const compareNumericDotted = (left: string, right: string): number | undefined =
   return 0;
 };
 
-const homebrewVersion = /^(\d+(?:\.\d+)*)(?:_(\d+))?$/u;
-
 /**
- * Homebrew versions carry an optional `_<revision>` formula revision after the
- * upstream dotted version (for example `1.2_3`). Compare the upstream dotted
- * version first and use the revision only to break ties so `1.2_3` stays below
- * `1.2.1`.
+ * Order an installed version against a recipe's pin: negative when older, zero
+ * when equivalent, positive when newer. Returns undefined when a version falls
+ * outside SemVer or dotted-numeric order; the planner then treats it as not
+ * satisfying the pin and reinstalls.
  */
-const compareHomebrew = (left: string, right: string): number | undefined => {
-  const a = homebrewVersion.exec(left);
-  const b = homebrewVersion.exec(right);
+const compareBrewVersion = (left: string, right: string): number | undefined => {
+  const split = /^(\d+(?:\.\d+)*)(?:_(\d+))?$/u;
+  const a = split.exec(left);
+  const b = split.exec(right);
   if (a === null || b === null) return undefined;
-  const upstream = compareNumericDotted(a[1]!, b[1]!);
-  if (upstream === undefined || upstream !== 0) return upstream;
+  const base = compareNumericDotted(a[1]!, b[1]!);
+  if (base === undefined || base !== 0) return base;
   return compareDigits(a[2] ?? "0", b[2] ?? "0");
 };
 
-/**
- * Order an installed version against a recipe's pin with the installer's own
- * version rules: negative when older, zero when equivalent, positive when
- * newer. Undefined when either version is outside the grammar Canonfig can
- * order for that installer (for example a PEP 440 pre-release such as
- * `6.0.0rc1`); the planner then treats the tool as not satisfying the pin
- * and installs it, as an exact pin would.
- */
+const compareAptVersion = (left: string, right: string): number | undefined => {
+  const split = /^(\d+(?:\.\d+)*)(?:-(\d+))?$/u;
+  const a = split.exec(left);
+  const b = split.exec(right);
+  if (a === null || b === null) return undefined;
+  const base = compareNumericDotted(a[1]!, b[1]!);
+  if (base === undefined || base !== 0) return base;
+  return compareDigits(a[2] ?? "0", b[2] ?? "0");
+};
+
 export const compareInstalledVersion = (method: string, installed: string, pinned: string): number | undefined => {
   switch (method) {
     case "npm":
@@ -163,14 +121,14 @@ export const compareInstalledVersion = (method: string, installed: string, pinne
     case "bun":
     case "cargo":
       return compareSemver(installed, pinned);
+    case "brew":
+    case "homebrew":
+      return compareBrewVersion(installed, pinned);
     case "apt":
-      return compareDebian(installed, pinned);
+      return compareAptVersion(installed, pinned);
     case "uv":
     case "winget":
       return compareNumericDotted(installed, pinned);
-    case "brew":
-    case "homebrew":
-      return compareHomebrew(installed, pinned);
     default:
       return undefined;
   }

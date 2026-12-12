@@ -141,10 +141,7 @@ it("renders a persisted receipt and open recovery without an operation ticket", 
       published: stage, applied: stage, independentlyVerified: stage,
       clientLoaded: { status: "not-verified", detail: "Check the client yourself" },
       scheduled: { status: "not-selected", detail: "No schedule selected" },
-      mcpQualifications: [
-        { resource: "mcp:github", target: "claude-code", ready: true, stages: [], prerequisites: [] },
-        { resource: "mcp:filesystem", target: "claude-code", ready: true, stages: [], prerequisites: [] },
-      ], secondRunNoOp: true,
+      secondRunNoOp: true,
       build: { packageVersion: "7.3.0", identity: "build-digest", stateFormat: 7 },
     },
     activeRecovery: {
@@ -161,8 +158,6 @@ it("renders a persisted receipt and open recovery without an operation ticket", 
     for (const expected of ["profile:applied-view", "run-completed", "Check the client yourself", "No schedule selected", "build-digest", "RollbackPending", "Retry enrollment", "run-open", "profile:pending-view", "PID 1234", "1 of 2", "Wait for the live owner", "action-open", "interrupted", "desired-digest", "observed-digest", "last-applied-digest"]) {
       assert.ok(html.includes(expected), expected);
     }
-    assert.ok(html.includes("MCP qualification: mcp:github for claude-code (ready)"));
-    assert.ok(html.includes("MCP qualification: mcp:filesystem for claude-code (ready)"));
   }
 });
 
@@ -177,7 +172,7 @@ it("shows a Follower receipt without empty revision or recovery rows", () => {
   const stage = { status: "not-reached", detail: "No completed synchronization run" };
   const receipt = {
     published: stage, applied: stage, independentlyVerified: stage,
-    clientLoaded: stage, scheduled: stage, mcpQualifications: [], secondRunNoOp: false,
+    clientLoaded: stage, scheduled: stage, secondRunNoOp: false,
   };
   const follower = Schema.decodeUnknownSync(GuiStatus)({
     ...status, machineRole: { role: "follower" }, enrollmentLifecycle: "Active",

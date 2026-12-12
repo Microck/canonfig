@@ -41,7 +41,6 @@ import {
   verifyResource,
   type PreparedResourceAction,
   type ResourceExecutionContext,
-  type ResourceVerification,
 } from "./resource-executors.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
 import type { ScheduleManagerError } from "../schedule/schedule-manager.errors.ts";
@@ -243,7 +242,7 @@ const verificationCompatibleWithDesired = (
     case "skill":
       return method === "digest" || method === "command";
     case "tool":
-      return method === "executable-present" || method === "command" || method === "mcp-qualification";
+      return method === "executable-present" || method === "command";
     case "credential":
       return method === "credential-present" || method === "command";
   }
@@ -396,7 +395,6 @@ const journal = (
   appliedResource?: AppliedResourceRecord | undefined,
   removedResource?: ResourceId | undefined,
   removedResourceRecord?: AppliedResourceRecord | undefined,
-  qualification?: ResourceVerification["qualification"],
 ) =>
   Effect.gen(function*() {
     const repository = yield* StateRepository;
@@ -415,7 +413,6 @@ const journal = (
       appliedResource,
       removedResource,
       removedResourceRecord,
-      qualification,
     });
   });
 
@@ -468,16 +465,9 @@ export const appliedResourceFor = (
   state: ActionState,
   appliedAt: string,
 ): AppliedResourceRecord | undefined => {
-  const previous = input.appliedResources?.find((record) =>
-    record.resource === state.action.resource
-  );
   const desired = state.context.desired;
-  const detail = state.action.detail;
-  const installerRecipe = detail.kind === "install-tool" || detail.kind === "no-op"
-    ? detail.provenance ?? (previous?.ownership === "QualifiedTool" ? previous.installerRecipe : undefined)
-    : undefined;
   const owned = desired.kind === "config" ? configOwnership(desired, input.artifacts) : undefined;
-  const digest = owned?.digest ?? desiredResourceDigest(desired) ?? installerRecipe?.fingerprint;
+  const digest = owned?.digest ?? desiredResourceDigest(desired);
   if (digest === undefined) return undefined;
   return createAppliedResourceRecord({
     resource: state.context.resource,
@@ -487,7 +477,6 @@ export const appliedResourceFor = (
     desired,
     ownedFiles: ownedFilesFor(desired),
     ownedKeys: owned?.ownedKeys,
-    installerRecipe,
   });
 };
 
@@ -902,7 +891,6 @@ export const executeSynchronizationAction = (
           undefined,
           undefined,
           undefined,
-          verification.qualification,
         );
         return {
           kind: "failed",
@@ -926,7 +914,6 @@ export const executeSynchronizationAction = (
         appliedResource,
         undefined,
         previousAppliedResource,
-        verification.qualification,
       );
       return {
         kind: "verified",

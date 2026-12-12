@@ -2,7 +2,7 @@ import { Schema } from "effect";
 import { FleetUpdate } from "../../../../src/domain/fleet-update";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import {
-  GuiAgentHarness, GuiAgentHarnessRead, GuiAgentPolicy, GuiDoctorReport, GuiInstallerCheck, GuiInstallerRemoval, GuiInstallerSet, GuiInstallers,
+  GuiAgentHarness, GuiAgentHarnessRead, GuiAgentPolicy, GuiDoctorReport,
   GuiSourceServiceChange, GuiSourceServiceRemoval, GuiSourceServiceReport,
 } from "../../../../src/gui/contract/administration";
 import type { GuiSession } from "../../../../src/gui/contract/session";
@@ -100,13 +100,9 @@ export function useLiveAdministration(backend: WorkspaceBackend, session: GuiSes
   const harnessLoad = useCallback((signal: AbortSignal) => backend.request("/api/agent/harness", GuiAgentHarnessRead, signal), [backend]);
   const policy = useAdministrationResource(follower ? policyLoad : null, paths.includes("/api/agent/policy"));
   const harness = useAdministrationResource(follower ? harnessLoad : null, paths.includes("/api/agent/harness"));
-  const installersLoad = useCallback((signal: AbortSignal) => backend.request("/api/installers", GuiInstallers, signal), [backend]);
-  const installers = useAdministrationResource(configured ? installersLoad : null, paths.includes("/api/installers"));
   const doctor = useAdministrationResource<typeof GuiDoctorReport.Type>(null);
   const version = useLiveSelfUpdate(backend, configured && paths.includes("/api/self-update"), onInstalled);
   const [serviceAction, setServiceAction] = useState<"install" | "remove" | null>(null);
-  const [checkingInstaller, setCheckingInstaller] = useState<string | null>(null);
-  const [checkedInstaller, setCheckedInstaller] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<PolicySave>({ kind: "Idle" });
   const saveStateRef = useRef(saveState);
   const policyEvent = (event: PolicyEvent) => { const next = policyTransition(saveStateRef.current, event); saveStateRef.current = next; setSaveState(next); };
@@ -235,35 +231,6 @@ export function useLiveAdministration(backend: WorkspaceBackend, session: GuiSes
       data: savedPolicy, loading: policy.loading, busy: policy.busy || harness.busy || saveState.kind.startsWith("Saving"), error: policy.error,
       harnessLoading: harness.loading, harnessError: harness.error, savedMessage, saveState, save: savePolicy,
       reload: () => { policy.reload(); harness.reload(); }, harnessLabels: { codex: "codex", claude: "claude" },
-    },
-    installers: {
-      data: installers.data?.bindings.map((binding) => ({ name: binding.method, path: binding.executable, status: "bound" as const, arguments: binding.arguments })) ?? null,
-      loading: installers.loading, busy: installers.busy, error: installers.error, reload: installers.reload,
-      checking: checkingInstaller, checked: checkedInstaller, detected: installers.data?.detected ?? [],
-      // Each change re-reads the list, so bindings and detected choices come from the machine, not a local guess.
-      add: (choice) => installers.run(async (signal) => {
-        await backend.request("/api/installers", GuiInstallerSet, signal, { method: "POST", body: { method: choice.method, executable: choice.executable, arguments: [...choice.arguments] } });
-        const next = await installersLoad(signal);
-        if (!signal.aborted) { installers.setData(next); setCheckedInstaller(choice.method); }
-      }),
-      remove: (method) => {
-        if (installers.busy) return;
-        void installers.run(async (signal) => {
-          await backend.request(`/api/installers/${encodeURIComponent(method)}`, GuiInstallerRemoval, signal, { method: "DELETE", body: {} });
-          const next = await installersLoad(signal);
-          if (!signal.aborted) installers.setData(next);
-        });
-      },
-      check: (method) => {
-        if (installers.busy) return;
-        void installers.run(async (signal) => {
-          setCheckingInstaller(method); setCheckedInstaller(null);
-          try {
-            const checked = await backend.request(`/api/installers/${encodeURIComponent(method)}/check`, GuiInstallerCheck, signal, { method: "POST", body: {} });
-            if (!signal.aborted) setCheckedInstaller(checked.binding.method);
-          } finally { if (!signal.aborted) setCheckingInstaller(null); }
-        });
-      },
     },
     doctor: {
       data: doctor.data?.probes.map((probe) => ({

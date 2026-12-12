@@ -1,6 +1,15 @@
 import { Effect, Schema } from "effect";
-import { isAbsolute, join } from "node:path";
+import { join, win32 } from "node:path";
 
+import { normalizeInstallerMethod } from "../domain/installer-method.ts";
+import { parseNpmPackageSpecification } from "../domain/npm-package-spec.ts";
+import {
+  canonicalRecipeIndexUrl,
+  defaultPythonIndex,
+  isMissingAutomaticRecipeVersion,
+  recipeSourceDetails,
+  recipeValidationIssue,
+} from "../domain/recipe-versions.ts";
 import {
   AutomaticRecipeMethod,
   type BuildPolicy,
@@ -8,46 +17,128 @@ import {
   type RecipeSource,
 } from "../domain/resource.ts";
 import type { PlannedAction } from "../domain/synchronization.ts";
-import { parseNpmPackageSpecification } from "../domain/npm-package-spec.ts";
-import {
-  canonicalRecipeIndexUrl,
-  defaultPythonIndex,
-  isMissingAutomaticRecipeVersion,
-  npmVersionFromTarballSource,
-  recipeSourceDetails,
-  recipeValidationIssue,
-} from "../domain/recipe-versions.ts";
 import { redactText } from "../cli/redaction.ts";
-import type { MachineStateError } from "../machine/machine-state.errors.ts";
+import { HumanActionRequiredError, type MachineStateError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import { temporaryEntryName } from "../machine/temporary-entries.ts";
-import { sha256Hex } from "../profile/profile-codec.ts";
+import type { InstallDestinationHint, MachinePath } from "../machine/machine-state.types.ts";
 import { installedToolVersion, installedVersionMatches } from "./installed-tool-version.ts";
-import { resolveInstallerInvocation } from "./installer-bindings.ts";
-import {
-  defaultNpmArtifactTransport,
-  validateNpmArtifactProvenance,
-  verifyNpmArtifactBytes,
-} from "./npm-artifact.ts";
 import type { ResourceExecutionContext } from "./resource-rollback.ts";
 import { ActionExecutionError, InvalidExecutionPlanError } from "./synchronization.errors.ts";
 
 const decoder = new TextDecoder();
 
+/** One resolved package-manager binary plus any fixed prefix arguments (e.g. Windows node + npm-cli.js). */
+export interface InstallerInvocation {
+  readonly executable: MachinePath;
+  readonly arguments: ReadonlyArray<string>;
+}
+
+const isWindowsShim = (path: string): boolean => /\.(?:cmd|bat)$/iu.test(path);
+
+const windowsShimEntrypointsFor = (
+  method: string,
+): ReadonlyArray<ReadonlyArray<string>> | undefined => {
+  if (method === "npm") return [["node_modules", "npm", "bin", "npm-cli.js"]];
+  if (method === "pnpm") {
+    return [
+      ["node_modules", "pnpm", "bin", "pnpm.cjs"],
+      ["node_modules", "corepack", "dist", "pnpm.js"],
+    ];
+  }
+  return undefined;
+};
+
+/**
+ * Resolves an installer method directly from PATH. On Windows, npm.cmd and
+ * pnpm.cmd are resolved to [node.exe, entrypoint] when both files exist beside
+ * the shim so Canonfig never spawns cmd.exe.
+ */
+export const resolveInstallerInvocation = (
+  method: string,
+): Effect.Effect<InstallerInvocation, MachineStateError, MachineState> =>
+  Effect.gen(function*() {
+    const machine = yield* MachineState;
+    const normalized = yield* Effect.try({
+      try: () => normalizeInstallerMethod(method),
+      catch: () =>
+        new HumanActionRequiredError({
+          action: "install tool",
+          recovery: `Unsupported installer method: ${method}`,
+        }),
+    });
+    const name = normalized === "apt" ? "apt-get" : normalized;
+    const found = yield* machine.findExecutable({ name });
+    if (found.path.platform === "windows" && isWindowsShim(found.path.absolute)) {
+      const candidates = windowsShimEntrypointsFor(normalized);
+      if (candidates !== undefined) {
+        const directory = win32.dirname(found.path.absolute);
+        const isRegular = (absolute: string) =>
+          machine.normalizePath({ path: absolute }).pipe(
+            Effect.flatMap(machine.inspectPath),
+            Effect.map((object) => object.kind === "regular"),
+            Effect.orElseSucceed(() => false),
+          );
+        let entrypoint: string | undefined;
+        for (const parts of candidates) {
+          const candidate = win32.join(directory, ...parts);
+          if (yield* isRegular(candidate)) {
+            entrypoint = candidate;
+            break;
+          }
+        }
+        if (entrypoint !== undefined) {
+          const beside = win32.join(directory, "node.exe");
+          const nodeExecutable = (yield* isRegular(beside))
+            ? beside
+            : yield* machine.findExecutable({ name: "node" }).pipe(
+              Effect.map((node) => (/\.exe$/iu.test(node.path.absolute) ? node.path.absolute : undefined)),
+              Effect.orElseSucceed(() => undefined),
+            );
+          if (nodeExecutable !== undefined) {
+            return {
+              executable: yield* machine.normalizePath({ path: nodeExecutable }),
+              arguments: [entrypoint],
+            };
+          }
+        }
+      }
+      return yield* new HumanActionRequiredError({
+        action: `resolve Windows ${normalized} installer`,
+        recovery: `PATH resolved ${normalized} to command shim ${found.path.absolute} without a matching node.exe entrypoint; install Node.js with npm or add a native executable to PATH.`,
+      });
+    }
+    return { executable: found.path, arguments: [] };
+  });
+
+/** Hints telling executable discovery which package-manager bin folders to inspect. */
+export const toolInstallMethods = (
+  recipes: ReadonlyArray<{ readonly platform: string; readonly method: string }>,
+): Effect.Effect<ReadonlyArray<InstallDestinationHint>, never, MachineState> =>
+  Effect.gen(function*() {
+    const machine = yield* MachineState;
+    const platform = yield* machine.userDirectories().pipe(
+      Effect.map((directories) => directories.home.platform),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+    const methods = [
+      ...new Set(recipes.filter((recipe) => recipe.platform === platform).map((recipe) => recipe.method)),
+    ];
+    return yield* Effect.forEach(methods, (method) =>
+      ["npm", "pnpm", "brew", "homebrew"].includes(method)
+        ? resolveInstallerInvocation(method).pipe(
+          Effect.map((installer): InstallDestinationHint => ({ method, installer: installer.executable })),
+          Effect.catch(() => Effect.succeed<InstallDestinationHint>({ method })),
+        )
+        : Effect.succeed<InstallDestinationHint>({ method }));
+  });
+
 const isUnboundedNonNpmPackage = (value: string): boolean =>
-  /^(?:git\+|git:\/\/|github:|gitlab:|bitbucket:|git@|file:|link:|workspace:|https?:\/\/)/iu
-    .test(value)
-  || /(?:^|@)(?:npm:|git\+|git:\/\/|github:|gitlab:|bitbucket:|git@|file:|link:|workspace:|https?:\/\/)/iu
-    .test(value);
+  /^(?:git\+|git:\/\/|github:|gitlab:|bitbucket:|git@|file:|link:|workspace:|https?:\/\/)/iu.test(value)
+  || /(?:^|@)(?:npm:|git\+|git:\/\/|github:|gitlab:|bitbucket:|git@|file:|link:|workspace:|https?:\/\/)/iu.test(value);
 
 const installerDiagnosticLines = 20;
 const installerDiagnosticCharacters = 1_536;
 
-/**
- * The installer's own explanation (npm EBADPLATFORM, uv's resolver or
- * no-wheel text), bounded to its last lines and redacted, so a failed install
- * says why rather than only which exit code it had.
- */
 const installerDiagnostic = (
   standardError: Uint8Array,
   standardOutput: Uint8Array,
@@ -92,19 +183,14 @@ interface ValidatedInstallRequest {
   readonly pythonIndex: string | undefined;
   readonly npmFamily: boolean;
   readonly effectiveVersion: string | undefined;
-  readonly sourceUrl: string | undefined;
-  readonly sourceIntegrity: string | undefined;
 }
 
-const isDisallowedPackageName = (method: AutomaticRecipeMethod, packageName: string): boolean =>
-  packageName === "--"
-  || /^\s*-{1,2}\S*/u.test(packageName)
-  || /\s/u.test(packageName)
-  || (
-    method === "npm"
-      ? parseNpmPackageSpecification(packageName).kind !== "registry"
-      : isUnboundedNonNpmPackage(packageName)
-  );
+const isDisallowedPackageName = (method: AutomaticRecipeMethod, packageName: string): boolean => {
+  if (method === "npm" || method === "pnpm" || method === "bun") {
+    return parseNpmPackageSpecification(packageName)?.kind !== "registry";
+  }
+  return isUnboundedNonNpmPackage(packageName);
+};
 
 const validateInstallRequest = (
   method: string,
@@ -123,19 +209,17 @@ const validateInstallRequest = (
     }
     if (!Schema.is(AutomaticRecipeMethod)(method)) {
       return yield* new InvalidExecutionPlanError({
-        message: `unknown installer method ${method}`,
+        message: `unsupported automatic installer method ${method}`,
       });
     }
-    if (buildPolicy.mode === "required") {
+    if (buildPolicy.mode !== "scripts-disabled" && buildPolicy.mode !== "required") {
       return yield* new InvalidExecutionPlanError({
-        message:
-          `recipe ${method}/${packageName} requires a bounded build policy; the process executor cannot confine lifecycle descendants`,
+        message: `recipe ${method}/${packageName} requires a bounded build policy`,
       });
     }
     if (method === "cargo" && buildPolicy.mode === "scripts-disabled") {
       return yield* new InvalidExecutionPlanError({
-        message:
-          `cargo recipe ${packageName} requires Human Action Required because Cargo has no disable-scripts mode`,
+        message: `cargo recipe ${packageName} requires Human Action Required because Cargo has no disable-scripts mode`,
       });
     }
     if (version !== undefined && !versionedInstallMethods.has(method)) {
@@ -157,12 +241,7 @@ const validateInstallRequest = (
     })?.reason;
     if (
       recipeError !== undefined
-      || isMissingAutomaticRecipeVersion({
-        method,
-        package: packageName,
-        version,
-        source,
-      })
+      || isMissingAutomaticRecipeVersion({ method, package: packageName, version, source })
     ) {
       return yield* new InvalidExecutionPlanError({
         message: recipeError ?? `automatic installer ${method} requires an exact version`,
@@ -178,17 +257,11 @@ const validateInstallRequest = (
     }
     const npmFamily = method === "npm" || method === "pnpm" || method === "bun";
     const sourceDetailsValue = recipeSourceDetails(source);
-    const effectiveVersion = version
-      ?? (
-        npmFamily && sourceDetailsValue.source !== undefined
-          ? npmVersionFromTarballSource(packageName, sourceDetailsValue.source)
-          : undefined
-      );
-    const sourceUrl = npmFamily
-      && sourceDetailsValue.source !== undefined
-      && sourceDetailsValue.source.startsWith("https://")
-      ? sourceDetailsValue.source
-      : undefined;
+    if (npmFamily && (sourceDetailsValue.source !== undefined || sourceDetailsValue.integrity !== undefined)) {
+      return yield* new InvalidExecutionPlanError({
+        message: `${method} recipe ${packageName} specifies a custom tarball source or integrity digest; native ${method} installation installs pinned package@version directly — use a binary recipe for integrity-pinned artifacts`,
+      });
+    }
     return {
       method,
       packageName,
@@ -197,160 +270,47 @@ const validateInstallRequest = (
       replaces,
       pythonIndex,
       npmFamily,
-      effectiveVersion,
-      sourceUrl,
-      sourceIntegrity: sourceDetailsValue.integrity,
+      effectiveVersion: version,
     };
   });
 
-const verifyReviewedNpmArtifact = (
-  context: ResourceExecutionContext,
-  request: ValidatedInstallRequest,
-  sourceUrl: string,
-): Effect.Effect<string, MachineStateError | InvalidExecutionPlanError, MachineState> =>
-  Effect.gen(function*() {
-    if (request.method === "bun") {
-      return yield* new InvalidExecutionPlanError({
-        message:
-          "bun cannot guarantee an offline local tarball installation; Human Action Required",
-      });
-    }
-    const integrity = request.sourceIntegrity;
-    if (integrity === undefined) {
-      return yield* new InvalidExecutionPlanError({
-        message:
-          `reviewed ${request.method} package artifact ${sourceUrl} has no supported integrity; Human Action Required`,
-      });
-    }
-    const machine = yield* MachineState;
-    const directories = yield* machine.userDirectories();
-    const cacheDirectory = join(
-      directories.cache.absolute,
-      "canonfig",
-      "npm-artifacts",
-    );
-    const downloaded = yield* (context.npmArtifactTransport ?? defaultNpmArtifactTransport)
-      .download({
-        source: sourceUrl,
-        packageName: request.packageName,
-        version: request.effectiveVersion!,
-        integrity,
-        cacheDirectory,
-        maximumBytes: 32 * 1024 * 1024,
-        timeoutMilliseconds: context.limits.processTimeoutMilliseconds,
-      }).pipe(
-        Effect.mapError((error) =>
-          new InvalidExecutionPlanError({
-            message: `reviewed package artifact could not be verified: ${error.message}`,
-          })
-        ),
-      );
-    if (downloaded.source !== sourceUrl || downloaded.integrity !== integrity) {
-      return yield* new InvalidExecutionPlanError({
-        message: "verified npm artifact metadata changed before installation",
-      });
-    }
-    const artifactPath = yield* machine.normalizePath({ path: downloaded.path });
-    yield* machine.validatePathWithinRoot({
-      root: directories.cache,
-      path: artifactPath,
-    });
-    const symlinkTarget = yield* machine.readSymlink(artifactPath).pipe(
-      Effect.catch(() => Effect.succeed(undefined)),
-    );
-    if (symlinkTarget !== undefined) {
-      return yield* new InvalidExecutionPlanError({
-        message: "verified npm artifact cache entry is a symlink",
-      });
-    }
-    if (
-      !Number.isSafeInteger(downloaded.bytes)
-      || downloaded.bytes <= 0
-      || downloaded.bytes > 32 * 1024 * 1024
-    ) {
-      return yield* new InvalidExecutionPlanError({
-        message: "verified npm artifact size is outside the execution bound",
-      });
-    }
-    const bytes = yield* machine.readFile({
-      path: artifactPath,
-      maximumBytes: downloaded.bytes,
-    });
-    if (bytes.byteLength !== downloaded.bytes || !verifyNpmArtifactBytes(bytes, integrity)) {
-      return yield* new InvalidExecutionPlanError({
-        message: "verified npm artifact changed or is corrupt before installation",
-      });
-    }
-    const provenanceError = validateNpmArtifactProvenance(
-      bytes,
-      request.packageName,
-      request.effectiveVersion,
-    );
-    if (provenanceError !== undefined) {
-      return yield* new InvalidExecutionPlanError({
-        message: `verified npm artifact provenance is not safe: ${provenanceError}; Human Action Required`,
-      });
-    }
-    return artifactPath.absolute;
-  });
-
-const prepareNpmConfigFiles = () =>
-  Effect.gen(function*() {
-    const machine = yield* MachineState;
-    const directories = yield* machine.userDirectories();
-    const configDirectory = yield* machine.normalizePath({
-      path: join(directories.cache.absolute, "canonfig", "npm-config"),
-    });
-    yield* machine.ensureDirectory({ path: configDirectory });
-    const entries: Array<{ name: string; value: string }> = [];
-    // npm rejects loading the same path as both user and global config.
-    // Reset these owned cache files so prior contents cannot affect an install.
-    for (const level of ["user", "global"]) {
-      const path = yield* machine.normalizePath({
-        path: join(configDirectory.absolute, `${level}.npmrc`),
-      });
-      yield* machine.atomicWrite({ path, content: new Uint8Array(), mode: 0o600 });
-      entries.push({ name: `NPM_CONFIG_${level.toUpperCase()}CONFIG`, value: path.absolute });
-    }
-    return entries;
-  });
+const nullDevice = (): string => (process.platform === "win32" ? "NUL" : "/dev/null");
 
 const buildPackageEnvironment = (
   request: ValidatedInstallRequest,
-  npmConfiguration: ReadonlyArray<{ readonly name: string; readonly value: string }>,
-  verifiedArtifactPath: string | undefined,
+  npmConfigDirectory?: string,
 ): ReadonlyArray<{ readonly name: string; readonly value: string }> | undefined => {
   const { method, pythonIndex } = request;
   if (method === "uv") {
     return [
-      { name: "UV_CONFIG_FILE", value: process.platform === "win32" ? "NUL" : "/dev/null" },
-      { name: "PIP_CONFIG_FILE", value: process.platform === "win32" ? "NUL" : "/dev/null" },
+      { name: "UV_CONFIG_FILE", value: nullDevice() },
+      { name: "PIP_CONFIG_FILE", value: nullDevice() },
       { name: "UV_DEFAULT_INDEX", value: pythonIndex! },
-      // Interpreter downloads are outside the reviewed package index.
       { name: "UV_PYTHON_DOWNLOADS", value: "never" },
       { name: "UV_INDEX_URL", value: pythonIndex! },
       { name: "PIP_INDEX_URL", value: pythonIndex! },
     ];
   }
   if (method === "npm" || method === "pnpm" || method === "bun") {
+    // Distinct paths per config level: npm v11 rejects pointing user and global
+    // config at the same null-device path. Missing files read as empty.
+    const userConfig = npmConfigDirectory === undefined
+      ? join("canonfig", "npm-config", "user.npmrc")
+      : join(npmConfigDirectory, "user.npmrc");
+    const globalConfig = npmConfigDirectory === undefined
+      ? join("canonfig", "npm-config", "global.npmrc")
+      : join(npmConfigDirectory, "global.npmrc");
     return [
-      ...npmConfiguration,
+      { name: "NPM_CONFIG_USERCONFIG", value: userConfig },
+      { name: "NPM_CONFIG_GLOBALCONFIG", value: globalConfig },
       { name: "NPM_CONFIG_LOCATION", value: "global" },
       { name: "NPM_CONFIG_REGISTRY", value: "https://registry.npmjs.org/" },
-      ...(verifiedArtifactPath !== undefined
-        ? [{ name: "NPM_CONFIG_OFFLINE", value: "true" }]
-        : []),
       ...(method === "pnpm"
-        ? [
-          { name: "PNPM_CONFIG_REGISTRY", value: "https://registry.npmjs.org/" },
-          ...(verifiedArtifactPath !== undefined
-            ? [{ name: "PNPM_CONFIG_OFFLINE", value: "true" }]
-            : []),
-        ]
+        ? [{ name: "PNPM_CONFIG_REGISTRY", value: "https://registry.npmjs.org/" }]
         : []),
       ...(method === "bun"
         ? [
-          { name: "BUN_CONFIG_FILE", value: process.platform === "win32" ? "NUL" : "/dev/null" },
+          { name: "BUN_CONFIG_FILE", value: nullDevice() },
           { name: "BUN_CONFIG_REGISTRY", value: "https://registry.npmjs.org/" },
         ]
         : []),
@@ -365,7 +325,6 @@ const buildPackageEnvironment = (
 const buildInstallerArguments = (
   request: ValidatedInstallRequest,
   packageSpecifier: string,
-  verifiedArtifactPath: string | undefined,
 ): ReadonlyArray<string> => {
   const { method, packageName, version, buildPolicy, replaces, pythonIndex } = request;
   switch (method) {
@@ -375,7 +334,6 @@ const buildInstallerArguments = (
         "--global",
         packageSpecifier,
         ...(buildPolicy.mode === "scripts-disabled" ? ["--ignore-scripts"] : []),
-        ...(verifiedArtifactPath !== undefined ? ["--offline"] : []),
       ];
     case "pnpm":
     case "bun":
@@ -384,7 +342,6 @@ const buildInstallerArguments = (
         "--global",
         packageSpecifier,
         ...(buildPolicy.mode === "scripts-disabled" ? ["--ignore-scripts"] : []),
-        ...(verifiedArtifactPath !== undefined ? ["--offline"] : []),
       ];
     case "brew":
     case "homebrew":
@@ -394,8 +351,6 @@ const buildInstallerArguments = (
         ? ["install", "--id", packageName, "--silent"]
         : [
           "install", "--id", packageName, "--version", version, "--exact", "--silent",
-          // winget's install flow upgrades but will not move to an older
-          // version without --force (hash checks still apply).
           ...(replaces === undefined ? [] : ["--force"]),
         ];
     case "uv":
@@ -403,13 +358,6 @@ const buildInstallerArguments = (
         "tool",
         "install",
         version === undefined ? packageName : `${packageName}==${version}`,
-        // Every planned uv install is a fresh install or a repair: the
-        // executable is missing, the version differs, or the qualified binding
-        // is not this one. Without --reinstall, uv reports a tool it still
-        // lists at the same version as "already installed" and exits 0 without
-        // restoring a deleted entrypoint, so verification failed on every
-        // apply. --reinstall installs normally when the tool is absent. It is
-        // not --force, which would also overwrite an executable uv does not own.
         "--reinstall",
         ...(buildPolicy.mode === "scripts-disabled" ? ["--no-build"] : []),
         "--no-python-downloads",
@@ -419,7 +367,6 @@ const buildInstallerArguments = (
     case "apt":
       return [
         "install", "-y",
-        // apt-get -y refuses a downgrade to the pinned version without it.
         ...(replaces === undefined ? [] : ["--allow-downgrades"]),
         version === undefined ? packageName : `${packageName}=${version}`,
       ];
@@ -439,12 +386,12 @@ type InstallerRunner = (
 const createInstallerRunner = (
   context: ResourceExecutionContext,
   request: ValidatedInstallRequest,
-  installer: Effect.Success<ReturnType<typeof resolveInstallerInvocation>>,
+  installer: InstallerInvocation,
   packageEnvironment: ReadonlyArray<{ readonly name: string; readonly value: string }> | undefined,
   machine: Effect.Success<typeof MachineState>,
 ): InstallerRunner =>
-(arguments_) => {
-  const execution = machine.runProcess({
+(arguments_) =>
+  machine.runProcess({
     executable: installer.executable,
     arguments: [...installer.arguments, ...arguments_],
     timeoutMilliseconds: context.limits.processTimeoutMilliseconds,
@@ -473,10 +420,6 @@ const createInstallerRunner = (
         : `installer ${request.method} exited with ${String(result.exitCode)}; its last output lines:\n${diagnostic}`,
     }));
   }));
-  // Wait for the bounded subprocess to close before releasing its venv.
-  // Cancellation is observed between commands; external installs are not rolled back.
-  return request.method === "uv" ? Effect.uninterruptible(execution) : execution;
-};
 
 const verifyBrewFormulaPin = (
   context: ResourceExecutionContext,
@@ -484,8 +427,6 @@ const verifyBrewFormulaPin = (
   runInstaller: InstallerRunner,
 ): Effect.Effect<void, MachineStateError | ActionExecutionError> =>
   Effect.gen(function*() {
-    // A pin is a package version, not a formula-name suffix. Query and
-    // install the authored formula without an intervening auto-update.
     const info = yield* runInstaller(["info", "--json=v2", "--formula", "--", request.packageName]);
     const metadata = yield* Schema.decodeUnknownEffect(BrewFormulaInfo)(decoder.decode(info.standardOutput)).pipe(
       Effect.mapError(() => new ActionExecutionError({
@@ -515,77 +456,6 @@ const verifyBrewFormulaPin = (
     }
   });
 
-const installUvToolInStagingVenv = (
-  context: ResourceExecutionContext,
-  request: ValidatedInstallRequest,
-  arguments_: ReadonlyArray<string>,
-  runInstaller: InstallerRunner,
-): Effect.Effect<void, MachineStateError | ActionExecutionError, MachineState> =>
-  Effect.gen(function*() {
-    // UV's resolver deliberately ignores Requires-Python upper bounds. Its
-    // installed-metadata check enforces the full range, including dependencies.
-    // Resolve into a private disposable venv before exposing a managed tool.
-    const machine = yield* MachineState;
-    const directories = yield* machine.userDirectories();
-    const preparation = yield* machine.normalizePath({
-      path: join(directories.cache.absolute, "canonfig", "uv-preparation", sha256Hex(context.run)),
-    });
-    const staging = yield* machine.normalizePath({
-      path: join(preparation.absolute, temporaryEntryName()),
-    });
-    const venv = join(staging.absolute, temporaryEntryName());
-    const venvPython = process.platform === "win32"
-      ? join(venv, "Scripts", "python.exe")
-      : join(venv, "bin", "python");
-    const cleanup = machine.removeTemporaryEntries({ directory: staging, recursive: false }).pipe(
-      Effect.andThen(machine.removeEmptyDirectory({ path: staging })),
-      Effect.andThen(machine.removeEmptyDirectory({ path: preparation }).pipe(
-        Effect.catchTag("MachineFilesystemError", (error) =>
-          /\b(?:ENOENT|ENOTEMPTY)\b/u.test(error.message) ? Effect.void : Effect.fail(error)
-        ),
-      )),
-    );
-    yield* Effect.acquireUseRelease(
-      machine.ensureDirectory({ path: staging, mode: 0o700 }),
-      () => Effect.gen(function*() {
-        const found = yield* runInstaller([
-          "python", "find", "--system", "--no-project", "--no-config", "--no-python-downloads",
-        ]);
-        const python = decoder.decode(found.standardOutput).trim();
-        if (!isAbsolute(python) || python.includes("\n") || python.includes("\r") || python.includes("\0")) {
-          return yield* new ActionExecutionError({
-            action: context.action.id,
-            message: "uv did not identify one installed Python interpreter; no tool was installed",
-          });
-        }
-        yield* runInstaller([
-          "venv", venv, "--python", python, "--no-config", "--no-python-downloads",
-        ]);
-        yield* runInstaller([
-          "pip", "install", `${request.packageName}==${request.version!}`, "--python", venvPython,
-          ...(request.buildPolicy.mode === "scripts-disabled" ? ["--no-build"] : []),
-          "--no-python-downloads", "--no-config", `--default-index=${request.pythonIndex!}`,
-        ]);
-        yield* runInstaller([
-          "pip", "check", "--python", venvPython, "--offline", "--no-config", "--no-python-downloads",
-        ]);
-        const frozen = yield* runInstaller([
-          "pip", "freeze", "--python", venvPython, "--offline", "--no-config", "--no-python-downloads",
-        ]);
-        const constraints = yield* machine.normalizePath({
-          path: join(staging.absolute, temporaryEntryName()),
-        });
-        yield* machine.atomicWrite({ path: constraints, content: frozen.standardOutput, mode: 0o600 });
-        // Reuse the validated interpreter and prepared cache, not a fresh online
-        // resolution that could introduce an unchecked package or dependency.
-        yield* runInstaller([
-          ...arguments_, "--python", python, "--offline", "--constraints", constraints.absolute,
-        ]);
-      }),
-      () => cleanup,
-    );
-  });
-
 export const installInvocation = (
   context: ResourceExecutionContext,
   method: string,
@@ -610,40 +480,26 @@ export const installInvocation = (
       indexPolicy,
       replaces,
     );
-    const verifiedArtifactPath = request.sourceUrl !== undefined
-      ? yield* verifyReviewedNpmArtifact(context, request, request.sourceUrl)
-      : undefined;
     const installer = yield* resolveInstallerInvocation(request.method);
-    const packageSpecifier = request.npmFamily && verifiedArtifactPath !== undefined
-      ? verifiedArtifactPath
-      : request.effectiveVersion === undefined
+    const packageSpecifier = request.effectiveVersion === undefined
       ? request.packageName
       : `${request.packageName}@${request.effectiveVersion}`;
-    const npmConfiguration = request.npmFamily ? yield* prepareNpmConfigFiles() : [];
-    const packageEnvironment = buildPackageEnvironment(
-      request,
-      npmConfiguration,
-      verifiedArtifactPath,
-    );
-    const arguments_ = buildInstallerArguments(request, packageSpecifier, verifiedArtifactPath);
     const machine = yield* MachineState;
+    const npmConfigDirectory = request.npmFamily
+      ? join((yield* machine.userDirectories()).cache.absolute, "canonfig", "npm-config")
+      : undefined;
+    const packageEnvironment = buildPackageEnvironment(request, npmConfigDirectory);
+    const arguments_ = buildInstallerArguments(request, packageSpecifier);
     const runInstaller = createInstallerRunner(context, request, installer, packageEnvironment, machine);
     if (request.method === "brew" || request.method === "homebrew") {
       yield* verifyBrewFormulaPin(context, request, runInstaller);
-    }
-    if (request.method === "uv") {
-      yield* installUvToolInStagingVenv(context, request, arguments_, runInstaller);
-      return;
     }
     yield* runInstaller(arguments_);
   });
 
 /**
- * After a pinned install, the installer must report the pinned version. An
- * installer can exit 0 and leave another version in place (winget skips an
- * older version without --force), and a version-agnostic verifier such as
- * `executable-present` cannot tell. A version the installer cannot report is
- * left to the declared verification.
+ * After a pinned install, the installer must report the pinned version. A
+ * version the installer cannot report is left to the declared verification.
  */
 export const confirmInstalledVersion = (
   context: ResourceExecutionContext,

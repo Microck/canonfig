@@ -214,29 +214,37 @@ describe.skipIf(process.platform === "win32")("MCP server check", () => {
     expect(byName["echoes:codex"]?.detail).not.toContain("fixture-echoed-secret");
   });
 
-  it("gives Codex servers only Codex's inherited variables", async () => {
+  it("inherits the session environment for Codex, validates env_vars, and redacts forwarded values", async () => {
     const { home, script, context } = fixtureHome();
     mkdirSync(join(home, ".codex"));
     writeFileSync(join(home, ".codex", "config.toml"), [
-      "[mcp_servers.inherits]",
-      `command = ${JSON.stringify(process.execPath)}`,
-      `args = [${JSON.stringify(script)}]`,
       "[mcp_servers.forwards]",
       `command = ${JSON.stringify(process.execPath)}`,
       `args = [${JSON.stringify(script)}]`,
-      "env_vars = [\"FIXTURE_TOOLS\"]",
+      "env_vars = [\"FIXTURE_TOOLS\", { name = \"API_TOKEN\", source = \"local\" }]",
+      "env = { FIXTURE_FAIL = \"1\" }",
+      "[mcp_servers.inherited_secret]",
+      `command = ${JSON.stringify(process.execPath)}`,
+      `args = [${JSON.stringify(script)}]`,
+      "env = { FIXTURE_FAIL = \"1\" }",
+      "[mcp_servers.bad_env_vars]",
+      `command = ${JSON.stringify(process.execPath)}`,
+      `args = [${JSON.stringify(script)}]`,
+      "env_vars = [123]",
     ].join("\n"));
-    writeFileSync(join(home, ".claude.json"), JSON.stringify({
-      mcpServers: { inherits: { command: process.execPath, args: [script] } },
-    }));
 
-    const results = await checkMcpEntries(await read(context, ["codex", "claude-code"], { FIXTURE_TOOLS: "only" }), 10_000);
-
-    expect(results.map(({ name, harnesses, tools }) => [name, harnesses, tools])).toEqual(expect.arrayContaining([
-      ["inherits", ["codex"], 0],
-      ["forwards", ["codex"], 1],
-      ["inherits", ["claude-code"], 1],
-    ]));
+    const entries = await read(context, ["codex"], { FIXTURE_TOOLS: "only", API_TOKEN: "codex-forwarded-secret" });
+    expect(entries.find((entry) => entry.name === "bad_env_vars")?.launch).toEqual({
+      kind: "invalid",
+      reason: "its env_vars must name local environment variables",
+    });
+    const results = await checkMcpEntries(entries, 10_000);
+    const forwarded = results.find((result) => result.name === "forwards");
+    expect(forwarded?.status).toBe("fail");
+    expect(forwarded?.detail).not.toContain("codex-forwarded-secret");
+    const inheritedSecret = results.find((result) => result.name === "inherited_secret");
+    expect(inheritedSecret?.status).toBe("fail");
+    expect(inheritedSecret?.detail).not.toContain("codex-forwarded-secret");
   });
 
   it("launches Codex values literally and expands references for other harnesses", async () => {

@@ -102,27 +102,10 @@ On Windows these include `%APPDATA%\npm` and
 
 ## Windows package managers
 
-Canonfig starts installers without a shell, and Windows `.cmd` shims such as
-`npm.cmd` and `pnpm.cmd` cannot run that way. When `PATH` resolves npm to
-`npm.cmd`, `canonfig sync --plan` shows a warning and `canonfig sync --apply`
-stops with Human Action Required:
-
-> No installer binding is set for npm, and PATH resolves it to the Windows
-> command shim C:\Program Files\nodejs\npm.cmd, which cannot run without a
-> shell. Bind npm to Node and its own entrypoint instead, then retry:
-
-Run the binding command it prints, which looks like this, then check it:
-
-```powershell
-canonfig installer set npm --executable "C:\Program Files\nodejs\node.exe" --arg "C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js"
-canonfig installer check npm
-```
-
-Both paths must be absolute and exist. They depend on where Node.js is
-installed; nvm-windows and Volta use other directories. For pnpm, use
-`pnpm.cjs` as the `--arg`. `canonfig installer list` shows the same command
-under `suggestions`, and `canonfig installer check` confirms that the binding
-starts. See [Installer bindings](/docs/reference/cli#installer-bindings).
+Canonfig starts installers without a shell. When `PATH` resolves `npm` or
+`pnpm` to a Windows `.cmd` shim such as `npm.cmd`, Canonfig locates the
+sibling `node.exe` and JavaScript entrypoint (`npm-cli.js` or `pnpm.cjs`)
+directly and runs Node without spawning `cmd.exe`.
 
 ## Schedules
 

@@ -11,13 +11,12 @@ import type { MachineDirectoryEntry } from "../machine/machine-state.types.ts";
 import { sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { configFailureDetail, configKeysDigest, parseConfigDocument, renderConfigDocument } from "./config-codec.ts";
 import { defaultSynchronizationExecutionLimits } from "./executor.ts";
-import { toolInstallMethods } from "./installer-bindings.ts";
+import { toolInstallMethods } from "./tool-installer.ts";
 import { installedToolVersion } from "./installed-tool-version.ts";
 import { relativePathAncestors, selectToolRecipe } from "./resource-plans.ts";
 import type { DesiredResource } from "./synchronization.types.ts";
-import { binaryDestination, binaryFormatProblem, binaryRecipeProblem } from "./binary-artifact.ts";
+import { binaryDestination, binaryFormatProblem, binaryRecipeProblem, verifyIntegrity } from "./binary-artifact.ts";
 import { recipeSourceDetails } from "../domain/recipe-versions.ts";
-import { verifyNpmArtifactBytes } from "./npm-artifact.ts";
 
 /**
  * Observing a resource on this machine, and the desired state of a resource
@@ -400,19 +399,15 @@ export const observeFollowerResource = (
             const source = recipeSourceDetails(binary.source);
             const integrity = source.archive?.executableIntegrity ?? source.integrity!;
             return { state: "present", objectKind: "regular", digest: sha256BytesHex(bytes), executable: permissions.executableByOwner,
-              installedVersion: verifyNpmArtifactBytes(bytes, integrity)
+              installedVersion: verifyIntegrity(bytes, integrity)
                 && binaryFormatProblem(bytes, platform, binary.architecture!) === undefined
                 && (platform === "windows" || permissions.executableByOwner) ? binary.version : undefined } as const;
           }).pipe(Effect.catchTag("MachineFilesystemError", (error) =>
             isNotFoundFilesystemError(error) ? Effect.succeed({ state: "absent" } as const) : Effect.fail(error)));
         }
-        const qualifiedEntrypoint = desired.qualification === undefined
-          ? undefined
-          : selectToolRecipe(desired, platform)?.entrypoint;
-        const executable = qualifiedEntrypoint
-          ?? (verification.method === "executable-present"
-            ? verification.executable
-            : decoded.resource.target);
+        const executable = verification.method === "executable-present"
+          ? verification.executable
+          : decoded.resource.target;
         const present = executable.includes("/") || executable.includes("\\")
           ? yield* machine.normalizePath({ path: executable }).pipe(
             Effect.flatMap((path) => machine.permissions(path)),
@@ -555,9 +550,6 @@ export const removedResourceState = (
           holdsSecrets: applied.holdsSecrets,
         },
       };
-    case "QualifiedTool":
-      // Qualified provenance pins verification, not permission to uninstall software.
-      return undefined;
     default: {
       const unexpected: never = applied;
       throw new Error(`Unknown applied resource ownership: ${String(unexpected)}`);

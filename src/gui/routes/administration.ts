@@ -8,22 +8,15 @@ import { agentHarnessOriginProblem } from "../../domain/agent-harness-bounds.ts"
 import { FollowerCommands } from "../../cli/follower-commands.ts";
 import { CliCommandFailure, SourceCommands, type CliPayload } from "../../cli/source-commands.ts";
 import { sanitizeCliData } from "../../cli/render.ts";
-import { HumanActionRequiredError, type MachineStateError } from "../../machine/machine-state.errors.ts";
-import { MachineState } from "../../machine/machine-state.service.ts";
 import { asJson as toJson } from "../../profile/profile-codec.ts";
-import { installerMethods } from "../../domain/installer-method.ts";
 import { disable, enable, update, type UpdateProgress } from "../../runtime/self-update/core.ts";
 import { updateDirectory, type ManagedCommandLease } from "../../runtime/self-update/coordination.ts";
 import { readSettings } from "../../runtime/self-update/settings.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
 import type { FollowerSynchronizationConfiguration } from "../../synchronization/follower-sync-config.ts";
 import {
-  checkInstallerBinding, detectInstaller, listInstallerBindings, loadInstallerState,
-  removeInstallerBinding, saveInstallerBinding, unboundInstallerRecovery,
-} from "../../synchronization/installer-bindings.ts";
-import {
   GuiAgentHarness, GuiAgentPolicy, type GuiAgentHarnessRead,
-  GuiDoctorInput, GuiInstallerSetInput, GuiSelfUpdateEnable, GuiSourceServiceInput,
+  GuiDoctorInput, GuiSelfUpdateEnable, GuiSourceServiceInput,
 } from "../contract/administration.ts";
 import { GuiQueries } from "../queries.ts";
 import { EmptyBody, commandFailure, failureBody, mutationRoute, queryRoute, type GuiRoute } from "../routing.ts";
@@ -35,13 +28,6 @@ const report = (operation: Effect.Effect<CliPayload, CliCommandFailure>) => oper
     ? Effect.fail(error)
     : Effect.succeed({ report: toJson(error.details), error: failureBody(error.category, error.message, error.code) })),
 );
-
-/** Installer CLI deliberately classifies every non-human failure as configuration. */
-const installerFailure = (error: MachineStateError) => new CliCommandFailure({
-  category: error instanceof HumanActionRequiredError ? "human-action-required" : "usage-or-configuration",
-  message: error instanceof HumanActionRequiredError
-    ? error.recovery : "Installer binding operation failed; inspect local executable and Canonfig directory access.",
-});
 
 /** Keep credential-bearing collections write-only, rather than editable redaction markers. */
 const harnessResponse = (value: CliPayload) => {
@@ -57,7 +43,6 @@ export const administrationRoutes = (lease: ManagedCommandLease, onUpdated: () =
   const source = yield* SourceCommands;
   const follower = yield* FollowerCommands;
   const queries = yield* GuiQueries;
-  const machine = yield* MachineState;
   const repository = yield* StateRepository;
   const operations = yield* GuiOperations;
   const sourceOnly = <A>(operation: Effect.Effect<A, CliCommandFailure>) => Effect.gen(function*() {
@@ -140,20 +125,6 @@ export const administrationRoutes = (lease: ManagedCommandLease, onUpdated: () =
       Effect.map(toJson),
       Effect.catch((error) => error.details === undefined ? Effect.fail(error) : Effect.succeed(toJson(error.details))),
     )),
-    queryRoute("/api/installers", () => Effect.gen(function*() {
-      const bindings = yield* listInstallerBindings();
-      // Every unbound method PATH can satisfy, already shaped as a valid binding (Windows shims included).
-      const detected = (yield* Effect.forEach(
-        installerMethods.filter((method) => !bindings.some((binding) => binding.method === method)),
-        detectInstaller,
-      )).filter((candidate) => candidate !== undefined);
-      return toJson({ bindings, detected });
-    }).pipe(Effect.provideService(MachineState, machine), Effect.mapError(installerFailure))),
-    // The same operation as `canonfig installer set`: it resolves links, runs the --version check, then writes.
-    mutationRoute("POST", "/api/installers", GuiInstallerSetInput, (input) =>
-      saveInstallerBinding(input.method, input.executable, input.arguments).pipe(
-        Effect.map((binding) => toJson({ binding })),
-        Effect.provideService(MachineState, machine), Effect.mapError(installerFailure))),
     queryRoute("/api/self-update", () => Effect.try({ try: status, catch: updateFailure })),
     mutationRoute("POST", "/api/self-update/check", EmptyBody,
       () => Effect.tryPromise({
@@ -190,22 +161,5 @@ export const administrationRoutes = (lease: ManagedCommandLease, onUpdated: () =
       () => { if (installed) onUpdated(); });
     }, 202),
   ];
-  for (const method of installerMethods) {
-    routes.push(mutationRoute("POST", `/api/installers/${method}/check`, EmptyBody,
-      () => Effect.gen(function*() {
-        const state = yield* loadInstallerState(method);
-        if (state.status !== "bound") return yield* new HumanActionRequiredError({
-          action: "configure an installer binding",
-          recovery: state.status === "removed"
-            ? "The installer binding was explicitly removed; run installer set with the existing executable and optional JavaScript entrypoint, then retry."
-            : yield* unboundInstallerRecovery(method),
-        });
-        return toJson(yield* checkInstallerBinding(state.binding));
-      }).pipe(Effect.provideService(MachineState, machine), Effect.mapError(installerFailure))));
-    routes.push(mutationRoute("DELETE", `/api/installers/${method}`, EmptyBody,
-      () => removeInstallerBinding(method).pipe(
-        Effect.map((removed) => toJson({ removed })),
-        Effect.provideService(MachineState, machine), Effect.mapError(installerFailure))));
-  }
   return routes;
 });

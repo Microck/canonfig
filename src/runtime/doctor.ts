@@ -14,7 +14,7 @@ import { diagnoseMcpConfiguration } from "../projection/mcp-diagnostics.ts";
 import { TARGET_IDS } from "../projection/model.ts";
 import { checkInstalledHarnessMcp, MCP_MAXIMUM_STARTUP_MILLISECONDS, MCP_STARTUP_TIMEOUT_MILLISECONDS, type McpCheckResult } from "./mcp-check.ts";
 import { rootContext } from "../projection/plan.ts";
-import { resolveInstallerInvocation } from "../synchronization/installer-bindings.ts";
+import { resolveInstallerInvocation } from "../synchronization/tool-installer.ts";
 import { programVersion } from "../cli/help.ts";
 import {
   buildIdentity,

@@ -25,7 +25,6 @@ import type {
   RecipeSource,
 } from "../domain/resource.ts";
 import type { RecipeVersionPolicy } from "../domain/recipe-versions.ts";
-import type { McpQualificationInput } from "../domain/mcp-qualification.ts";
 import type { AgentHarnessConfiguration } from "../agent/agent-resolution.types.ts";
 import type { AgentResolution } from "../agent/agent-resolution.service.ts";
 
@@ -84,7 +83,6 @@ export type DesiredResource =
     readonly recipes: ReadonlyArray<ToolRecipe>;
     readonly loginRequired: boolean;
     readonly loginInstructions?: string | undefined;
-    readonly qualification?: McpQualificationInput | undefined;
     /**
      * Declared bounds for installing this tool with a bounded agent. Absent
      * means an agent may not install it, and an unresolvable tool becomes a

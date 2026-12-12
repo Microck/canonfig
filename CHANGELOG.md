@@ -9,6 +9,13 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Credentials now live in autonomous owner-only files outside `~/.canonfig/` (`0700`/`0600` on Linux and macOS, owner-only inheriting NTFS ACLs via `icacls.exe` on Windows), removing OS keychain daemon dependencies, `CANONFIG_LOCAL_CREDENTIAL_ROOT`, and `canonfig secrets bootstrap`.
 - Removed native `koffi` FFI and adversarial filesystem lease/anchor machinery in favor of standard atomic writes and path containment checks.
 
+### Tool Installation, Agent Policy, and MCP Check
+
+- Tool installation now delegates directly to `npm`, `pnpm`, `bun`, `uv`, `cargo`, `brew`, `winget`, and `apt` on `PATH` and resolves Windows `npm.cmd`/`pnpm.cmd` shims to `node.exe` automatically, removing `canonfig installer`, the browser Installers view, custom npm tarball downloading, `uv` staging venvs, and `mcp-qualification` receipts.
+- Configuration Agent execution now enforces coarse executable, path, origin, and capability bounds alongside non-interactive, script-safe package-manager environment flags and independent verification, replacing per-CLI flag-grammar parsers and `requirements.txt` parsers.
+- `canonfig mcp check` now inherits the current session environment for stdio MCP servers instead of filtering against a hardcoded Codex environment variable list.
+- Canonfig now uses local SQLite state format 8 after removing qualified-tool ownership and MCP qualification receipt storage, refusing format-7 databases at startup until users finish or recover unfinished runs with the previous build, move `~/.canonfig/state.sqlite` aside, and run setup again.
+
 ### Hooks
 
 - OpenCode (v1 and v2 plugins) and Kilo now project all 12 canonical hook events, including session, compaction, stop, agent, and subagent lifecycle hooks, and inject `session_start` `additionalContext` into the system prompt.

@@ -30,7 +30,6 @@ export const GuiCompletionReceipt = Schema.Struct({
   independentlyVerified: ReceiptStage,
   clientLoaded: ReceiptStage,
   scheduled: ReceiptStage,
-  mcpQualifications: Schema.Array(Schema.Json),
   secondRunNoOp: Schema.Boolean,
   build: Schema.optionalKey(Schema.Struct({
     packageVersion: Schema.String, identity: Schema.String, stateFormat: Schema.Number,

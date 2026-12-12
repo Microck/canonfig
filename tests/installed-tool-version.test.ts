@@ -130,29 +130,18 @@ describe("installed tool version listings", () => {
   });
 
   it.each([
-    ["14.1.1-1", "14.1.0-1", 1],
-    ["14.1.0-2", "14.1.0-1", 1],
-    ["14.1.0-1ubuntu1", "14.1.0-1", 1],
-    ["14.1.0~rc1-1", "14.1.0-1", -1],
-    ["1:1.0-1", "2.0-1", 1],
-    ["1.0", "1.0-0", 0],
-    ["1.0+dfsg-1", "1.0-1", 1],
-  ])("orders Debian versions like dpkg: %s against %s", (installed, pinned, expected) => {
-    expect(order("apt", installed, pinned)).toBe(expected);
-  });
-
-  it.each([
     ["uv", "6.0.1", "5.13.2", 1],
     ["uv", "5.13", "5.13.0", 0],
     ["winget", "14.1.1.0", "14.1.1", 0],
     ["winget", "2.0.0.1", "2.0.0", 1],
-    ["brew", "14.1.1_1", "14.1.1", 1],
-    ["brew", "1.2_3", "1.2.1", -1],
-    ["brew", "1.2.1", "1.2_3", 1],
-    ["brew", "1.2_3", "1.2_1", 1],
-    ["brew", "1.2_0", "1.2", 0],
-    ["homebrew", "1.2.0_2", "1.2_1", 1],
+    ["apt", "14.1.1-1", "14.1.0-1", 1],
+    ["apt", "14.1.0-2", "14.1.0-1", 1],
+    ["apt", "1.0.0", "1.0.0-1", -1],
+    ["apt", "1.0.0-0", "1.0.0", 0],
     ["homebrew", "0.9.6", "0.9.7", -1],
+    ["homebrew", "4.1.0_2", "4.0.0", 1],
+    ["brew", "14.1.1_1", "14.1.1", 1],
+    ["brew", "1.2_0", "1.2", 0],
   ])("orders dotted numeric %s versions: %s against %s", (method, installed, pinned, expected) => {
     expect(order(method, installed, pinned)).toBe(expected);
   });

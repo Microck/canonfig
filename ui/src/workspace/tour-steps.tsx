@@ -324,7 +324,7 @@ function sourceChapters(): TourChapter[] {
     {
       id: "health",
       title: "Service and health",
-      summary: "The source service, setup, installers, health check and backups.",
+      summary: "The source service, setup, health check and backups.",
       steps: [
         {
           target: ["service-status"],
@@ -337,12 +337,6 @@ function sourceChapters(): TourChapter[] {
           title: "Setup journal",
           body: "Setup records each step before it runs, so an interrupted setup resumes where it stopped. Approve the plan, then apply it.",
           route: { view: "setup" },
-        },
-        {
-          target: ["installers-list"],
-          title: "Installers",
-          body: "Tools install through the package managers listed here. Click Check to test one.",
-          route: { view: "installers" },
         },
         {
           target: ["doctor-results"],

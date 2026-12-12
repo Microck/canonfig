@@ -30,20 +30,6 @@ export const noninteractiveArguments = (args: ReadonlyArray<string>) => {
 export const isSecretsCommand = (arguments_: ReadonlyArray<string>): boolean =>
   arguments_.filter((value) => value !== "--json")[0] === "secrets";
 
-/**
- * `--json` is a global option that `evaluateCli` accepts at any position, so it
- * never names the command. Match past it, or `canonfig --json installer list`
- * would miss this branch and fail as an unknown command.
- */
-export const isInstallerCommand = (arguments_: ReadonlyArray<string>): boolean =>
-  arguments_.filter((value) => value !== "--json")[0] === "installer";
-
-/** Drop the command head, keeping any global option that came before it. */
-export const installerArguments = (arguments_: ReadonlyArray<string>): ReadonlyArray<string> => {
-  const head = arguments_.indexOf("installer");
-  return arguments_.filter((value, index) => index !== head);
-};
-
 /** Drop only the selected dispatcher head, retaining global JSON flags. */
 export const secretsArguments = (arguments_: ReadonlyArray<string>): ReadonlyArray<string> => {
   const head = arguments_.indexOf("secrets");

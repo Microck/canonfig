@@ -5,7 +5,6 @@ import type { AgentPolicy } from "../../domain/identity.ts";
 import type { FollowerAgentHarnessConfiguration } from "../../synchronization/follower-sync-config.ts";
 import { GuiError } from "./session.ts";
 import { AgentModelToken, AgentSecretBindingSchema } from "../../domain/agent-harness-bounds.ts";
-import { installerMethods } from "../../domain/installer-method.ts";
 
 export const GuiAgentPolicy = Schema.Literals(["deterministic-only", "agent-propose", "agent-apply"]) satisfies Schema.Codec<AgentPolicy>;
 /** Browser-safe wire fields. Domain configuration modules also define Node-only errors. */
@@ -63,32 +62,6 @@ export const GuiSourceServiceChange = Schema.Struct({
 export const GuiSourceServiceRemoval = Schema.Struct({
   change: Schema.Literals(["removed", "unchanged"]), serviceName: Schema.String,
 });
-export const GuiInstallerMethod = Schema.Literals(installerMethods);
-export const GuiInstallerBinding = Schema.Struct({
-  schema: Schema.Literal("canonfig.installer/v1"),
-  method: GuiInstallerMethod,
-  platform: Schema.Literals(["linux", "macos", "windows"]),
-  executable: Schema.String,
-  arguments: Schema.Array(Schema.String),
-  rustupProxy: Schema.optional(Schema.Literal(true)),
-});
-/** A PATH executable that would make a valid binding; the GUI offers it as a one-click choice. */
-export const GuiDetectedInstaller = Schema.Struct({
-  method: GuiInstallerMethod, executable: Schema.String, arguments: Schema.Array(Schema.String),
-});
-export const GuiInstallers = Schema.Struct({
-  bindings: Schema.Array(GuiInstallerBinding),
-  detected: Schema.Array(GuiDetectedInstaller),
-});
-export const GuiInstallerSetInput = GuiDetectedInstaller;
-export const GuiInstallerSet = Schema.Struct({ binding: GuiInstallerBinding });
-export const GuiInstallerRemoval = Schema.Struct({ removed: Schema.Boolean });
-export const GuiInstallerCheck = Schema.Struct({
-  binding: GuiInstallerBinding,
-  verified: Schema.Literal(true),
-  scope: Schema.Literal("current-process"),
-});
-
 export const GuiDoctorInput = Schema.Struct({
   timeoutMilliseconds: Schema.optionalKey(Schema.Int.check(
     Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(300_000),

@@ -26,10 +26,6 @@ import {
   type ApplyPolicy,
 } from "./resource.ts";
 import {
-  McpQualificationInput as McpQualificationInputSchema,
-  type McpQualificationInput,
-} from "./mcp-qualification.ts";
-import {
   canonicalRecipeIndexUrl,
   isMissingAutomaticRecipeVersion,
   recipeValidationIssue,
@@ -135,7 +131,7 @@ export type VerificationInput =
   | { readonly method: "executable-present"; readonly executable: string }
   | { readonly method: "credential-present"; readonly reference: string }
   | { readonly method: "symlink"; readonly target: string }
-  | McpQualificationInput;
+;
 
 /**
  * Verification before publication. A digest-verified resource (file,
@@ -269,7 +265,6 @@ export const VerificationInputSchema = Schema.Union([
   ExecutablePresentVerificationSchema,
   CredentialPresentVerificationSchema,
   SymlinkVerificationSchema,
-  McpQualificationInputSchema,
 ]);
 
 /** Authored verification: see {@link AuthoredVerificationInput}. */
@@ -282,7 +277,6 @@ export const AuthoredVerificationInputSchema = Schema.Union([
   ExecutablePresentVerificationSchema,
   CredentialPresentVerificationSchema,
   SymlinkVerificationSchema,
-  McpQualificationInputSchema,
 ]);
 
 export const ProfileResourceInputSchema = Schema.Struct({
@@ -697,27 +691,7 @@ const validateRecipes = (
       ?? (isMissingAutomaticRecipeVersion(recipe)
         ? `installer ${recipe.method} requires an exact "version" so every follower installs the same build`
         : undefined);
-    const qualificationReason = resource.verify.method !== "mcp-qualification"
-      ? undefined
-      : recipe.version === undefined
-      ? "qualified MCP recipes require an exact version"
-      : recipe.versionPolicy === "at-least"
-      ? "qualified MCP recipes install their exact version; remove versionPolicy or set it to \"exact\""
-      : recipe.upstream === undefined
-      ? "qualified MCP recipes require an upstream identity"
-      : recipe.architecture === undefined
-      ? "qualified MCP recipes require a target architecture"
-      : recipe.artifactDigest === undefined
-      ? "qualified MCP recipes require an artifact digest"
-      : recipe.entrypoint === undefined
-        || !/^(?:\/|[A-Za-z]:[\\/])/u.test(recipe.entrypoint)
-      ? "qualified MCP recipes require an exact absolute entrypoint"
-      : recipe.dependencyPolicy === undefined
-      ? "qualified MCP recipes require an explicit dependency policy"
-      : recipe.executionContext === undefined
-      ? "qualified MCP recipes require an execution context"
-      : undefined;
-    const reason = genericReason ?? qualificationReason;
+    const reason = genericReason;
     return reason === undefined
       ? []
       : [new InvalidRecipeError({
@@ -802,7 +776,7 @@ const verificationAllowed = (
     case "skill":
       return method === "digest" || method === "command";
     case "tool":
-      return method === "executable-present" || method === "command" || method === "mcp-qualification";
+      return method === "executable-present" || method === "command";
     case "credential":
       return method === "credential-present" || method === "command";
   }

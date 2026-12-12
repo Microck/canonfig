@@ -805,10 +805,6 @@ export const failureTaxonomy = {
         ? `${text(error.path)} was written, but ${error.message}`
         : `${text(error.path)} no longer holds the file Canonfig wrote: ${error.message}`,
   ),
-  NpmArtifactError: declared(
-    "verification-or-apply-failure",
-    (error) => `${text(error.operation)} failed for the npm artifact`,
-  ),
   BinaryArtifactError: declared(
     "verification-or-apply-failure",
     () => "the native binary artifact could not be installed",

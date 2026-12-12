@@ -79,7 +79,6 @@ describe("rollback completion", () => {
 
 const decode = Schema.decodeUnknownSync;
 const digest = decode(ContentDigest)("a".repeat(64));
-const fingerprint = decode(ContentDigest)("b".repeat(64));
 const resourceId = decode(ResourceId)("harness:codex:instructions");
 const common = {
   resource: resourceId,
@@ -88,22 +87,6 @@ const common = {
   appliedAt: "2026-11-06T00:00:00Z",
   target: "/disposable/ownership-test",
 };
-const provenance = {
-  schema: "canonfig.recipe-provenance/v1",
-  upstream: "https://example.invalid/tool",
-  version: "1.0.0",
-  platform: "linux",
-  architecture: "arm64",
-  artifactDigest: digest,
-  entrypoint: "bin/tool",
-  dependencyPolicy: "locked",
-  executionContext: "user",
-  method: "npm",
-  package: "tool",
-  compatibility: "v1",
-  target: "tool",
-  fingerprint,
-} as const;
 const treeEntries = [
   { path: "nested", digest, executable: true, mode: 0o750, objectKind: "directory" },
   { path: "nested/file", digest, executable: false, mode: 0o640, objectKind: "regular" },
@@ -116,7 +99,6 @@ const variants = [
   { ...common, ownership: "DirectoryEntries", kind: "directory", policy: "append-local", mode: 0o750, ownedFiles: treeEntries },
   { ...common, ownership: "DirectoryEntries", kind: "skill", policy: "replace-if-unmodified", mode: 0o750, ownedFiles: treeEntries },
   { ...common, ownership: "ConfigKeys", kind: "config", policy: "merge", ownedKeys: ["model"], configFormat: "toml" },
-  { ...common, ownership: "QualifiedTool", kind: "tool", policy: "ensure", installerRecipe: provenance },
 ] as const;
 
 const published = (kind: PublishedResource["kind"], policy: PublishedResource["policy"]): PublishedResource => ({
@@ -130,7 +112,7 @@ const published = (kind: PublishedResource["kind"], policy: PublishedResource["p
 const recordFor = (
   resource: PublishedResource,
   desired: DesiredResource,
-  ownership: { readonly ownedFiles?: typeof treeEntries; readonly ownedKeys?: ReadonlyArray<string>; readonly installerRecipe?: typeof provenance } = {},
+  ownership: { readonly ownedFiles?: typeof treeEntries; readonly ownedKeys?: ReadonlyArray<string> } = {},
 ) => createAppliedResourceRecord({
   resource,
   desired,
@@ -158,8 +140,6 @@ describe("Applied Resource Record ownership boundary", () => {
     { ...variants[4], policy: "append-local" },
     { ...variants[5], ownedKeys: undefined },
     { ...variants[5], configFormat: undefined },
-    { ...variants[6], installerRecipe: undefined },
-    { ...variants[6], policy: "replace" },
   ])("rejects incomplete or contradictory ownership %#", (record) => {
     expect(() => decode(AppliedResourceRecordSchema)(record)).toThrow();
   });
@@ -189,11 +169,9 @@ describe("verified Applied Resource Record construction", () => {
     expect(() => recordFor(published("config", "merge"), desired)).toThrow();
   });
 
-  it("pins qualified tools to provenance and never records mere discovery or credentials", () => {
+  it("never records tools or credentials as applied filesystem ownership", () => {
     const desired = { kind: "tool", toolId: "tool", recipes: [], loginRequired: false } as const;
     expect(recordFor(published("tool", "ensure"), desired)).toBeUndefined();
-    expect(recordFor(published("tool", "ensure"), desired, { installerRecipe: provenance }))
-      .toMatchObject({ ownership: "QualifiedTool", digest: fingerprint, installerRecipe: provenance });
     expect(recordFor(published("credential", "require-local"), { kind: "credential", reference: "TOKEN", instructions: "Set TOKEN" }))
       .toBeUndefined();
   });
@@ -207,7 +185,7 @@ describe("verified Applied Resource Record construction", () => {
 });
 
 describe("Applied Resource Record retirement interpretation", () => {
-  it.each(variants.filter((record) => record.ownership !== "QualifiedTool"))(
+  it.each(variants)(
     "always reconstructs $ownership $kind ownership",
     (record) => {
       const applied = decode(AppliedResourceRecordSchema)(record);
@@ -247,7 +225,4 @@ describe("Applied Resource Record retirement interpretation", () => {
     expect(removedResourceVerification(applied, state.desired)).toEqual({ method: "symlink", target: "destination" });
   });
 
-  it("makes qualified tool retirement release-only, never an uninstall", () => {
-    expect(removedResourceState(decode(AppliedResourceRecordSchema)(variants[6]))).toBeUndefined();
-  });
 });
