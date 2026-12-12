@@ -36,7 +36,7 @@ import {
   type LocalItem,
   type Resource,
 } from "@/shared/metadata";
-import { sharedKey, useSharedReader, useSharedState, useWorkspace, type PlanAction, type PlanItem } from "./store";
+import { sharedKey, useSharedState, useWorkspace, type PlanAction, type PlanItem } from "./store";
 import { GetStarted } from "./guide";
 import { SecretsView, WorkspaceEvidence } from "./source";
 import { HarnessTable } from "./harnesses";
@@ -66,7 +66,7 @@ import {
 } from "./kit";
 import { Column, ConfirmDialog } from "./settings";
 import { EnrollmentOnboarding } from "@/onboarding/enrollment-controller";
-import { followerScheduleKey, secretsRefreshKey, tunnelUpKey } from "./shared-keys";
+import { followerScheduleKey, secretsRefreshKey } from "./shared-keys";
 import { ScheduleFields, nextCheck, scheduleError, type Schedule } from "./schedule";
 import { FollowerOperationEvidence, TunnelEvidence } from "./follower-evidence";
 import { LocalAuthoringEditor } from "./follower-authoring";
@@ -74,7 +74,6 @@ import { record, text } from "./live/follower";
 import { LocalPreservationControls, type PreservationPreferences } from "./local-preservation";
 export { FollowerOperationEvidence } from "./follower-evidence";
 import { TunnelConfigure, useTunnelConfigureDraft } from "./tunnel-configure";
-import { TunnelTimeoutField, tunnelTimeoutError } from "@/shared/tunnel-fields";
 
 const ACTION: Record<PlanAction, { label: string; cls: string; hint: string }> = {
   write: { label: "Write", cls: "bg-ok/12 text-ok", hint: "Replace the harness file or folder with the Canonfig-managed copy." },
@@ -87,7 +86,7 @@ const ACTION: Record<PlanAction, { label: string; cls: string; hint: string }> =
 
 const DEFAULT_TIME = "09:00";
 
-const tunnelStartedKey = sharedKey(false);
+
 /**
  * Operations in flight and their results. Shared rather than page-local so leaving and returning
  * to a page within the role keeps a running operation busy and its finished result; the timers
@@ -95,21 +94,15 @@ const tunnelStartedKey = sharedKey(false);
  */
 const checkingKey = sharedKey(false);
 const preservationKey = sharedKey<PreservationPreferences>({ excludeSkills: [], preserveMcp: false });
-const tunnelBusyKey = sharedKey(false);
-
 /**
  * Why this machine can't sync right now, or null. `stopped`: Stop syncing ended it, which blocks
- * every sync action (apply, checking, recovery, schedule, secrets). `blocked`: anything that must
- * reach the Source (apply, checking, secret refresh) also waits while the SSH tunnel is stopped.
- * `unreachable` reads the connection when called, for an operation already waiting when it stops.
+ * every sync action (apply, checking, recovery, schedule, secrets).
  */
 function useSyncBlocks() {
   const ws = useWorkspace();
-  const readTunnelUp = useSharedReader(tunnelUpKey);
   const stopped = ws.unenrolled ? `Syncing is stopped on this machine. Joining again needs a new invitation from ${ws.sourceMachine.hostname}.` : null;
-  const tunnelDown = ws.tunnelConfigured && !ws.tunnelUp ? `The SSH tunnel is stopped, so this machine can't reach ${ws.sourceMachine.hostname}. Start it in Settings, SSH tunnel.` : null;
-  const unreachable = () => ws.isStopped() || (ws.tunnelConfigured && !(ws.followerLive ? ws.tunnelUp : readTunnelUp()));
-  return { stopped, blocked: stopped ?? tunnelDown, unreachable };
+  const unreachable = () => ws.isStopped();
+  return { stopped, blocked: stopped, unreachable };
 }
 
 /** A drifted item: its mirror file keeps your edit, and every run leaves it and its projections as they are. */
@@ -195,7 +188,7 @@ function LiveFollowerHeader() {
 export function FollowerOverview() {
   const ws = useWorkspace();
   const rev = ws.targetRevision;
-  const { followerSchedule: schedule, tunnelUp } = ws;
+  const { followerSchedule: schedule } = ws;
   const drifted = ws.plan.find(isHeld);
   const held = ws.plan.filter(isHeld).length;
   const changes = ws.plan.length - held;
@@ -361,9 +354,9 @@ export function FollowerOverview() {
                   onClick={() => ws.setView("backups")}
                 />
                 <StatusRow
-                  status={!ws.tunnelConfigured ? "off" : tunnelUp ? "ok" : "offline"}
+                  status={!ws.tunnelConfigured ? "off" : "ok"}
                   label="Tunnel"
-                  value={!ws.tunnelConfigured ? "Not used" : tunnelUp ? "Connected" : "Stopped"}
+                  value={!ws.tunnelConfigured ? "Not used" : "On-demand"}
                   onClick={() => ws.setView("tunnel")}
                 />
                 {ws.unenrolled && <StatusRow status="off" label="Syncing" value="Stopped" onClick={() => ws.setView("machine")} />}
@@ -1902,37 +1895,10 @@ export function TunnelView() {
 
 function TunnelForm() {
   const ws = useWorkspace();
-  const [, setUp] = useSharedState(tunnelUpKey);
-  const up = ws.tunnelUp;
-  // Started from this screen (or just now at enrollment), so the seeded uptime would be wrong.
-  const [startedHere, setStartedHere] = useSharedState(tunnelStartedKey);
-  const [simulatedBusy, setBusy] = useSharedState(tunnelBusyKey);
-  const busy = ws.followerLive ? ws.followerLive.action.loading : simulatedBusy;
+  const busy = ws.followerLive ? ws.followerLive.action.loading : false;
   const [configure, setConfigure] = useState(false);
   const configurationDraft = useTunnelConfigureDraft();
   const [forget, setForget] = useState(false);
-  const [timeoutMilliseconds, setTimeoutMilliseconds] = useState("");
-  const [tried, setTried] = useState(false);
-  const toggle = () => {
-    if (ws.followerLive) {
-      if (up) void ws.followerLive.stopTunnel(false);
-      else {
-        setTried(true);
-        if (timeoutMilliseconds === "" || !tunnelTimeoutError(timeoutMilliseconds)) ws.followerLive.startTunnel(timeoutMilliseconds === "" ? undefined : Number(timeoutMilliseconds));
-      }
-      return;
-    }
-    const next = !up;
-    setBusy(true);
-    ws.later(() => {
-      setUp(next);
-      if (next) setStartedHere(true);
-      setBusy(false);
-      // Like the Source service: a completed start is a success; stopping is neutral, as removals are.
-      if (next) toast.success("Tunnel started", { description: `${DEMO ? "In this demo workspace: forwarding" : "Forwarding"} 127.0.0.1:17342 to ${ws.sourceMachine.hostname}.` });
-      else toast("Tunnel stopped", { description: "Applying changes, checking for updates and updating secrets wait until you start it again." });
-    }, 700);
-  };
   if (!ws.followerLive && !ws.tunnelConfigured) return <>
     <PageHeader crumbs={["Settings", "SSH tunnel"]} />
     <Body><EmptyState title="No SSH tunnel" body="This machine connects to the Source directly." /></Body>
@@ -1945,9 +1911,6 @@ function TunnelForm() {
           <>
             {ws.followerLive && <Button size="sm" variant="outline" disabled={busy} onClick={ws.reload}>Reload</Button>}
             {ws.followerLive && !configure && <Button size="sm" variant={ws.tunnelConfigured ? "outline" : "primary"} disabled={busy} onClick={() => setConfigure(true)}>{ws.tunnelConfigured ? "Change tunnel" : "Configure tunnel"}</Button>}
-            {ws.tunnelConfigured && !configure && <Button size="sm" variant={up ? "outline" : "primary"} disabled={busy} onClick={toggle}>
-              {busy ? "Working…" : up ? "Stop tunnel" : "Start tunnel"}
-            </Button>}
           </>
         }
       />
@@ -1957,29 +1920,28 @@ function TunnelForm() {
           <SectionLabel action={ws.followerLive && ws.tunnelConfigured && <DropdownMenu>
             <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-sm" aria-label="SSH tunnel: more actions" disabled={busy}><DotsThree className="size-4" /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-60">
-              <DropdownMenuItem variant="destructive" onSelect={() => setForget(true)}>Stop and forget tunnel…</DropdownMenuItem>
+              <DropdownMenuItem variant="destructive" onSelect={() => setForget(true)}>Remove tunnel…</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>}>Status</SectionLabel>
           {ws.followerLive ? <TunnelEvidence report={ws.followerLive.tunnel ?? {}} /> : <div data-tour="tunnel-status" className={cn("mt-1", settingsGroup)}>
-            <SettingRow title="State">
+            <SettingRow title="State" description="Opens automatically when Canonfig contacts the Source and closes when finished.">
               <span className="inline-flex items-center gap-1.5 text-base">
-                <StatusMark kind={up ? "ok" : "offline"} />
-                {up ? (startedHere || ws.justJoined ? "Connected just now" : "Connected for 3 h 12 min") : "Stopped"}
+                <StatusMark kind="ok" />
+                On-demand
               </span>
             </SettingRow>
             <SettingRow title="Host">maria@atlas.local</SettingRow>
-            <SettingRow title="Forwarding">
-              <Mono className="text-foreground">127.0.0.1:17342 → atlas:17342</Mono>
+            <SettingRow title="Remote endpoint">
+              <Mono className="text-foreground">127.0.0.1:17342</Mono>
             </SettingRow>
-            <SettingRow title="Host key" description="Pinned when this machine joined. The tunnel refuses to connect if atlas presents a different key.">
+            <SettingRow title="Host key" description="Pinned when this machine joined. Connections fail if atlas presents a different key.">
               <Mono className="text-foreground">SHA256:mG3k…Q9a</Mono>
             </SettingRow>
           </div>}
-          {ws.followerLive && ws.tunnelConfigured && !up && !configure && <details className="mt-5"><summary className="cursor-pointer text-sm">Advanced start options</summary><div className="mt-4 max-w-sm"><TunnelTimeoutField value={timeoutMilliseconds} onChange={setTimeoutMilliseconds} showErrors={tried} optional /></div></details>}
           {ws.followerLive && configure && <TunnelConfigure live={ws.followerLive} configured={ws.tunnelConfigured} form={configurationDraft} onCancel={() => { setConfigure(false); configurationDraft.reset(); }} />}
         </Column>
       </Body>
-      <ConfirmDialog open={forget} onOpenChange={setForget} title="Stop and forget this tunnel?" body="Restarting afterward requires an invitation and verified SSH host key." confirm="Stop and forget tunnel" onConfirm={() => { if (!busy) void ws.followerLive?.stopTunnel(true); }} />
+      <ConfirmDialog open={forget} onOpenChange={setForget} title="Remove this tunnel?" body="Future syncs will connect directly unless you configure a tunnel again with an invitation and verified SSH host key." confirm="Remove tunnel" onConfirm={() => { if (!busy) void ws.followerLive?.removeTunnel(); }} />
     </>
   );
 }

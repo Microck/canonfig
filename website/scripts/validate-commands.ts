@@ -2,7 +2,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { parseSelfUpdateArguments } from "../../src/runtime/self-update/cli.ts";
+import { parseUpdateArguments } from "../../src/runtime/update/cli.ts";
 import { parseSkillsArguments } from "../../src/skills/cli.ts";
 import { evaluateCli } from "../../src/cli/cli.ts";
 import { parseMcpProxyArguments, parseReportIssueArguments, validMcpRunArguments } from "../../src/runtime/command-routing.ts";
@@ -137,8 +137,8 @@ export const validateDocumentation = async (
         if (!validSecretsCommand(arguments_)) {
           throw new Error(`${path} contains an invalid CLI example: ${example}`);
         }
-      } else if (arguments_[0] === "self-update") {
-        parseSelfUpdateArguments(arguments_.slice(1));
+      } else if (arguments_[0] === "update") {
+        parseUpdateArguments(arguments_.slice(1));
       } else if (arguments_[0] === "skills") {
         try { parseSkillsArguments(arguments_.slice(1)); }
         catch { throw new Error(`${path} contains an invalid CLI example: ${example}`); }

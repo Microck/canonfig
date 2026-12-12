@@ -224,8 +224,8 @@ const summarizeStatus = (data: PayloadRecord, outline: Outline): boolean => {
   const tunnel = objectOf(data.tunnel);
   if (tunnel !== undefined) {
     const detail = textOf(tunnel.detail);
-    outline.lines.push(`tunnel: ${textOf(tunnel.lifecycle) ?? "unknown"}${detail === undefined ? "" : ` (${detail})`}`);
-    outlineRest(outline, tunnel, ["lifecycle", "detail"], "  ");
+    outline.lines.push(`tunnel: ${textOf(tunnel.mode) ?? "direct"}${detail === undefined ? "" : ` (${detail})`}`);
+    outlineRest(outline, tunnel, ["configured", "mode", "detail"], "  ");
   }
   outlineRest(
     outline,

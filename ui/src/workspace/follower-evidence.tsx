@@ -17,7 +17,7 @@ const actionLabels: Record<string, string> = {
 const stateLabels: Record<string, string> = {
   Converged: "Configuration verified", HumanActionRequired: "Needs your action", FollowerDrift: "Changes held because of drift",
   Failed: "Update failed", Interrupted: "Update interrupted", running: "Running", succeeded: "Completed", failed: "Failed",
-  "not-configured": "Not configured", stopped: "Stopped", degraded: "Connection needs attention", "identity-mismatch": "Identity mismatch",
+  "not-configured": "Not configured", configured: "On-demand (opens during sync)",
 };
 
 const resourceLabels: Record<string, string> = { instructions: "Instructions", rules: "Rule", skills: "Skill", agents: "Agent", commands: "Command", mcp: "MCP server", settings: "Settings", mirror: "Profile file" };
@@ -84,12 +84,16 @@ function PlanChanges({ changes, home }: { changes: Record<string, Schema.Json>[]
 /** Only named CLI evidence is rendered. Unknown fields never become a JSON dump. */
 export function TunnelEvidence({ report: value }: { report: Schema.Json }) {
   const report = record(value);
-  const lifecycle = text(report.lifecycle);
+  const configured = report.configured === true;
   const identity = record(report.identity);
+  const sshUser = text(report.sshUser);
+  const sshHost = text(report.sshHost);
+  const sshPort = typeof report.sshPort === "number" ? report.sshPort : undefined;
+  const sshTarget = sshUser && sshHost ? `${sshUser}@${sshHost}${sshPort !== undefined && sshPort !== 22 ? `:${sshPort}` : ""}` : undefined;
   return <div className={settingsGroup}>
-    <SettingRow title="State" description={text(report.detail)}><span className="inline-flex items-center gap-2"><StatusMark kind={lifecycle === "running" ? "ok" : "offline"} />{lifecycle ? stateLabels[lifecycle] ?? "Connection needs attention" : "Not reported"}</span></SettingRow>
-    {text(report.endpoint) && <SettingRow title="Forwarding endpoint"><Mono className="break-all">{text(report.endpoint)}</Mono></SettingRow>}
-    {text(report.startedAt) && <SettingRow title="Started">{text(report.startedAt)}</SettingRow>}
+    <SettingRow title="State" description={text(report.detail)}><span className="inline-flex items-center gap-2"><StatusMark kind={configured ? "ok" : "off"} />{configured ? "On-demand (opens during sync)" : "Not configured"}</span></SettingRow>
+    {sshTarget && <SettingRow title="SSH host"><Mono className="break-all">{sshTarget}</Mono></SettingRow>}
+    {text(report.endpoint) && <SettingRow title="Source endpoint"><Mono className="break-all">{text(report.endpoint)}</Mono></SettingRow>}
     {text(identity.sshHostKeyFingerprint) && <SettingRow title="Pinned SSH host key"><Mono className="break-all">{text(identity.sshHostKeyFingerprint)}</Mono></SettingRow>}
     {text(identity.tlsPinnedFingerprint) && <SettingRow title="Pinned TLS fingerprint"><Mono className="break-all">{text(identity.tlsPinnedFingerprint)}</Mono></SettingRow>}
     {text(identity.sourcePinnedFingerprint) && <SettingRow title="Pinned Source signing key"><Mono className="break-all">{text(identity.sourcePinnedFingerprint)}</Mono></SettingRow>}

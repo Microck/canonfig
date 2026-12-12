@@ -22,7 +22,7 @@ import { SetupEvidence, type EnrollmentController } from "./enrollment-controlle
 import { TransitionError, useStateMachine } from "@/lib/state-machine";
 import type { SetupImportOffer, SetupImportReview } from "../../../src/setup/setup.types";
 import { ImportReview } from "./import-review";
-import { TunnelAdvancedFields, tunnelPortsError, tunnelTimeoutError } from "@/shared/tunnel-fields";
+import { TunnelAdvancedFields, tunnelPortError, tunnelTimeoutError } from "@/shared/tunnel-fields";
 
 // Ender convergence field: curved radial filaments, orbital contour rings, and
 // inward traveling sync packets converging on the setup card.
@@ -1100,12 +1100,10 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live, embedded }: Wi
   const [advanced, setAdvanced] = useState(false);
   const [replace, setReplace] = useState(false);
   const [sshPort, setSshPort] = useState("22");
-  const [localPort, setLocalPort] = useState("");
-  const [localHost, setLocalHost] = useState<"127.0.0.1" | "::1">("127.0.0.1");
   const [timeoutMilliseconds, setTimeoutMilliseconds] = useState("30000");
   const sshTrust = useStateMachine<TrustState, TrustEvent>({ kind: "unverified" }, transitionTrust);
   const sourceTrust = useStateMachine<TrustState, TrustEvent>({ kind: "unverified" }, transitionTrust);
-  const sshIdentity = JSON.stringify([sshHost, sshUser, hostKey, sshPort, localPort, localHost]);
+  const sshIdentity = JSON.stringify([sshHost, sshUser, hostKey, sshPort]);
   const sourceIdentity = live ? JSON.stringify([live.envelope, live.inspection?.sourceFingerprint, live.inspection?.tlsFingerprint]) : data.endpoint;
   const trusted = sshTrust.state.kind === "verified" && sshTrust.state.identity === sshIdentity;
   const sourceTrusted = sourceTrust.state.kind === "verified" && sourceTrust.state.identity === sourceIdentity;
@@ -1142,7 +1140,7 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live, embedded }: Wi
     trusted: step === 1 && tunnel && !trusted ? "Compare the SSH host key with the Source's copy, then select the confirmation." : null,
     sourceTrusted: live && step === 1 && !sourceTrusted ? "Compare both fingerprints with the Source through a separate trusted connection, then select the confirmation." : null,
     replace: live?.session.role === "follower" && step === 2 && !replace ? "Confirm replacement of this machine's enrollment." : null,
-    ports: live && step === 1 && tunnel ? tunnelPortsError({ sshPort, localPort }) : null,
+    ports: live && step === 1 && tunnel ? tunnelPortError(sshPort) : null,
     timeout: live && step === 1 && tunnel ? tunnelTimeoutError(timeoutMilliseconds) : null,
     name: step === 2 && !machineName ? "Enter a name for this machine." : null,
   };
@@ -1154,7 +1152,7 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live, embedded }: Wi
   const pasteValid = live ? !!pasted.trim() : pasted.trim().startsWith("canonfig-invite-v1:");
   const readPasted = () => {
     setPasteTried(true);
-    if (live) void live.inspectInvitation(pasted, (inspection) => { setSourceTrusted(false); setTrusted(false); setLocalPort((URL.canParse(inspection.endpoint) ? new URL(inspection.endpoint).port : "") || "443"); });
+    if (live) void live.inspectInvitation(pasted, () => { setSourceTrusted(false); setTrusted(false); });
     else if (pasteValid) setInvite("(pasted)");
   };
 
@@ -1179,7 +1177,7 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live, embedded }: Wi
         if (errors.hostKey || errors.ports || errors.timeout) setAdvanced(true);
       }}
       busy={live ? live.state.loading : progress !== null && !done}
-      onFinish={() => live ? void live.join({ name: machineName, replace, tunnel, sshHost, sshUser, sshPort: Number(sshPort), hostKey, localPort: Number(localPort), localHost, timeoutMilliseconds: Number(timeoutMilliseconds) }) : onRun(3000, steps.length)}
+      onFinish={() => live ? void live.join({ name: machineName, replace, tunnel, sshHost, sshUser, sshPort: Number(sshPort), hostKey, timeoutMilliseconds: Number(timeoutMilliseconds) }) : onRun(3000, steps.length)}
       done={
         done ? (
           <Finished
@@ -1264,7 +1262,7 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live, embedded }: Wi
                   <div className="mt-4 flex flex-wrap justify-center gap-2">
                     {live ? <Input type="file" aria-label="Invitation file" onChange={async (event) => {
                       const file = event.target.files?.[0];
-                      if (file) void live.inspectInvitation(await file.text(), (inspection) => { setSourceTrusted(false); setTrusted(false); setLocalPort((URL.canParse(inspection.endpoint) ? new URL(inspection.endpoint).port : "") || "443"); }, file.name);
+                      if (file) void live.inspectInvitation(await file.text(), () => { setSourceTrusted(false); setTrusted(false); }, file.name);
                     }} /> : <Button type="button" variant="outline" size="sm" onClick={() => setInvite("~/Downloads/canonfig-invite")}>
                       Use the example file
                     </Button>}
@@ -1369,9 +1367,8 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live, embedded }: Wi
               <Collapsible open={advanced} onOpenChange={setAdvanced}>
                 <DisclosureTrigger>Advanced</DisclosureTrigger>
                 <CollapsibleContent className="mt-3">
-                  <TunnelAdvancedFields value={{ hostKey, sshPort, localPort, localHost, timeoutMilliseconds }} showErrors={tried} onChange={(draft) => {
-                    setHostKey(draft.hostKey); setSshPort(draft.sshPort); setLocalPort(draft.localPort);
-                    setLocalHost(draft.localHost); setTimeoutMilliseconds(draft.timeoutMilliseconds);
+                  <TunnelAdvancedFields value={{ hostKey, sshPort, timeoutMilliseconds }} showErrors={tried} onChange={(draft) => {
+                    setHostKey(draft.hostKey); setSshPort(draft.sshPort); setTimeoutMilliseconds(draft.timeoutMilliseconds);
                     setTrusted(false);
                   }} />
                   {shown("hostKey") && <FieldError>{shown("hostKey")}</FieldError>}

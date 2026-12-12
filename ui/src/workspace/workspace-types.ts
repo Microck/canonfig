@@ -349,7 +349,6 @@ export interface FollowerSlice {
   followerState: ResourceState;
   followerStates: Record<"harnesses" | "local" | "schedule" | "backups" | "overlays" | "tunnel", ResourceState>;
   followerSchedule: Schedule | null;
-  tunnelUp: boolean;
   secretsRefresh: { busy: boolean; updated: string };
   serviceInstalled: boolean;
   /** Whether this follower reaches the Source through Canonfig's SSH tunnel. False: no tunnel exists. */

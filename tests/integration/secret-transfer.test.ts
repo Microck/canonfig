@@ -315,9 +315,9 @@ describe("secure secret transfer", () => {
     });
   });
 
-  it.skipIf(process.platform === "win32").each([1, 2])(
-    "retries shared-secret sync once and preserves the file receipt after %i tunnel drop(s)",
-    async (drops) => {
+  it.skipIf(process.platform === "win32").each([false, true])(
+    "syncs shared secrets over an on-demand ephemeral SSH tunnel (drop mid-transfer: %s)",
+    async (dropSecretTransfer) => {
       const setup = fixture();
       const sourceLayer = runtimeLayer({ statePath: join(setup.sourceHome, ".canonfig", "state.sqlite") }, setup.sourceMachine);
       const source = ManagedRuntime.make(Layer.merge(sourceLayer, EnrollmentLive.pipe(Layer.provide(sourceLayer))));
@@ -338,9 +338,8 @@ describe("secure secret transfer", () => {
         );
         const reference = manifest.secrets[0]?.reference;
         if (reference === undefined) throw new Error("No shared credential was stored");
-        let attempts = 0;
         let dropConnections = false;
-        const { invitation, tunnel } = await source.runPromise(Effect.gen(function*() {
+        const { invitation } = await source.runPromise(Effect.gen(function*() {
           const enrollment = yield* Enrollment;
           const machine = yield* MachineState;
           const credentials = yield* enrollment.sourceCredentials();
@@ -348,52 +347,47 @@ describe("secure secret transfer", () => {
             Effect.provideService(MachineState, {
               ...machine,
               loadCredential: (input) => machine.loadCredential(input).pipe(Effect.tap(() =>
-                dropConnections && input.reference === reference && ++attempts <= drops
+                dropConnections && dropSecretTransfer && input.reference === reference
                   ? Effect.promise(() => stopFakeSsh(tunnelDirectory))
                   : Effect.void)),
             }),
           );
           server = started;
-          const localPort = yield* Effect.promise(freePort);
           const sshExecutable = yield* Effect.promise(() => fakeSsh(tunnelDirectory));
-          const tunnel = yield* Effect.flatMap(Tunnel, (service) => service.startTunnel({
+          const configured = yield* Effect.flatMap(Tunnel, (service) => service.configureTunnel({
             sshHost: "source.example", sshPort: 22, sshUser: "operator",
             sshHostKey: `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`,
-            localHost: "127.0.0.1", localPort,
             remoteHost: "127.0.0.1", remotePort: Number(new URL(started.endpoint).port),
             tlsFingerprint: credentials.material.tlsFingerprint,
             sourceFingerprint: credentials.material.source.publicKeyFingerprint,
             stateDirectory: tunnelDirectory, sshExecutable,
           })).pipe(Effect.provide(TunnelLive));
-          if (tunnel.endpoint === undefined) throw new Error("Tunnel has no endpoint");
+          expect(configured.configured).toBe(true);
           const invitation = yield* enrollment.createInvitation({
-            endpoint: tunnel.endpoint, expiresInMilliseconds: 60_000, groups: [group(SECRET_SHARE_GROUP)],
+            endpoint: started.endpoint, expiresInMilliseconds: 60_000, groups: [group(SECRET_SHARE_GROUP)],
           });
-          return { invitation, tunnel };
+          return { invitation };
         }));
         await follower.runPromise(Effect.flatMap(FollowerCommands, (commands) => commands.enroll({ invitation, followerName: "Secret Follower", replace: false })));
         dropConnections = true;
         const receipt = { outcome: { outcome: "Converged" } };
         const synchronized = await follower.runPromise(Effect.exit(Effect.flatMap(FollowerCommands, (commands) =>
           commands.synchronize({ mode: "apply", noInput: true, scheduled: true }))));
-        expect(attempts).toBe(2);
-        const current = await Effect.runPromise(Effect.flatMap(Tunnel, (service) =>
-          service.tunnelStatus({ stateDirectory: tunnelDirectory })).pipe(Effect.provide(TunnelLive)));
-        expect(current.pid).not.toBe(tunnel.pid);
-        if (drops === 1) {
+        if (!dropSecretTransfer) {
           expect(synchronized).toMatchObject({ _tag: "Success", value: receipt });
           expect(await follower.runPromise(listSecrets())).toEqual([{ name: "tunnel-token", origin: "source" }]);
+          expect(await readFile(join(followerFolder, "AGENTS.md"), "utf8")).toBe("Published instructions.\n");
         } else {
           if (!Exit.isFailure(synchronized)) throw new Error("Expected shared-secret synchronization to fail");
           const failure = Cause.findErrorOption(synchronized.cause);
-          expect(failure).toMatchObject({ _tag: "Some", value: {
-            category: "transport", message: expect.stringContaining("ECONNRESET"), details: receipt,
-          } });
+          expect(failure._tag).toBe("Some");
+          if (failure._tag === "Some") {
+            expect(failure.value).toMatchObject({ category: "transport" });
+          }
           expect(JSON.stringify(failure)).not.toContain("synthetic-shared-value");
         }
         const invocations = await follower.runPromise(Effect.flatMap(StateRepository, (repository) => repository.listScheduledInvocations()));
-        expect(invocations).toMatchObject([{ _tag: drops === 1 ? "Completed" : "Failed", ...receipt }]);
-        expect(await readFile(join(followerFolder, "AGENTS.md"), "utf8")).toBe("Published instructions.\n");
+        expect(invocations).toMatchObject([{ _tag: dropSecretTransfer ? "Failed" : "Completed" }]);
       } finally {
         await stopFakeSsh(tunnelDirectory);
         await server?.close();

@@ -423,7 +423,7 @@ if (args.includes("fetch")) {
         const polled = await gui.request(`/api/operations/${ticket.id}`);
         expect(polled.value).toMatchObject({ state: "running", journal: null });
         // The initiating response has closed; no request owns this Git process.
-        expect((await gui.request("/api/self-update/disable", "POST", {})).status).toBe(409);
+        expect((await gui.request("/api/update/apply", "POST", {})).status).toBe(409);
         const exited = once(gui.child, "exit");
         gui.child.kill("SIGTERM");
         // Wait until the server has stopped accepting HTTP, rather than guessing

@@ -107,20 +107,20 @@ it("enforces Source role and keeps unsupported operations absent", async () => {
     expect(response.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }
   expect((await api("/api/source-service/restart", "POST")).status).toBe(404);
-  for (const path of ["/api/self-update/enable", "/api/self-update/disable", "/api/self-update/apply"]) {
+  for (const path of ["/api/update/check", "/api/update/apply"]) {
     expect((await api(path, "POST", { extra: true })).body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }
 }, 60_000);
 
-it("preserves doctor failure evidence and self-update defaults", async () => {
+it("preserves doctor failure evidence and update defaults", async () => {
   const machine = fixture();
   const api = await start(machine.env);
   const doctor = await api("/api/doctor", "POST");
   expect(doctor.status).toBe(200);
   expect(doctor.body).toMatchObject({ schema: "canonfig.doctor/v1", noInput: true });
   expect(doctor.body.probes.length).toBeGreaterThan(0);
-  expect((await api("/api/self-update")).body).toMatchObject({ enabled: false, pending: false, settings: null });
-  expect((await api("/api/self-update/check", "POST")).body).toMatchObject({ category: "human-action-required", exitCode: 3 });
+  expect((await api("/api/update")).body).toMatchObject({ supported: false, pending: false });
+  expect((await api("/api/update/check", "POST")).body).toMatchObject({ category: "human-action-required", exitCode: 3 });
 }, 90_000);
 
 it("uses the CLI doctor timeout default and validates advanced timeouts before probing", async () => {

@@ -105,19 +105,6 @@ describe("automatic upstream skill updates", () => {
     expect(harness.sleepCalls).toEqual([{ milliseconds: 60000, signal: controller.signal }]);
   });
 
-  it("holds the command lease during each pass and never while it sleeps", async () => {
-    const controller = new AbortController();
-    let held = 0;
-    const hold = () => { held += 1; return () => { held -= 1; }; };
-    const harness = createHarness({
-      update: async () => { expect(held).toBe(1); return [check]; },
-      sleep: async () => { expect(held).toBe(0); controller.abort(); throw new Error("aborted"); },
-    });
-    expect(await automaticSkillUpdates(location, [], { apply: true, once: false, intervalSeconds: 60, signal: controller.signal, onPass: harness.onPass, hold }, harness.operations)).toBe(1);
-    expect(harness.sleepCalls).toHaveLength(1);
-    expect(held).toBe(0);
-  });
-
   it("stops on a local-edit, fetch, recovery or write failure without retry", async () => {
     const harness = createHarness({
       update: async () => { throw new Error("Local edits"); },

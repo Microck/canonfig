@@ -152,26 +152,21 @@ invitation again.
    canonfig source service status
    ```
 
-2. On the Follower Machine, start the tunnel:
+2. On the Follower Machine, verify the saved tunnel configuration:
 
    ```bash
-   canonfig tunnel start
    canonfig tunnel status
    ```
 
-   `tunnel status` reports `running`, `down` (recorded as running, but the
-   process is gone), `stopped`, or `not-configured`.
+   `tunnel status` reports whether the on-demand SSH tunnel is configured and
+   displays its pinned identities.
 
-A scheduled run restarts a `down` tunnel once before it fetches. A manual
-`canonfig sync` does not, and nothing restarts a tunnel you stopped with
-`canonfig tunnel stop`. On Linux, the restarted tunnel runs as its own systemd
-user service, which needs `systemd-run` and a reachable user manager.
+Every scheduled run opens an ephemeral SSH tunnel on a free loopback port before
+fetching and tears it down when finished. No background tunnel daemon or
+supervisor is required.
 
 The tunnel runs SSH in batch mode, so SSH to the Source Machine's host must
 authenticate without a passphrase prompt.
-
-On Windows, a tunnel started from a remote SSH session ends when that session
-ends. Run `canonfig tunnel start` from a terminal in your desktop session.
 
 ## Check that it works
 
@@ -185,7 +180,7 @@ On each Follower Machine:
 
 - `canonfig schedule status` reports `current`, with the `timezone` and
   `nextRun` you expect.
-- With a remote Source Machine, `canonfig tunnel status` reports `running`.
+- With a remote Source Machine over SSH, `canonfig tunnel status` reports `configured: true`.
 - After the scheduled time, `canonfig doctor --no-input` shows no failed probe,
   and its `scheduler` line says the native scheduler has run the job.
 
@@ -199,11 +194,9 @@ On each Follower Machine:
 | "a Source is already answering at `<endpoint>` outside the service manager" | A `canonfig source serve` you started by hand holds the port. | Stop it, then run `canonfig source service install`. |
 | "the Task Scheduler task uses an interactive logon, so it only runs while you are logged on to Windows" (warning) | A Windows limit. | Stay logged on. |
 | "the scheduled run at `<time>` did not start" | Windows: nobody was logged on, the machine was off, or task conditions blocked it. Skipped runs are not caught up. | Run `canonfig sync --apply` and stay logged on at the scheduled time. |
-| "the Source is unreachable because the managed tunnel `<endpoint>` is down" or "is stopped" (exit 6) | The tunnel is not running. | Run `canonfig tunnel start`. |
-| "the Source is reached through the managed tunnel `<endpoint>`, which is down (...), and restarting it failed" | A scheduled run tried to restart the tunnel and failed. | Fix the cause it names, then run `canonfig tunnel start`. |
-| "SSH to `<user@host>` is connected, but the Source at `<host:port>` on that host is not answering through the tunnel" | SSH works; the Source Machine is not serving. | On the Source Machine, check `canonfig source service status`, then run `canonfig tunnel start` on the Follower Machine. |
+| "SSH to `<user@host>` is connected, but the Source at `<host:port>` on that host is not answering through the tunnel" | SSH works; the Source Machine is not serving. | On the Source Machine, check `canonfig source service status`. |
 | "the SSH process for `<user@host>` exited before the tunnel was ready" | SSH failed. The message ends with the SSH log. | Fix the SSH error, for example a missing key or a changed host key. |
-| "SSH to `<user@host>` did not open the forward at `<endpoint>` within N ms" | SSH connected, but the forward did not open in time. | Retry with a longer `canonfig tunnel start --timeout-ms 60000`. |
+| "SSH to `<user@host>` did not open the forward within N ms" | SSH connected, but the forward did not open in time. | Reconfigure with a longer `canonfig tunnel configure --timeout-ms 60000 ...`. |
 
 For errors from a sync itself, see
 [Recover from a failed or blocked sync](/docs/how-to/recover). For each `doctor`

@@ -274,7 +274,9 @@ export const fetchSharedSecrets = (
     return { status: "shared", payload };
   });
 
-export const synchronizeSharedSecrets = (): Effect.Effect<
+export const synchronizeSharedSecrets = (
+  endpointOverride?: string | undefined,
+): Effect.Effect<
   SecretSynchronizationResult,
   SecretTransferError,
   MachineState | StateRepository
@@ -304,7 +306,7 @@ export const synchronizeSharedSecrets = (): Effect.Effect<
       return { status: "not-shared", secrets };
     }
     const fetched = yield* fetchSharedSecrets({
-      endpoint: configuration.source.endpoint,
+      endpoint: endpointOverride ?? configuration.source.endpoint,
       tlsFingerprint: configuration.source.tlsFingerprint,
       credentialReference: configuration.credentialReference,
       timeoutMilliseconds: configuration.scheduledInvocation.timeoutMilliseconds,

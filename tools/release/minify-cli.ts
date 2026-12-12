@@ -38,7 +38,7 @@ await build({
     "dist/cli/parse.js",
     "dist/cli/human-summary.js",
     "dist/machine/installed-scheduler-command.js",
-    ...globSync("dist/runtime/self-update/**/*.js"),
+    ...globSync("dist/runtime/update/**/*.js"),
     ...globSync("dist/{projection,setup,skills}/**/*.js"),
   ].sort(),
   outbase: "dist",

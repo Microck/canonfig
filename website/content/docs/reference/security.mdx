@@ -176,8 +176,8 @@ do not, Canonfig signs and serves nothing and fails with exit 4:
 ## Transport trust
 
 `canonfig source serve` listens on loopback (`127.0.0.1` or `::1`) by
-default. A remote Follower Machine can reach that listener through a managed
-SSH tunnel started with `canonfig tunnel start`. With
+default. A remote Follower Machine can reach that listener through an on-demand
+SSH tunnel configured with `canonfig tunnel configure`. With
 `canonfig source serve --tailnet`, the Source binds to its detected Tailscale
 interface and advertises its MagicDNS HTTPS endpoint. The Follower connects
 directly over the tailnet and still checks both pins from the invitation.
@@ -237,7 +237,7 @@ files, the schedule, and the tunnel record stay; remove the last two with:
 
 ```bash
 canonfig schedule remove
-canonfig tunnel stop --forget
+canonfig tunnel remove
 ```
 
 ### Local credential-store failures

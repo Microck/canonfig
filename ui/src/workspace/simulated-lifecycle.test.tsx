@@ -65,7 +65,7 @@ it("keeps Source and Follower onboarding choices ahead of demo defaults", async 
   }
   const closeFollower = await fixture("follower", { role: "follower", name: "My Follower", tunnel: false, schedule: false, excluded: [] });
   try {
-    assert.equal(ws.tunnelUp, false);
+    assert.equal(ws.tunnelConfigured, false);
     assert.equal(ws.followerSchedule, null);
   } finally {
     await closeFollower();

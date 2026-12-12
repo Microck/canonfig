@@ -165,10 +165,11 @@ Source Machine's TLS certificate, and its signing key, and refuses options
 that skip host-key checks or add forwards.
 
 ```bash
-canonfig tunnel start --invitation ./canonfig-invite --ssh-host source.lan --ssh-user maria --ssh-host-key-file ./source-host-key.pub
-canonfig tunnel start
+canonfig tunnel configure --invitation ./canonfig-invite --ssh-host source.lan --ssh-user maria --ssh-host-key-file ./source-host-key.pub
+canonfig tunnel status
 ```
 
-The first command sets up and records the tunnel. Later starts need no
-invitation, and a scheduled run restarts a tunnel that went down once before
-it fetches. See the [CLI reference](/docs/reference/cli#managed-ssh-tunnel).
+`tunnel configure` verifies the pins through a one-shot ephemeral tunnel and
+records the configuration. Every later sync or enrollment command opens an
+ephemeral SSH tunnel automatically and closes it on completion. See the
+[CLI reference](/docs/reference/cli#on-demand-ssh-tunnel).

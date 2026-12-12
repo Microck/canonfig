@@ -46,9 +46,9 @@ async function gui(env: NodeJS.ProcessEnv) {
   if (!cookie) throw new Error("Session cookie missing");
   return {
     ...server,
-    async request(path: string, body?: Schema.Json) {
+    async request(path: string, body?: Schema.Json, method?: string) {
       const init: RequestInit = {
-        method: body === undefined ? "GET" : "POST",
+        method: method ?? (body === undefined ? "GET" : "POST"),
         headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", "x-canonfig-request": "browser" },
       };
       if (body !== undefined) init.body = JSON.stringify(body);
@@ -276,7 +276,7 @@ describe("real enrollment and setup endpoints", () => {
     const tunnelRefusal = await targetGui.request("/api/enrollment/tunnel", {
       envelope: invitation.body.envelope, sshHost: "127.0.0.1", sshUser: "test",
       sshPort: 22, sshHostKeyPath: join(target.home, "missing-host-key"),
-      localPort: 17342, localHost: "127.0.0.1", timeoutMilliseconds: 30000, trustConfirmed: false,
+      timeoutMilliseconds: 30000, trustConfirmed: false,
     });
     expect(tunnelRefusal.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
     const joinTicket = await targetGui.request("/api/enrollment", { envelope: invitation.body.envelope, followerName: "Real follower", replace: false });
@@ -301,7 +301,7 @@ describe("real enrollment and setup endpoints", () => {
     expect(replaced.state, JSON.stringify(replaced)).toBe("succeeded");
     expect((await targetGui.request("/api/enrollment")).body.follower.name).toBe("Replacement follower");
   }, 120_000);
-  it.skipIf(process.platform === "win32")("configures transport independently, forwards IPv6 and timeouts, restarts and forgets without reenrollment", async () => {
+  it.skipIf(process.platform === "win32")("configures on-demand tunnel transport independently, verifies timeouts, and removes without reenrollment", async () => {
     const source = fixture();
     expect(source.invoke(["source", "init"]).status).toBe(0);
     writeFileSync(join(source.home, ".canonfig", "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "tunnel", name: "Tunnel" }, harnesses: [] }));
@@ -319,8 +319,6 @@ describe("real enrollment and setup endpoints", () => {
     // Only a loopback TCP forwarder is launched. No SSH server, credentials or native manager.
     writeFileSync(join(bin, "ssh"), `#!${process.execPath}
 const net = require("node:net");
-const fs = require("node:fs");
-fs.writeFileSync(${JSON.stringify(join(target.home, "ssh.pid"))}, String(process.pid));
 const args = process.argv.slice(2);
 const forward = args[args.indexOf("-L") + 1];
 const match = forward.match(/^(\\[[^\\]]+\\]|[^:]+):(\\d+):(\\[[^\\]]+\\]|[^:]+):(\\d+)$/);
@@ -332,6 +330,7 @@ net.createServer((client) => {
   upstream.on("error", () => client.destroy());
   client.on("error", () => upstream.destroy());
 }).listen(Number(match[2]), host(match[1]));
+process.on("SIGTERM", () => process.exit(0));
 `, { mode: 0o700 });
     const api = await gui({ ...target.env, PATH: bin, INVOCATION_ID: "", CANONFIG_SYSTEMCTL: "/bin/false", CANONFIG_SYSTEMD_RUN: "/bin/false" });
     const joined = await api.request("/api/enrollment", { envelope: invitation.body.envelope, followerName: "Tunnel follower", replace: false });
@@ -339,49 +338,21 @@ net.createServer((client) => {
     const before = (await api.request("/api/enrollment")).body;
     const keyPath = join(target.home, "source.pub");
     writeFileSync(keyPath, `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`);
-    const input = { envelope: invitation.body.envelope, sshHost: "disposable.invalid", sshUser: "test", sshPort: 2222, sshHostKeyPath: keyPath, localHost: "::1", localPort: port, timeoutMilliseconds: 11000, trustConfirmed: true };
-    for (const invalid of [{ localHost: "0.0.0.0" }, { timeoutMilliseconds: 300001 }, { timeoutMilliseconds: 999 }, { trustConfirmed: false }]) {
+    const input = { envelope: invitation.body.envelope, sshHost: "disposable.invalid", sshUser: "test", sshPort: 2222, sshHostKeyPath: keyPath, timeoutMilliseconds: 11000, trustConfirmed: true };
+    for (const invalid of [{ timeoutMilliseconds: 300001 }, { timeoutMilliseconds: 999 }, { trustConfirmed: false }]) {
       expect((await api.request("/api/enrollment/tunnel", { ...input, ...invalid })).body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
     }
     const journalPath = join(target.home, ".canonfig", "tunnel", "tunnel.json");
-    const stoppedPids = new Set<number>();
-    const endFake = async () => {
-      const pidPath = join(target.home, "ssh.pid");
-      if (!existsSync(pidPath)) return;
-      const pid = Number(readFileSync(pidPath, "utf8"));
-      if (stoppedPids.has(pid)) return;
-      stoppedPids.add(pid);
-      try { process.kill(pid, "SIGKILL"); } catch { return; }
-      for (let attempt = 0; attempt < 500; attempt++) {
-        try { process.kill(pid, 0); } catch { return; }
-        await delay(10);
-      }
-      throw new Error("Disposable forwarder did not stop");
-    };
-    try {
-      const configured = await api.request("/api/enrollment/tunnel", input);
-      expect(configured.status).toBe(202);
-      const completed = await finish(api, configured.body);
-      expect(completed, JSON.stringify(completed)).toMatchObject({ state: "succeeded", result: { lifecycle: "running", endpoint: `https://[::1]:${port}` } });
-      expect(JSON.parse(readFileSync(journalPath, "utf8")).state.config).toMatchObject({ localHost: "::1", timeoutMilliseconds: 11000 });
-      expect((await api.request("/api/enrollment")).body).toEqual(before);
-      await endFake();
-      expect((await api.request("/api/tunnel/stop", { forget: false })).body).toMatchObject({ restartable: true });
-      expect((await api.request("/api/tunnel/start", { timeoutMilliseconds: 300001 })).status).toBe(400);
-      const savedStart = await api.request("/api/tunnel/start", {});
-      expect(await finish(api, savedStart.body)).toMatchObject({ state: "succeeded", result: { lifecycle: "running" } });
-      expect(JSON.parse(readFileSync(journalPath, "utf8")).state.config.timeoutMilliseconds).toBe(11000);
-      await endFake();
-      await api.request("/api/tunnel/stop", { forget: false });
-      const restarting = await api.request("/api/tunnel/start", { timeoutMilliseconds: 12000 });
-      expect(restarting.status).toBe(202);
-      expect(await finish(api, restarting.body)).toMatchObject({ state: "succeeded", result: { lifecycle: "running" } });
-      expect(JSON.parse(readFileSync(journalPath, "utf8")).state.config.timeoutMilliseconds).toBe(12000);
-      await endFake();
-      expect((await api.request("/api/tunnel/stop", { forget: true })).body).toMatchObject({ restartable: false });
-      expect((await api.request("/api/tunnel")).body.lifecycle).toBe("not-configured");
-      expect((await api.request("/api/enrollment")).body).toEqual(before);
-    } finally { await endFake(); }
+    const configured = await api.request("/api/enrollment/tunnel", input);
+    expect(configured.status).toBe(202);
+    const completed = await finish(api, configured.body);
+    expect(completed, JSON.stringify(completed)).toMatchObject({ state: "succeeded", result: { configured: true, endpoint: serving.url } });
+    expect(JSON.parse(readFileSync(journalPath, "utf8"))).toMatchObject({ version: 3, config: { timeoutMilliseconds: 11000 } });
+    expect((await api.request("/api/enrollment")).body).toEqual(before);
+    expect((await api.request("/api/tunnel")).body).toMatchObject({ configured: true, endpoint: serving.url });
+    expect((await api.request("/api/tunnel", {}, "DELETE")).body).toMatchObject({ removed: true });
+    expect((await api.request("/api/tunnel")).body.configured).toBe(false);
+    expect((await api.request("/api/enrollment")).body).toEqual(before);
   }, 120_000);
   // The SSH tunnel case: replacing a Source moves the tunnel's loopback endpoint to the new Source, so the old one
   // is unreachable when the replacement retires its identity. Stopping the old Source's server is the same condition.

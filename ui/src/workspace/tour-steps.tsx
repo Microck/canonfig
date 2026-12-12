@@ -533,7 +533,7 @@ function followerChapters(): TourChapter[] {
         {
           target: ["tunnel-status"],
           title: "SSH tunnel",
-          body: "This machine reaches the Source through this tunnel. If it stops, updates fail until you start it again.",
+          body: "This machine opens an SSH tunnel to the Source automatically whenever it syncs, then closes it when done.",
           route: { view: "tunnel" },
         },
         {

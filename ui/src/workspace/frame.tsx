@@ -138,7 +138,6 @@ export function Sidebar({ className, onNavigate, onOpenTours }: { className?: st
 
   const attention = ws.followers.filter((f) => f.state !== undefined && f.state !== "converged").length;
   const serviceInstalled = ws.serviceInstalled;
-  const tunnelUp = ws.tunnelUp;
   const [selfUpdate] = useSelfUpdate();
   const newer = selfUpdate.latest !== null && selfUpdate.latest !== ws.version ? selfUpdate.latest : null;
   const badges: Partial<Record<View, React.ReactNode>> =
@@ -274,8 +273,8 @@ export function Sidebar({ className, onNavigate, onOpenTours }: { className?: st
           </button>
         ) : (
           <button type="button" onClick={() => ws.setView("tunnel")} className="flex h-7 w-full items-center gap-[6px] rounded text-left text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:h-11">
-            <StatusMark kind={!ws.tunnelConfigured ? "off" : tunnelUp ? "ok" : "offline"} />
-            <span>{!ws.capabilities.simulatedTelemetry ? "SSH tunnel settings" : !ws.tunnelConfigured ? "No SSH tunnel set up" : tunnelUp ? "Tunnel connected to atlas" : "Tunnel stopped"}</span>
+            <StatusMark kind={!ws.tunnelConfigured ? "off" : "ok"} />
+            <span>{!ws.capabilities.simulatedTelemetry ? "SSH tunnel settings" : !ws.tunnelConfigured ? "No SSH tunnel set up" : "On-demand SSH tunnel"}</span>
           </button>
         )}
       </div>

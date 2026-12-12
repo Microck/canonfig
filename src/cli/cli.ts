@@ -17,10 +17,6 @@ import {
   restartFleetSync,
   type FleetSyncStart,
 } from "../runtime/follower-fleet-update.ts";
-import {
-  exitForReplacement,
-  type ManagedCommandLease,
-} from "../runtime/self-update/coordination.ts";
 import type { SyncSchedule } from "../schedule/schedule-manager.types.ts";
 import type { StateRepository } from "../state/state-repository.service.ts";
 import type { FollowerAgentHarnessConfiguration } from "../synchronization/follower-sync-config.ts";
@@ -74,7 +70,7 @@ export type CliCommand =
     readonly timeoutMilliseconds: number;
   }
   | { readonly _tag: "SourceRevoke"; readonly follower: typeof FollowerId.Type }
-  | { readonly _tag: "SourceUpdate"; readonly canary: typeof FollowerId.Type; readonly apply: boolean }
+  | { readonly _tag: "SourceUpdate"; readonly apply: boolean }
   | { readonly _tag: "SourceUpdateStatus" }
   | { readonly _tag: "SourceUpdateStop"; readonly apply: boolean }
   | {
@@ -133,25 +129,18 @@ export type CliCommand =
     readonly timeoutMilliseconds: number;
   }
   | {
-    readonly _tag: "TunnelStart";
+    readonly _tag: "TunnelConfigure";
     readonly invitationPath: string;
     readonly sshHost: string;
     readonly sshPort: number;
     readonly sshUser: string;
     readonly sshHostKeyPath: string;
-    readonly localHost: "127.0.0.1" | "::1";
-    readonly localPort: number;
     readonly sshExecutable?: string | undefined;
     readonly sshArguments: ReadonlyArray<string>;
     readonly timeoutMilliseconds: number;
   }
-  | {
-    /** `tunnel start` without `--invitation`: restart from the recorded configuration. */
-    readonly _tag: "TunnelRestart";
-    readonly timeoutMilliseconds?: number | undefined;
-  }
   | { readonly _tag: "TunnelStatus" }
-  | { readonly _tag: "TunnelStop"; readonly forget: boolean }
+  | { readonly _tag: "TunnelRemove" }
   | {
     readonly _tag: "SetupPlan";
     readonly role: string;
@@ -254,10 +243,9 @@ const staticCommandNames = {
   ProfileShow: "profile.show",
   AgentPolicyGet: "agent.policy.get",
   AgentPolicySet: "agent.policy.set",
-  TunnelStart: "tunnel.start",
-  TunnelRestart: "tunnel.start",
+  TunnelConfigure: "tunnel.configure",
   TunnelStatus: "tunnel.status",
-  TunnelStop: "tunnel.stop",
+  TunnelRemove: "tunnel.remove",
   SetupPlan: "setup.plan",
   SetupApprove: "setup.approve",
   SetupApply: "setup.apply",
@@ -303,7 +291,7 @@ const executeCommand = Effect.fn("Cli.executeCommand")(function*(
     SourceInvite: ({ endpoint, expiresInMilliseconds, groups, outputPath, timeoutMilliseconds }) =>
       source.invite({ endpoint, expiresInMilliseconds, groups, outputPath, timeoutMilliseconds }),
     SourceRevoke: ({ follower: followerId }) => source.revoke(followerId),
-    SourceUpdate: ({ canary, apply }) => source.startFleetUpdate({ canary, apply }),
+    SourceUpdate: ({ apply }) => source.startFleetUpdate({ apply }),
     SourceUpdateStatus: () => source.fleetStatus(),
     SourceUpdateStop: ({ apply }) => source.stopFleetUpdate(apply),
     FollowerEnroll: ({ invitation, followerName, timeoutMilliseconds, replace }) =>
@@ -314,7 +302,7 @@ const executeCommand = Effect.fn("Cli.executeCommand")(function*(
         { mode, expectedPlanDigest, noInput, scheduled, noBackup, reviewLocal },
         executeSynchronization,
       ),
-    Watch: () => follower.watch({ hold: () => () => undefined, report: () => undefined }),
+    Watch: () => follower.watch({ report: () => undefined }),
     WatchEnable: () => follower.enableWatch(),
     WatchDisable: () => follower.disableWatch(),
     WatchStatus: () => follower.watchStatus(),
@@ -327,10 +315,9 @@ const executeCommand = Effect.fn("Cli.executeCommand")(function*(
     Harnesses: ({ change }) => follower.harnesses({ change }),
     Status: ({ follower: followerId }) => follower.status(followerId),
     Doctor: ({ noInput, timeoutMilliseconds }) => follower.doctor({ noInput, timeoutMilliseconds }),
-    TunnelStart: (tunnel) => follower.startTunnel(tunnel),
-    TunnelRestart: ({ timeoutMilliseconds }) => follower.restartTunnel({ timeoutMilliseconds }),
+    TunnelConfigure: (tunnel) => follower.configureTunnel(tunnel),
     TunnelStatus: () => follower.tunnelStatus(),
-    TunnelStop: ({ forget }) => follower.stopTunnel({ forget }),
+    TunnelRemove: () => follower.removeTunnel(),
     SetupPlan: ({ role, scope, mode, files, intent, harnesses, imports }) =>
       setup.plan({ role, scope, mode, files, intent, harnesses, imports }),
     SetupApprove: ({ approver, planDigest }) => setup.approve({ approver, planDigest }),
@@ -351,10 +338,14 @@ const executeCommand = Effect.fn("Cli.executeCommand")(function*(
   });
 });
 
+export interface RunCliOptions {
+  readonly fleetUpdate?: boolean | undefined;
+}
+
 export const runCli = Effect.fn("runCli")(function*(
   arguments_: ReadonlyArray<string>,
   io: CliIo,
-  lease?: ManagedCommandLease,
+  options?: RunCliOptions,
 ): Effect.fn.Return<
   number,
   never,
@@ -383,24 +374,10 @@ export const runCli = Effect.fn("runCli")(function*(
     : `${message}\nFleet Update check deferred: ${deferredFleetCheck}`;
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const execution: Effect.Effect<CliPayload, CliCommandFailure, SourceCommands | FollowerCommands | SetupCommands | GuiQueries | MachineState | StateRepository> = Effect.gen(function*() {
-    if (outcome.command._tag === "Ui") return yield* runGui(outcome.command, io, lease);
-    if (outcome.command._tag === "SourceServe" && lease !== undefined) {
-      // The server outlives this command. Once it listens, its startup code is
-      // loaded and the lease is held per request, so updates are not deferred
-      // for as long as the supervised Source runs.
-      const source = yield* SourceCommands;
-      const served = yield* source.serve({ hostname: outcome.command.hostname, port: outcome.command.port, hold: lease.hold });
-      lease.becomeResident(exitForReplacement(io.writeStderr));
-      return served;
-    }
+    if (outcome.command._tag === "Ui") return yield* runGui(outcome.command, io);
     if (outcome.command._tag === "Watch") {
-      // Like a resident Source: once the watcher is running it holds the
-      // self-update lease only during a pass, and exits for its supervisor to
-      // restart it when an update replaced the release it loaded.
-      lease?.becomeResident(exitForReplacement(io.writeStderr));
       const follower = yield* FollowerCommands;
       return yield* follower.watch({
-        hold: () => lease?.hold() ?? (() => undefined),
         report: (pass) => {
           const rendered = renderCliResult({
             command: name,
@@ -413,31 +390,19 @@ export const runCli = Effect.fn("runCli")(function*(
         },
       });
     }
-    if (outcome.command._tag === "ScheduleRun" && lease !== undefined) {
-      // The job this command waits for may activate a Fleet Update, and activation
-      // waits for every command lease. Holding ours while waiting would block the
-      // update it waits for, so the lease is suspended for the wait and taken back after.
-      const command = outcome.command;
-      const context = yield* Effect.context<SourceCommands | FollowerCommands | SetupCommands | GuiQueries | MachineState | StateRepository>();
-      const exit = yield* Effect.tryPromise({
-        try: () => lease.selfUpdate(() => Effect.runPromiseExitWith(context)(executeCommand(command)), () => true),
-        catch: (cause) => new CliCommandFailure({ category: "human-action-required", message: String(cause) }),
-      });
-      return yield* exit;
-    }
-    if (outcome.command._tag !== "Synchronize" || outcome.command.mode !== "apply" || lease === undefined) {
+    if (outcome.command._tag !== "Synchronize" || outcome.command.mode !== "apply" || options?.fleetUpdate !== true) {
       return yield* executeCommand(outcome.command);
     }
     // Scheduled invocation bookkeeping must include failed checks, not just the file run.
-    return yield* executeCommand(outcome.command, (synchronize) => Effect.gen(function*() {
-      const started = yield* prepareFleetSync(root, lease);
+    return yield* executeCommand(outcome.command, (synchronize, endpointOverride) => Effect.gen(function*() {
+      const started = yield* prepareFleetSync(root, { endpointOverride });
       fleetSync = started;
       if (started.restart) return { payload: null };
       return yield* synchronize.pipe(Effect.matchEffect({
-        onSuccess: (data) => finishFleetSync(true, started.startedAt).pipe(
+        onSuccess: (data) => finishFleetSync(true, started.startedAt, endpointOverride).pipe(
           Effect.as({ payload: data, deferredFleetCheck: started.deferredCheck }),
         ),
-        onFailure: (error) => finishFleetSync(false, started.startedAt).pipe(Effect.andThen(Effect.fail(
+        onFailure: (error) => finishFleetSync(false, started.startedAt, endpointOverride).pipe(Effect.andThen(Effect.fail(
           started.deferredCheck === undefined ? error : new CliCommandFailure({
             category: error.category, code: error.code, message: error.message, details: error.details, deferredFleetCheck: started.deferredCheck,
           }),

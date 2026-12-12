@@ -7,7 +7,7 @@ import type { ResourceState } from "./workspace-types";
 import type { LocalCategory } from "../shared/metadata";
 import type { GuiRequestError } from "../gui-client";
 
-export type FollowerCommand = "plan" | "apply" | "review" | "restore" | "recover" | "abandon" | "tunnel-configure" | "tunnel-start";
+export type FollowerCommand = "plan" | "apply" | "review" | "restore" | "recover" | "abandon" | "tunnel-configure";
 export type FollowerCommandState =
   | { kind: "Idle" }
   | { kind: "Submitting"; command: FollowerCommand; name: string }
@@ -49,8 +49,7 @@ export interface FollowerLive extends FolderWatch {
   removeSecret: (name: string) => Promise<boolean>;
   inspectTunnelInvitation: (envelope: string) => Promise<GuiInvitationInspection | null>;
   configureTunnel: (input: typeof GuiEnrollmentTunnelInput.Type) => void;
-  startTunnel: (timeoutMilliseconds?: number) => void;
-  stopTunnel: (forget: boolean) => Promise<boolean>;
+  removeTunnel: () => Promise<boolean>;
   exportArchive: (includeHarnesses?: boolean) => void;
   archive: { sha256: string; manifestSha256: string; signer: string } | null;
 }
