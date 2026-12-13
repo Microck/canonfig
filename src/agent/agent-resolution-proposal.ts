@@ -19,8 +19,7 @@ import type {
   ProposedProcessAction,
 } from "./agent-resolution.types.ts";
 import {
-  argumentOrigins,
-  argumentPath,
+  argumentBounds,
   derivedCapabilities,
   ensureAllowedOrigin,
   ensureAllowedPath,
@@ -294,7 +293,7 @@ const resolveAuthorizedAction = (
       );
     }
     for (const [index, argument] of action.arguments.entries()) {
-      const path = argumentPath(argument);
+      const { path, origins } = argumentBounds(argument, executable, action.arguments[index - 1]);
       if (path !== undefined) {
         yield* ensureAllowedPath(
           path,
@@ -303,10 +302,7 @@ const resolveAuthorizedAction = (
           harness.allowedPaths,
         );
       }
-      for (const origin of argumentOrigins(argument, executable, {
-        subcommand: action.arguments[0],
-        previousArgument: index > 0 ? action.arguments[index - 1] : undefined,
-      })) {
+      for (const origin of origins) {
         yield* ensureAllowedOrigin(
           origin,
           task.allowedOrigins,
@@ -384,7 +380,7 @@ const resolveAuthorizedVerification = (
       "verification-executable-behavior",
     );
     for (const [index, argument] of verificationArguments.entries()) {
-      const path = argumentPath(argument);
+      const { path, origins } = argumentBounds(argument, executable, verificationArguments[index - 1]);
       if (path !== undefined) {
         yield* ensureAllowedPath(
           path,
@@ -393,10 +389,7 @@ const resolveAuthorizedVerification = (
           harness.allowedPaths,
         );
       }
-      for (const origin of argumentOrigins(argument, executable, {
-        subcommand: verificationArguments[0],
-        previousArgument: index > 0 ? verificationArguments[index - 1] : undefined,
-      })) {
+      for (const origin of origins) {
         yield* ensureAllowedOrigin(
           origin,
           task.allowedOrigins,

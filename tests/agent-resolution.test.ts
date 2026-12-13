@@ -477,6 +477,14 @@ describe("agent resolution", () => {
     }
   });
 
+  it("keeps literal @ paths intact for ordinary executables", async () => {
+    await symlink("..", join(directory, "escape@safe"));
+    const denied = await Effect.runPromise(authorizeAction(
+      action({ arguments: ["escape@safe/file"] }), task(directory), harness(directory),
+    ).pipe(Effect.flip));
+    expect(denied).toMatchObject({ capability: "path" });
+  });
+
   it("compares executable identities instead of trusting matching basenames", async () => {
     const [trustedRoot, attackerRoot] = await Promise.all([
       mkdtemp(join(directory, "trusted-root-")),
@@ -1029,6 +1037,14 @@ describe("agent resolution", () => {
         ).pipe(Effect.flip));
         expect(denied).toMatchObject({ capability });
       }
+    }
+
+    await symlink("..", join(directory, "escape@safe"));
+    for (const prefix of [["--prefix=escape@safe/file"], ["--prefix", "escape@safe/file"]]) {
+      const denied = await Effect.runPromise(authorizeAction(
+        action({ executable: npm, arguments: ["root", ...prefix] }), baseTask, baseHarness,
+      ).pipe(Effect.flip));
+      expect(denied).toMatchObject({ capability: "path" });
     }
 
     const gitFileDenied = await Effect.runPromise(

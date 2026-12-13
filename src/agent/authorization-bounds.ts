@@ -548,8 +548,7 @@ const unwrapPathSpecifier = (value: string) => {
   return { value, explicitPath: false };
 };
 
-export const argumentPath = (argument: string): string | undefined => {
-  const raw = packageTarget(optionValue(argument) ?? argument);
+const argumentPath = (argument: string, raw: string): string | undefined => {
   if (raw.length === 0 || raw.startsWith("-")) return undefined;
   if (normalizeOrigin(raw) !== undefined) return undefined;
   const { value, explicitPath } = unwrapPathSpecifier(raw);
@@ -579,13 +578,19 @@ const shorthandOrigins = new Map([
   ["gist", "https://gist.github.com"],
 ]);
 
-export const argumentOrigins = (
-  argument: string,
-  executable?: string,
-  context?: { readonly subcommand?: string; readonly previousArgument?: string },
-): ReadonlyArray<string> => {
+export const argumentBounds = (argument: string, executable: string, previousArgument?: string) => {
+  const manager = normalizedPackageManager(executable);
+  const option = optionValue(argument);
+  const isOperand = !argument.startsWith("-")
+    && !allowedPackageManagerFlags.get(manager)?.valueFlags.has(previousArgument ?? "");
+  const npmOperand = isOperand && (manager === "npm" || manager === "pnpm");
+  const packageOperand = npmOperand || (isOperand && (manager === "pip" || manager === "uv"));
+  const raw = packageOperand ? packageTarget(argument) : option ?? argument;
+  return { path: argumentPath(argument, raw), origins: argumentOrigins(argument, raw, npmOperand) };
+};
+
+const argumentOrigins = (argument: string, raw: string, npmOperand: boolean): ReadonlyArray<string> => {
   const origins = [...argument.matchAll(/https?:\/\/[^\s"'<>]+/giu)].map((match) => match[0]);
-  const raw = packageTarget(optionValue(argument) ?? argument);
   if (raw.length === 0 || raw.startsWith("-")) return origins;
   // Non-HTTP remote schemes and SCP-style git specs (git@host:owner/repo.git) fail closed.
   if (
@@ -601,22 +606,8 @@ export const argumentOrigins = (
     if (mapped !== undefined) origins.push(mapped);
     return origins;
   }
-  // Inspect bare owner/repo GitHub shorthand on positional operands across all
-  // npm subcommands (including install, view, and info), while excluding option
-  // values such as --prefix=workspace/tools or --prefix workspace/tools.
-  if (executable !== undefined && !argument.startsWith("-")) {
-    const manager = normalizedPackageManager(executable);
-    const valueFlags = allowedPackageManagerFlags.get(manager)?.valueFlags;
-    const isOptionValue = context?.previousArgument !== undefined
-      && valueFlags?.has(context.previousArgument) === true;
-    if (
-      !isOptionValue
-      && (manager === "npm" || manager === "pnpm")
-      && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:#[^\s]+)?$/u.test(raw)
-      && !raw.startsWith(".")
-    ) {
-      origins.push("https://github.com");
-    }
+  if (npmOperand && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:#[^\s]+)?$/u.test(raw) && !raw.startsWith(".")) {
+    origins.push("https://github.com");
   }
   return origins;
 };
