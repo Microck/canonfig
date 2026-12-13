@@ -260,7 +260,19 @@ const yamlOutputOptions = (text: string): ToStringOptions => ({
   flowCollectionPadding: !/[[{][^\s\]}]/u.test(text) || /[[{] \S/u.test(text),
 });
 
-const removeYaml = (document: Document, segments: ReadonlyArray<string>): void => {
+// YAML maps keep typed keys, while toJS exposes their string form.
+const yamlPath = (document: Document, requested: ReadonlyArray<string>) => {
+  let node: unknown = document.contents;
+  return requested.map((segment) => {
+    if (!isMap(node)) return segment;
+    const pair = node.items.find(({ key }) => isScalar(key) && String(key.value ?? "") === segment);
+    node = pair?.value;
+    return pair?.key ?? segment;
+  });
+};
+
+const removeYaml = (document: Document, requested: ReadonlyArray<string>): void => {
+  const segments = yamlPath(document, requested);
   for (let depth = 1; depth < segments.length; depth += 1) {
     if (!isMap(document.getIn(segments.slice(0, depth), true))) return;
   }
@@ -273,10 +285,11 @@ const removeYaml = (document: Document, segments: ReadonlyArray<string>): void =
 };
 
 const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: ConfigJson): void => {
+  const path = yamlPath(document, requested);
   let existing: unknown = document.contents;
   let depth = 0;
   while (depth < requested.length && isMap(existing)) {
-    existing = existing.get(requested[depth]!, true);
+    existing = existing.get(path[depth]!, true);
     depth += 1;
   }
   // Write the mapping where the null lived so the parent node's comment and
@@ -290,7 +303,7 @@ const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: 
     // Edit a mapping key by key so its anchor, comments and untouched entries stay.
     for (const [key, entry] of Object.entries(value)) setYaml(document, [...segments, key], entry);
     for (const key of Object.keys(current)) {
-      if (!Object.hasOwn(value, key)) document.deleteIn([...segments, key]);
+      if (!Object.hasOwn(value, key)) document.deleteIn(yamlPath(document, [...segments, key]));
     }
     return;
   }
@@ -314,7 +327,7 @@ const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: 
       else node.minFractionDigits = Math.max(1, existing.minFractionDigits ?? 0);
     }
   }
-  document.setIn(segments, node);
+  document.setIn(path.slice(0, segments.length), node);
 };
 
 const editYaml = (
