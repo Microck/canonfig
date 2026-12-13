@@ -31,6 +31,7 @@ describe("credential-safe CLI output", () => {
     expect(containsLiteralCredential(notes + '\n{"\\u0074oken":"fixture"}')).toBe(true);
     expect(containsLiteralCredential('// unmatched "\n{"\\u0074oken":"fixture"}')).toBe(true);
     expect(containsLiteralCredential('/* unmatched " */ {"\\u0074oken":"fixture"}')).toBe(true);
+    expect(containsLiteralCredential('// note\r/* unmatched " */ {"\\u0074oken":"fixture"}')).toBe(true);
     expect(containsLiteralCredential('unclosed "\n{"\\u0074oken":"fixture"}')).toBe(true);
     expect(containsLiteralCredential('// {"\\u0074oken":"fixture"}')).toBe(true);
     expect(containsLiteralCredential('/* {"\\u0074oken":"fixture"} */')).toBe(true);
