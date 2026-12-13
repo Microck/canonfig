@@ -17,6 +17,7 @@ import {
   upstreamSkills,
   DEMO_SKILLS_REPO,
   HARNESS_NAMES,
+  demoFollowerHarnesses as seedFollowerHarnesses,
   followers as seedFollowers,
   followerSelf,
   harnesses as seedHarnesses,
@@ -294,6 +295,81 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       })),
     [listed, excluded, fresh],
   );
+  const [followerHarnesses, setFollowerHarnesses] = useState(() => seedFollowerHarnesses);
+  const demoFollowerHarnesses = useMemo(
+    () =>
+      Object.fromEntries(
+        Object.entries(followerHarnesses).map(([id, rows]) => [
+          id,
+          rows.map((h) => ({ ...h, listed: listed.includes(h.id) })),
+        ]),
+      ),
+    [followerHarnesses, listed],
+  );
+  const resolveDemoHarnessIssue: NonNullable<Workspace["resolveDemoHarnessIssue"]> = useCallback(
+    (machineId, harnessId, mode) => {
+      setFollowerHarnesses((prev) => {
+        const rows = prev[machineId];
+        if (!rows) return prev;
+        return {
+          ...prev,
+          [machineId]: rows.map((h) =>
+            h.id === harnessId ? { ...h, state: "converged", issueNote: undefined, issue: undefined } : h,
+          ),
+        };
+      });
+      setFollowers((prev) =>
+        prev.map((f) => {
+          if (f.id !== machineId) return f;
+          const resources = f.resources ? { ...f.resources } : undefined;
+          if (resources) {
+            for (const [k, v] of Object.entries(resources)) {
+              if (v === "drift" || v === "human-action" || v === "failed") resources[k] = "converged";
+            }
+          }
+          return { ...f, state: "converged", note: undefined, lastRun: "Just now", ...(resources ? { resources } : {}) };
+        }),
+      );
+      const label = HARNESS_NAMES[harnessId];
+      if (mode === "keep-local") {
+        toast.success(`Kept local edit for ${label}`, {
+          description: `Saved as a local override on that machine.${DEMO ? "\nSimulated in this demo." : ""}`,
+        });
+      } else if (mode === "use-profile") {
+        toast.success(`Applied profile revision to ${label}`, {
+          description: `Replaced the held local edit with revision ${latest}.${DEMO ? "\nSimulated in this demo." : ""}`,
+        });
+      } else if (mode === "sign-in") {
+        toast.success(`Signed in for ${label}`, {
+          description: `Syncing resumed automatically.${DEMO ? "\nSimulated in this demo." : ""}`,
+        });
+      } else {
+        toast.success(`Retried sync for ${label}`);
+      }
+    },
+    [latest],
+  );
+  const retryDemoFollowerConnection = useCallback(
+    (machineId: string) => {
+      const target = followers.find((f) => f.id === machineId);
+      setFollowerHarnesses((prev) => {
+        const rows = prev[machineId];
+        if (!rows) return prev;
+        return { ...prev, [machineId]: rows.map((h) => ({ ...h, state: "converged" })) };
+      });
+      setFollowers((prev) =>
+        prev.map((f) =>
+          f.id === machineId
+            ? { ...f, state: "converged", revision: latest, note: undefined, behind: undefined, lastRun: "Just now" }
+            : f,
+        ),
+      );
+      toast.success(`Reconnected ${target?.name ?? "machine"}`, {
+        description: `Applied revision ${latest}.${DEMO ? "\nSimulated in this demo." : ""}`,
+      });
+    },
+    [followers, latest],
+  );
   const [backups, setBackups] = useState(true);
   const [local, setLocal] = useState<LocalItem[]>(() => (joined ? [] : followerSelf.local));
   const [watchEnabled, setWatchEnabled] = useState(false);
@@ -511,6 +587,9 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     syncing,
     changeGroups,
     setChangeGroups,
+    demoFollowerHarnesses,
+    resolveDemoHarnessIssue,
+    retryDemoFollowerConnection,
     plan,
     targetRevision,
     phase,

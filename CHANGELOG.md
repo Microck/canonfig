@@ -2,6 +2,14 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Machine map
+
+- Clicking a machine on the Machines map now zooms into its harness patchboard on the same canvas to show reported harnesses, surface routing from `~/.canonfig`, local exclusions, native MCP preservation, and takeover backup restores.
+- Added a docked conflict and issue inspector with unified and split diff views, clickable hunk expansion, binary file metadata, and a wide dialog for reviewing held local edits directly in the GUI.
+- Machines without a reported harness check now display a waiting card and static rack placeholders instead of an empty room.
+
 ## v8.0.0 - 2026-12-12
 
 ### Upgrading from v7.x

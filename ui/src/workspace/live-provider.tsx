@@ -25,7 +25,9 @@ export function livePageResources(session: GuiSession, route: WorkspaceRoute): r
     ...(session.role === "source" ? { overview: ["/api/revisions", "/api/watch"] } : {}),
     profile: ["/api/profile/items", "/api/revisions", ...(route.profileTab === "items" ? ["/api/skills"] : []), ...(route.profileTab === "harnesses" ? ["/api/harnesses"] : []), ...(route.profileTab === "groups" ? ["/api/machines"] : [])],
     revisions: ["/api/revisions"],
-    machines: session.role === "source" ? ["/api/machines", "/api/profile/items", "/api/source-look"] : ["/api/enrollment", "/api/source-look"],
+    machines: session.role === "source"
+      ? ["/api/machines", "/api/profile/items", "/api/source-look", ...(route.machinesMode === "map" ? ["/api/harnesses", "/api/local/items"] : [])]
+      : ["/api/enrollment", "/api/source-look", ...(route.machinesMode === "map" ? ["/api/harnesses", "/api/local/items"] : [])],
     secrets: session.role === "source" ? ["/api/secrets", "/api/machines"] : ["/api/secrets", "/api/tunnel"],
     sync: session.role === "follower" ? ["/api/tunnel", "/api/watch"] : ["/api/watch"],
     schedule: ["/api/schedule"],

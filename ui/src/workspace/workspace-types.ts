@@ -338,6 +338,16 @@ export interface MachinesSlice {
   machinesMode: MachinesMode;
   changeGroups: ChangeGroupsRequest | null;
   setChangeGroups: (req: ChangeGroupsRequest | null) => void;
+  /** Demo-only simulated follower harness inventories (absent in production live mode). */
+  demoFollowerHarnesses?: Readonly<Record<string, readonly import("@/shared/machine-map/harnesses").MachineHarness[]>>;
+  /** Demo-only handler for settling simulated harness drift, sign-in, or failure states from the Machine Map. */
+  resolveDemoHarnessIssue?: (
+    machineId: string,
+    harnessId: HarnessId,
+    mode: import("@/shared/machine-map/harnesses").HarnessIssueResolution,
+  ) => void;
+  /** Demo-only handler for retrying a simulated offline follower connection from the Machine Map. */
+  retryDemoFollowerConnection?: (machineId: string) => void;
 }
 
 export interface FollowerSlice {
