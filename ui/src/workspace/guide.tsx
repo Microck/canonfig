@@ -3,7 +3,6 @@
 // users, self-started tours get ~2x the engagement; NN/g: tutorials shown out
 // of context are skipped and forgotten):
 //   1. TourOffer/TourHost: a 4-stop tour (2 below md), offered in a corner card, never forced.
-//      Its last stop hands over to the Get started list, so it ends in doing.
 //      TourPicker ("Take the tour") lists it again with one opt-in chapter per area
 //      (tour-steps.tsx), each short enough to stay inside the same benchmark, and
 //      previews the selected chapter's route through the sidebar before it starts.
@@ -28,7 +27,7 @@ import { useWorkspace, type View, type Workspace } from "./store";
 import { NAV, navItem, navTourTarget, type NavItem } from "./nav";
 import { focusPageHeading, workspaceHref } from "./routes";
 
-export interface GetStartedItem {
+interface GetStartedItem {
   id: string;
   label: string;
   why: string;
@@ -37,7 +36,7 @@ export interface GetStartedItem {
 }
 
 /** The list for this role, derived from live state so items tick themselves off. */
-export function getStartedItems(ws: Workspace): GetStartedItem[] {
+function getStartedItems(ws: Workspace): GetStartedItem[] {
   if (ws.role === "source")
     return [
       {
@@ -72,8 +71,8 @@ export function getStartedItems(ws: Workspace): GetStartedItem[] {
   return [
     {
       id: "apply",
-      label: "Apply the latest revision",
-      why: "See what it would change here first; nothing happens until you apply.",
+      label: "Review and apply the latest revision",
+      why: "Open Sync to review the changes before applying them.",
       done: ws.phase === "done",
       run: () => ws.setView("sync"),
     },
@@ -279,9 +278,7 @@ export function TourOffer() {
               <FoldedMap className="size-4 text-dither-purple" />
               Find your way around
             </h2>
-            <p className="mt-1 text-sm text-pretty text-muted-foreground">A one-minute quick tour, plus a chapter for each area.</p>
-            {/* Opens the same picker as the sidebar's Take the tour, with the quick tour selected while it isn't done,
-                so the chapters are discoverable from the first offer, not only the quick tour. */}
+            <p className="mt-1 text-sm text-pretty text-muted-foreground">Take a one-minute tour to see what this machine does and where to start.</p>
             <Button size="sm" variant="secondary" className="mt-3 w-full" onClick={() => ws.setTourPickerOpen(true)}>
               Take the tour <ArrowRight />
             </Button>
@@ -418,7 +415,7 @@ function narrowSteps(steps: WorkspaceTourStep[]): WorkspaceTourStep[] {
 
 /**
  * The running tour. WorkspaceApp keys it by tour id, so "Next chapter" mounts a fresh one; steps
- * are built once per tour, and the short tour's last stop reads live state through a ref.
+ * are built once per tour, and chapter navigation reads live state through a ref.
  */
 export function TourHost() {
   const ws = useWorkspace();
@@ -438,8 +435,8 @@ export function TourHost() {
   const close = (finished: boolean) => {
     ws.closeTour(finished);
     // A Source fresh out of onboarding came to review the proposed tools; the short tour passed
-    // through Overview, so put them back where they were headed (unless the last stop moved them).
-    if (chapter.id === "quick" && ws.proposed.length > 0 && live.current.view === "overview") ws.setView("profile");
+    // through Overview, so put them back where they were headed.
+    if (!finished && chapter.id === "quick" && ws.proposed.length > 0 && live.current.view === "overview") ws.setView("profile");
   };
   return ws.guidanceBlocked ? null : <Tour steps={steps} onClose={close} onFocusFallback={focusPageHeading} />;
 }
@@ -492,7 +489,7 @@ export function TourPicker() {
  */
 export function ChapterPicker({ onChoose }: { onChoose: (id: string) => void }) {
   const ws = useWorkspace();
-  const chapters = tourChapters(ws, () => ws).map((chapter) => ({
+  const chapters = tourChapters(ws).map((chapter) => ({
     ...chapter,
     pages: tourChapterPages(chapter),
     steps: narrowSteps(chapter.steps),

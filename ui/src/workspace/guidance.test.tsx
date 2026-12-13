@@ -57,7 +57,7 @@ const tourFixture: Pick<Workspace, "machineName" | "resources" | "proposed" | "f
 it("derives both quick tour previews without visiting their sidebar destinations", () => {
   for (const [role, pages] of [["source", ["profile", "machines"]], ["follower", ["sync", "local"]]] as const) {
     const workspace = { ...tourFixture, role } as Workspace;
-    const [quick] = tourChapters(workspace, () => workspace);
+    const [quick] = tourChapters(workspace);
     assert.deepEqual(tourChapterPages(quick), [...pages, "overview"]);
     assert.deepEqual(quick.steps.flatMap((step) => step.sidebar ?? []), pages);
     assert.deepEqual(quick.steps.flatMap((step) => step.route ?? []), [{ view: "overview" }]);
@@ -94,7 +94,7 @@ it("enters the same chapter destination that the picker previews", async () => {
     function Fixture() {
       const navigation = useWorkspaceNavigation({ ...route, role }, (destination) => destinations.push(destination));
       const workspace = { ...tourFixture, ...navigation, tour: chapterId } as Workspace;
-      const chapter = tourChapters(workspace, () => workspace).find((candidate) => candidate.id === chapterId);
+      const chapter = tourChapters(workspace).find((candidate) => candidate.id === chapterId);
       assert.ok(chapter);
       assert.deepEqual(tourChapterPages(chapter), [page]);
       return <WorkspaceContext value={workspace}><TourHost /></WorkspaceContext>;
@@ -161,3 +161,31 @@ for (const name of ["Change groups", "Edit secret", "Enable self-update"]) {
     } finally { await app.close(); dialog.remove(); }
   });
 }
+
+it("finishes the quick tour without a task or a missing checklist target", () => {
+  for (const role of ["source", "follower"] as const) {
+    for (const [simulatedTelemetry, getStartedHidden] of [[false, false], [true, true], [true, false]] as const) {
+      const workspace = { ...tourFixture, role, capabilities: { simulatedTelemetry }, getStartedHidden } as Workspace;
+      const [quick, ...chapters] = tourChapters(workspace);
+      const last = quick.steps.at(-1)!;
+      assert.equal(last.title, "Your next steps");
+      assert.equal(last.action, undefined);
+      assert.deepEqual(last.target, simulatedTelemetry && !getStartedHidden ? ["get-started"] : undefined);
+      if (!simulatedTelemetry) assert.deepEqual(chapters.map(({ id }) => id), role === "source" ? [] : ["agents"]);
+    }
+  }
+});
+
+it("starts the installed Source tour directly and lets Followers choose a chapter", async () => {
+  for (const role of ["source", "follower"] as const) {
+    function Fixture() {
+      const nav = useWorkspaceNavigation({ ...route, role }, () => {});
+      return <button onClick={() => nav.setTourPickerOpen(true)}>{nav.tour ?? (nav.tourPickerOpen ? "picker" : "start")}</button>;
+    }
+    const app = await mount(<Fixture />);
+    try {
+      await act(async () => button(app.container, "start").click());
+      assert.equal(app.container.textContent, role === "source" ? "quick" : "picker");
+    } finally { await app.close(); }
+  }
+});

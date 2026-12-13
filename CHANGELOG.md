@@ -4,6 +4,15 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Browser interface
+
+- The quick tour now offers only available chapters and finishes on Overview without starting a task, even when Get started is hidden.
+- Tour steps now describe the controls you can use after the tour and show what is available on each machine.
+- Follower guidance now explains how to review updates and why editing a shared file can block an update.
+- The Follower demo labels the shortcut to Sync separately from the button that checks for updates.
+- The publish dialog now explains that you can enter your own name when you review changes yourself.
+- The setup demo now simulates keeping the Source running after logout without asking you to run a terminal command.
+
 ### Synchronization
 
 - Removing the last inline or dotted TOML key now also removes empty enclosing tables.
