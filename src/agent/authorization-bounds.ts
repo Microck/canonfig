@@ -1,10 +1,11 @@
 import { constants } from "node:fs";
 import { access, realpath } from "node:fs/promises";
-import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, win32 } from "node:path";
+import { basename, delimiter, isAbsolute, posix, relative, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { Effect } from "effect";
 
+import { prospectiveRealPath } from "../machine/real-path.ts";
 import type { AgentTask } from "../domain/synchronization.ts";
 import { DeniedAgentCapabilityError } from "./agent-resolution.errors.ts";
 import type { AgentHarnessConfiguration } from "./agent-resolution.types.ts";
@@ -490,7 +491,8 @@ export const pathWithin = (path: string, root: string): boolean => {
     ? win32.relative(win32.resolve(root), win32.resolve(path))
     : relative(resolve(root), resolve(path));
   return difference === "" || (
-    !difference.startsWith("..")
+    difference !== ".."
+    && !difference.startsWith(windows ? "..\\" : "../")
     && !(windows ? win32.isAbsolute(difference) : isAbsolute(difference))
   );
 };
@@ -510,25 +512,23 @@ export const canonicalPath = async (value: string, base: string): Promise<string
   if (isWindowsPath(absolute) && process.platform !== "win32") {
     return win32.normalize(absolute).toLowerCase();
   }
-  const suffix: Array<string> = [];
-  let candidate = absolute;
-  while (true) {
-    try {
-      const canonical = await realpath(candidate);
-      return suffix.reduceRight((parent, part) => join(parent, part), canonical);
-    } catch {
-      const parent = dirname(candidate);
-      if (parent === candidate) return absolute;
-      suffix.push(basename(candidate));
-      candidate = parent;
-    }
-  }
+  return prospectiveRealPath(absolute);
 };
 
 export const optionValue = (argument: string): string | undefined => {
   if (!argument.startsWith("-")) return undefined;
   const separator = argument.indexOf("=");
   return separator > 0 ? argument.slice(separator + 1) : undefined;
+};
+
+// Package aliases and PEP 508 direct references wrap the operand that
+// determines both the filesystem path and the network origin.
+const packageTarget = (value: string): string => {
+  const target = value.replace(/^(?:@[^@\s/\\]+\/)?[A-Za-z0-9._~-]+(?:\[[^\]]+\])?\s*@\s*(?=.+)/u, "");
+  // Preserve SCP-style user@host:path unless the target names a package protocol.
+  if (/^[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:/u.test(value)
+    && !/^(?:file|link|portal|workspace|npm|github|gitlab|bitbucket|gist|ssh|ftp|sftp|git|https?):/iu.test(target)) return value;
+  return target.replace(/^npm:/iu, "");
 };
 
 const unwrapPathSpecifier = (value: string) => {
@@ -543,24 +543,13 @@ const unwrapPathSpecifier = (value: string) => {
       return { value: fileUrl.slice("file:".length), explicitPath: true };
     }
   }
-  const scopedPrefixed = /^@[^@\s/\\]+\/[^@\s/\\]+@(?:git\+file|file|link|portal|workspace):(.+)$/iu.exec(value);
-  if (scopedPrefixed !== null) {
-    return { value: scopedPrefixed[1]!, explicitPath: true };
-  }
-  const prefixed = /^(?:[^@\s/\\]+@)?(?:git\+file|file|link|portal|workspace):(.+)$/iu.exec(value);
-  if (prefixed !== null) {
-    return { value: prefixed[1]!, explicitPath: true };
-  }
-  // Unwrap aliased path specs such as pkg@/private/package or @scope/pkg@../private.
-  const aliasedPath = /^(?:@[^@\s/\\]+\/[^@\s/\\]+|[^@\s/\\]+)@((?:\/|~|[A-Za-z]:[\\/]|\.\.?[\\/]).+)$/u.exec(value);
-  if (aliasedPath !== null) {
-    return { value: aliasedPath[1]!, explicitPath: true };
-  }
+  const prefixed = /^(?:git\+file|file|link|portal|workspace):(.+)$/iu.exec(value);
+  if (prefixed !== null) return { value: prefixed[1]!, explicitPath: true };
   return { value, explicitPath: false };
 };
 
 export const argumentPath = (argument: string): string | undefined => {
-  const raw = optionValue(argument) ?? argument;
+  const raw = packageTarget(optionValue(argument) ?? argument);
   if (raw.length === 0 || raw.startsWith("-")) return undefined;
   if (normalizeOrigin(raw) !== undefined) return undefined;
   const { value, explicitPath } = unwrapPathSpecifier(raw);
@@ -596,7 +585,7 @@ export const argumentOrigins = (
   context?: { readonly subcommand?: string; readonly previousArgument?: string },
 ): ReadonlyArray<string> => {
   const origins = [...argument.matchAll(/https?:\/\/[^\s"'<>]+/giu)].map((match) => match[0]);
-  const raw = optionValue(argument) ?? argument;
+  const raw = packageTarget(optionValue(argument) ?? argument);
   if (raw.length === 0 || raw.startsWith("-")) return origins;
   // Non-HTTP remote schemes and SCP-style git specs (git@host:owner/repo.git) fail closed.
   if (
@@ -606,7 +595,7 @@ export const argumentOrigins = (
     origins.push(raw);
     return origins;
   }
-  const shorthand = /^(?:(?:@[^@\s/\\]+\/[^@\s/\\]+|[^@\s/\\]+)@)?(github|gitlab|bitbucket|gist):/iu.exec(raw);
+  const shorthand = /^(github|gitlab|bitbucket|gist):/iu.exec(raw);
   if (shorthand !== null) {
     const mapped = shorthandOrigins.get(shorthand[1]!.toLowerCase());
     if (mapped !== undefined) origins.push(mapped);
@@ -622,7 +611,7 @@ export const argumentOrigins = (
       && valueFlags?.has(context.previousArgument) === true;
     if (
       !isOptionValue
-      && manager === "npm"
+      && (manager === "npm" || manager === "pnpm")
       && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:#[^\s]+)?$/u.test(raw)
       && !raw.startsWith(".")
     ) {
@@ -638,7 +627,7 @@ export const ensureAllowedPath = (
   taskRoots: ReadonlyArray<string>,
   harnessRoots: ReadonlyArray<string>,
 ): Effect.Effect<void, DeniedAgentCapabilityError> =>
-  Effect.promise(async () => {
+  Effect.tryPromise(async () => {
     const canonical = await canonicalPath(path, workingDirectory);
     const taskBoundsRoots = await Promise.all(taskRoots.map((root) =>
       canonicalPath(root, workingDirectory)
@@ -649,6 +638,7 @@ export const ensureAllowedPath = (
     return taskBoundsRoots.some((root) => pathWithin(canonical, root))
       && harnessBoundsRoots.some((root) => pathWithin(canonical, root));
   }).pipe(
+    Effect.orElseSucceed(() => false),
     Effect.flatMap((allowed) =>
       allowed
         ? Effect.void

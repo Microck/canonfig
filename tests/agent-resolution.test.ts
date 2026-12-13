@@ -16,6 +16,7 @@ import {
 import { Effect, Schema } from "effect";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { assertRealPathInside, resolveInside } from "../src/skills/path.ts";
 import { AgentTaskId } from "../src/domain/brand.ts";
 import type { AgentTask } from "../src/domain/synchronization.ts";
 import {
@@ -227,6 +228,7 @@ describe("agent resolution", () => {
   // The follower narrows an Agent Task's paths to its harness bounds with
   // this, after both sides are resolved to absolute paths.
   it.each([
+    ["a dot-prefixed name", "/home/maria/..tool", "/home/maria", true],
     ["the root itself", "/home/maria/.local/bin", "/home/maria/.local/bin", true],
     ["a path below the root", "/home/maria/.local/bin/tool", "/home/maria/.local/bin", true],
     ["a root with a trailing slash", "/home/maria/.local/bin/tool", "/home/maria/.local/bin/", true],
@@ -447,10 +449,17 @@ describe("agent resolution", () => {
     expect(recording.invocations).toHaveLength(1);
   });
 
-  it("denies a relative argument that resolves through a symlink outside the bounds", async () => {
+  it("accepts dot-prefixed skill names and rejects dangling links outside the root", async () => {
+    await assertRealPathInside(directory, resolveInside(directory, "..tool"));
+    const link = join(directory, "dangling");
+    await symlink("../missing-" + basename(directory), link);
+    await expect(assertRealPathInside(directory, join(link, "file"))).rejects.toMatchObject({ code: "SYMLINK_ESCAPE" });
+  });
+
+  it.each(["", "missing"])("denies a symlink outside the bounds with target suffix %s", async (suffix) => {
     const outside = await mkdtemp(join(tmpdir(), "canonfig-agent-outside-"));
     try {
-      await symlink(outside, join(directory, "escape"));
+      await symlink(join(outside, suffix), join(directory, "escape"));
       const recording = new RecordingExecutor(proposal(action({
         arguments: [join("escape", "prospective-output")],
       })));
@@ -991,6 +1000,11 @@ describe("agent resolution", () => {
       ["github:owner/repo", "https://github.com"],
       ["gitlab:owner/repo", "https://gitlab.com"],
       ["bitbucket:owner/repo", "https://bitbucket.org"],
+      ["alias@owner/repo", "https://github.com"],
+      ["@scope/alias@owner/repo", "https://github.com"],
+      ["npm:owner/repo", "https://github.com"],
+      ["pkg @ git+ssh://git@example.test/repo", "git+ssh://git@example.test/repo"],
+      ["alias@git+ssh://git@example.test/repo", "git+ssh://git@example.test/repo"],
       ["owner/repo", "https://github.com"],
       ["git+ssh://git@github.com/owner/repo.git", "git+ssh://git@github.com/owner/repo.git"],
       ["git@github.com:owner/repo.git", "git@github.com:owner/repo.git"],
@@ -1003,6 +1017,18 @@ describe("agent resolution", () => {
         ).pipe(Effect.flip),
       );
       expect(denied).toMatchObject({ capability: "network-origin", value: expectedOrigin });
+    }
+
+    for (const [executable, prefix] of [[pip, ["install"]], [uv, ["pip", "install"]]] as const) {
+      for (const [reference, capability] of [
+        ["pkg @ file:///outside/pkg", "path"],
+        ["pkg @ git+ssh://git@example.test/repo", "network-origin"],
+      ]) {
+        const denied = await Effect.runPromise(authorizeAction(
+          action({ executable, arguments: [...prefix, "--no-index", reference] }), baseTask, baseHarness,
+        ).pipe(Effect.flip));
+        expect(denied).toMatchObject({ capability });
+      }
     }
 
     const gitFileDenied = await Effect.runPromise(
@@ -1039,6 +1065,7 @@ describe("agent resolution", () => {
       "pkg@/private/package",
       "@scope/pkg@../private-package",
       "--prefix=file:../private-package",
+      "pkg @ file:///outside/pkg",
       "file:///etc/passwd",
       "file://private/package",
       "git+file://private/package",
