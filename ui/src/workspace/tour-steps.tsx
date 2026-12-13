@@ -1,8 +1,7 @@
 // The tour: four stops per role, the most a tour can have before most people
 // drop out (Chameleon 2025 benchmark). It covers only what a first-time user
 // needs to find on day one; everything else is learned in place (page tips) or
-// by doing (Get started). The last stop starts the first Get started item, so
-// the tour ends in an action, not a summary.
+// by doing (Get started).
 //
 // Chapters are the longer, opt-in guide: "Take the tour" lists them after the
 // short tour. Each covers one area in 3-5 stops, so no single run outlasts the
@@ -12,16 +11,12 @@
 // missing in some state (Publish with nothing to publish) is skipped by the
 // engine. Copy follows the glossary as the UI words it: Source, follower,
 // profile, revision, Local settings.
-import { Kbd } from "@/components/ui/kbd";
 import type { TourStep } from "@/tour/tour";
-import { getStartedItems } from "./guide";
 import type { MachinesMode, ProfileTab } from "./routes";
 import type { View, Workspace } from "./store";
 
-const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
-
 export type WorkspaceTourStep = Omit<TourStep, "before" | "action"> & {
-  action?: { label: string; run: (current?: Workspace) => void };
+  action?: { label: string; run: (current: Workspace) => void };
 } & (
   // A sidebar spotlight stays on the current page and uses the sidebar's target.
   | { sidebar: View; route?: never; target?: never; selector?: never }
@@ -48,41 +43,36 @@ export interface TourChapter {
  * The picker's entries for this role, short tour first. Each chapter's last stop offers the
  * next chapter, so the chapters can be read straight through or one at a time.
  */
-export function tourChapters(ws: Workspace, live: () => Workspace = () => ws): TourChapter[] {
+export function tourChapters(ws: Workspace): TourChapter[] {
   const quick: TourChapter = {
     id: "quick",
     title: "Quick tour",
     summary: ws.role === "source" ? "Your Source, the profile, your machines and what to do next." : "This machine, Sync, Local settings and what to do next.",
-    steps: tourSteps(ws, live),
+    steps: tourSteps(ws),
   };
   const chapters = ws.capabilities.simulatedTelemetry
     ? ws.role === "source" ? sourceChapters() : followerChapters()
     : ws.role === "follower" ? [agentsChapter()] : [];
-  const linked = chapters.map((chapter, i) => {
+  const linked = chapters.map((chapter, i): TourChapter => {
     const next = chapters[i + 1];
     if (!next) return chapter;
     const last = chapter.steps[chapter.steps.length - 1];
-    return { ...chapter, steps: [...chapter.steps.slice(0, -1), { ...last, action: { label: "Next chapter", run: (current = live()) => current.startTour(next.id) } }] };
+    return { ...chapter, steps: [...chapter.steps.slice(0, -1), { ...last, action: { label: "Next chapter", run: (current) => current.startTour(next.id) } }] };
   });
   return [quick, ...linked];
 }
 
-function tourSteps(ws: Workspace, live: () => Workspace): WorkspaceTourStep[] {
-  const firstTask = (current: Workspace) => getStartedItems(current).find((i) => !i.done);
+function tourSteps(ws: Workspace): WorkspaceTourStep[] {
+  const checklist = ws.capabilities.simulatedTelemetry && !ws.getStartedHidden;
   const handOver: WorkspaceTourStep = {
-    target: ["get-started"],
+    target: checklist ? ["get-started"] : undefined,
     title: "Your next steps",
-    body: (
-      <>
-        Do these in order; each one ticks itself off when it's done. Anything else, press <Kbd>{MOD} K</Kbd> and type what you want. For a closer look at each area, pick a
-        chapter from Take the tour.
-      </>
-    ),
+    body: checklist
+      ? "After the tour, Get started shows your next task on Overview. Each task is checked off when you finish it."
+      : ws.role === "source"
+        ? "After the tour, open Profile to review what you want to share. Publish a revision when you're ready."
+        : "After the tour, open Sync and check for updates. Review the changes before you apply them.",
     route: { view: "overview" },
-    action: {
-      label: firstTask(ws)?.label ?? "Done",
-      run: (current = live()) => firstTask(current)?.run(),
-    },
   };
 
   if (ws.role === "source")
@@ -123,7 +113,7 @@ function tourSteps(ws: Workspace, live: () => Workspace): WorkspaceTourStep[] {
     {
       sidebar: "local",
       title: "Items only this machine has",
-      body: "Add rules, skills, MCP servers or settings to this machine's local folder, and choose which harnesses Canonfig manages here.",
+      body: "Local settings lets you add items just for this machine and choose which apps Canonfig manages here.",
     },
     handOver,
   ];
@@ -145,18 +135,25 @@ function agentsChapter(): TourChapter {
       {
         target: ["agent-harness"],
         title: "Which agent runs",
-        body: "Choose codex, claude or your own command. Canonfig starts it for each job.",
+        body: "The selected command runs for each job. It can be codex, claude or a custom command.",
         route: { view: "agent" },
       },
       {
         target: ["agent-paths"],
         title: "Where the agent may write",
-        body: "The agent can write only in these folders; everything else is read-only to it. Click Save policy to keep your changes.",
+        body: "The agent can write only in these folders; everything else is read-only to it. Save policy keeps your changes.",
         route: { view: "agent" },
       },
     ],
   };
 }
+
+const healthCheck: WorkspaceTourStep = {
+  target: ["doctor-results"],
+  title: "Health check",
+  body: "A health check tests whether this machine can run Canonfig. It reports problems without changing your setup.",
+  route: { view: "doctor" },
+};
 
 function sourceChapters(): TourChapter[] {
   return [
@@ -174,13 +171,13 @@ function sourceChapters(): TourChapter[] {
         {
           target: ["overview-pending"],
           title: "Unpublished changes",
-          body: "Your profile edits collect here until you publish them. Click one to open it.",
+          body: "Your profile edits collect here until you publish them. Each change opens its details.",
           route: { view: "overview" },
         },
         {
           target: ["overview-behind"],
           title: "Machines that are behind",
-          body: "Each machine that isn't up to date says why. Click What to do to see how to fix it.",
+          body: "Each machine that isn't up to date says why. What to do shows how to fix it.",
           route: { view: "overview" },
         },
         {
@@ -192,7 +189,7 @@ function sourceChapters(): TourChapter[] {
         {
           target: ["overview-this-machine"],
           title: "This machine",
-          body: "Shows whether the source service runs, what the health check found and what the AI agent may do. Click a row to open its settings.",
+          body: "Here you can see whether the Source service is running, review health checks and find local sync, managed apps and backups.",
           route: { view: "overview" },
         },
       ],
@@ -205,7 +202,7 @@ function sourceChapters(): TourChapter[] {
         {
           target: ["profile-items"],
           title: "What your machines get",
-          body: "Each item is a file in ~/.canonfig or an entry in its canonfig.jsonc: instructions, rules, skills, agents, commands, MCP servers, hooks, settings and tools. A letter beside an item marks a change machines don't have yet. A skill that came from a Git repository can follow it: open the skill to check for updates.",
+          body: "Each item is a file in ~/.canonfig or an entry in its canonfig.jsonc: instructions, rules, skills, agents, commands, MCP servers, hooks, settings and tools. A letter beside an item marks a change machines don't have yet. A skill that came from a Git repository can follow it: the skill’s details include an update check.",
           route: { view: "profile" },
         },
         {
@@ -217,7 +214,7 @@ function sourceChapters(): TourChapter[] {
         {
           target: ["profile-harnesses"],
           title: "Harnesses",
-          body: "Tick the harnesses Canonfig writes the folder into. Each machine manages the listed ones it has installed, and can exclude any for itself.",
+          body: "Selected harnesses receive the shared configuration. Each machine manages the listed ones it has installed, and can exclude any for itself.",
           route: { view: "profile", profileTab: "harnesses" },
         },
         {
@@ -229,7 +226,7 @@ function sourceChapters(): TourChapter[] {
         {
           target: ["schedule-when"],
           title: "Default schedule",
-          body: "New machines check for revisions at this time unless they set their own. Save it, then publish so machines get it.",
+          body: "New machines check for revisions at this time unless they set their own. Machines receive the saved schedule when you publish.",
           route: { view: "profile", profileTab: "defaults" },
         },
       ],
@@ -248,7 +245,7 @@ function sourceChapters(): TourChapter[] {
         {
           target: ["publish"],
           title: "Publish a revision",
-          body: "Canonfig checks the changes, then you note who reviewed them. Machines apply the new revision at their next check.",
+          body: "Canonfig records who reviewed the changes. That can be you. Machines apply the new revision at their next check.",
           route: { view: "revisions" },
         },
         {
@@ -267,7 +264,7 @@ function sourceChapters(): TourChapter[] {
         {
           target: ["machine-map"],
           title: "The machine map",
-          body: "Each line runs from this Source to one machine. Double-click a machine to see its details and what to do.",
+          body: "Each line runs from this Source to one machine. After the tour, double-clicking a machine opens its details.",
           route: { view: "machines" },
         },
         {
@@ -279,13 +276,13 @@ function sourceChapters(): TourChapter[] {
         {
           target: ["machines-add"],
           title: "Add a machine",
-          body: "Create a single-use invitation file. The new machine joins with it as a follower and gets its own identity.",
+          body: "Each invitation file works once. The new machine joins with it as a follower and gets its own identity.",
           route: { view: "machines" },
         },
         {
           target: ["machines-list"],
           title: "The same machines as a list",
-          body: "Compare revision, state and last update side by side. Click a row to open that machine.",
+          body: "Each row shows a machine’s revision, status and last update and opens its details.",
           route: { view: "machines", machinesMode: "list" },
         },
       ],
@@ -310,13 +307,13 @@ function sourceChapters(): TourChapter[] {
         {
           target: ["secrets-set"],
           title: "Set a secret",
-          body: "Give it a name and a value. To change a value later, choose Replace value in its row's menu.",
+          body: "Each secret has a name and a value. The row menu lets you replace the value later.",
           route: { view: "secrets" },
         },
         {
           target: ["secrets-share"],
           title: "Share with more machines",
-          body: "Add a machine to the secrets group. Canonfig makes it a new invitation, and it receives secrets once it re-joins.",
+          body: "Adding a machine to the secrets group requires it to join again. Canonfig makes it a new invitation, and it receives secrets once it re-joins.",
           route: { view: "secrets" },
         },
       ],
@@ -329,25 +326,20 @@ function sourceChapters(): TourChapter[] {
         {
           target: ["service-status"],
           title: "Source service",
-          body: "Your other machines fetch revisions through this background service. Check here that it runs, and that it keeps running after you log out.",
+          body: "Your other machines fetch revisions through this background service. This page shows whether it keeps running after you log out.",
           route: { view: "service" },
         },
         {
           target: ["setup-plan"],
           title: "Setup plan",
-          body: "Setup runs in two phases: plan inspects this machine and writes setup.json, then apply runs the planned steps in order.",
+          body: "The plan lists what setup will do. In this demo, Simulate setup walks through the steps without changing your computer.",
           route: { view: "setup" },
         },
-        {
-          target: ["doctor-results"],
-          title: "Health check",
-          body: "Run checks to test whether this machine can run Canonfig. It changes nothing, and each problem shows the command that fixes it.",
-          route: { view: "doctor" },
-        },
+        healthCheck,
         {
           target: ["backups-about"],
           title: "Backups",
-          body: "Before Canonfig first writes to a harness, it backs up what was there. Restore a backup here to put it back.",
+          body: "Before Canonfig first writes to a harness, it backs up what was there. Restoring a backup puts those files back.",
           route: { view: "backups" },
         },
       ],
@@ -365,13 +357,13 @@ function followerChapters(): TourChapter[] {
         {
           target: ["overview-head"],
           title: "Where things stand",
-          body: "This band says which revision this machine has, and whether a newer one is ready to apply.",
+          body: "This band says which revision this machine has, and whether a newer one is ready to review.",
           route: { view: "overview" },
         },
         {
           target: ["follower-this-machine"],
           title: "This machine at a glance",
-          body: "Shows this machine's revision, next check, harnesses, local items, backups and tunnel. Click a row to open its page.",
+          body: "Shows this machine's revision, next check, harnesses, local items, backups and tunnel. Each row links to its page.",
           route: { view: "overview" },
         },
         {
@@ -396,7 +388,7 @@ function followerChapters(): TourChapter[] {
         {
           target: ["sync-check"],
           title: "Check for updates",
-          body: "Ask the Source whether there is a newer revision. If you set a schedule, it also checks on its own.",
+          body: "Check for updates asks the Source whether a newer revision is available. If you set a schedule, it also checks on its own.",
           route: { view: "sync" },
         },
         {
@@ -408,13 +400,13 @@ function followerChapters(): TourChapter[] {
         {
           target: ["sync-plan", "sync-held"],
           title: "Every change, before it happens",
-          body: "Each row says what Canonfig will do, to which file, and why. Click a row for details.",
+          body: "Each row says what Canonfig will do, to which file, and why. Each row opens more details.",
           route: { view: "sync" },
         },
         {
           target: ["sync-held"],
           title: "Items you edited here",
-          body: "Canonfig never overwrites a file you edited here. It keeps your edit and holds what it writes from it. Click it to see how to settle it.",
+          body: "Your edit stays in the Canonfig folder. Your apps keep the previous version of this item. Other items can still update. The Held row explains your options.",
           route: { view: "sync" },
         },
         {
@@ -433,7 +425,7 @@ function followerChapters(): TourChapter[] {
         {
           target: ["schedule-when"],
           title: "When it updates",
-          body: "Follow the Source's default, or pick your own days and time. The system scheduler then checks for new revisions and applies them.",
+          body: "Updates can follow the Source's schedule or run on days and times you choose. The system scheduler then checks for new revisions and applies them.",
           route: { view: "schedule" },
         },
         {
@@ -464,13 +456,13 @@ function followerChapters(): TourChapter[] {
         {
           target: ["local-add"],
           title: "Add a local item",
-          body: "Pick any kind. A local item with the same name as a published item overrides it on this machine with a shadowing notice.",
+          body: "A local item with the same name as a published item overrides it on this machine with a shadowing notice.",
           route: { view: "local" },
         },
         {
           target: ["local-harnesses"],
           title: "Harnesses on this machine",
-          body: "Untick a harness to exclude it here. The Source's list stays as it is.",
+          body: "Unselected harnesses are excluded on this machine. The Source's list stays as it is.",
           route: { view: "local" },
         },
         {
@@ -507,7 +499,7 @@ function followerChapters(): TourChapter[] {
         {
           target: ["secrets-update"],
           title: "Update secrets",
-          body: "Fetch the latest values from the Source now.",
+          body: "Update secrets fetches the latest values from the Source.",
           route: { view: "secrets" },
         },
       ],
@@ -524,12 +516,7 @@ function followerChapters(): TourChapter[] {
           body: "Anything that stops an update shows up here, like a file you edited or a sign-in only you can do.",
           route: { view: "overview" },
         },
-        {
-          target: ["doctor-results"],
-          title: "Health check",
-          body: "Run checks to test whether this machine can run Canonfig. It changes nothing, and each problem shows the command that fixes it.",
-          route: { view: "doctor" },
-        },
+        healthCheck,
         {
           target: ["tunnel-status"],
           title: "SSH tunnel",

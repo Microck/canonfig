@@ -137,3 +137,36 @@ test("the public demo shows automatic local shadowing and applies without blocki
   await screen.getByRole("switch", { name: "Apply changes automatically" }).tap();
   await expect(screen.getByRole("heading", { name: "Local changes applied", exact: true })).toBeVisible({ timeout: 10_000 });
 });
+
+test("the quick tour finishes on Overview even with Get started hidden", async ({ app, screen, browser }) => {
+  await app.open("/demo/source/overview");
+  await screen.getByRole("button", { name: "Hide Get started" }).tap();
+  await app.open("/demo/source/overview?tour=1");
+  for (const title of ["This is your Source", "Profile: what gets synced", "Machines"]) {
+    await expect(screen.getByRole("heading", { name: title, exact: true })).toBeVisible();
+    await screen.getByRole("button", { name: "Next", exact: true }).tap();
+  }
+  await expect(screen.getByRole("heading", { name: "Your next steps" })).toBeVisible();
+  await screen.getByRole("button", { name: "Done", exact: true }).tap();
+  await expect(browser).toHaveURL("/demo/source/overview");
+  await expect(screen.getByRole("button", { name: "Hide Get started" })).not.toBeVisible();
+});
+
+test("demo setup simulates the logout setting without asking for a command", async ({ app, screen }) => {
+  await app.open("/demo/source/settings/setup");
+  await screen.getByRole("button", { name: "Simulate setup" }).tap();
+  await expect(screen.getByText(/Nothing changes on your computer/)).toBeVisible();
+  await expect(screen.getByText(/sudo loginctl/)).not.toBeVisible();
+  await screen.getByRole("button", { name: "Simulate and finish setup" }).tap();
+  await expect(screen.getByText("Setup complete in this demo workspace", { exact: true })).toBeVisible();
+});
+
+test("the Follower shortcut opens Sync for review before checking or applying", async ({ app, screen }) => {
+  await app.open("/demo/follower/overview");
+  await expect(screen.getByText("Review and apply the latest revision", { exact: true })).toBeVisible();
+  await screen.getByRole("button", { name: "This machine: more actions" }).tap();
+  await screen.getByRole("menuitem", { name: "Open Sync" }).tap();
+  await screen.getByRole("button", { name: "Check for updates", exact: true }).tap();
+  await expect(screen.getByText("Revision 8 is still the latest", { exact: true })).toBeVisible();
+  await expect(screen.getByRole("button", { name: "Apply changes", exact: true })).toBeEnabled();
+});

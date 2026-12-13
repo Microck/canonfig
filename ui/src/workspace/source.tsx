@@ -635,7 +635,7 @@ function PublishForm() {
           <Field
             label="Reviewed by"
             htmlFor="pub-reviewer"
-            description="Recorded in the revision, so later you can see who published it."
+            description="This revision records who reviewed the changes. Enter your own name if you reviewed them yourself."
             error={reviewerError}
           >
             <Input

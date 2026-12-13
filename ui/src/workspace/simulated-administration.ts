@@ -10,7 +10,6 @@ import { transitionUpdate, type UpdateEvent, type UpdateLifecycle } from "./live
 import { TransitionError } from "../lib/state-machine";
 
 const IN_DEMO = DEMO ? " in this demo workspace" : "";
-const LINGER_FIX = "sudo loginctl enable-linger ubuntu";
 const HARNESS_VERSION: Record<string, string> = { codex: "0.62", claude: "2.1" };
 const POLICY_SEED: SavedPolicy = {
   mode: agentPolicy.mode, harness: {
@@ -27,10 +26,9 @@ const SETUP_STEPS = [
   { id: "profile", label: "Write canonfig.jsonc with your harnesses", detail: "~/.canonfig/canonfig.jsonc" },
   { id: "import", label: "Import what you chose from your harnesses", detail: "Into ~/.canonfig" },
   { id: "service", label: "Install source service", detail: "systemd user unit" },
-  { id: "linger", label: "You turn on linger", detail: LINGER_FIX },
+  { id: "linger", label: "Keep the Source running after logout", detail: "Simulated" },
 ];
 const serviceActionKey = sharedKey<"install" | "remove" | "restart" | null>(null);
-const lingerMarkedKey = sharedKey(false);
 const agentPolicyKey = sharedKey(POLICY_SEED);
 const journalKey = sharedKey(JOURNAL_SEED);
 
@@ -52,9 +50,9 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
   const [serviceAction, setServiceAction] = useSharedState(serviceActionKey);
   const readServiceAction = useSharedReader(serviceActionKey);
   const [since, setSince] = useSharedState(serviceSinceKey);
-  const [lingerMarked, setLingerMarked] = useSharedState(lingerMarkedKey);
   const [policy, setPolicy] = useSharedState(agentPolicyKey);
   const [journal, setJournal] = useSharedState(journalKey);
+  const lingerEnabled = journal.phase === "complete";
   const [version, setVersion] = useSharedState(updateLifecycleKeys[ws.role]);
   const latestVersion = useRef(version);
   useLayoutEffect(() => { latestVersion.current = version; }, [version]);
@@ -84,8 +82,7 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
       result: "warn", detail: "Not installed: other machines can't fetch revisions",
       fix: { why: "Install it so other machines can fetch new revisions.", command: `canonfig source service install${port === "17342" ? "" : ` --port ${port}`}` },
     },
-    Linger: lingerMarked ? { result: "ok", detail: "On: you marked it done in setup" }
-      : { fix: { why: "To keep user services running after you log out, run this yourself. Canonfig won't change it.", command: LINGER_FIX } },
+    Linger: lingerEnabled ? { result: "ok", detail: "On in this demo" } : { detail: "Off: simulate setup to keep the service running after logout" },
     "Configuration Agent": agent, Harnesses: harnessCheck,
   } : {
     "Credential storage": { detail: "Private credential files ready" }, "Native scheduler": { detail: "launchd user agent" },
@@ -117,9 +114,9 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
         requested: { hostname: "127.0.0.1", port: Number(new URL(ws.endpoint).port || "443") },
         tailnet: { installed: false, ready: false, backendState: "NotInstalled", addresses: [], httpsAvailable: false, userspace: false, detail: "Network detection is available on a real machine." },
         manager: { installed, matches: installed, enabled: installed, active: installed, state: installed ? "running" : "not-installed" },
-        serving: installed, supportedModes: "user", linger: lingerMarked, logs: "journalctl --user -u canonfig-source.service", detail: "",
+        serving: installed, supportedModes: "user", linger: lingerEnabled, logs: "journalctl --user -u canonfig-source.service", detail: "",
       },
-      since, lingerMarked, loading: false, busy: serviceAction !== null, error: null, action: serviceAction,
+      since, loading: false, busy: serviceAction !== null, error: null, action: serviceAction,
       reload: () => toast("Service status refreshed", { description: "This demo uses simulated service state." }),
       install: () => changeService("install"), remove: () => changeService("remove"), restart: () => changeService("restart"),
     },
@@ -175,18 +172,17 @@ export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): Admini
       },
     },
     setup: {
-      journal, steps: SETUP_STEPS, journalLabel: "Plan", lingerCommand: LINGER_FIX,
+      journal, steps: SETUP_STEPS, journalLabel: "Plan",
       apply: () => {
         setJournal({ phase: "applying", at: 0 });
         const advance = (index: number): void => ws.later(() => {
           if (SETUP_STEPS[index - 1]?.id === "service") { setInstalled(true); if (!installed) setSince(serviceStartedNow()); }
           if (index < SETUP_STEPS.length - 1) { setJournal({ phase: "applying", at: index }); advance(index + 1); return; }
           setJournal({ phase: "paused", at: index });
-          toast("Setup paused at a step that needs you", { description: `Run ${LINGER_FIX}, then resume.` });
         }, 500);
         advance(1);
       },
-      resume: () => { setJournal({ phase: "complete", at: SETUP_STEPS.length - 1 }); setLingerMarked(true); toast.success(`Setup complete${IN_DEMO}`, { description: "You marked the linger step done.\nCanonfig didn't check it." }); },
+      resume: () => { setJournal({ phase: "complete", at: SETUP_STEPS.length - 1 }); toast.success(`Setup complete${IN_DEMO}`); },
     },
   };
 }
