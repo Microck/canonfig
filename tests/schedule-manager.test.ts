@@ -201,6 +201,12 @@ describe("schedule calendar semantics", () => {
       .toBe("2027-03-29T00:30:00.000Z");
   });
 
+  it("skips a missing weekly start in both directions across spring forward", () => {
+    const schedule = { kind: "weekly", weekdays: ["Sun"], localTime: "02:00", timezone: "America/New_York" } as const;
+    expect(nextScheduledRun(schedule, Date.parse("2026-03-01T12:00Z"))).toBe("2026-03-15T06:00:00.000Z");
+    expect(previousScheduledRun(schedule, Date.parse("2026-03-15T05:00Z"))).toBe("2026-03-01T07:00:00.000Z");
+  });
+
   it("finds the most recent start already due, across weekly gaps", () => {
     expect(previousScheduledRun({ kind: "daily", localTime: "11:30", timezone: "UTC" }, now))
       .toBe("2026-09-01T11:30:00.000Z");
