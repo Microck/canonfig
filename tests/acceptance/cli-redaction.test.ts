@@ -34,6 +34,12 @@ describe("credential-safe CLI output", () => {
     expect(containsLiteralCredential('unclosed "\n{"\\u0074oken":"fixture"}')).toBe(true);
     expect(containsLiteralCredential('// {"\\u0074oken":"fixture"}')).toBe(true);
     expect(containsLiteralCredential('/* {"\\u0074oken":"fixture"} */')).toBe(true);
+    expect(containsLiteralCredential('https://example.test/path {"\\u0074oken":"fixture"}')).toBe(true);
+    const unterminated = '"' + '\\"'.repeat(16384);
+    expect(containsLiteralCredential(unterminated)).toBe(false);
+    expect(containsLiteralCredential(unterminated + '\n{"\\u0074oken":"fixture"}')).toBe(true);
+    expect(containsLiteralCredential("/*".repeat(16384) + '\n{"\\u0074oken":"fixture"}')).toBe(true);
+    expect(containsLiteralCredential('{"pass\\u0077ord":"first\nsecond"}')).toBe(true);
   });
 
   it("redacts equals-style and separate argv values without changing other arguments", () => {

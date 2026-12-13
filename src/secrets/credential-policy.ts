@@ -71,8 +71,23 @@ const unquote = (value: string): string => {
 export const isEncodedEnvironmentReference = (value: string): boolean =>
   isEnvironmentReference(unquote(value));
 
+const readQuotedString = (text: string, start: number) => {
+  let end = start + 1;
+  while (end < text.length) {
+    const ch = text[end];
+    if (ch === "\\" && end + 1 < text.length && text[end + 1] !== "\n" && text[end + 1] !== "\r") {
+      end += 2;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") return { end, closed: false };
+    if (ch === "\"") return { end: end + 1, closed: true };
+    end += 1;
+  }
+  return { end, closed: false };
+};
+
 const matchJsonCredentialValue = (text: string, token: string, endIndex: number): string | undefined => {
-  const assignment = /\s*:\s*("(?:\\.|[^"\\\r\n])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/uy;
+  const assignment = /\s*:\s*("(?:\\[\s\S]|[^"\\])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/uy;
   assignment.lastIndex = endIndex;
   const match = assignment.exec(text);
   if (match === null) return undefined;
@@ -84,24 +99,52 @@ const matchJsonCredentialValue = (text: string, token: string, endIndex: number)
 };
 
 function* scanJsonStrings(text: string): Generator<string> {
-  for (const token of text.matchAll(/"(?:\\.|[^"\\\r\n])*"/gu)) {
-    const value = matchJsonCredentialValue(text, token[0], token.index + token[0].length);
+  // Advance linearly past complete and unterminated quoted strings so malformed
+  // inputs with repeated escaped quotes never trigger quadratic retries.
+  let index = 0;
+  while (index < text.length) {
+    const start = text.indexOf("\"", index);
+    if (start === -1) break;
+    const { end, closed } = readQuotedString(text, start);
+    index = end;
+    if (!closed) continue;
+    const value = matchJsonCredentialValue(text, text.slice(start, end), end);
     if (value !== undefined) yield value;
   }
 }
 
 function* jsonCredentialValues(text: string): Generator<string> {
-  // Single-pass scan over JSONC comments and single-line JSON strings so
-  // escaped quotes inside long strings never trigger quadratic retries,
-  // unmatched quotes in comments or earlier lines cannot hide later keys,
-  // and escaped credential assignments inside comments are still inspected.
-  for (const token of text.matchAll(/"(?:\\.|[^"\\\r\n])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//gu)) {
-    if (!token[0].startsWith("\"")) {
-      yield* scanJsonStrings(token[0].startsWith("/*") ? token[0].slice(2, -2) : token[0].slice(2));
+  // Single-pass advancing lexer over JSONC comments and single-line JSON strings:
+  // guarantees linear time even on unterminated strings with many escaped quotes,
+  // isolates unmatched quotes in comments or earlier lines from later JSON keys,
+  // and still inspects comment interiors for escaped credential assignments.
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === "/" && text[index + 1] === "/") {
+      const lineEnd = text.indexOf("\n", index + 2);
+      const end = lineEnd === -1 ? text.length : lineEnd;
+      yield* scanJsonStrings(text.slice(index + 2, end));
+      index = end;
       continue;
     }
-    const value = matchJsonCredentialValue(text, token[0], token.index + token[0].length);
-    if (value !== undefined) yield value;
+    if (ch === "/" && text[index + 1] === "*") {
+      const blockEnd = text.indexOf("*/", index + 2);
+      const end = blockEnd === -1 ? text.length : blockEnd + 2;
+      yield* scanJsonStrings(text.slice(index + 2, blockEnd === -1 ? text.length : blockEnd));
+      index = end;
+      continue;
+    }
+    if (ch === "\"") {
+      const { end, closed } = readQuotedString(text, index);
+      const start = index;
+      index = end;
+      if (!closed) continue;
+      const value = matchJsonCredentialValue(text, text.slice(start, end), end);
+      if (value !== undefined) yield value;
+      continue;
+    }
+    index += 1;
   }
 }
 
