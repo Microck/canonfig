@@ -521,13 +521,13 @@ export const optionValue = (argument: string): string | undefined => {
   return separator > 0 ? argument.slice(separator + 1) : undefined;
 };
 
-// Package aliases and PEP 508 direct references wrap the operand that
-// determines both the filesystem path and the network origin.
-const packageTarget = (value: string): string => {
+const packageTarget = (value: string, npmOperand: boolean): string => {
   const target = value.replace(/^(?:@[^@\s/\\]+\/)?[A-Za-z0-9._~-]+(?:\[[^\]]+\])?\s*@\s*(?=.+)/u, "");
   // Preserve SCP-style user@host:path unless the target names a package protocol.
   if (/^[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:/u.test(value)
     && !/^(?:file|link|portal|workspace|npm|github|gitlab|bitbucket|gist|ssh|ftp|sftp|git|https?):/iu.test(target)) return value;
+  // Python accepts literal directory names containing @. Only unwrap a direct URI.
+  if (!npmOperand) return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(target) ? target : value;
   return target.replace(/^npm:/iu, "");
 };
 
@@ -585,7 +585,7 @@ export const argumentBounds = (argument: string, executable: string, previousArg
     && !allowedPackageManagerFlags.get(manager)?.valueFlags.has(previousArgument ?? "");
   const npmOperand = isOperand && (manager === "npm" || manager === "pnpm");
   const packageOperand = npmOperand || (isOperand && (manager === "pip" || manager === "uv"));
-  const raw = packageOperand ? packageTarget(argument) : option ?? argument;
+  const raw = packageOperand ? packageTarget(argument, npmOperand) : option ?? argument;
   return { path: argumentPath(argument, raw), origins: argumentOrigins(argument, raw, npmOperand) };
 };
 

@@ -1027,8 +1027,10 @@ describe("agent resolution", () => {
       expect(denied).toMatchObject({ capability: "network-origin", value: expectedOrigin });
     }
 
+    await symlink("..", join(directory, "escape@safe"));
     for (const [executable, prefix] of [[pip, ["install"]], [uv, ["pip", "install"]]] as const) {
       for (const [reference, capability] of [
+        ["escape@safe/pkg", "path"],
         ["pkg @ file:///outside/pkg", "path"],
         ["pkg @ git+ssh://git@example.test/repo", "network-origin"],
       ]) {
@@ -1039,7 +1041,6 @@ describe("agent resolution", () => {
       }
     }
 
-    await symlink("..", join(directory, "escape@safe"));
     for (const prefix of [["--prefix=escape@safe/file"], ["--prefix", "escape@safe/file"]]) {
       const denied = await Effect.runPromise(authorizeAction(
         action({ executable: npm, arguments: ["root", ...prefix] }), baseTask, baseHarness,
