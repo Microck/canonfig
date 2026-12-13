@@ -180,6 +180,15 @@ describe("in-place config edits", () => {
     expect(edited).toBe("true:\n  1: new\n");
   });
 
+  it.each(["1", "true"])("edits the visible YAML key and removes shadowed forms of %s", (key) => {
+    const text = `group:\n  ${key}: hidden\n  "${key}": old\nkeep: 1\n`;
+    const path = "group." + key;
+    const updated = editConfigText("yaml", text, { sets: sets({ [path]: "new" }) });
+    expect(parseConfigDocument("yaml", updated)).toEqual({ group: { [key]: "new" }, keep: 1 });
+    expect(parseConfigDocument("yaml", editConfigText("yaml", updated, { removes: [path], sets: [] })))
+      .toEqual({ keep: 1 });
+  });
+
   it("reads a commented JSON file as JSONC and keeps its comments when merging", () => {
     const text = [
       "{",

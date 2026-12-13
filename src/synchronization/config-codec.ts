@@ -7,6 +7,8 @@ import {
   parseDocument,
   Scalar,
   visit,
+  type Pair,
+  type YAMLMap,
   type ToStringOptions,
 } from "yaml";
 import { Schema } from "effect";
@@ -260,38 +262,41 @@ const yamlOutputOptions = (text: string): ToStringOptions => ({
   flowCollectionPadding: !/[[{][^\s\]}]/u.test(text) || /[[{] \S/u.test(text),
 });
 
-// YAML maps keep typed keys, while toJS exposes their string form.
+const yamlKey = ({ key }: Pair) => isScalar(key) ? String(key.value ?? "") : undefined;
+
+// toJS exposes the last pair when typed and quoted keys stringify alike.
 const yamlPath = (document: Document, requested: ReadonlyArray<string>) => {
-  let node: unknown = document.contents;
-  return requested.map((segment) => {
-    if (!isMap(node)) return segment;
-    const pair = node.items.find(({ key }) => isScalar(key) && String(key.value ?? "") === segment);
-    node = pair?.value;
-    return pair?.key ?? segment;
+  const parents: YAMLMap[] = [];
+  let existing: unknown = document.contents;
+  const path = requested.map((segment) => {
+    if (!isMap(existing)) return segment;
+    parents.push(existing);
+    for (let index = existing.items.length - 1; index >= 0; index -= 1) {
+      const pair = existing.items[index]!;
+      if (yamlKey(pair) === segment) {
+        existing = pair.value;
+        return pair.key;
+      }
+    }
+    existing = undefined;
+    return segment;
   });
+  return { path, parents, existing };
 };
 
 const removeYaml = (document: Document, requested: ReadonlyArray<string>): void => {
-  const segments = yamlPath(document, requested);
-  for (let depth = 1; depth < segments.length; depth += 1) {
-    if (!isMap(document.getIn(segments.slice(0, depth), true))) return;
-  }
-  document.deleteIn(segments);
-  for (let depth = segments.length - 1; depth > 0; depth -= 1) {
-    const ancestor = document.getIn(segments.slice(0, depth), true);
-    if (!isMap(ancestor) || ancestor.items.length > 0) break;
-    document.deleteIn(segments.slice(0, depth));
+  const { parents } = yamlPath(document, requested);
+  if (parents.length !== requested.length) return;
+  for (let depth = parents.length - 1; depth >= 0; depth -= 1) {
+    const parent = parents[depth]!;
+    parent.items = parent.items.filter((pair) => yamlKey(pair) !== requested[depth]);
+    if (parent.items.length > 0) break;
   }
 };
 
 const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: ConfigJson): void => {
-  const path = yamlPath(document, requested);
-  let existing: unknown = document.contents;
-  let depth = 0;
-  while (depth < requested.length && isMap(existing)) {
-    existing = existing.get(path[depth]!, true);
-    depth += 1;
-  }
+  const { path, parents, existing } = yamlPath(document, requested);
+  const depth = parents.length;
   // Write the mapping where the null lived so the parent node's comment and
   // anchor can be preserved by the same replacement code as any other edit.
   const nullParent = depth < requested.length && isScalar(existing) && existing.value === null;
@@ -302,9 +307,10 @@ const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: 
   if (isMap(existing) && isConfigObject(value) && isConfigObject(current)) {
     // Edit a mapping key by key so its anchor, comments and untouched entries stay.
     for (const [key, entry] of Object.entries(value)) setYaml(document, [...segments, key], entry);
-    for (const key of Object.keys(current)) {
-      if (!Object.hasOwn(value, key)) document.deleteIn(yamlPath(document, [...segments, key]));
-    }
+    existing.items = existing.items.filter((pair) => {
+      const key = yamlKey(pair);
+      return key === undefined || Object.hasOwn(value, key);
+    });
     return;
   }
   const node = document.createNode(value);
