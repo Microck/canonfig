@@ -1031,6 +1031,8 @@ describe("agent resolution", () => {
     for (const [executable, prefix] of [[pip, ["install"]], [uv, ["pip", "install"]]] as const) {
       for (const [reference, capability] of [
         ["escape@safe/pkg", "path"],
+        ["  pkg [extra] @ file:///outside/pkg", "path"],
+        ["pkg [extra] @ git+ssh://git@example.test/repo", "network-origin"],
         ["pkg @ file:///outside/pkg", "path"],
         ["pkg @ git+ssh://git@example.test/repo", "network-origin"],
       ]) {

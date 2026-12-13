@@ -72,13 +72,16 @@ export const isEncodedEnvironmentReference = (value: string): boolean =>
   isEnvironmentReference(unquote(value));
 
 function* jsonCredentialValues(text: string): Generator<string> {
-  // JSON allows escapes in property names too. Decode key/value pairs before
-  // collecting; raw credential-name patterns cannot recognize those spellings.
-  // Match complete quoted tokens so colons inside strings are not assignments.
-  for (const match of text.matchAll(/("(?:\\.|[^"\\])*")\s*:\s*("(?:\\.|[^"\\])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gu)) {
+  // Consume each quoted token even when no colon follows it. Retrying from
+  // escaped quotes inside long string values makes archive scans quadratic.
+  const assignment = /\s*:\s*("(?:\\.|[^"\\])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/uy;
+  for (const token of text.matchAll(/"(?:\\.|[^"\\])*"/gu)) {
+    assignment.lastIndex = token.index + token[0].length;
+    const match = assignment.exec(text);
+    if (match === null) continue;
     try {
-      const key: unknown = JSON.parse(match[1]!);
-      if (isString(key) && isSecretField(key)) yield match[2]!;
+      const key: unknown = JSON.parse(token[0]);
+      if (isString(key) && isSecretField(key)) yield match[1]!;
     } catch { /* Invalid JSON retains the ordinary text safeguards. */ }
   }
 }

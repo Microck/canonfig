@@ -522,7 +522,7 @@ export const optionValue = (argument: string): string | undefined => {
 };
 
 const packageTarget = (value: string, npmOperand: boolean): string => {
-  const target = value.replace(/^(?:@[^@\s/\\]+\/)?[A-Za-z0-9._~-]+(?:\[[^\]]+\])?\s*@\s*(?=.+)/u, "");
+  const target = value.replace(/^\s*(?:@[^@\s/\\]+\/)?[A-Za-z0-9._~-]+(?:\s*\[[^\]]+\])?\s*@\s*(?=.+)/u, "");
   // Preserve SCP-style user@host:path unless the target names a package protocol.
   if (/^[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:/u.test(value)
     && !/^(?:file|link|portal|workspace|npm|github|gitlab|bitbucket|gist|ssh|ftp|sftp|git|https?):/iu.test(target)) return value;

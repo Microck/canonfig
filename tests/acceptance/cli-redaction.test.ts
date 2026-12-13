@@ -25,6 +25,12 @@ describe("credential-safe CLI output", () => {
     expect(containsLiteralCredential('{"\\u0074oken":"${MY_ENV}"}')).toBe(false);
   });
 
+  it("skips quoted JSON bodies and checks the next escaped credential key", () => {
+    const notes = JSON.stringify(['"'.repeat(8192), '{"token":"example"}']);
+    expect(containsLiteralCredential(notes)).toBe(false);
+    expect(containsLiteralCredential(notes + '\n{"\\u0074oken":"fixture"}')).toBe(true);
+  });
+
   it("redacts equals-style and separate argv values without changing other arguments", () => {
     expect(redactArguments([
       "node", "server.js", "--password", "test-only two words", "--token=test-only-token", "--port", "9000",
