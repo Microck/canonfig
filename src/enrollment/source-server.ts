@@ -5,7 +5,7 @@ import { createServer } from "node:https";
 import { isIP, Socket, type AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 
-import { Effect, Exit, Redacted, Schema, Scope } from "effect";
+import { Effect, Exit, Redacted, Schema, Scope, Semaphore } from "effect";
 import { detectTailnet, isTailnetAddress, tailnetBinding } from "./tailnet.ts";
 
 import { MachineState } from "../machine/machine-state.service.ts";
@@ -277,6 +277,9 @@ const startSourceServerScoped = (
     let revisionRequests = 0;
     const connections = new Set<Duplex>();
     let closing = false;
+    // Queue requests sharing a file lock before they reach the fail-fast CLI lock.
+    const fleet = yield* Semaphore.make(1);
+    const secretsLock = yield* Semaphore.make(1);
     const requestEffects = new Set<Promise<unknown>>();
     const runRequestEffect = async <Value>(effect: Effect.Effect<Value, EnrollmentError>): Promise<Value> => {
       if (closing) throw new EnrollmentConfigurationError({ operation: "serve enrollment request", message: "the Source server is shutting down" });
@@ -308,14 +311,18 @@ const startSourceServerScoped = (
           // transport to incompatible builds. It still requires pinned TLS,
           // an active follower credential and a separately signed directive.
           if (request.url === "/v1/fleet-update" && request.method === "GET") {
-            sendJson(response, 200, await runRequestEffect(enrollment.pollFleetUpdate(bearerCredential(request.headers.authorization))));
+            sendJson(response, 200, await runRequestEffect(
+              enrollment.pollFleetUpdate(bearerCredential(request.headers.authorization)).pipe(fleet.withPermits(1)),
+            ));
             return;
           }
           if (request.url === "/v1/fleet-update/report" && request.method === "POST") {
             const report = await readBody(request, FleetReport).catch(() => {
               throw new MalformedEnrollmentRequestError({ message: "the Fleet Update report is malformed" });
             });
-            await runRequestEffect(enrollment.reportFleetUpdate(bearerCredential(request.headers.authorization), report));
+            await runRequestEffect(
+              enrollment.reportFleetUpdate(bearerCredential(request.headers.authorization), report).pipe(fleet.withPermits(1)),
+            );
             sendJson(response, 200, { ok: true });
             return;
           }
@@ -437,6 +444,7 @@ const startSourceServerScoped = (
             }
             const secrets = await runRequestEffect(
               loadSharedSecrets().pipe(
+                secretsLock.withPermits(1),
                 Effect.provideService(MachineState, machine),
                 Effect.mapError(() =>
                   new EnrollmentConfigurationError({
@@ -477,11 +485,18 @@ const startSourceServerScoped = (
             requestUrl.pathname,
           );
           if (request.method === "GET" && revisionMatch !== null) {
+            const credential = bearerCredential(request.headers.authorization);
+            let revision: string;
+            try {
+              revision = decodeURIComponent(revisionMatch[1]!);
+            } catch {
+              throw new MalformedEnrollmentRequestError({ message: "Invalid revision path encoding" });
+            }
             revisionRequests += 1;
             const bundle: RevisionBundle = await runRequestEffect(
               enrollment.getAuthorizedRevision(
-                bearerCredential(request.headers.authorization),
-                decodeURIComponent(revisionMatch[1]!),
+                credential,
+                revision,
                 { maximumMetadataBytes, maximumBundleBytes },
               ),
             );
@@ -513,9 +528,10 @@ const startSourceServerScoped = (
               message: "the enrollment request failed",
             });
           const enrollmentError = asEnrollmentError(error);
-          sendJson(response, errorStatus(enrollmentError), {
+          const status = errorStatus(enrollmentError);
+          sendJson(response, status, {
             error: enrollmentError._tag ?? "EnrollmentConfigurationError",
-            message: "message" in enrollmentError
+            message: status !== 500 && "message" in enrollmentError
               && String(enrollmentError.message).length > 0
               ? String(enrollmentError.message)
               : "the transport request failed",
