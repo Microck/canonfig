@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { CliExitCode } from "../../src/cli/exit-codes.ts";
 import { redactArguments, redactText } from "../../src/cli/redaction.ts";
-import { isSecretField } from "../../src/secrets/credential-policy.ts";
+import { literalCredentialLocation } from "../../src/profile/publication-credentials.ts";
+import { containsLiteralCredential, isSecretField } from "../../src/secrets/credential-policy.ts";
 import { renderCliResult, renderUsageFailure, sanitizeCliData } from "../../src/cli/render.ts";
 
 const secret = "disposable-redaction-fixture";
@@ -16,6 +17,14 @@ const keyBlockMarker = (boundary: "BEGIN" | "END"): string =>
   `-----${boundary} ${["PRIVATE", "KEY"].join(" ")}-----`;
 
 describe("credential-safe CLI output", () => {
+  it("checks complete multiline arguments and decoded JSON credential names", () => {
+    const argument = "--token=${MY_ENV}\n" + secret;
+    expect(redactArguments([argument])).toEqual(["--token=[REDACTED]"]);
+    expect(literalCredentialLocation("args", [argument])).toContain("args[0]");
+    expect(containsLiteralCredential('{"\\u0074oken":"fixture"}')).toBe(true);
+    expect(containsLiteralCredential('{"\\u0074oken":"${MY_ENV}"}')).toBe(false);
+  });
+
   it("redacts equals-style and separate argv values without changing other arguments", () => {
     expect(redactArguments([
       "node", "server.js", "--password", "test-only two words", "--token=test-only-token", "--port", "9000",

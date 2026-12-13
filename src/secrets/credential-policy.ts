@@ -36,6 +36,7 @@ export const quotedCredentialKey = new RegExp(
   `("(?:${embeddedName})")(\\s*:\\s*)("(?:\\\\.|[^"\\\\])*"|true|false|null|-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)`,
   "giu",
 );
+export const commandFlag = /^--([A-Za-z][A-Za-z0-9_-]*)(?:=(.*))?$/su;
 export const spacedCredentialFlag = new RegExp(
   `(--(?:${embeddedName}))(\\s+)(${quotedValue}|${embeddedEnvironmentReference}|\\S+)`,
   "giu",
@@ -70,6 +71,18 @@ const unquote = (value: string): string => {
 export const isEncodedEnvironmentReference = (value: string): boolean =>
   isEnvironmentReference(unquote(value));
 
+function* jsonCredentialValues(text: string): Generator<string> {
+  // JSON allows escapes in property names too. Decode key/value pairs before
+  // collecting; raw credential-name patterns cannot recognize those spellings.
+  // Match complete quoted tokens so colons inside strings are not assignments.
+  for (const match of text.matchAll(/("(?:\\.|[^"\\])*")\s*:\s*("(?:\\.|[^"\\])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gu)) {
+    try {
+      const key: unknown = JSON.parse(match[1]!);
+      if (isString(key) && isSecretField(key)) yield match[2]!;
+    } catch { /* Invalid JSON retains the ordinary text safeguards. */ }
+  }
+}
+
 /** Collect only credential-shaped literals already present in this output. */
 export const collectLiteralCredentialValues = (text: string): Array<string> => {
   const values = new Set<string>();
@@ -93,14 +106,8 @@ export const collectLiteralCredentialValues = (text: string): Array<string> => {
       collect(encoded);
     }
   }
-  // JSON allows escapes in property names too. Decode key/value pairs before
-  // collecting; raw credential-name patterns cannot recognize those spellings.
-  // Match complete quoted tokens so colons inside strings are not assignments.
-  for (const match of text.matchAll(/("(?:\\.|[^"\\])*")\s*:\s*("(?:\\.|[^"\\])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gu)) {
-    try {
-      const key: unknown = JSON.parse(match[1]!);
-      if (isString(key) && isSecretField(key) && match[2]!.startsWith('"')) collect(match[2]!);
-    } catch { /* Invalid JSON retains the ordinary text safeguards. */ }
+  for (const encoded of jsonCredentialValues(text)) {
+    if (encoded.startsWith('"')) collect(encoded);
   }
   for (const match of text.matchAll(privateKeyBlock)) collect(match[0]);
   // A recognizable userinfo prefix need not have a valid host. Parse just
@@ -157,6 +164,10 @@ export const containsLiteralCredential = (text: string): boolean => {
       const value = unquote(match[valueGroup]!);
       if (value.length > 0 && !isEnvironmentReference(value)) return true;
     }
+  }
+  for (const encoded of jsonCredentialValues(text)) {
+    const value = unquote(encoded);
+    if (value.length > 0 && !isEnvironmentReference(value)) return true;
   }
   for (const match of text.matchAll(embeddedUrl)) {
     try {
