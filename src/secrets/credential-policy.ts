@@ -122,9 +122,8 @@ function* jsonCredentialValues(text: string): Generator<string> {
   while (index < text.length) {
     const ch = text[index];
     if (ch === "/" && text[index + 1] === "/") {
-      const lf = text.indexOf("\n", index + 2);
-      const cr = text.indexOf("\r", index + 2);
-      const end = lf === -1 ? (cr === -1 ? text.length : cr) : (cr === -1 ? lf : Math.min(lf, cr));
+      let end = index + 2;
+      while (end < text.length && text[end] !== "\n" && text[end] !== "\r") end += 1;
       yield* scanJsonStrings(text.slice(index + 2, end));
       index = end;
       continue;
