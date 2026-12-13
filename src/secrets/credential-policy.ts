@@ -106,10 +106,19 @@ function* scanJsonStrings(text: string): Generator<string> {
     const start = text.indexOf("\"", index);
     if (start === -1) break;
     const { end, closed } = readQuotedString(text, start);
-    index = end;
-    if (!closed) continue;
+    if (!closed) {
+      index = end;
+      continue;
+    }
     const value = matchJsonCredentialValue(text, text.slice(start, end), end);
-    if (value !== undefined) yield value;
+    if (value !== undefined) {
+      yield value;
+      index = end;
+      continue;
+    }
+    // In free-text comments a stray quote can pair with a following key's opening
+    // quote; resume from the closing quote so each character is scanned at most twice.
+    index = end - 1;
   }
 }
 
