@@ -312,7 +312,14 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
       json(response, 405, failureBody("usage-or-configuration", "Browser assets accept GET requests only."));
       return;
     }
-    await serveAsset(root, decodeURIComponent(url.pathname), request, response);
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      json(response, 400, failureBody("usage-or-configuration", "Invalid asset path encoding."));
+      return;
+    }
+    await serveAsset(root, pathname, request, response);
   };
 
   const server = createServer((request, response) => {

@@ -180,10 +180,10 @@ const endOfLineAfter = (text: string, position: number): number | undefined => {
   return text[end - 1] === "\r" ? end - 1 : end;
 };
 
-const lastMember = (node: JsonNode, key: string): { member: JsonMember; index: number } | undefined => {
+const lastMember = (node: JsonNode, key: string): JsonMember | undefined => {
   if (node.kind !== "object") return undefined;
   for (let index = node.members.length - 1; index >= 0; index -= 1) {
-    if (node.members[index]!.key === key) return { member: node.members[index]!, index };
+    if (node.members[index]!.key === key) return node.members[index]!;
   }
   return undefined;
 };
@@ -225,8 +225,7 @@ const insertMember = (
     : `${text.slice(0, valueEnd)},${text.slice(valueEnd, lineEnd)}${eol}${indentation}${member}${text.slice(lineEnd)}`;
 };
 
-const deleteMember = (text: string, object: Extract<JsonNode, { kind: "object" }>, index: number): string => {
-  const member = object.members[index]!;
+const deleteMember = (text: string, member: JsonMember): string => {
   const start = lineStart(text, member.keyStart);
   const ownLine = text.slice(start, member.keyStart).trim().length === 0;
   const tail = member.comma === undefined ? member.value.end : member.comma + 1;
@@ -239,14 +238,7 @@ const deleteMember = (text: string, object: Extract<JsonNode, { kind: "object" }
   } else {
     while (removeEnd < text.length && (text[removeEnd] === " " || text[removeEnd] === "\t")) removeEnd += 1;
   }
-  let result = text.slice(0, removeStart) + text.slice(removeEnd);
-  // The last member leaves its predecessor's separator dangling; drop it unless
-  // the removed member itself carried a trailing comma.
-  const previous = object.members[index - 1];
-  if (index === object.members.length - 1 && member.comma === undefined && previous?.comma !== undefined) {
-    result = result.slice(0, previous.comma) + result.slice(previous.comma + 1);
-  }
-  return result;
+  return text.slice(0, removeStart) + text.slice(removeEnd);
 };
 
 /** Set the value at literal key segments, creating missing parent objects. */
@@ -260,16 +252,16 @@ export const setJsoncValue = (text: string, segments: ReadonlyArray<string>, val
     if (found === undefined) {
       return insertMember(text, node, segments[index]!, nestConfigValue(segments.slice(index + 1), value));
     }
-    const target = found.member.value;
+    const target = found.value;
     if (index === segments.length - 1 || (target.kind === "scalar" && text.slice(target.start, target.end) === "null")) {
       const replacement = nestConfigValue(segments.slice(index + 1), value);
-      const keyLine = lineStart(text, found.member.keyStart);
-      const rendered = text.slice(keyLine, found.member.keyStart).trim().length === 0
-        ? render(replacement, indentationAt(text, found.member.keyStart), indentUnit(text), eolOf(text))
+      const keyLine = lineStart(text, found.keyStart);
+      const rendered = text.slice(keyLine, found.keyStart).trim().length === 0
+        ? render(replacement, indentationAt(text, found.keyStart), indentUnit(text), eolOf(text))
         : JSON.stringify(replacement);
       return text.slice(0, target.start) + rendered + text.slice(target.end);
     }
-    node = found.member.value;
+    node = found.value;
   }
   return text;
 };
@@ -279,14 +271,14 @@ export const setJsoncValue = (text: string, segments: ReadonlyArray<string>, val
  * is left empty, matching removeConfigPath on the parsed document.
  */
 export const removeJsoncValue = (text: string, segments: ReadonlyArray<string>): string => {
-  const chain: Array<{ readonly object: Extract<JsonNode, { kind: "object" }>; readonly index: number }> = [];
+  const chain: Array<Extract<JsonNode, { kind: "object" }>> = [];
   let node = scanJsonc(text).root;
   for (const segment of segments) {
     if (node.kind !== "object") return text;
     const found = lastMember(node, segment);
     if (found === undefined) break;
-    chain.push({ object: node, index: found.index });
-    node = found.member.value;
+    chain.push(node);
+    node = found.value;
   }
   let level: number;
   if (chain.length === segments.length) {
@@ -299,9 +291,23 @@ export const removeJsoncValue = (text: string, segments: ReadonlyArray<string>):
     }
     level = chain.length - 1;
   }
-  // Removing the only member of an object empties it, so the splice moves up to
-  // the member holding that object. The root object itself always stays.
-  while (level > 0 && chain[level]!.object.members.length === 1) level -= 1;
-  const entry = chain[level]!;
-  return deleteMember(text, entry.object, entry.index);
+  // Last-key-wins parsing means deleting only the visible member would
+  // reveal a shadowed value. Prune parents by distinct key, too.
+  while (level > 0 && chain[level]!.members.every((member) => member.key === segments[level])) level -= 1;
+  const { members } = chain[level]!;
+  const key = segments[level];
+  let next = text;
+  let trimSeparator = members.at(-1)?.comma === undefined;
+  for (let index = members.length - 1; index >= 0; index -= 1) {
+    const member = members[index]!;
+    if (member.key === key) {
+      next = deleteMember(next, member);
+    } else {
+      if (trimSeparator && member.comma !== undefined) {
+        next = next.slice(0, member.comma) + next.slice(member.comma + 1);
+      }
+      trimSeparator = false;
+    }
+  }
+  return next;
 };

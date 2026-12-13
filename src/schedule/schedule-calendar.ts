@@ -120,6 +120,9 @@ function* scheduledDays(
   }
 }
 
+// A spring-forward gap can skip the only selected day in a week.
+const searchDays = 14;
+
 /** When the native scheduler next starts the job, if canonfig can compute it. */
 export const nextScheduledRun = (
   schedule: SyncSchedule,
@@ -127,7 +130,7 @@ export const nextScheduledRun = (
 ): string | undefined => {
   if (schedule.kind === "custom") return undefined;
   const timezone = resolvedScheduleTimezone(schedule);
-  for (const day of scheduledDays(schedule, timezone, now, 8)) {
+  for (const day of scheduledDays(schedule, timezone, now, searchDays)) {
     if (day.instant !== undefined && day.instant > now) {
       return new Date(day.instant).toISOString();
     }
@@ -137,7 +140,7 @@ export const nextScheduledRun = (
 
 /**
  * The most recent start the calendar selected at or before `now`, if canonfig
- * can compute it. A weekly schedule selects at least one day in any 8.
+ * can compute it.
  */
 export const previousScheduledRun = (
   schedule: SyncSchedule,
@@ -146,7 +149,7 @@ export const previousScheduledRun = (
   if (schedule.kind === "custom") return undefined;
   const timezone = resolvedScheduleTimezone(schedule);
   let previous: number | undefined;
-  for (const day of scheduledDays(schedule, timezone, now, 0, -8)) {
+  for (const day of scheduledDays(schedule, timezone, now, 0, -searchDays)) {
     if (day.instant !== undefined && day.instant <= now) previous = day.instant;
   }
   return previous === undefined ? undefined : new Date(previous).toISOString();

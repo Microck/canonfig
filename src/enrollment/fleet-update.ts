@@ -6,6 +6,7 @@ import {
   sign,
   verify,
 } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   closeSync,
   existsSync,
@@ -379,18 +380,19 @@ export function fleetSource(dependencies: {
               message: "Follower is not awaiting this rollout report",
             });
           }
-          if (follower.status === "healthy") {
+          if (follower.status === "failed" || follower.status === "healthy") {
             if (
-              report.status === "healthy"
+              follower.status === report.status
               && follower.version === report.version
-              && follower.health?.run === report.health?.run
-              && follower.health?.revision === report.health?.revision
-            ) {
-              return;
-            }
+              && follower.detail === report.detail
+              && isDeepStrictEqual(follower.health, report.health)
+            ) return;
             return yield* new MalformedEnrollmentRequestError({
-              message: "Follower already reported healthy for this rollout attempt",
+              message: `Follower already reported ${follower.status} for this rollout attempt`,
             });
+          }
+          if (report.status === "failed" && report.health !== null) {
+            return yield* new MalformedEnrollmentRequestError({ message: "Failed reports cannot include Convergence" });
           }
           if (report.status === "healthy") {
             const health = report.health;
@@ -399,7 +401,7 @@ export function fleetSource(dependencies: {
               || health.version !== rollout.version
               || report.version !== rollout.version
               || health.outcome !== "Converged"
-              || Date.parse(health.recordedAt) < Date.parse(rollout.startedAt)
+              || !(Date.parse(health.recordedAt) >= Date.parse(rollout.startedAt))
             ) {
               return yield* new MalformedEnrollmentRequestError({
                 message: "Healthy report requires fresh target-version Convergence",
@@ -429,7 +431,7 @@ export function fleetSource(dependencies: {
                 status: report.status,
                 version: report.version,
                 detail: report.detail,
-                health: report.status === "healthy" ? report.health : entry.health,
+                health: report.health,
               }
               : entry
           );

@@ -59,7 +59,10 @@ export const makeGuiOperations = () => Effect.gen(function*() {
     method: "GET",
     matches: (pathname) => /^\/api\/operations\/[^/]+$/u.test(pathname),
     handle: (_request, url) => Effect.gen(function*() {
-      const id = decodeURIComponent(url.pathname.slice("/api/operations/".length));
+      const id = yield* Effect.try({
+        try: () => decodeURIComponent(url.pathname.slice("/api/operations/".length)),
+        catch: () => new CliCommandFailure({ category: "usage-or-configuration", message: "Invalid operation path encoding." }),
+      });
       const entry = operations.get(id);
       if (entry === undefined) return yield* Effect.fail(new CliCommandFailure({
         category: "usage-or-configuration", message: "Unknown operation. Tickets belong to the running GUI session.",

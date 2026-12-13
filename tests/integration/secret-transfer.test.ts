@@ -400,11 +400,13 @@ describe("secure secret transfer", () => {
     const server = await start(setup, hostname);
     const enrolled = await enroll(setup, server, [group(SECRET_SHARE_GROUP)]);
 
-    const fetched = await runFollower(setup, fetchSharedSecrets({
+    const fetchSecrets = () => runFollower(setup, fetchSharedSecrets({
       endpoint: server.endpoint,
       tlsFingerprint: server.fingerprint,
       credentialReference: enrolled.credentialReference,
     }));
+    const [fetched, concurrent] = await Promise.all([fetchSecrets(), fetchSecrets()]);
+    expect(concurrent).toEqual(fetched);
     expect(fetched.status).toBe("shared");
     if (fetched.status !== "shared") throw new Error("expected shared secrets");
     expect(fetched.payload.secrets).toEqual([{
