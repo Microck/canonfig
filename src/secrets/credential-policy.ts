@@ -71,20 +71,37 @@ const unquote = (value: string): string => {
 export const isEncodedEnvironmentReference = (value: string): boolean =>
   isEnvironmentReference(unquote(value));
 
+const matchJsonCredentialValue = (text: string, token: string, endIndex: number): string | undefined => {
+  const assignment = /\s*:\s*("(?:\\.|[^"\\\r\n])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/uy;
+  assignment.lastIndex = endIndex;
+  const match = assignment.exec(text);
+  if (match === null) return undefined;
+  try {
+    const key: unknown = JSON.parse(token);
+    if (isString(key) && isSecretField(key)) return match[1]!;
+  } catch { /* Invalid JSON retains the ordinary text safeguards. */ }
+  return undefined;
+};
+
+function* scanJsonStrings(text: string): Generator<string> {
+  for (const token of text.matchAll(/"(?:\\.|[^"\\\r\n])*"/gu)) {
+    const value = matchJsonCredentialValue(text, token[0], token.index + token[0].length);
+    if (value !== undefined) yield value;
+  }
+}
+
 function* jsonCredentialValues(text: string): Generator<string> {
   // Single-pass scan over JSONC comments and single-line JSON strings so
-  // escaped quotes inside long strings never trigger quadratic retries, and
-  // unmatched quotes in comments or earlier lines cannot hide later keys.
-  const assignment = /\s*:\s*("(?:\\.|[^"\\\r\n])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/uy;
+  // escaped quotes inside long strings never trigger quadratic retries,
+  // unmatched quotes in comments or earlier lines cannot hide later keys,
+  // and escaped credential assignments inside comments are still inspected.
   for (const token of text.matchAll(/"(?:\\.|[^"\\\r\n])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//gu)) {
-    if (!token[0].startsWith("\"")) continue;
-    assignment.lastIndex = token.index + token[0].length;
-    const match = assignment.exec(text);
-    if (match === null) continue;
-    try {
-      const key: unknown = JSON.parse(token[0]);
-      if (isString(key) && isSecretField(key)) yield match[1]!;
-    } catch { /* Invalid JSON retains the ordinary text safeguards. */ }
+    if (!token[0].startsWith("\"")) {
+      yield* scanJsonStrings(token[0].startsWith("/*") ? token[0].slice(2, -2) : token[0].slice(2));
+      continue;
+    }
+    const value = matchJsonCredentialValue(text, token[0], token.index + token[0].length);
+    if (value !== undefined) yield value;
   }
 }
 

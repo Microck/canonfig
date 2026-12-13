@@ -32,6 +32,8 @@ describe("credential-safe CLI output", () => {
     expect(containsLiteralCredential('// unmatched "\n{"\\u0074oken":"fixture"}')).toBe(true);
     expect(containsLiteralCredential('/* unmatched " */ {"\\u0074oken":"fixture"}')).toBe(true);
     expect(containsLiteralCredential('unclosed "\n{"\\u0074oken":"fixture"}')).toBe(true);
+    expect(containsLiteralCredential('// {"\\u0074oken":"fixture"}')).toBe(true);
+    expect(containsLiteralCredential('/* {"\\u0074oken":"fixture"} */')).toBe(true);
   });
 
   it("redacts equals-style and separate argv values without changing other arguments", () => {
