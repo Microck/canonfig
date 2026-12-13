@@ -72,10 +72,12 @@ export const isEncodedEnvironmentReference = (value: string): boolean =>
   isEnvironmentReference(unquote(value));
 
 function* jsonCredentialValues(text: string): Generator<string> {
-  // Consume each quoted token even when no colon follows it. Retrying from
-  // escaped quotes inside long string values makes archive scans quadratic.
-  const assignment = /\s*:\s*("(?:\\.|[^"\\])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/uy;
-  for (const token of text.matchAll(/"(?:\\.|[^"\\])*"/gu)) {
+  // Single-pass scan over JSONC comments and single-line JSON strings so
+  // escaped quotes inside long strings never trigger quadratic retries, and
+  // unmatched quotes in comments or earlier lines cannot hide later keys.
+  const assignment = /\s*:\s*("(?:\\.|[^"\\\r\n])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/uy;
+  for (const token of text.matchAll(/"(?:\\.|[^"\\\r\n])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//gu)) {
+    if (!token[0].startsWith("\"")) continue;
     assignment.lastIndex = token.index + token[0].length;
     const match = assignment.exec(text);
     if (match === null) continue;

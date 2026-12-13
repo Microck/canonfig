@@ -29,6 +29,9 @@ describe("credential-safe CLI output", () => {
     const notes = JSON.stringify(['"'.repeat(8192), '{"token":"example"}']);
     expect(containsLiteralCredential(notes)).toBe(false);
     expect(containsLiteralCredential(notes + '\n{"\\u0074oken":"fixture"}')).toBe(true);
+    expect(containsLiteralCredential('// unmatched "\n{"\\u0074oken":"fixture"}')).toBe(true);
+    expect(containsLiteralCredential('/* unmatched " */ {"\\u0074oken":"fixture"}')).toBe(true);
+    expect(containsLiteralCredential('unclosed "\n{"\\u0074oken":"fixture"}')).toBe(true);
   });
 
   it("redacts equals-style and separate argv values without changing other arguments", () => {
