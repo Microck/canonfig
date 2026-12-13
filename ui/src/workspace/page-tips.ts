@@ -25,8 +25,8 @@ export const PAGE_TIPS: Record<"source" | "follower" | "unconfigured", Partial<R
   follower: {
     sync: {
       target: ["page-help"],
-      title: "Nothing changes until you apply",
-      body: "This list is exactly what the update would do here. Your edits stay in the Canonfig folder. Apps keep the previous version of each edited item while other items update. The Held row explains your options.",
+      title: "Review changes before applying",
+      body: "Check for updates shows what would change. If a file you edited conflicts with the update, Canonfig keeps your edit and the update can stop. Resolve the conflict before checking again.",
     },
     local: {
       target: ["page-help"],

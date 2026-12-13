@@ -74,7 +74,7 @@ const ACTION: Record<PlanAction, { label: string; cls: string; hint: string }> =
   merge: { label: "Set keys", cls: "bg-ok/12 text-ok", hint: "Set only the keys Canonfig owns; every other key in the file stays as it is." },
   remove: { label: "Remove", cls: "bg-warn/12 text-warn", hint: "Remove the files or keys Canonfig manages." },
   install: { label: "Install", cls: "bg-[oklch(0.72_0.12_240)]/14 text-[oklch(0.78_0.1_240)]", hint: "Run the tool's install recipe for this system, then check it runs." },
-  "skip-drift": { label: "Held", cls: "bg-warn/12 text-warn", hint: "You edited this item's file here.\nYour edit stays in the Canonfig folder. Your apps keep the previous version of this item. Other items can still update." },
+  "skip-drift": { label: "Held", cls: "bg-warn/12 text-warn", hint: "You edited this item's file here.\nCanonfig keeps your edit and skips this item. Open the row to review your options." },
 };
 
 const DEFAULT_TIME = "09:00";
@@ -244,7 +244,7 @@ export function FollowerOverview() {
               </>
             ) : (
               <>
-                Revision {rev} is applied, except {held === 1 ? "one item" : `${held} items`} you edited here. Your edits stay in the Canonfig folder. Your apps keep the previous version of each edited item.
+                Revision {rev} is applied, except {held === 1 ? "one item" : `${held} items`} you edited here. Your edits stay in the Canonfig folder.
               </>
             )
           }
@@ -273,7 +273,7 @@ export function FollowerOverview() {
                           </Button>
                         }
                       >
-                        You changed <Mono>{drifted.target}</Mono>. Your edit stays here. Your apps keep the previous version of this item. Move the change to your local folder,
+                        You changed <Mono>{drifted.target}</Mono>. Canonfig keeps your edit and skips this item. Move the change to your local folder,
                         or ask {ws.sourceMachine.hostname} to publish it.
                       </Attention>
                     </AnimatedRow>
@@ -736,7 +736,7 @@ function DriftPanel({ item, onClose }: { item: PlanItem; onClose: () => void }) 
       }
     >
       <p className="px-4 py-3 text-base text-pretty text-muted-foreground">
-        You changed <Mono className="text-foreground">{item.target}</Mono>. Your edit stays in the Canonfig folder. Your apps keep using revision {applied} of {item.resource}. Other items can still update.
+        You changed <Mono className="text-foreground">{item.target}</Mono>. Canonfig keeps your edit in the Canonfig folder. In this demo, the copy of {item.resource} in your apps stays at revision {applied}.
       </p>
       <div className="px-4">
         <div className="flex items-center gap-4 pb-1.5 font-mono text-xs text-faint">

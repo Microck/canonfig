@@ -406,7 +406,7 @@ function followerChapters(): TourChapter[] {
         {
           target: ["sync-held"],
           title: "Items you edited here",
-          body: "Your edit stays in the Canonfig folder. Your apps keep the previous version of this item. Other items can still update. The Held row explains your options.",
+          body: "In this demo, the update skips the skill you edited. The Held row explains how to keep your edit or go back to the published version.",
           route: { view: "sync" },
         },
         {
