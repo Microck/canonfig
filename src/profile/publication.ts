@@ -214,11 +214,12 @@ export const folderProfile = async (folder: string, observedFiles?: ReadonlyMap<
     for (const reference of requires) {
       if (config.tools?.[reference.slice("tools/".length)] === undefined) throw refuse(`plugins/${plugin.id} requires undeclared ${reference}`);
     }
-    const dependencies: Array<string> = requires.map(itemResourceId);
+    const tools = requires.map(itemResourceId);
+    const dependencies = [...tools];
     for (const file of plugin.files) {
       if (file.path === "plugin.jsonc") continue;
       const id = `plugin-files:${plugin.id}:${Buffer.from(file.path).toString("base64url")}`;
-      resources.push(reviewed(fileItem(id, `plugins/${plugin.id}/${file.path}`, file.executable), file.content));
+      resources.push({ ...reviewed(fileItem(id, `plugins/${plugin.id}/${file.path}`, file.executable), file.content), dependsOn: tools });
       dependencies.push(id);
       pluginFileUsers.set(id, [`plugins:${plugin.id}`]);
     }

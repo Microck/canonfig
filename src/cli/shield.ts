@@ -4,6 +4,7 @@ import { delimiter, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { Effect, Schema } from "effect";
 import { localProjectionFollower } from "../domain/synchronization.ts";
+import { terminateProcessTree } from "../machine/process-tree.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
@@ -208,9 +209,16 @@ process.exit(result.status ?? 1);
     // no deadline. machine.runProcess captures output for bounded commands, which an interactive harness can't use.
     const command = { executable: executable.absolute, args };
     const exitCode = yield* Effect.callback<number, CanonicalFolderError>((resume) => {
-      const child = spawn(command.executable, command.args, { stdio: "inherit", env: { ...process.env, PATH: `${temporary}${delimiter}${originalPath}` } });
+      const child = spawn(command.executable, command.args, { stdio: "inherit", detached: process.platform !== "win32", env: { ...process.env, PATH: `${temporary}${delimiter}${originalPath}` } });
       child.once("error", (error) => resume(Effect.fail(new CanonicalFolderError({ path: command.executable, message: String(error) }))));
       child.once("exit", (code, signal) => resume(Effect.succeed(code ?? (signal === null ? 1 : 128))));
+      return Effect.promise(async () => {
+        if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
+        await new Promise<void>(resolve => {
+          child.once("exit", () => resolve());
+          terminateProcessTree(child);
+        });
+      });
     });
     if (exitCode !== 0) return yield* new CanonicalFolderError({ path: folder, message: `Shield command exited ${exitCode}` });
     return { exitCode, hard: status.hard };

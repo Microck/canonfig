@@ -616,6 +616,7 @@ const loadSkills = async <File>(
 const loadPlugins = async (source: FolderSource, directory: string): Promise<ReadonlyArray<NativePlugin>> => {
   const plugins: Array<NativePlugin> = [];
   for (const entry of await source.entries(directory)) {
+    if (isRuntimeArtifact(entry.name, entry.kind)) continue;
     const path = join(directory, entry.name);
     if (entry.kind !== "directory" || !/^[a-z0-9][a-z0-9-]*$/u.test(entry.name)) {
       throw failure(path, "every plugin must be a directory named with lowercase letters, digits and '-'");

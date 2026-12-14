@@ -164,11 +164,14 @@ export const projectNativePlugins = (
       const native = surfaces.find((entry) => entry.id === "plugin" || entry.id === "extension");
       if (native?.kind !== "file") throw new Error(`${harness} has no native module loader`);
       const module = pathToFileURL(context.join(target, variant.entry), { windows: context.platform === "windows" }).href;
-      const targetFile = native.target.replace(/canonfig\.ts$/u, `canonfig-${plugin.id}.ts`);
+      const targetFile = native.target.replace(/canonfig\.ts$/u, `canonfig-native-${plugin.id}.ts`);
       if (targetFile === native.target) throw new Error(`${harness} has an unknown module discovery path`);
-      const content = harness === "kilo"
+      const loaderId = `native-loader-${plugin.id}`;
+      const content = harness === "opencode"
+        ? `import * as plugin from ${JSON.stringify(module)};\nexport * from ${JSON.stringify(module)};\nexport default Reflect.get(plugin, "default");\n`
+        : harness === "kilo"
         ? `export * from ${JSON.stringify(module)};\n` : `export { default } from ${JSON.stringify(module)};\n`;
-      add({ id: `${id}-loader`, kind: "file", target: targetFile }, { kind: "file", surface: `${id}-loader`, content });
+      add({ id: loaderId, kind: "file", target: targetFile }, { kind: "file", surface: loaderId, content });
     }
   }
   return { layout: { ...layout, surfaces }, projection: { contents, diagnostics } } satisfies { readonly layout: HarnessLayout; readonly projection: HarnessProjection };

@@ -67,11 +67,11 @@ const within = (value, root) => { if (process.platform !== "linux") { value = va
 let blockedRelative = "";
 let blockedPath = "";
 let blockedInstaller = "";
-const match = (value) => {
+const match = (value, ancestors = false) => {
   const absolute = resolve(value);
   const actual = physical(absolute);
   if (exemptPaths.some((root) => within(absolute, root) || within(actual, physical(root)))) return undefined;
-  const root = protectedPaths.find((root) => within(absolute, root) || within(actual, physical(root)));
+  const root = protectedPaths.find((root) => within(absolute, root) || within(actual, physical(root)) || (ancestors && (within(root, absolute) || within(physical(root), actual))));
   if (root) {
     blockedRelative = within(actual, physical(root)) ? path.relative(physical(root), actual) : path.relative(root, absolute);
     blockedPath = absolute;
@@ -83,7 +83,7 @@ const shellTool = /(bash|shell|terminal|execute|exec|command)/i.test(tool);
 let blocked;
 if (writeTool) {
   const visit = (value, key = "") => {
-    if (typeof value === "string" && /^(file_?path|path|target_?file|target|destination|old_path|new_path)$/i.test(key)) blocked ??= match(value);
+    if (typeof value === "string" && /^(file_?path|path|target_?file|target|destination|old_path|new_path)$/i.test(key)) blocked ??= match(value, /delete|move/i.test(tool));
     else if (value && typeof value === "object") for (const [name, child] of Object.entries(value)) visit(child, name);
   };
   visit(args);
@@ -101,7 +101,11 @@ if (shellTool) {
     // Paths alone are not writes: agents must still be able to read projected instructions.
     const mutates = /(?:\\b(?:mkdir|touch|cp|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)\\b|\\bsed\\s+[^;]*-i|\\b(?:node|python[0-9.]*|perl|ruby)\\s+[^;]*-[ec]|\\b(?:writeFile|write_text|write_bytes|appendFile)\\s*\\()/i.test(command);
     // A shell assignment (D=~/.claude/skills) tilde-expands its value, so the name is dropped before matching.
-    if (mutates) for (const token of command.split(/[\\s'";|&<>]+/)) if (token && (token.includes("/") || token.includes("\\\\"))) blocked ??= match(token.replace(/^[A-Za-z_][A-Za-z0-9_]*=/, ""));
+    const copy = command.match(/^\\s*cp\\s+([^;|&<>\\n]+)$/);
+    const destinationOnly = copy && !/(?:^|\\s)(?:-\\w*t|--target-directory)/.test(copy[1]);
+    const operands = destinationOnly ? copy[1].trim().match(/(?:"[^"]*"|'[^']*'|[^\\s"']+)+/g) : null;
+    if (operands?.length >= 2) blocked ??= match(operands.at(-1).replace(/^["']|["']$/g, ""));
+    else if (mutates) for (const token of command.split(/[\\s'";|&<>]+/)) if (token && (token.includes("/") || token.includes("\\\\"))) blocked ??= match(token.replace(/^[A-Za-z_][A-Za-z0-9_]*=/, ""), /\\b(?:rm|mv|Remove-Item)\\b/i.test(command));
     for (const redirect of command.matchAll(/>{1,2}\\s*(?:"([^"]+)"|'([^']+)'|([^\\s;&|<>]+))/g)) blocked ??= match(redirect[1] ?? redirect[2] ?? redirect[3]);
     const installer = command.match(/(?:\\bskills\\s+(?:add|install)|\\b(?:claude|codex|gemini|qwen)\\s+(?:mcp\\s+add|plugins?\\s+(?:install|add)|extensions\\s+(?:install|link)))/);
     if (installer) { blocked ??= "installer"; blockedInstaller ||= installer[0].replace(/\\s+/g, " "); }

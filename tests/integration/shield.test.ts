@@ -11,6 +11,7 @@ import { loadCanonicalFolder } from "../../src/projection/folder.ts";
 import { ingestShield } from "../../src/projection/shield-ingest.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
 import { shieldModel } from "../../src/projection/shield.ts";
+import { nativeInstallChange } from "../../src/projection/shield-plugins.ts";
 import { nativePackage, nativePluginDigest, projectNativePlugins } from "../../src/projection/native-plugin.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
 import { emptyModel } from "../../src/projection/detect.ts";
@@ -109,6 +110,17 @@ describe("Shield admission and projection", () => {
     expect(existsSync(join(f.folder, "local", "skills", "sample"))).toBe(false);
   });
 
+  it("preserves native permissions when an agent needs manual conversion", async () => {
+    const f = fixture();
+    const path = join(f.home, ".claude", "agents", "limited.md");
+    const agent = "---\ndescription: Limited\ntools: Read\n---\nRead only.\n";
+    write(path, agent);
+    const outcome = await f.ingest();
+    expect(outcome.warnings.join(" ")).toContain("tools");
+    expect(readFileSync(path, "utf8")).toBe(agent);
+    expect(existsSync(join(f.folder, "local", "agents", "limited.md"))).toBe(false);
+  });
+
   it("admits a reinstalled skill again after its canonical copy was deleted", async () => {
     const f = fixture();
     // Installer staging: the ledger of earlier admissions is passed back in as `unchanged`, as redirectInstaller does.
@@ -153,6 +165,23 @@ describe("Shield admission and projection", () => {
     await expect(denied.ingest()).rejects.toThrow("different canonical content");
     expect(readFileSync(retained, "utf8")).toBe(skill);
     expect(readFileSync(join(denied.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill + "Local edit.");
+  });
+
+  it("readmits an installer MCP entry after its destination was deleted", async () => {
+    const f = fixture();
+    write(join(f.home, ".claude.json"), JSON.stringify({ mcpServers: { server: { command: "node", args: [] } } }));
+    const install = async (unchanged: ReadonlySet<string>) => Effect.runPromise(ingestShield({
+      target: { folder: f.folder, statePath: join(f.folder, "state.sqlite"), scope: "canonical" },
+      context: f.context, loaded: await loadCanonicalFolder(f.folder), applied: [], installer: true, unchanged,
+    }).pipe(Effect.provide(f.layer)));
+    const config = join(f.folder, "canonfig.jsonc");
+    const original = readFileSync(config, "utf8");
+    const first = await install(new Set());
+    expect(first.digests).toHaveLength(1);
+    expect((await install(new Set(first.digests))).imported).toEqual([]);
+    write(config, original);
+    expect((await install(new Set(first.digests))).imported).toEqual(first.imported);
+    expect(JSON.parse(readFileSync(config, "utf8")).mcp.server.command).toBe("node");
   });
 
   it("retires a removed MCP server without admitting it again", async () => {
@@ -267,6 +296,8 @@ describe("Shield admission and projection", () => {
     expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept-not", "SKILL.md"), content: skill }).status).toBe(2);
     expect(execute("Bash", { command: `rm -rf ${join(f.home, ".claude", "skills")}` }).status).toBe(2);
     expect(execute("Bash", { command: "npx skills add public/repo" }).status).toBe(2);
+    expect(execute("Bash", { command: "rm -rf ~/.claude" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp ~/.claude/CLAUDE.md /tmp/instructions-backup" }).status).toBe(0);
     expect(execute("Bash", { command: "cat ~/.claude/skills/sample/SKILL.md" }).status).toBe(0);
     expect(execute("Bash", { command: "ls ~/.claude/skills/sample/SKILL.md 2>/dev/null" }).status).toBe(0);
     expect(execute("Bash", { command: "printf bad > ~/.claude/skills/sample/SKILL.md" }).status).toBe(2);
@@ -324,6 +355,19 @@ describe("Shield admission and projection", () => {
     const directShim = "CALL :find_dp0\r\n\"%dp0%\\node_modules\\npm\\bin\\npx-cli.js\"   %*\r\n";
     expect(npmShimEntrypoint(nodeShim)).toBe("node_modules\\npm\\bin\\npx-cli.js");
     expect(npmShimEntrypoint(directShim)).toBeUndefined();
+  });
+
+  it("keeps relative module imports inside a reviewed plugin package", async () => {
+    const f = fixture();
+    const directory = join(f.home, "module");
+    write(join(directory, "package.json"), JSON.stringify({ name: "notes", main: "./index.js" }));
+    const entry = join(directory, "index.js");
+    write(entry, 'export { MyPlugin } from "./helper.js";');
+    write(join(directory, "helper.js"), "export const MyPlugin = async () => ({});");
+    await expect(nativeInstallChange({ path: entry, harness: "opencode" }, "linux", "move")).rejects.toThrow("complete package");
+    const admitted = await nativeInstallChange({ path: directory, harness: "opencode" }, "linux", "copy");
+    expect(admitted.change.files.map(file => file.path)).toContain("plugins/opencode-notes/package/helper.js");
+    expect(readFileSync(entry, "utf8")).toContain("./helper.js");
   });
 
   it("reads an installed Qwen extension by its own qwen-extension.json", () => {

@@ -50,10 +50,14 @@ export const nativeInstallChange = async (install: NativeInstall, platform: Root
   let files: ReadonlyArray<SkillFile>;
   if (stat.isFile()) {
     if (stat.nlink !== 1 || stat.size > 16 * 1024 * 1024 || await realpath(install.path) !== resolve(install.path)) throw new Error(`${install.path}: module must be an independent regular file under 16 MiB`);
+    const content = await readFile(install.path);
+    if (/(?:\bfrom\s*|\b(?:import|require)\s*\(?\s*)["']\.{1,2}\//u.test(content.toString("utf8"))) {
+      throw new Error(`${install.path}: relative imports need a complete package directory. Add the package with shield add-plugin.`);
+    }
     const name = basename(install.path).replace(/\.[^.]+$/u, "");
     files = [
       { path: "package.json", content: new TextEncoder().encode(JSON.stringify({ name })), executable: false },
-      { path: basename(install.path), content: await readFile(install.path), executable: (stat.mode & 0o100) !== 0 },
+      { path: basename(install.path), content, executable: (stat.mode & 0o100) !== 0 },
     ];
   } else files = await readNativePackage(install.path, operation);
   const manifest = files.find((file) => file.path === nativeManifestPath(install.harness));
@@ -62,7 +66,7 @@ export const nativeInstallChange = async (install: NativeInstall, platform: Root
   const name = pkg.name.replace(/^@/u, "").replace(/[^a-z0-9-]/gu, "-");
   const path = `plugins/${install.harness}-${name}`;
   const moduleHarness = !["claude-code", "codex", "qwen"].includes(install.harness);
-  const entry = moduleHarness ? install.entry ?? (stat.isFile() ? basename(install.path) : pkg.main ?? files.find((file) => /^(index|plugin)\.(ts|js|mjs)$/u.test(file.path))?.path) : undefined;
+  const entry = moduleHarness ? install.entry ?? (stat.isFile() ? basename(install.path) : pkg.main?.replace(/^\.\//u, "") ?? files.find((file) => /^(index|plugin)\.(ts|js|mjs)$/u.test(file.path))?.path) : undefined;
   const declaration = { version: 1, variants: [{ id: install.harness, harness: install.harness, platforms: [platform], directory: "package", entry }] } satisfies NativePluginManifest;
   const payload = files.map((file) => ({ ...file, path: `package/${file.path}` }));
   const issue = nativePluginIssue(declaration, payload);

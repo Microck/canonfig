@@ -59,8 +59,11 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
     !native.roots.some((root) => candidate.path === root || candidate.path.startsWith(root + sep))
     && (!wasManaged(candidate, input.applied, loaded) || input.installer)
     && !keptLocal(candidate)
-    && input.unchanged?.has(candidate.digest) !== true)
+    && !(input.unchanged?.has(candidate.digest) && candidate.category === "mcp" && loaded.model.mcp.some(([name]) => name === candidate.name)))
     .map((candidate) => [`${candidate.path}\0${candidate.name}`, candidate])).values()];
+  for (const candidate of candidates) {
+    if (candidate.notes.length > 0) warnings.push(`${candidate.path}: left in place for manual import. ${candidate.notes.join(" ")}`);
+  }
   if (candidates.length === 0 && native.installs.length === 0) return { imported: [], digests: [], warnings };
   const items = yield* readAuthoringItems(target);
   const changes = new Map<string, AuthoringChange>();
@@ -88,6 +91,7 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
   const configBefore = configItem?.files[0]?.content;
   let config = configBefore === undefined ? "{}\n" : new TextDecoder().decode(configBefore);
   for (const candidate of candidates) {
+    if (candidate.notes.length > 0) continue;
     if (candidate.secrets.length > 0) return yield* failure(candidate.path, `move ${candidate.name}'s credentials to the named environment references before ingestion; no credential literal was copied`);
     const content = yield* Effect.tryPromise({ try: () => readImportContent(candidate, context, target.folder), catch: (error) => failure(candidate.path, String(error)) });
     if (content.kind === "mcp") {
@@ -148,7 +152,8 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
     })), catch: (error) => failure(target.folder, `canonical copies saved, native cleanup refused: ${String(error)}`),
   });
   // Remove aliases before their shared targets; every source was rechecked while both still existed.
-  removals.sort((left, right) => Number(right.stat.isSymbolicLink()) - Number(left.stat.isSymbolicLink()));
+  removals.sort((left, right) => Number(right.stat.isSymbolicLink()) - Number(left.stat.isSymbolicLink())
+    || right.candidate.path.length - left.candidate.path.length);
   for (const { candidate, stat } of removals) {
     yield* Effect.tryPromise({
       try: async () => {

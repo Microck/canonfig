@@ -102,27 +102,29 @@ export const redirectInstaller = Effect.fn("Shield.redirectInstaller")(function*
     environment: (name) => Object.entries(environment).find(([key]) => key === name)?.[1] };
   // The staging home persists between runs, and MCP entries stay in its config after admission. A ledger of what
   // earlier runs actually admitted lets this run skip those entries; anything a failed run left behind stays eligible.
-  const ledger = join(home, ".canonfig-admitted.json");
-  const admitted = yield* Effect.tryPromise({
-    try: async () => new Set(Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)))(await readFile(ledger, "utf8").catch((error) => {
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return "[]";
-      throw error;
-    }))),
-    catch: (error) => failure(ledger, String(error)),
-  });
-  const result = yield* machine.runProcess({ executable: launch.executable, arguments: [...launch.arguments, ...command],
-    workingDirectory: yield* machine.normalizePath({ path: home }),
-    environment: Object.entries(environment).map(([name, value]) => ({ name, value })),
-    environmentUnset: ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "GEMINI_CLI_HOME", "QWEN_CODE_HOME", "QWEN_RUNTIME_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR", "CANONFIG_SHIELD_ROOT"],
-    timeoutMilliseconds: 300000, maximumOutputBytes: 4 * 1024 * 1024,
-  });
-  if (result.exitCode !== 0) return yield* failure(home, `installer exited ${result.exitCode}; isolated files remain at ${home}. ${new TextDecoder().decode(result.standardError)}`);
-  const imported = yield* withRunLock(target.statePath, "shield install", ingestShield({ target, context, loaded, applied: [], installer: true, unchanged: admitted }));
-  yield* Effect.tryPromise({
-    try: () => writeFile(ledger, JSON.stringify([...new Set([...admitted, ...imported.digests])]), { mode: 0o600 }),
-    catch: (error) => failure(ledger, String(error)),
-  });
-  if (imported.imported.length === 0 && kind !== "plugin") return yield* failure(home, `installer produced no importable items. ${imported.warnings.join("; ")}`);
-  yield* recordShieldLog(target.folder, [{ at: new Date().toISOString(), kind: "installed", installer: kind, items: imported.imported }]);
-  return { ...imported, stagingHome: home, installerExitCode: result.exitCode, published: false };
+  return yield* withRunLock(home, "stage Shield installer", Effect.gen(function*() {
+    const ledger = join(home, ".canonfig-admitted.json");
+    const admitted = yield* Effect.tryPromise({
+      try: async () => new Set(Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)))(await readFile(ledger, "utf8").catch((error) => {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") return "[]";
+        throw error;
+      }))),
+      catch: (error) => failure(ledger, String(error)),
+    });
+    const result = yield* machine.runProcess({ executable: launch.executable, arguments: [...launch.arguments, ...command],
+      workingDirectory: yield* machine.normalizePath({ path: home }),
+      environment: Object.entries(environment).map(([name, value]) => ({ name, value })),
+      environmentUnset: ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "GEMINI_CLI_HOME", "QWEN_CODE_HOME", "QWEN_RUNTIME_DIR", "CLAUDE_CODE_PLUGIN_CACHE_DIR", "CANONFIG_SHIELD_ROOT"],
+      timeoutMilliseconds: 300000, maximumOutputBytes: 4 * 1024 * 1024,
+    });
+    if (result.exitCode !== 0) return yield* failure(home, `installer exited ${result.exitCode}; isolated files remain at ${home}. ${new TextDecoder().decode(result.standardError)}`);
+    const imported = yield* withRunLock(target.statePath, "shield install", ingestShield({ target, context, loaded, applied: [], installer: true, unchanged: admitted }));
+    yield* Effect.tryPromise({
+      try: () => writeFile(ledger, JSON.stringify([...new Set([...admitted, ...imported.digests])]), { mode: 0o600 }),
+      catch: (error) => failure(ledger, String(error)),
+    });
+    if (imported.imported.length === 0 && !(kind === "plugin" && command[1] === "marketplace" && command[2] === "add")) return yield* failure(home, `installer produced no importable items. ${imported.warnings.join("; ")}`);
+    yield* recordShieldLog(target.folder, [{ at: new Date().toISOString(), kind: "installed", installer: kind, items: imported.imported }]);
+    return { ...imported, stagingHome: home, installerExitCode: result.exitCode, published: false };
+  }));
 });
