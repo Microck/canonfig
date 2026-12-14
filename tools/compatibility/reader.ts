@@ -115,7 +115,6 @@ async function discoverQwen() {
       /\bmcp(?:Servers)?\.check-server\b/.test(diagnostic)) return { mcp: false };
     throw new Error(diagnostic.slice(0, 400));
   }
-  const hooksRun = spawnSync("qwen", ["hooks", "list"], { encoding: "utf8" });
   let paths = false;
   if (files[".qwen/settings.json"]) {
     writeAlt("/tmp/alt-qwen", { "settings.json": files[".qwen/settings.json"] });
@@ -125,13 +124,32 @@ async function discoverQwen() {
     paths = alt.status === 0 && alt.stdout.includes("check-server: node check-server.mjs");
   }
   mkdirSync("work", { recursive: true });
-  let captured = "";
+  writeFileSync("work/probe.txt", "file-read-marker");
+  const turns: string[] = [];
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
-    captured = body;
-    res.writeHead(400, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: { message: "Inspection complete" } }));
+    turns.push(body);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (turns.length === 1) {
+      res.write("data: " + JSON.stringify({
+        id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "preserved-model",
+        choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: {
+          name: "read_file", arguments: JSON.stringify({ file_path: "/home/node/work/probe.txt" }),
+        } }] }, finish_reason: null }],
+      }) + "\n\n");
+      res.write("data: " + JSON.stringify({
+        id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "preserved-model",
+        choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+      }) + "\n\n");
+      res.end("data: [DONE]\n\n");
+    } else {
+      res.write("data: " + JSON.stringify({
+        id: "chatcmpl-2", object: "chat.completion.chunk", created: 1, model: "preserved-model",
+        choices: [{ index: 0, delta: { role: "assistant", content: "done" }, finish_reason: "stop" }],
+      }) + "\n\n");
+      res.end("data: [DONE]\n\n");
+    }
   });
   server.listen(3111, "127.0.0.1");
   await once(server, "listening");
@@ -139,17 +157,18 @@ async function discoverQwen() {
     "-p", "/check-command sample", "--auth-type", "openai",
     "--openai-base-url", "http://127.0.0.1:3111/v1", "--openai-api-key", "fixture",
   ], { cwd: "work", stdio: "ignore" });
-  await once(child, "exit");
+  const [code] = await once(child, "exit");
   server.close();
-  if (!captured) throw new Error("Missing Qwen model turn");
+  const [first, second] = turns;
+  if (!first || code !== 0 || !second?.includes("file-read-marker")) throw new Error("Missing Qwen model turn");
   return {
     mcp: mcpRun.stdout.includes("check-server: node check-server.mjs"),
-    hooks: hooksRun.status === 0 && hooksRun.stdout.includes("PostToolUse"),
+    hooks: existsSync("/tmp/canonfig-hook-ran"),
     paths,
-    instructions: captured.includes("check-instructions"),
-    rules: captured.includes("check-rule"),
-    commands: captured.includes("command-triggered"),
-    preservation: captured.includes("preserved-model"),
+    instructions: first.includes("check-instructions"),
+    rules: first.includes("check-rule"),
+    commands: first.includes("command-triggered"),
+    preservation: first.includes("preserved-model"),
   };
 }
 

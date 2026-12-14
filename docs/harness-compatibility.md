@@ -48,7 +48,7 @@ The Agent Skills reference validator reads projected skill metadata, including c
 | Claude Code | MCP lookup, `CLAUDE_CONFIG_DIR` path override, instructions, skill and agent descriptions, slash command expansion, conditional rule, hook execution and preserved `env` |
 | OpenCode and Kilo | Config directory, agent prompt, command template, skill discovery, MCP argument, projected `model` and preserved `username` through native debug commands |
 | Pi | Agent directory, instructions, translated rule link, skill, prompt template, extension loading, MCP schema validation, projected `defaultModel` and preserved `theme` through Pi's modules |
-| Qwen | MCP argument, `QWEN_HOME` path override, `qwen hooks list`, plus instructions, translated rule link, slash command expansion and preserved `model.name` against a loopback endpoint |
+| Qwen | MCP argument and `QWEN_HOME` path override, plus instructions, translated rule link, slash command expansion, hook execution and preserved `model.name` against a loopback endpoint |
 | Oh My Pi | Agent directory, instructions, rules, skill, agent, slash command, extension loading, MCP config, projected `hideThinkingBlock` and preserved `defaultThinkingLevel` through Oh My Pi's Bun modules |
 | Grok Build | Config path and `GROK_HOME` override, instructions, translated rule link, skill, command, agent, hook, MCP server, projected and preserved `[compat]` settings with zero warnings through `grok inspect --json` and `grok mcp list` |
 | GitHub Copilot CLI | Instructions, conditional rules, skill and translated command discovery, MCP argument, `COPILOT_HOME` path override, projected `banner` and preserved `theme` through Copilot CLI commands |

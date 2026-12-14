@@ -122,10 +122,10 @@ async function monitor() {
           const priorVerdict = before[feature]!;
           row.detail += ` · ${previous} ${priorVerdict}, ${latest} ${verdict}`;
           if (row.local === "verified" && confirmed(priorVerdict, verdict)) regressions.push({ id, feature, previous, latest });
-          if (priorVerdict === "rejected" || verdict !== "pass") failed = true;
+          if (priorVerdict !== "pass" || verdict !== "pass") failed = true;
           if (row.upstream === "failed" || verdict === "inconclusive") continue;
           const behavioral = ((id === "codex" || id === "claude-code") && feature !== "mcp") ||
-            (id === "qwen" && ["instructions", "rules", "commands", "preservation"].includes(feature));
+            (id === "qwen" && ["instructions", "rules", "commands", "hooks", "preservation"].includes(feature));
           row.level = behavioral ? "behavioral" : "native";
           row.upstream = verdict === "pass" ? "verified" : "failed";
         }
