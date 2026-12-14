@@ -37,7 +37,9 @@ home directory (`%USERPROFILE%` on Windows).
 A harness is installed when one of its executables resolves through
 Canonfig's install directories, `~/.local/bin`, then `PATH`. Canonfig does not
 run it, and a root directory alone does not count. Cursor's generic `agent`
-executable counts only when the Cursor root exists. Run `canonfig harnesses`
+executable counts only when the Cursor root exists. For `antigravity`, Canonfig
+also detects the `agy` CLI bundled with T3 Code under
+`~/.t3/tools/antigravity-acp/` when `agy` is not on `PATH`. Run `canonfig harnesses`
 to see what this machine detects.
 
 Every root must resolve inside your home directory, and Canonfig pins the root

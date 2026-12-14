@@ -2,7 +2,7 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
-## Unreleased
+## v8.1.0 - 2026-12-14
 
 ### Machine map
 
@@ -18,6 +18,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - The Follower demo labels the shortcut to Sync separately from the button that checks for updates.
 - The publish dialog now explains that you can enter your own name when you review changes yourself.
 - The setup demo now simulates keeping the Source running after logout without asking you to run a terminal command.
+
+### Antigravity CLI
+
+- Canonfig now detects the Antigravity CLI bundled with T3 Code, so selected skills sync even when `agy` is missing from `PATH`.
 
 ### Synchronization
 
@@ -44,10 +48,6 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 ### Upgrading from v7.x
 
 - Canonfig now uses local SQLite state format 10 alongside v2 fleet sidecars (`state.sqlite.fleet-update.v2.json`, `state.sqlite.fleet-follower.v2.json`) and v3 on-demand tunnel configuration, refusing earlier state databases at startup until users finish or recover any unfinished runs on v7.11.0, move `~/.canonfig/state.sqlite` aside, and run `canonfig setup plan` (or enroll the Follower again with a new invitation).
-
-### Antigravity CLI
-
-- Canonfig now detects the Antigravity CLI bundled with T3 Code, so selected skills sync even when `agy` is missing from `PATH`.
 
 ### Two-Phase Setup and Simplified Local Overrides
 

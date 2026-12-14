@@ -43,7 +43,7 @@ to date without a resident follower daemon.
 requires Node.js 24.15+ or 26+ and npm. install the same release on the source and every follower:
 
 ```sh
-npm install --global @microck/canonfig@8.0.0
+npm install --global @microck/canonfig@8.1.0
 canonfig --version
 canonfig doctor --no-input
 ```
@@ -90,7 +90,9 @@ single-use URL yourself. stop it with Ctrl-C.
 on a Source, author the profile, choose harnesses and groups, validate and publish
 revisions, manage secrets, export the profile, and invite followers. on a Follower,
 inspect and apply sync plans, edit local items, manage harness exclusions,
-restore backups, refresh secrets, and set the schedule. both roles show real status and settings.
+restore backups, refresh secrets, and set the schedule. click any machine on the
+machines map to zoom into its harness patchboard and review held local edits in a
+docked diff inspector. both roles show real status and settings.
 errors keep the CLI's diagnostics. map names and appearance stay in this browser.
 the Source card on a Follower shows "Source" and its endpoint because enrollment
 does not store the Source machine's name.
