@@ -8,6 +8,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 - You can schedule portable backups to a local folder, Git or rclone, verify each copy and rehearse a restore. Export and import now use archive version 2. Create a fresh export on the original machine before upgrading a recovery machine.
 
+### Shared secrets
+
+- Reading and removing existing credentials on Linux and macOS now still accepts the default credential directory (`~/.local/share/canonfig/credentials` or `~/Library/Application Support/canonfig/credentials`) when a harness or wrapper overrides `XDG_DATA_HOME`, and failed reads now report the underlying credential-store reason instead of only suggesting a permissions check.
+
 ### Machine map
 
 - Exiting or entering a machine room on the Machines map no longer leaves surface routing cables briefly visible over the machine card.

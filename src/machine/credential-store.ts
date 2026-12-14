@@ -28,6 +28,12 @@ export interface PrivateCredentialStoreOptions {
   readonly platform: MachinePlatform;
   /** Autonomous outside-folder credentials directory (e.g. ~/.local/share/canonfig/credentials). */
   readonly directory: string;
+  /**
+   * Additional Canonfig-owned credential directories accepted when loading or
+   * removing existing references (such as the platform default store when a
+   * host wrapper overrides XDG_DATA_HOME). New credentials still write to `directory`.
+   */
+  readonly additionalDirectories?: ReadonlyArray<string> | undefined;
   /** Optional platform hook invoked once per directory creation (e.g. Windows icacls owner-only ACL). */
   readonly restrictDirectory?: (directory: string) => Effect.Effect<void, MachineStateError>;
   /** Optional platform hook invoked on credential files before and after atomic rename. */
@@ -61,7 +67,7 @@ const pathApiFor = (platform: MachinePlatform) =>
 
 const resolveOwnedPath = (
   reference: CredentialReferenceType,
-  root: string,
+  roots: ReadonlyArray<string>,
   platform: MachinePlatform,
 ): Effect.Effect<string, CredentialStorageError> => {
   const value = String(reference);
@@ -75,14 +81,16 @@ const resolveOwnedPath = (
   const api = pathApiFor(platform);
   const resolved = api.resolve(value.slice(localFilePrefix.length));
   const parent = api.dirname(resolved);
-  const owned = platform === "windows"
-    ? parent.toLowerCase() === root.toLowerCase()
-    : parent === root;
+  const owned = roots.some((root) =>
+    platform === "windows"
+      ? parent.toLowerCase() === root.toLowerCase()
+      : parent === root
+  );
   if (!owned) {
     return Effect.fail(new CredentialStorageError({
       operation: "resolve credential reference",
       reference: value,
-      message: "credential reference is outside the private credential directory",
+      message: `credential reference is outside the private credential directory (${roots[0]}). If XDG_DATA_HOME or LOCALAPPDATA changed since the secret was stored, unset it or re-sync secrets.`,
     }));
   }
   return Effect.succeed(resolved);
@@ -101,6 +109,16 @@ export const createPrivateCredentialStore = (
 ): PrivateCredentialStore => {
   const api = pathApiFor(options.platform);
   const root = api.resolve(options.directory);
+  const ownedRoots = [
+    root,
+    ...(options.additionalDirectories ?? [])
+      .map((directory) => api.resolve(directory))
+      .filter((directory) =>
+        options.platform === "windows"
+          ? directory.toLowerCase() !== root.toLowerCase()
+          : directory !== root
+      ),
+  ];
   const securedDirectories = new Set<string>();
 
   const ensureDirectory = Effect.gen(function*() {
@@ -250,7 +268,7 @@ export const createPrivateCredentialStore = (
 
     load: Effect.fn("MachineState.loadCredential")(function*(input: LoadCredentialInput) {
       yield* requireAvailable("load credential");
-      const path = yield* resolveOwnedPath(input.reference, root, options.platform);
+      const path = yield* resolveOwnedPath(input.reference, ownedRoots, options.platform);
       const bytes = yield* Effect.tryPromise({
         try: () => readFile(path),
         catch: (cause) =>
@@ -272,7 +290,7 @@ export const createPrivateCredentialStore = (
 
     remove: Effect.fn("MachineState.removeCredential")(function*(reference: CredentialReferenceType) {
       yield* requireAvailable("remove credential");
-      const path = yield* resolveOwnedPath(reference, root, options.platform);
+      const path = yield* resolveOwnedPath(reference, ownedRoots, options.platform);
       yield* Effect.tryPromise({
         try: async () => {
           try {
