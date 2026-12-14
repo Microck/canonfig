@@ -1,4 +1,3 @@
-import { openCodeReader } from "./probe.ts";
 import { checkSchema, checkSkill } from "./references.ts";
 import { parseMarkdownDocument } from "../../src/projection/frontmatter.ts";
 import { Effect } from "effect";
@@ -24,9 +23,9 @@ const markers = {
   settings: "check-model",
 } satisfies Record<SurfaceCategory, string>;
 
-async function sample(home: string, adapter: HarnessAdapter) {
+export function sampleFiles(adapter: HarnessAdapter) {
   const id = adapter.descriptor.id;
-  const files = {
+  return {
     "canonfig.jsonc": JSON.stringify({
       version: 1, harnesses: [id],
       hooks: [{ id: "check-hook", event: "after_tool", run: ["hooks/check.sh"], timeoutMs: 5000 }],
@@ -35,10 +34,14 @@ async function sample(home: string, adapter: HarnessAdapter) {
     "AGENTS.md": "Follow check-instructions.\n",
     "rules/check-rule.md": '---\ndescription: check-rule\npaths: ["**/*.ts"]\n---\nUse check-rule.\n',
     "skills/check-skill/SKILL.md": "---\nname: check-skill\ndescription: Check skill discovery\n---\nApply check-skill.\n",
-    "agents/check-agent.md": "---\ndescription: check-agent\ntools: [read, search]\n---\nRun check-agent.\n",
-    "commands/check-command.md": "---\ndescription: check-command\n---\nUse check-command.\n",
-    "hooks/check.sh": "#!/bin/sh\nexit 0\n",
+    "agents/check-agent.md": "---\ndescription: check-agent agent-discovered\ntools: [read, search]\n---\nRun check-agent.\n",
+    "commands/check-command.md": "---\ndescription: check-command\n---\nUse check-command command-triggered.\n",
+    "hooks/check.sh": "#!/bin/sh\ntouch /tmp/canonfig-hook-ran\n",
   };
+}
+
+async function sample(home: string, adapter: HarnessAdapter) {
+  const files = sampleFiles(adapter);
   return loadCanonicalFiles(posix.join(home, ".canonfig"), new Map(Object.entries(files).map(([path, value]) =>
     [path, { content: new TextEncoder().encode(value), executable: path.endsWith(".sh") }])));
 }
@@ -47,10 +50,11 @@ export interface Evidence {
   feature: SurfaceCategory | "paths" | "preservation";
   local: "verified" | "failed";
   upstream: "verified" | "failed" | "unverifiable";
+  level?: "behavioral" | "native" | "schema" | "local";
   detail: string;
 }
 
-export async function checkSurfaces(adapter: HarnessAdapter, independent = false, openCodeVersion?: string) {
+export async function checkSurfaces(adapter: HarnessAdapter, independent = false) {
   const home = await mkdtemp(posix.join(tmpdir(), "canonfig-check-"));
   const id = adapter.descriptor.id;
   const context: RootContext = { home, appData: home + "/.config", platform: "linux", join: posix.join, environment: () => undefined };
@@ -59,14 +63,7 @@ export async function checkSurfaces(adapter: HarnessAdapter, independent = false
   try {
     const loaded = await sample(home, adapter);
     const layout = adapter.layout(context, loaded.model);
-    let readNative: ReturnType<typeof openCodeReader> | undefined;
-    if (id === "opencode" && openCodeVersion) {
-      try {
-        readNative = openCodeReader(openCodeVersion);
-      } catch (error) {
-        console.error("OpenCode discovery unavailable", error);
-      }
-    }
+    let mcpPath: string | undefined;
     let configs = 0;
     let repeated = 0;
     const setting = id === "grok-build" ? "default_model" : id === "qwen" ? "model.name" : "model";
@@ -84,6 +81,7 @@ export async function checkSurfaces(adapter: HarnessAdapter, independent = false
         const outputs: string[] = [];
         for (const { surface, content } of plan.surfaces) {
           if (content.kind === "config" && surface.kind === "config") {
+            if (feature === "mcp") mcpPath = posix.relative(home, surface.target);
             configs++;
             const original = serializeConfigDocument(surface.format, { local_key: "keep" });
             const edit = { sets: content.keys };
@@ -107,18 +105,7 @@ export async function checkSurfaces(adapter: HarnessAdapter, independent = false
                 const document = parseConfigDocument(file.path.endsWith(".json") ? "json" : "toml", text);
                 if (independent) await checkSchema(row, posix.relative(home, surface.target), document);
               }
-              if (readNative && (feature === "agents" || feature === "commands" || feature === "skills")) {
-                const relative = posix.relative(home, posix.join(surface.target, file.path));
-                try {
-                  const found = readNative(relative, file.content, feature, markers[feature]);
-                  row.upstream = found ? "verified" : "failed";
-                  row.detail += " · OpenCode " + openCodeVersion + " discovery";
-                } catch (error) {
-                  console.error(error);
-                  row.detail += " · OpenCode discovery unavailable";
-                }
-              }
-              if (!readNative && independent && posix.basename(file.path) === "SKILL.md") {
+              if (independent && posix.basename(file.path) === "SKILL.md") {
                 await checkSkill(row, home, posix.join(surface.target, file.path), file.content);
               }
             }
@@ -132,7 +119,7 @@ export async function checkSurfaces(adapter: HarnessAdapter, independent = false
     }
     rows.push({ feature: "paths", local: layout.root.startsWith(home + "/") ? "verified" : "failed", upstream: "unverifiable", detail: layout.root.replace(home, "~") });
     rows.push({ feature: "preservation", local: configs > 0 && repeated === configs ? "verified" : "failed", upstream: "unverifiable", detail: repeated + "/" + configs + " shared config edits repeated" });
-    return rows;
+    return { rows, mcpPath };
   } finally {
     await rmdir(home);
   }
