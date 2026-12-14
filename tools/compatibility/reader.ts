@@ -1,5 +1,5 @@
 import { createServer, type ServerResponse } from "node:http";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { once } from "node:events";
@@ -93,12 +93,19 @@ async function discover() {
       paths: Object.hasOwn(files, pi.getAgentDir().slice("/home/node/".length) + "/AGENTS.md"),
     };
   }
-  if (id === "qwen") {
-    const list = execFileSync("qwen", ["mcp", "list"], { encoding: "utf8" });
-    return { mcp: list.includes("check-server: node check-server.mjs") };
+  const qwen = id === "qwen";
+  const configRun = spawnSync(id!, qwen ? ["mcp", "list"] : ["debug", "config"], { encoding: "utf8" });
+  if (configRun.error) throw configRun.error;
+  if (configRun.status !== 0) {
+    // A config rejection blocks the other reads. Only the named feature can qualify for repair.
+    const diagnostic = configRun.stderr + configRun.stdout;
+    if (configRun.status === 1 && /invalid config|config(?:uration)? is invalid/i.test(diagnostic) &&
+      /\bmcp(?:Servers)?\.check-server\b/.test(diagnostic)) return { mcp: false };
+    throw new Error(diagnostic.slice(0, 400));
   }
+  if (qwen) return { mcp: configRun.stdout.includes("check-server: node check-server.mjs") };
   const debug = (what: string) => execFileSync(id!, ["debug", what], { encoding: "utf8" });
-  const config = JSON.parse(debug("config"));
+  const config = JSON.parse(configRun.stdout);
   return {
     paths: Object.hasOwn(files, /^config\s+\/home\/node\/(.+)$/m.exec(debug("paths"))?.[1] + "/AGENTS.md"),
     agents: config.agent?.["check-agent"]?.prompt?.includes("Run check-agent.") === true,
