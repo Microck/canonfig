@@ -99,6 +99,7 @@ import {
   linkFor,
   MapActionsContext,
   mapStore,
+  mergeMapNodes,
   NODE_H,
   NODE_W,
   PACKET_FILL,
@@ -385,6 +386,19 @@ function captureFlightLayers(stage: HTMLElement): FlightLayerCache {
     coarseGrid: readPatternTarget(svgs[0], COARSE_GRID_GAP, COARSE_GRID_SIZE),
     fineGrid: readPatternTarget(svgs[1], FINE_GRID_GAP, FINE_GRID_SIZE),
   };
+}
+
+/** True when interior nodes or PatchEdge cables mounted or remounted after the flight cache was captured. */
+function interiorLayersStale(stage: HTMLElement, layers: FlightLayerCache): boolean {
+  if (layers.interiorMains.length <= 1) return true;
+  for (const el of layers.interiorMains) {
+    if (!el.isConnected) return true;
+  }
+  for (const el of layers.interiorOverflows) {
+    if (!el.isConnected) return true;
+  }
+  const cachedCount = layers.interiorMains.length + layers.interiorOverflows.length;
+  return stage.querySelectorAll("[data-interior]").length !== cachedCount;
 }
 
 function syncDotPattern(target: PatternTarget | null, vp: Viewport) {
@@ -911,7 +925,7 @@ function MapCanvas({
       setIsFlying(true);
 
       const tick = (now: number) => {
-        if (focusedIdRef.current !== null && layers.interiorMains.length <= 1) {
+        if (focusedIdRef.current !== null && interiorLayersStale(stage, layers)) {
           layers = captureFlightLayers(stage);
           activeFlightLayersRef.current = layers;
         }
@@ -1135,21 +1149,17 @@ function MapCanvas({
   const lastGraphSigRef = useRef(graphSignature);
 
   useLayoutEffect(() => {
-    if (lastGraphSigRef.current !== graphSignature) {
+    const graphChanged = lastGraphSigRef.current !== graphSignature;
+    if (graphChanged) {
       lastGraphSigRef.current = graphSignature;
       interiorDraggedRef.current = false;
-      setNodes(builtNodes);
-      return;
     }
-    setNodes((prev) => {
-      const byId = new Map(prev.map((n) => [n.id, n]));
-      return builtNodes.map((next) => {
-        const existing = byId.get(next.id);
-        if (!existing) return next;
-        const keepPos = !next.id.startsWith("interior-") || interiorDraggedRef.current;
-        return { ...next, position: keepPos ? existing.position : next.position, selected: existing.selected };
-      });
-    });
+    setNodes((prev) =>
+      mergeMapNodes(prev, builtNodes, {
+        graphChanged,
+        interiorDragged: interiorDraggedRef.current,
+      }),
+    );
   }, [builtNodes, graphSignature, setNodes]);
 
   useEffect(() => {
@@ -1320,6 +1330,10 @@ function MapCanvas({
       };
 
       setFlightDir("in");
+      if (!reduced) {
+        isFlyingRef.current = true;
+        setIsFlying(true);
+      }
       focusedIdRef.current = machineId;
       setFocusedId(machineId);
       setActiveIdSynced(machineId);
@@ -1340,7 +1354,7 @@ function MapCanvas({
         });
       });
     },
-    [cancelFlight, computeInteriorViewport, flyTo, getViewport, setActiveIdSynced, syncRestingOpacities],
+    [cancelFlight, computeInteriorViewport, flyTo, getViewport, reduced, setActiveIdSynced, syncRestingOpacities],
   );
 
   const exitRoom = useCallback(() => {
@@ -1431,6 +1445,10 @@ function MapCanvas({
           onComplete: () => {
             clearTrackedFlightLayers();
             setFlightDir("in");
+            if (!reduced) {
+              isFlyingRef.current = true;
+              setIsFlying(true);
+            }
             focusedIdRef.current = nextId;
             setFocusedId(nextId);
             setActiveIdSynced(nextId);

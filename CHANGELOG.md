@@ -2,6 +2,12 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Machine map
+
+- Exiting or entering a machine room on the Machines map no longer leaves surface routing cables briefly visible over the machine card.
+
 ## v8.1.0 - 2026-12-14
 
 ### Machine map

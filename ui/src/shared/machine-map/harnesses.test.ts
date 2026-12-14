@@ -12,6 +12,7 @@ import {
   type DiffLine,
   type HarnessIssueDetails,
 } from "./harnesses";
+import { mergeMapNodes } from "./model";
 
 it("computes effective surfaces against supported categories and profile overrides", () => {
   const supported = { codex: ["instructions", "rules", "skills", "hooks", "mcp"] };
@@ -122,4 +123,33 @@ it("middle-truncates long paths while keeping prefix and tail", () => {
   assert.ok(cut.length <= 40);
   assert.ok(cut.startsWith("/Users/developer"));
   assert.ok(cut.endsWith("security.md"));
+});
+
+it("preserves React Flow measured bounds across node rebuilds so patchboard cables stay mounted", () => {
+  type TestNode = {
+    id: string;
+    position: { x: number; y: number };
+    selected: boolean;
+    measured?: { width?: number; height?: number };
+  };
+  const prev: TestNode[] = [
+    { id: "f_d417", position: { x: 100, y: 200 }, selected: true, measured: { width: 1206, height: 666 } },
+    { id: "interior-hub-f_d417", position: { x: 148, y: 250 }, selected: false, measured: { width: 272, height: 544 } },
+  ];
+  const built: TestNode[] = [
+    { id: "f_d417", position: { x: 0, y: 0 }, selected: false },
+    { id: "interior-hub-f_d417", position: { x: 160, y: 260 }, selected: false },
+  ];
+
+  const sameGraph = mergeMapNodes(prev, built, { graphChanged: false, interiorDragged: false });
+  assert.deepEqual(sameGraph[0]?.measured, { width: 1206, height: 666 });
+  assert.deepEqual(sameGraph[0]?.position, { x: 100, y: 200 });
+  assert.equal(sameGraph[0]?.selected, true);
+  assert.deepEqual(sameGraph[1]?.measured, { width: 272, height: 544 });
+  assert.deepEqual(sameGraph[1]?.position, { x: 160, y: 260 });
+
+  const changedGraph = mergeMapNodes(prev, built, { graphChanged: true, interiorDragged: true });
+  assert.deepEqual(changedGraph[0]?.measured, { width: 1206, height: 666 });
+  assert.deepEqual(changedGraph[0]?.position, { x: 0, y: 0 });
+  assert.equal(changedGraph[0]?.selected, false);
 });

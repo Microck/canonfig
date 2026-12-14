@@ -362,6 +362,31 @@ export function defaultLayout(ids: readonly string[]): Record<string, XY> {
   return out;
 }
 
+/**
+ * Merges rebuilt React Flow nodes with previous node state while preserving
+ * React Flow's measured dimensions so edges do not unmount and remount mid-flight.
+ */
+export function mergeMapNodes<
+  T extends { id: string; position: XY; selected?: boolean; measured?: { width?: number; height?: number } },
+>(
+  prev: readonly T[],
+  built: readonly T[],
+  opts: { graphChanged: boolean; interiorDragged: boolean },
+): T[] {
+  const byId = new Map(prev.map((n) => [n.id, n]));
+  return built.map((next) => {
+    const existing = byId.get(next.id);
+    if (!existing) return next;
+    const keepPos = !opts.graphChanged && (!next.id.startsWith("interior-") || opts.interiorDragged);
+    const base: T = {
+      ...next,
+      position: keepPos ? existing.position : next.position,
+      selected: opts.graphChanged ? false : existing.selected,
+    };
+    return existing.measured ? { ...base, measured: existing.measured } : base;
+  });
+}
+
 /** What fleet nodes and interior Patchboard nodes can ask of the map. */
 export interface MapActions {
   role: MapRole;
