@@ -668,6 +668,7 @@ describe("local projection", () => {
     const value = fixture(["amp", "claude-code"]);
     write(join(value.home, ".claude.json"), "{ invalid JSON\n");
     const result = await sync(value, "apply", true);
+    expect(readFileSync(join(value.home, ".claude.json"), "utf8")).toBe("{ invalid JSON\n");
     expect(result.outcome).toMatchObject({ outcome: "HumanActionRequired" });
     expect(existsSync(join(value.home, ".config", "amp", "plugins", "canonfig.ts"))).toBe(true);
     expect(readFileSync(runtimePath(value, "hook-runner."), "utf8")).toContain("spawnSync");

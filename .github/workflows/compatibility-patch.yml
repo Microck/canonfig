@@ -1,0 +1,131 @@
+name: Prepare compatibility patch
+on:
+  workflow_dispatch:
+    inputs:
+      repair:
+        description: Reviewed and merged compatibility PR number
+        required: true
+        type: number
+      auto_merge:
+        description: Request GitHub auto-merge and publication after required reviews and checks
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: read
+
+concurrency: compatibility-patch
+
+jobs:
+  prepare:
+    if: github.repository == 'Microck/canonfig' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - name: Require an isolated reviewed repair at the tip of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.repair }}
+        run: |
+          # GraphQL binds $number from -F.
+          # shellcheck disable=SC2016
+          gh api graphql -F number="$PR" -f query='
+            query($number: Int!) {
+              repository(owner: "Microck", name: "canonfig") {
+                pullRequest(number: $number) {
+                  state baseRefName mergeCommit { oid } reviewDecision headRefOid
+                  latestOpinionatedReviews(first: 100) {
+                    nodes { state commit { oid } }
+                    pageInfo { hasNextPage }
+                  }
+                }
+              }
+            }' --jq '.data.repository.pullRequest' > "$RUNNER_TEMP/repair.json"
+          jq -e --arg sha "$GITHUB_SHA" '
+            .state == "MERGED" and .baseRefName == "main" and .mergeCommit.oid == $sha and
+            .reviewDecision != "CHANGES_REQUESTED" and
+            .latestOpinionatedReviews.pageInfo.hasNextPage == false and
+            (.headRefOid as $head | .latestOpinionatedReviews.nodes |
+              any(.[]; .state == "APPROVED" and .commit.oid == $head) and
+              all(.[]; .state != "CHANGES_REQUESTED"))
+          ' "$RUNNER_TEMP/repair.json"
+          gh pr checks "$PR"
+          version=$(node -p "require('./package.json').version")
+          test "$(git rev-parse HEAD^)" = "$(git rev-parse "v$version^{commit}")"
+          files=$(git diff --name-only HEAD^ HEAD)
+          test "$(grep -Ec '^src/projection/adapters/(claude|codex)\.ts$' <<< "$files")" = 1
+          grep -qx 'CHANGELOG.md' <<< "$files"
+          grep -q '^tests/.*\.test\.ts$' <<< "$files"
+          if grep -Ev '^(src/projection/adapters/(claude|codex)\.ts|tests/.*\.test\.ts|CHANGELOG\.md)$' <<< "$files"; then exit 1; fi
+      - run: npm ci --ignore-scripts
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - name: Install the Agent Skills reference validator
+        run: |
+          python3 -m venv "$RUNNER_TEMP/skills-ref"
+          "$RUNNER_TEMP/skills-ref/bin/pip" install -r tools/compatibility/requirements.txt
+          echo "$RUNNER_TEMP/skills-ref/bin" >> "$GITHUB_PATH"
+      - name: Check adapter goldens, paths and environment overrides
+        run: npx vitest run tests/projection-adapters.test.ts tests/contract/harness-compatibility.test.ts
+      - name: Verify native compatibility before preparing a release
+        run: |
+          node --import tsx tools/compatibility/monitor.ts
+          jq -e 'length == 0' regressions.json
+      - name: Prepare the patch
+        run: |
+          version=$(node tools/compatibility/patch.ts)
+          branch="release/v$version"
+          if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+            test "$(git show -s --format=%P "origin/$branch")" = "$GITHUB_SHA"
+            git diff --exit-code "origin/$branch" -- . ':!CHANGELOG.md'
+            git show "origin/$branch:CHANGELOG.md" > "$RUNNER_TEMP/existing.md"
+            date=$(sed -nE 's/^## v[0-9.]+ - ([0-9]{4}-[0-9]{2}-[0-9]{2})$/\1/p' "$RUNNER_TEMP/existing.md" | head -1)
+            test -n "$date"
+            sed -E "0,/^## v[0-9.]+ - /s/^(## v[0-9.]+ - ).*/\1$date/" CHANGELOG.md | cmp - "$RUNNER_TEMP/existing.md"
+            echo "RELEASE_HEAD=$(git rev-parse "origin/$branch")" >> "$GITHUB_ENV"
+          else
+            git switch -c "$branch"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -am "chore(release): prepare v$version"
+            echo "RELEASE_HEAD=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Open release PR
+        env:
+          GH_TOKEN: ${{ secrets.CANONFIG_REPAIR_TOKEN }}
+          AUTO_MERGE: ${{ inputs.auto_merge }}
+        run: |
+          gh auth setup-git
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          branch="release/v$VERSION"
+          if ! git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+            git push origin HEAD
+          fi
+          title="chore(release): prepare v$VERSION"
+          existing=$(gh pr list --base main --head "$branch" --state all --json url,title,headRefOid,state,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)]')
+          if [ "$existing" = '[]' ]; then
+            url=$(gh pr create --base main --head "$branch" --title "$title" --body "prepare the verified harness compatibility fix for publication.")
+          else
+            url=$(jq -er --arg sha "$RELEASE_HEAD" --arg title "$title" '
+              select(length == 1) | .[0] | select(.state == "OPEN" and .title == $title and .headRefOid == $sha) | .url' <<< "$existing")
+          fi
+          if [ "$AUTO_MERGE" = true ]; then
+            gh api "repos/$GITHUB_REPOSITORY" --jq .allow_auto_merge | grep -qx true
+            gh api "repos/$GITHUB_REPOSITORY/rules/branches/main" | jq -e '
+              any(.[]; .type == "pull_request" and .parameters.required_approving_review_count > 0) and
+              any(.[]; .type == "required_status_checks" and .parameters.strict_required_status_checks_policy and
+                any(.parameters.required_status_checks[]; .context == "Repository validation"))'
+            gh pr merge "$url" --auto --squash --subject "$title" --match-head-commit "$RELEASE_HEAD"
+          fi
