@@ -1,3 +1,4 @@
+import { checkSurfaces, type Evidence } from "./surfaces.ts";
 import { Schema } from "effect";
 import { sha256Hex } from "../../src/profile/profile-codec.ts";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -47,13 +48,16 @@ async function monitor() {
   const lines = ["# Harness compatibility", "", "Changes since the last observation. Missing sources retain their last fingerprint.", ""];
   const regressions = [];
   let failed = false;
-  for (const { descriptor: { id, docs } } of BUILTIN_ADAPTERS) {
+  const coverage: Partial<Record<TargetId, Evidence[]>> = {};
+  for (const adapter of BUILTIN_ADAPTERS) {
+    const { id, docs } = adapter.descriptor;
     lines.push("## " + id);
     const pkg = npmSources[id];
     const urls = docs.map(url => url.split("#")[0]!.replace(/^https:\/\/github.com\/([^/]+\/[^/]+)\/blob\//, "https://raw.githubusercontent.com/$1/"));
     if (pkg && !Object.hasOwn(packages, id)) urls.push("https://registry.npmjs.org/" + pkg + "/latest");
     if (id === "kimi") urls.push("https://pypi.org/pypi/kimi-cli/json");
     if (id === "hermes") urls.push("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest");
+    let openCodeVersion: string | undefined;
     const observations = await Promise.all([...new Set(urls)].map(async url => {
       try {
         const response = await retrieve(url);
@@ -66,6 +70,7 @@ async function monitor() {
         const value = metadata ? Schema.decodeUnknownSync(Schema.NonEmptyString)(metadata.version ?? metadata.info?.version ?? metadata.tag_name) :
           sha256Hex((await response.text())
             .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " "));
+        if (id === "opencode" && release) openCodeVersion = value;
         state[url] = value;
         const changed = prior[url] && prior[url] !== value;
         if (changed || release) return "- " + (changed ? "Changed " : "") + url + (release ? " " + value : "");
@@ -76,26 +81,38 @@ async function monitor() {
     }));
     lines.push(...observations.filter((line): line is string => !!line));
     if (observations.every(line => line?.startsWith("- Unavailable"))) failed = true;
-    if (id !== "codex" && id !== "claude-code") {
-      lines.push("- Source monitoring only");
-      continue;
+    const rows = await checkSurfaces(adapter, true, openCodeVersion);
+    coverage[id] = rows;
+    if (id === "codex" || id === "claude-code") {
+      const mcp = rows.find(row => row.feature === "mcp")!;
+      try {
+        const [previous, latest] = await versions(id);
+        const registry = "https://registry.npmjs.org/" + packages[id] + "/latest";
+        state[registry] = latest;
+        if (prior[registry] && prior[registry] !== latest) lines.push("- Changed " + registry + " " + latest);
+        const before = probe(id, previous);
+        const after = probe(id, latest);
+        mcp.detail += ` · native MCP: ${previous} ${before}, ${latest} ${after}`;
+        if (confirmed(before, after)) regressions.push({ id, previous, latest });
+        if (before !== "pass" || after !== "pass") failed = true;
+        if (mcp.upstream !== "failed") {
+          mcp.upstream = after === "pass" ? "verified" : after === "rejected" ? "failed" : "unverifiable";
+        }
+      } catch (error) {
+        console.error(error);
+        mcp.detail += " · native check unavailable";
+        failed = true;
+      }
     }
-    try {
-      const [previous, latest] = await versions(id);
-      const registry = "https://registry.npmjs.org/" + packages[id] + "/latest";
-      state[registry] = latest;
-      if (prior[registry] && prior[registry] !== latest) lines.push("- Changed " + registry + " " + latest);
-      const before = probe(id, previous);
-      const after = probe(id, latest);
-      lines.push(`- Native MCP: ${previous} ${before}, ${latest} ${after}`);
-      if (confirmed(before, after)) regressions.push({ id, previous, latest });
-      else if (before !== "pass" || after !== "pass") failed = true;
-    } catch (error) {
-      console.error(error);
-      lines.push("- Native check unavailable");
-      failed = true;
+    lines.push("", "| Surface | Local | Independent | Evidence |", "|---|---|---|---|");
+    for (const row of rows) {
+      if (row.local === "failed" || row.upstream === "failed") failed = true;
+      const detail = row.detail.replaceAll("|", "&#124;").replaceAll("\n", " ");
+      lines.push(`| ${row.feature} | ${row.local} | ${row.upstream} | ${detail} |`);
     }
+    lines.push("");
   }
+  writeFileSync("coverage.json", JSON.stringify(coverage, null, 2));
   writeFileSync("state.json", JSON.stringify(state));
   writeFileSync("regressions.json", JSON.stringify(regressions));
   writeFileSync("report.md", lines.join("\n") + "\n");

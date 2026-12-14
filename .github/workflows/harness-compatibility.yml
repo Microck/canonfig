@@ -24,6 +24,19 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci --ignore-scripts
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        continue-on-error: true
+        with:
+          python-version: "3.12"
+      - name: Install the Agent Skills reference validator
+        id: validator
+        continue-on-error: true
+        run: |
+          python3 -m venv "$RUNNER_TEMP/skills-ref"
+          "$RUNNER_TEMP/skills-ref/bin/pip" install -r tools/compatibility/requirements.txt
+          echo "$RUNNER_TEMP/skills-ref/bin" >> "$GITHUB_PATH"
+      - if: steps.validator.outcome == 'failure'
+        run: echo "::warning::Skill metadata checks unavailable. Continuing with other checks."
       - name: Load the last observations
         env:
           GH_TOKEN: ${{ github.token }}
@@ -38,8 +51,11 @@ jobs:
               echo "::warning::Previous harness report unavailable. Establishing a fresh baseline."
             fi
           fi
-      - name: Inspect upstream sources and native MCP support
+      - name: Check every declared surface and inspect upstream sources
         run: node --import tsx tools/compatibility/monitor.ts
+      - name: Check adapter goldens, paths and environment overrides
+        if: always() && !cancelled()
+        run: npx vitest run tests/projection-adapters.test.ts tests/contract/harness-compatibility.test.ts
       - if: always() && hashFiles('report.md') != ''
         run: cat report.md >> "$GITHUB_STEP_SUMMARY"
       - if: always()
@@ -48,6 +64,7 @@ jobs:
           name: harness-report
           path: |
             report.md
+            coverage.json
             state.json
             regressions.json
           if-no-files-found: error

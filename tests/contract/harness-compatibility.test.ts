@@ -1,3 +1,7 @@
+import { Ajv } from "ajv";
+import { schemaEvidence } from "../../tools/compatibility/references.ts";
+import { adapterFor, BUILTIN_ADAPTERS } from "../../src/projection/adapters/index.ts";
+import { checkSurfaces } from "../../tools/compatibility/surfaces.ts";
 import { patchVersion } from "../../tools/compatibility/patch.ts";
 import { expect, it } from "vitest";
 import { confirmed, stablePair } from "../../tools/compatibility/monitor.ts";
@@ -28,4 +32,22 @@ it.each(["codex", "claude-code"] as const)("projects the marker into the native 
 it("requires release notes before incrementing the patch version", () => {
   expect(patchVersion("8.1.9", "\n## Unreleased\n\n- Fix.\n\n## v8.1.9 - 2026-12-01")).toBe("8.1.10");
   expect(() => patchVersion("8.1.9", "\n## v8.1.9 - 2026-12-01")).toThrow("Expected an unreleased fix");
+});
+
+it.each(BUILTIN_ADAPTERS.map(adapter => [adapter.descriptor.id] as const))("checks every declared %s surface", async id => {
+  const rows = await checkSurfaces(adapterFor(id));
+  const features = Object.entries(adapterFor(id).descriptor.capabilities)
+    .filter(([, level]) => level !== "unsupported").map(([name]) => name);
+  expect(rows.map(row => row.feature)).toEqual(expect.arrayContaining([...features, "paths", "preservation"]));
+  expect(rows.filter(row => row.local === "failed")).toEqual([]);
+  expect(rows.every(row => row.upstream === "unverifiable")).toBe(true);
+});
+
+it("distinguishes invalid settings from keys a schema does not describe", () => {
+  const keys = new Set(["model"]);
+  const validate = new Ajv().compile({ type: "object", properties: { model: { type: "string" } } });
+  expect(schemaEvidence(validate, keys, { model: "example" }, "vendor")).toBe("verified");
+  expect(schemaEvidence(validate, keys, { model: false }, "vendor")).toBe("failed");
+  expect(schemaEvidence(validate, keys, { hooks: [] }, "community")).toBe("unverifiable");
+  expect(schemaEvidence(validate, keys, { hooks: [] }, "vendor")).toBe("failed");
 });
