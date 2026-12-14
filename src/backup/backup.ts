@@ -64,9 +64,10 @@ const readPasswordInput = () => backupWork("Read backup password", async () => {
  * problems fail; an unreachable host and missing local consent come back as warnings, since the run can
  * still succeed once the host is online or someone allows the capture.
  */
-const checkBackup = (folder: string, name: string, policy: BackupPolicy, local: LocalBackups, allowCredentials: boolean) => Effect.gen(function*() {
+const checkBackup = (folder: string, name: string, policy: BackupPolicy, local: LocalBackups, allowCredentials: boolean, paused = false) => Effect.gen(function*() {
   const problem = validateBackupPolicy(policy);
   if (problem !== undefined) return yield* new BackupError({ code: "BACKUP_INVALID", message: problem });
+  if (paused) return { warnings: ["Paused. Resume to check write access and schedule backups."] };
   yield* backupPassword(policy, local);
   const machine = yield* MachineState;
   const need = (tool: string, message: string) => machine.findExecutable({ name: tool }).pipe(Effect.mapError(() => new BackupError({ code: "BACKUP_TOOL_REQUIRED", message })));
@@ -88,8 +89,8 @@ const checkBackup = (folder: string, name: string, policy: BackupPolicy, local: 
 
 const configure = (folder: string, request: Extract<BackupRequest, { readonly action: "configure" }>) => Effect.gen(function*() {
   const policy = yield* Schema.decodeUnknownEffect(BackupPolicy)(request.policy).pipe(Effect.mapError(() => new BackupError({ code: "BACKUP_INVALID", message: "The backup policy does not match the documented schema" })));
-  // A policy that can't run is refused before it is saved or scheduled.
-  const checked = yield* checkBackup(folder, request.name, policy, yield* readLocalBackups(folder), request.allowCredentials === true);
+  // A paused policy can read existing copies from a read-only destination.
+  const checked = yield* checkBackup(folder, request.name, policy, yield* readLocalBackups(folder), request.allowCredentials === true, request.paused);
   yield* withRunLock(localBackupPath(folder), "configure backup", Effect.gen(function*() {
     const { local, policies } = yield* readBackupPolicies(folder);
     if (caseCollision(Object.keys({ ...policies, [request.name]: policy })) !== undefined) {
@@ -140,7 +141,7 @@ const check = (folder: string, request: Extract<BackupRequest, { readonly action
  * minutes) holds a lock for this policy alone, so other policies, configuration changes and schedule reconciliation
  * are not refused meanwhile, while two operations on one policy's copies still are.
  */
-const withStorage = <A, E, R>(folder: string, name: string, owner: string | undefined, scheduled: boolean, use: (opened: OpenBackup) => Effect.Effect<A, E, R>) =>
+const withStorage = <A, E, R>(folder: string, name: string, owner: string | undefined, scheduled: boolean, write: boolean, use: (opened: OpenBackup) => Effect.Effect<A, E, R>) =>
   Effect.gen(function*() {
     const { local, policy, identity } = yield* withRunLock(localBackupPath(folder), "read backup policy", Effect.gen(function*() {
       const { local, policies } = yield* readBackupPolicies(folder);
@@ -157,7 +158,7 @@ const withStorage = <A, E, R>(folder: string, name: string, owner: string | unde
         // it aborts when opening is interrupted or when the storage is released. close then waits for whatever is
         // still running before the scratch folder and the policy lock are let go.
         Effect.sync(() => new AbortController()).pipe(Effect.flatMap(lifetime => backupWork("Open backup destination", signal =>
-          openBackupStorage({ destination: policy.destination, policy: name, owner: identity, scratch, signal: AbortSignal.any([signal, lifetime.signal]) }))
+          openBackupStorage({ write, destination: policy.destination, policy: name, owner: identity, scratch, signal: AbortSignal.any([signal, lifetime.signal]) }))
           .pipe(Effect.map(storage => ({ storage, lifetime }))))),
         ({ storage }) => use({ name, owner: identity, policy, local, scratch, storage }),
         ({ storage, lifetime }) => Effect.promise(() => { lifetime.abort(); return storage.close(); }),
@@ -381,7 +382,7 @@ export const backupCommand = Effect.fn("Backup.command")(function*(context: Back
   if (request.action === "schedule") return yield* reconcileBackupSchedules(folder);
   if (request.action === "configure-file") {
     const policy = yield* backupWork("Read backup policy", () => readBackupMetadata(resolve(request.file), BackupPolicy));
-    return yield* configure(folder, { action: "configure", name: request.name, policy, allowCredentials: request.allowCredentials });
+    return yield* configure(folder, { action: "configure", name: request.name, policy, allowCredentials: request.allowCredentials, paused: request.paused });
   }
   if (request.action === "configure") return yield* configure(folder, request);
   if (request.action === "check") return yield* check(folder, request);
@@ -402,7 +403,7 @@ export const backupCommand = Effect.fn("Backup.command")(function*(context: Back
   // diagnostics are kept; other failures may carry tool output, so they are recorded as a generic failure.
   const record = (kind: "run" | "drill", outcome: Omit<BackupOutcome, "at">) => withRunLock(localBackupPath(folder), "record backup outcome",
     recordBackupOutcome(folder, request.name, kind, { at: new Date().toISOString(), ...outcome })).pipe(Effect.ignore);
-  return yield* withStorage(folder, request.name, owner, "scheduled" in request && request.scheduled === true, opened => Effect.gen(function*() {
+  return yield* withStorage(folder, request.name, owner, "scheduled" in request && request.scheduled === true, request.action === "run" || (request.action === "prune" && request.apply), opened => Effect.gen(function*() {
     if (request.action === "owners") return { owners: yield* backupWork("List backup owners", signal => listBackupOwners({ destination: opened.policy.destination, policy: opened.name, scratch: opened.scratch, signal })) };
     if (request.action === "list") return { owner: opened.owner, snapshots: newestFirst(yield* backupWork("List backup snapshots", () => opened.storage.list())) };
     if (request.action === "run") {
@@ -414,6 +415,12 @@ export const backupCommand = Effect.fn("Backup.command")(function*(context: Back
       const snapshots = await opened.storage.list();
       const retained = retainedSnapshots(snapshots, opened.policy.retention);
       const removed = snapshots.filter(snapshot => !retained.has(snapshot.id));
+      if (request.apply && request.expected) {
+        const expected = new Set(request.expected);
+        if (removed.length !== expected.size || removed.some(snapshot => !expected.has(snapshot.id))) {
+          throw new BackupIoError("BACKUP_CONFLICT", "The copies changed. Review retention again before deleting.");
+        }
+      }
       if (request.apply) await opened.storage.prune(removed, snapshots.filter(snapshot => retained.has(snapshot.id)));
       return { owner: opened.owner, applied: request.apply, removed: removed.map(snapshot => snapshot.id), retained: retained.size };
     });

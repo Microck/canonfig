@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Schema } from "effect";
 import { GuiBackupStatus, type GuiBackupRequest } from "../../../src/gui/contract/backup";
-import { BackupSnapshot } from "../../../src/backup/backup.types";
+import { BackupSnapshot, retainedSnapshots } from "../../../src/backup/backup.types";
 import type { BackupSlice } from "./workspace-types";
 import { GuiRequestError } from "../gui-client";
 
@@ -78,7 +78,7 @@ export function useSimulatedBackups(role: "source" | "follower", owner: string):
 
   // The demo machine has these rclone remotes; saving a cloud backup that names another fails like the real check.
   const demoRemotes = ["gdrive", "onedrive"];
-  const run = async (request: GuiBackupRequest): Promise<{ readonly warnings: ReadonlyArray<string> } | null> => {
+  const run = async (request: GuiBackupRequest): Promise<{ readonly warnings: ReadonlyArray<string>; readonly removed?: ReadonlyArray<string> } | null> => {
     const slow = request.action === "run" || request.action === "drill" || request.action === "restore" || request.action === "list" || request.action === "owners";
     setAction({ loading: true, error: null });
     if (slow) await new Promise((resolve) => window.setTimeout(resolve, request.action === "list" ? 300 : 1200));
@@ -91,29 +91,45 @@ export function useSimulatedBackups(role: "source" | "follower", owner: string):
       }
     }
     const at = new Date().toISOString();
+    const previousCopies = "name" in request && Object.hasOwn(state.snapshots, request.name) ? state.snapshots[request.name] ?? [] : [];
     switch (request.action) {
       case "configure": update((status) => {
         const policies = { ...status.local.policies, [request.name]: request.policy };
-        const allowCredentials = request.allowCredentials ? [...new Set([...status.local.allowCredentials, request.name])] : status.local.allowCredentials;
+        const allowCredentials = request.allowCredentials ? [...new Set([...status.local.allowCredentials, request.name])] : status.local.allowCredentials.filter((name) => name !== request.name);
         const disabled = request.paused ? [...new Set([...status.local.disabled, request.name])] : status.local.disabled.filter((name) => name !== request.name);
         return { status: { ...status, local: { ...status.local, policies, allowCredentials, disabled }, policies: { ...status.declared, ...policies } } };
       }); break;
       case "password": update((status) => ({ status: Schema.decodeUnknownSync(GuiBackupStatus)({ ...status, local: { ...status.local, passwords: { ...status.local.passwords, [request.name]: `canonfig-backup-demo-${request.name}` } } }) })); break;
       case "enable": case "disable": update((status) => ({ status: { ...status, local: { ...status.local, disabled: request.action === "disable" ? [...status.local.disabled, request.name] : status.local.disabled.filter((name) => name !== request.name) } } })); break;
       case "allow-credentials": case "deny-credentials": update((status) => ({ status: { ...status, local: { ...status.local, allowCredentials: request.action === "allow-credentials" ? [...status.local.allowCredentials, request.name] : status.local.allowCredentials.filter((name) => name !== request.name) } } })); break;
+      case "prune": {
+        const keep = retainedSnapshots(previousCopies, state.status.policies[request.name]!.retention);
+        const removed = previousCopies.filter(copy => !keep.has(copy.id)).map(copy => copy.id);
+        if (request.apply) {
+          const remaining = previousCopies.filter(copy => keep.has(copy.id));
+          update((status, snapshots) => ({ status, snapshots: { ...snapshots, [request.name]: remaining } }));
+          setListings(previous => ({ ...previous, [request.name]: { owner, snapshots: remaining } }));
+        }
+        setAction(READY);
+        return { warnings: [], removed };
+      }
       case "run": {
         // A run succeeds in the demo except the expired cloud sign-in, which fails the same way again.
-        if (request.name === "drive-full") { update((status) => ({ status: withRuns(status, request.name, "run", { ...status.runs[request.name]!.run!, at }) })); break; }
-        const previous = state.snapshots[request.name] ?? [];
+        if (request.name === "drive-full") {
+          update((status) => ({ status: withRuns(status, request.name, "run", { ...status.runs[request.name]!.run!, at }) }));
+          setAction({ loading: false, error: new GuiRequestError({ category: "usage-or-configuration", exitCode: 2, message: "Sign in to the cloud drive again." }) });
+          return null;
+        }
+        const previous = previousCopies;
         const latest = previous[0];
-        const copy = Schema.decodeUnknownSync(BackupSnapshot)({ ...(latest ?? copies(request.name, owner, 1, 1, new Date().getHours(), 1_812_480, 182, false)[0]), id: hexId(request.name, Date.now()), archiveSha256: hexId(request.name, Date.now()), createdAt: at });
+        const copy = Schema.decodeUnknownSync(BackupSnapshot)({ ...(latest ?? copies(request.name, owner, 1, 1, new Date().getHours(), 1_812_480, 182, false)[0]), encrypted: state.status.policies[request.name]?.passwordReference !== undefined, id: hexId(request.name, Date.now()), archiveSha256: hexId(request.name, Date.now()), createdAt: at });
         update((status, snapshots) => ({ status: withRuns(status, request.name, "run", { at, ok: true, bytes: copy.bytes, files: copy.files }), snapshots: { ...snapshots, [request.name]: [copy, ...previous] } }));
-        if (request.name in listings) setListings((previous) => ({ ...previous, [request.name]: { owner, snapshots: [copy, ...previous[request.name]!.snapshots] } }));
+        if (Object.hasOwn(listings, request.name)) setListings((previous) => ({ ...previous, [request.name]: { owner, snapshots: [copy, ...previous[request.name]!.snapshots] } }));
         break;
       }
-      case "drill": update((status) => ({ status: withRuns(status, request.name, "drill", { at, ok: true, files: state.snapshots[request.name]?.[0]?.files ?? 0, owner: request.owner ?? owner }) })); break;
+      case "drill": update((status) => ({ status: withRuns(status, request.name, "drill", { at, ok: true, files: previousCopies[0]?.files ?? 0, owner: request.owner ?? owner }) })); break;
       // The demo machine is the only writer, so another writer's copies list empty.
-      case "list": setListings((previous) => ({ ...previous, [request.name]: { owner: request.owner ?? owner, snapshots: (request.owner ?? owner) === owner ? state.snapshots[request.name] ?? [] : [] } })); break;
+      case "list": setListings((previous) => ({ ...previous, [request.name]: { owner: request.owner ?? owner, snapshots: (request.owner ?? owner) === owner ? previousCopies : [] } })); break;
       case "owners": setOwners((previous) => ({ ...previous, [request.name]: [owner] })); break;
       default: break;
     }

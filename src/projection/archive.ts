@@ -696,12 +696,10 @@ const surfaceFiles = (record: AppliedResourceRecord, target: MachinePath, home: 
         if (unrecorded !== undefined) return leftOut(`holds ${unrecorded.path}, which Canonfig did not write, so it no longer holds only what Canonfig wrote`);
         const files: Array<CapturedFile> = [];
         for (const owned of record.ownedFiles ?? []) {
-          if (owned.objectKind === "directory") continue;
+          if (owned.objectKind === "directory" || !wanted(owned.path)) continue;
           if (owned.objectKind === "symlink" || owned.symlinkTo !== undefined) return leftOut("holds a link Canonfig applied, which an export does not hold");
           const child = yield* machine.normalizePath({ path: owned.path, base: target });
           if ((yield* kindOf(child)) !== "regular") return leftOut(changedSinceApply);
-          // A file the caller doesn't want (a backup's include/exclude) stays out without being read.
-          if (!wanted(owned.path)) continue;
           const content = yield* read(child);
           if (content === undefined || sha256BytesHex(content) !== owned.digest) return leftOut(changedSinceApply);
           files.push({ below: owned.path, content, mode: (yield* machine.permissions(child)).mode });
@@ -803,16 +801,18 @@ export const collectArchiveConfiguration = (input: {
   const repository = yield* StateRepository;
   const identity = yield* machineIdentity;
   const budget: ContentBudget = { remaining: MAXIMUM_CONTENT_BYTES };
-  const collected = yield* collectFolder(input.folder, budget, input.skip);
-  // A harness may spell an environment reference as a bare variable name.
-  // Validate its authoring input, not its translated syntax.
-  const config = yield* assertNoLiteralCredentials(input.folder, collected);
-  const enabledScripts = enabledHookScripts(config, join(input.folder, "canonfig.jsonc"));
-  const folderFiles: ReadonlyArray<ArchiveFile> = input.includeFolder ? collected.map(file => ({
-    path: file.path,
-    content: file.content,
-    mode: intendedExecutable(file.path.slice(FOLDER_PREFIX.length), file.executable, enabledScripts) ? 0o755 : 0o644,
-  })) : [];
+  const folderFiles: ReadonlyArray<ArchiveFile> = input.includeFolder ? yield* Effect.gen(function*() {
+    const collected = yield* collectFolder(input.folder, budget, input.skip);
+    // A harness may spell an environment reference as a bare variable name.
+    // Validate its authoring input, not its translated syntax.
+    const config = yield* assertNoLiteralCredentials(input.folder, collected);
+    const enabledScripts = enabledHookScripts(config, join(input.folder, "canonfig.jsonc"));
+    return collected.map(file => ({
+      path: file.path,
+      content: file.content,
+      mode: intendedExecutable(file.path.slice(FOLDER_PREFIX.length), file.executable, enabledScripts) ? 0o755 : 0o644,
+    }));
+  }) : [];
   const harnesses = input.includeHarnesses
     ? yield* collectHarnesses(yield* repository.loadAppliedResources(identity.follower), budget, input.harnessOwners, input.skip ?? (() => false))
     : { files: [], skipped: [] };

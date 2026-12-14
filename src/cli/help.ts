@@ -36,7 +36,7 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     areas: ["backup"],
     usage: [
       "backup status",
-      "backup configure <name> --policy <policy.json> [--allow-credentials]",
+      "backup configure <name> --policy <policy.json> [--allow-credentials] [--paused]",
       "backup check <name>",
       "backup password <alias> --stdin",
       "backup run <name>",

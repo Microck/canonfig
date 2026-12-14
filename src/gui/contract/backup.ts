@@ -29,7 +29,7 @@ export const GuiBackupRequest = Schema.Union([
   Schema.Struct({ action: Schema.Literals(["run", "enable", "disable", "allow-credentials", "deny-credentials", "owners"]), name: BackupName }),
   Schema.Struct({ action: Schema.Literal("list"), name: BackupName, owner: Schema.optional(BackupName) }),
   Schema.Struct({ action: Schema.Literals(["verify", "drill"]), ...selection }),
-  Schema.Struct({ action: Schema.Literal("prune"), name: BackupName, apply: Schema.Boolean }),
+  Schema.Struct({ action: Schema.Literal("prune"), name: BackupName, apply: Schema.Boolean, expected: Schema.optional(Schema.Array(SnapshotId)) }),
   Schema.Struct({ action: Schema.Literal("restore"), ...selection, target: Schema.Union([
     Schema.Struct({ kind: Schema.Literal("home"), path: Schema.NonEmptyString, recoverCredentials: Schema.Boolean }),
     Schema.Struct({ kind: Schema.Literal("apply"), replace: Schema.Boolean, dryRun: Schema.Boolean }),
@@ -42,3 +42,4 @@ export type GuiBackupList = typeof GuiBackupList.Type;
 export const GuiBackupOwners = Schema.Struct({ owners: Schema.Array(BackupName) });
 /** What configure, enable and check report besides success: problems the run may outgrow, like an offline host. */
 export const GuiBackupWarnings = Schema.Struct({ warnings: Schema.Array(Schema.String) });
+export const GuiBackupPrune = Schema.Struct({ removed: Schema.Array(SnapshotId) });

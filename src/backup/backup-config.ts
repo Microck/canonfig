@@ -72,7 +72,9 @@ export const readBackupPolicies = (folder: string) => Effect.gen(function*() {
     catch (cause) { if (missingBackupFile(cause)) return {}; throw cause; }
     return decodeFolderConfig(join(folder, "canonfig.jsonc"), text).backupPolicies ?? {};
   });
-  return { local, declared, policies: { ...declared, ...local.policies } };
+  const policies = { ...declared, ...local.policies };
+  Object.setPrototypeOf(policies, null);
+  return { local, declared, policies };
 });
 /** Destination passwords are aliases, not credentials embedded in a published policy. */
 export const validateBackupPolicy = (policy: BackupPolicy): string | undefined => {
@@ -124,7 +126,14 @@ export const backupOwner = (folder: string) => Effect.gen(function*() {
   if (existing !== undefined) return existing;
   yield* backupWork("Create backup directory", () => mkdir(folder, { recursive: true, mode: 0o700 }));
   const owner = randomUUID();
-  yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path }),
-    content: new TextEncoder().encode(`${owner}\n`), mode: 0o600, noReplace: true });
-  return owner;
+  const normalized = yield* machine.normalizePath({ path });
+  return yield* machine.atomicWrite({ path: normalized,
+    content: new TextEncoder().encode(`${owner}\n`), mode: 0o600, noReplace: true }).pipe(
+    Effect.as(owner),
+    Effect.catchTag("MachineFilesystemError", error => Effect.gen(function*() {
+      // Another first-use check may have won the atomic publication.
+      const winner = yield* readBackupOwner(folder);
+      return winner ?? (yield* Effect.fail(error));
+    })),
+  );
 });

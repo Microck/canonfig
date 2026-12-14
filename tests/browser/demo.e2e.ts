@@ -95,6 +95,11 @@ test("the public demo reapplies a restored harness after it is included again", 
   await screen.getByRole("button", { name: /^nightly/ }).tap();
   await screen.getByRole("button", { name: "Back up now", exact: true }).tap();
   await expect(screen.getByText("Backed up nightly", { exact: true })).toBeVisible();
+  await screen.getByRole("button", { name: "Review retention" }).tap();
+  const retention = screen.getByRole("dialog", { name: /Delete .* old copies of nightly/ });
+  await retention.getByRole("button", { name: "Delete old copies" }).tap();
+  await screen.getByRole("button", { name: "Review retention" }).tap();
+  await screen.getByRole("dialog", { name: "All copies are within retention" }).getByRole("button", { name: "Done" }).tap();
   await screen.getByRole("button", { name: /^Before Canonfig/ }).tap();
   await screen.getByRole("button", { name: "Restore…", exact: true }).last().tap();
   const confirm = screen.getByRole("dialog", { name: "Put OpenAI Codex, Claude Code back?" });

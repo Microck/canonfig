@@ -8,6 +8,7 @@
 // Motion (an occasional page, so standard UI motion on --ease-snap, 120-200ms): the selection highlight slides
 // between backups, the detail pane crossfades, new copies enter at the top while older rows slide down, and
 // notices fold open and closed. Reduced motion keeps the fades and drops all movement.
+import { FollowerOperationEvidence } from "./follower-evidence";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import { toast } from "sonner";
@@ -188,8 +189,8 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
   const savedAlias = policy.passwordReference !== undefined && status !== null && Object.hasOwn(status.local.passwords, policy.passwordReference) ? policy.passwordReference : undefined;
   const destination = policy.destination;
   const listed = ws.harnesses.filter((harness) => harness.listed).map((harness) => harness.id);
-  const targetChoices = listed.length > 0 ? listed : TARGET_IDS.filter((id): id is HarnessId => id in HARNESS_NAMES);
-  const declaredOnly = !isNew && status !== null && !(initialName in status.local.policies);
+  const targetChoices = [...new Set([...(listed.length > 0 ? listed : TARGET_IDS.filter((id): id is HarnessId => id in HARNESS_NAMES)), ...initial.harnesses.targets])];
+  const declaredOnly = !isNew && status !== null && !Object.hasOwn(status.local.policies, initialName);
   // Names are unique ignoring case, as on case-insensitive machines; saving a taken one would replace that backup.
   const taken = isNew && status !== null && Object.keys(status.policies).some((existing) => existing.toLowerCase() === name.toLowerCase());
   const problem = !name ? "Enter a name." : taken ? `A backup called ${name} already exists.` : destinationLabel(destination).trim() === "" ? "Enter where to keep it."
@@ -218,7 +219,7 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
     } finally { setSaving(false); }
   };
   // An edited draft asks before the sheet closes or the page navigates away.
-  const dirty = name !== initialName || password !== "" || JSON.stringify(policy) !== JSON.stringify(initial)
+  const dirty = encrypt !== (initial.passwordReference !== undefined) || name !== initialName || password !== "" || JSON.stringify(policy) !== JSON.stringify(initial)
     || enabled !== !status?.local.disabled.includes(initialName) || consent !== (status?.local.allowCredentials.includes(initialName) ?? false);
   const guard = useLeaveGuard(dirty, isNew ? "this new backup" : initialName);
   const [discarding, setDiscarding] = useState(false);
@@ -229,18 +230,17 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
         <SheetHeader><SheetTitle>{isNew ? "New backup" : initialName}</SheetTitle></SheetHeader>
         <form ref={form} id="backup-settings" inert={saving} className="grid flex-1 content-start gap-5 overflow-y-auto px-4 pb-6" onSubmit={(event) => { event.preventDefault(); if (problem === null) void save(); }}>
           {backup.action.error && <ErrorNotice error={backup.action.error} />}
-          {isNew ? (
+          {isNew && (
             <div className="grid gap-1.5">
               <Label htmlFor="backup-name" className="text-sm font-medium text-muted-foreground">Name</Label>
               <Input id="backup-name" value={name} required pattern={namePattern} onChange={(event) => setName(event.target.value.replace(/[^a-zA-Z0-9_-]/g, "-"))} placeholder="nightly" className="text-base md:text-sm" />
             </div>
-          ) : (
-            <label className="flex cursor-pointer items-center justify-between gap-4 rounded-lg border border-border px-3 py-2.5">
+          )}
+          <label className="flex cursor-pointer items-center justify-between gap-4 rounded-lg border border-border px-3 py-2.5">
               <span className="grid gap-0.5"><span className="text-base font-medium">Run on schedule</span>
                 {declaredOnly && <span className="text-sm text-muted-foreground">Your Source set this backup. Changes here apply to this machine only.</span>}</span>
               <Switch checked={enabled} onCheckedChange={setEnabled} />
-            </label>
-          )}
+          </label>
           <Section title="What">
             <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border px-3 py-2.5">
               <Checkbox checked={policy.folder} onCheckedChange={(value) => set({ folder: value === true })} className="mt-0.5" />
@@ -258,7 +258,7 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
                 {targetChoices.map((id) => {
                   const on = policy.harnesses.targets.includes(id);
                   return (
-                    <label key={id} className={cn("flex min-h-9 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-sm", on ? "border-foreground/40 bg-raised" : "border-border")}>
+                    <label key={id} className={cn("flex min-h-11 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-sm", on ? "border-foreground/40 bg-raised" : "border-border")}>
                       <Checkbox checked={on} onCheckedChange={(value) => set({ harnesses: { ...policy.harnesses, targets: value === true ? [...policy.harnesses.targets, id] : policy.harnesses.targets.filter((target) => target !== id) } })} />
                       {HARNESS_NAMES[id]}
                     </label>
@@ -303,8 +303,8 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
               <Input id="backup-destination" value={destinationLabel(destination)} spellCheck={false} autoComplete="off" className="font-mono text-base md:text-sm"
                 placeholder={destination.kind === "local" ? "/mnt/backup/canonfig" : destination.kind === "git" ? "git@github.com:you/canonfig-backup.git" : "gdrive:Backups/canonfig"}
                 onChange={(event) => set({ destination: destination.kind === "local" ? { kind: "local", path: event.target.value } : { kind: destination.kind, remote: event.target.value } })} />
-              {destination.kind === "rclone" && <p className="text-sm text-faint">Set up the remote once with rclone config on this machine. Saving checks that it exists and can be written.</p>}
-              {destination.kind === "git" && <p className="text-sm text-faint">Saving checks that this machine can sign in and push there.</p>}
+              {destination.kind === "rclone" && <p className="text-sm text-faint">Set up the remote once with rclone config on this machine. Enabling the schedule checks write access.</p>}
+              {destination.kind === "git" && <p className="text-sm text-faint">Enabling the schedule checks that this machine can sign in and push there.</p>}
             </div>
           </Section>
           <Section title="When"><WhenFields id="backup-when" value={policy.schedule} onChange={(schedule) => set({ schedule })} /></Section>
@@ -314,6 +314,7 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
                 {required && <span className="text-sm text-muted-foreground">Required: this backup can contain sign-in tokens or keys.</span>}</span>
               <Switch checked={encrypted} disabled={required || savedAlias !== undefined} onCheckedChange={setEncrypt} />
             </label>
+            {savedAlias !== undefined && <Button type="button" variant="outline" onClick={() => set({ passwordReference: undefined })}>Use a different password</Button>}
             {encrypted && savedAlias === undefined && (
               <div className="grid gap-1.5">
                 <Label htmlFor="backup-password" className="text-sm font-medium text-muted-foreground">Password</Label>
@@ -323,7 +324,7 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
             )}
           </Section>
           <Collapsible className="grid gap-5 border-t border-border pt-4">
-            <CollapsibleTrigger className="group flex items-center gap-1.5 justify-self-start text-sm font-semibold outline-none focus-visible:underline">
+            <CollapsibleTrigger className="group flex min-h-11 items-center gap-1.5 justify-self-start text-sm font-semibold outline-none focus-visible:underline">
               More options<CaretDown className="size-3.5 text-faint transition-transform duration-150 ease-snap group-data-[state=open]:rotate-180 motion-reduce:transition-none" />
             </CollapsibleTrigger>
             <CollapsibleContent className="grid gap-5 overflow-hidden">
@@ -500,6 +501,7 @@ function BeforeCanonfig({ reduced }: { reduced: boolean }) {
         <h2 className="text-lg font-semibold">Before Canonfig</h2>
         <p className="text-sm text-muted-foreground">Harness files as they were before Canonfig wrote to them.</p>
       </div>
+      <FollowerOperationEvidence />
       {!ws.backups && <p className="flex items-center gap-2 rounded-lg bg-warn/10 px-3 py-2 text-sm"><StatusMark kind="warn" />Off on this machine: <Mono>local/local.jsonc</Mono> sets <Mono>"backups": false</Mono>.</p>}
       {/* Restore runs as a sync run, so Canonfig refuses it while an earlier run still needs recovering. */}
       {shown.length === 0 ? <p className="py-8 text-center text-sm text-muted-foreground">Canonfig saves one the first time it writes to a harness here.</p> : (
@@ -540,6 +542,7 @@ export function BackupsView() {
   const [editing, setEditing] = useState<{ name: string; policy: BackupPolicy } | null>(null);
   const [restoring, setRestoring] = useState<string | null>(null);
   const [consent, setConsent] = useState(false);
+  const [removing, setRemoving] = useState<readonly string[] | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [running, setRunning] = useState<string | null>(null);
   const current = selected === BEFORE ? BEFORE : selected !== null && names.includes(selected) ? selected : names[0] ?? BEFORE;
@@ -649,7 +652,13 @@ export function BackupsView() {
                 </Fold>
 
                 <CopiesFrom name={current} shown={listing?.owner} />
-                {listing === null ? <p className="py-8 text-center text-sm text-muted-foreground">{backup.action.loading ? "Loading copies…" : "Copies couldn't be listed."}</p>
+                {listing && listing.owner === status.owner && copies.length > 0 && (
+                  <Button variant="outline" className="justify-self-start" disabled={backup.action.loading} onClick={async () => {
+                    const preview = await backup.run({ action: "prune", name: current, apply: false });
+                    if (preview?.removed) setRemoving(preview.removed);
+                  }}>Review retention</Button>
+                )}
+                {listing === null ? <p className="py-8 text-center text-sm text-muted-foreground">{backup.action.loading ? "Loading copies…" : <Button variant="outline" onClick={() => void backup.run({ action: "list", name: current })}>Retry listing copies</Button>}</p>
                   : copies.length === 0 ? <p className="py-8 text-center text-sm text-muted-foreground">No copies yet. Back up now to make the first one.</p> : (
                   <ul aria-label={`Copies of ${current}`} data-tour="backups-copies" className="grid">
                     <AnimatePresence initial={false} mode="popLayout">
@@ -677,6 +686,16 @@ export function BackupsView() {
       </Body>
       {editing && <Settings key={editing.name} name={editing.name} initial={editing.policy} onClose={() => setEditing(null)} />}
       {restoring && policy && <RestoreDialog name={current} owner={listing?.owner} copies={copies} initial={restoring} onClose={() => setRestoring(null)} />}
+      <ConfirmDialog open={removing !== null} onOpenChange={(open) => !open && setRemoving(null)}
+        title={removing?.length ? `Delete ${removing.length} old copies of ${current}?` : "All copies are within retention"}
+        body={<ul className="max-h-60 overflow-auto">{removing?.map(id => {
+          const copy = copies.find(item => item.id === id);
+          return <li key={id}>{copy ? whenAt(copy.createdAt, true) : id}</li>;
+        })}</ul>}
+        confirm={removing?.length ? "Delete old copies" : "Done"} onConfirm={() => {
+          if (removing?.length) void backup.run({ action: "prune", name: current, apply: true, expected: removing });
+          setRemoving(null);
+        }} />
       <ConfirmDialog open={consent} onOpenChange={setConsent} title={`Allow ${current} on this machine?`}
         body="It copies sign-in data or keys to its destination, encrypted with its password."
         confirm="Allow" onConfirm={() => void backup.run({ action: "allow-credentials", name: current })} />

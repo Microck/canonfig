@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, createWriteStream } from "node:fs";
 import { access, copyFile, lstat, mkdir, open, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
 import { devNull } from "node:os";
 import { dirname, isAbsolute, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Schema } from "effect";
+import { sameIdentity } from "../machine/regular-file.ts";
 import { openAnchoredDirectory } from "../machine/anchored-directory.ts";
 import { BackupName, BackupSnapshot, SnapshotId, type BackupDestination } from "./backup.types.ts";
 import { BackupIoError, hashBackupFile, probeBackupTool, probeFailure, readBackupMetadata, runBackupTool, type ProbeResult } from "./backup-io.ts";
@@ -116,13 +118,14 @@ export const openBackupStorage = async (input: StorageInput): Promise<BackupStor
     download: (snapshot, output) => track(storage.download(snapshot, output)),
     prune: (removed, kept) => track(storage.prune(removed, kept)),
     close: async () => {
-      await Promise.allSettled([...running]);
+      await Promise.allSettled(running);
       await storage.close();
     },
   };
 };
 
 interface StorageInput {
+  readonly write: boolean;
   readonly destination: BackupDestination;
   readonly policy: string;
   readonly owner: string;
@@ -145,22 +148,25 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
       "--git-dir", repository, "-c", `core.hooksPath=${devNull}`, "-c", "protocol.ext.allow=never", ...args,
     ], extra);
     const refs = new Map<string, string>();
-    const fetch = async (id: string): Promise<void> => {
+    const records = `refs/heads/${namespace}/records/`;
+    const payloads = `refs/heads/${namespace}/payloads/`;
+    const fetch = async (prefix: string, id: string): Promise<void> => {
       Schema.decodeUnknownSync(SnapshotId)(id);
-      await git(["fetch", "--quiet", "--no-tags", "--", remote, `refs/heads/${namespace}/${id}`]);
+      await git(["fetch", "--quiet", "--no-tags", "--", remote, prefix + id]);
     };
     const list = async (): Promise<ReadonlyArray<BackupSnapshot>> => {
-      const listed = await git(["ls-remote", "--refs", "--", remote, `refs/heads/${namespace}/*`]);
+      const listed = await git(["ls-remote", "--refs", "--", remote, `${records}*`, `${payloads}*`]);
       const snapshots: Array<BackupSnapshot> = [];
       for (const line of listed.trim().split("\n").filter(line => line !== "")) {
         const match = /^([0-9a-f]{40,64})\s+(.+)$/u.exec(line);
         const ref = match?.[2];
-        const id = ref?.slice(`refs/heads/${namespace}/`.length);
-        if (match === null || ref === undefined || !ref.startsWith(`refs/heads/${namespace}/`) || id === undefined || !digestName.test(id)) {
+        const id = ref?.slice(ref.lastIndexOf("/") + 1);
+        if (match === null || ref === undefined || (!ref.startsWith(records) && !ref.startsWith(payloads)) || id === undefined || !digestName.test(id)) {
           throw new BackupIoError("BACKUP_VERIFY_FAILED", "Git returned an invalid backup ref");
         }
-        refs.set(id, match[1] ?? "");
-        await fetch(id);
+        refs.set(ref, match[1] ?? "");
+        if (ref.startsWith(payloads)) continue;
+        await fetch(records, id);
         const text = await git(["show", "FETCH_HEAD:snapshot.json"]);
         const snapshot = checkedSnapshot(Schema.decodeUnknownSync(BackupSnapshot)(JSON.parse(text)), policy, owner);
         if (snapshot.id !== id) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Git snapshot ref does not match its record");
@@ -169,10 +175,10 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
       return snapshots;
     };
     const download = async (snapshot: BackupSnapshot, output: string): Promise<void> => {
-      await fetch(snapshot.id);
+      await fetch(payloads, snapshot.id);
       await assemble(snapshot, output, async (_digest, index) => {
         const path = join(input.scratch, `download-${snapshot.id}-${index}`);
-        await git(["show", `FETCH_HEAD:part-${index}`], { output: path });
+        await git(["show", `FETCH_HEAD:part-${index}`], { output: path, maximumOutputBytes: snapshot.parts[index]!.bytes });
         return path;
       });
     };
@@ -187,22 +193,29 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
           entries.push(`100644 blob ${object}\tpart-${index}`);
         }
         const record = (await git(["hash-object", "-w", "--stdin"], { text: JSON.stringify(snapshot) })).trim();
-        entries.push(`100644 blob ${record}\tsnapshot.json`);
-        const tree = (await git(["mktree"], { text: `${entries.join("\n")}\n` })).trim();
-        const commit = (await git(["commit-tree", tree], {
-          text: `Canonfig backup ${snapshot.id}\n`,
-          environment: { ...process.env, GIT_AUTHOR_NAME: "Canonfig", GIT_AUTHOR_EMAIL: "backup@canonfig.invalid", GIT_COMMITTER_NAME: "Canonfig", GIT_COMMITTER_EMAIL: "backup@canonfig.invalid" },
-        })).trim();
-        await git(["push", "--porcelain", "--", remote, `${commit}:refs/heads/${namespace}/${snapshot.id}`]);
+        // A record has no payload in its history. Listing all copies only fetches their metadata.
+        const commit = async (files: string[]) => {
+          const tree = (await git(["mktree"], { text: `${files.join("\n")}\n` })).trim();
+          return (await git(["commit-tree", tree], {
+            text: `Canonfig backup ${snapshot.id}\n`,
+            environment: { ...process.env, GIT_AUTHOR_NAME: "Canonfig", GIT_AUTHOR_EMAIL: "backup@canonfig.invalid", GIT_COMMITTER_NAME: "Canonfig", GIT_COMMITTER_EMAIL: "backup@canonfig.invalid" },
+          })).trim();
+        };
+        const metadataCommit = await commit([`100644 blob ${record}\tsnapshot.json`]);
+        const payloadCommit = await commit(entries);
+        await git(["push", "--atomic", "--porcelain", "--", remote, `${metadataCommit}:${records}${snapshot.id}`, `${payloadCommit}:${payloads}${snapshot.id}`]);
         await download(snapshot, join(input.scratch, "remote-proof"));
         return snapshot;
       },
       prune: async removed => {
         for (const snapshot of removed) {
-          const ref = `refs/heads/${namespace}/${snapshot.id}`;
-          const expected = refs.get(snapshot.id);
-          if (expected === undefined) throw new BackupIoError("BACKUP_CONFLICT", "List the snapshot refs before pruning");
-          await git(["push", `--force-with-lease=${ref}:${expected}`, "--", remote, `:${ref}`]);
+          const pair = [records + snapshot.id, payloads + snapshot.id];
+          const leases = pair.map(ref => {
+            const expected = refs.get(ref);
+            if (!expected) throw new BackupIoError("BACKUP_CONFLICT", "List both snapshot refs before pruning");
+            return `--force-with-lease=${ref}:${expected}`;
+          });
+          await git(["push", "--atomic", ...leases, "--", remote, ...pair.map(ref => `:${ref}`)]);
         }
       },
       close: async () => undefined,
@@ -214,32 +227,54 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
   const destination = input.destination;
   if (destination.kind === "local") {
     if (!isAbsolute(destination.path)) throw new BackupIoError("BACKUP_INVALID", "Local backup destination must be an absolute path");
-    await mkdir(join(destination.path, namespace), { recursive: true, mode: 0o700 });
+    if (input.write) await mkdir(join(destination.path, namespace), { recursive: true, mode: 0o700 });
     // The anchor refuses symbolic links on the way down, so resolve the ones in the chosen path first: macOS keeps
     // /tmp and /var behind links to /private. Links swapped in after this point are still refused.
-    const directory = join(await realpath(destination.path), namespace);
-    anchor = await openAnchoredDirectory(parse(directory).root, directory);
-    root = anchor.base;
-    await mkdir(join(root, "objects"), { mode: 0o700 }).catch(async error => { if (!(await lstat(join(root, "objects"))).isDirectory()) throw error; });
-    await mkdir(join(root, "snapshots"), { mode: 0o700 }).catch(async error => { if (!(await lstat(join(root, "snapshots"))).isDirectory()) throw error; });
+    const directory = join(await realpath(destination.path).catch((error: NodeJS.ErrnoException) => {
+      if (!input.write && error.code === "ENOENT") return destination.path;
+      throw error;
+    }), namespace);
+    const present = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" && !input.write) return undefined;
+      throw error;
+    });
+    if (present !== undefined) anchor = await openAnchoredDirectory(parse(directory).root, directory);
+    root = anchor?.base ?? directory;
+    try {
+      for (const child of ["objects", "snapshots"]) {
+        const path = join(root, child);
+        if (input.write) await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+        if (anchor && !(await lstat(path)).isDirectory()) throw new BackupIoError("BACKUP_INVALID", "Backup storage needs regular directories");
+      }
+    } catch (error) {
+      await anchor?.close();
+      throw error;
+    }
   } else {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*:[^\r\n\0]*$/u.test(destination.remote)) {
       throw new BackupIoError("BACKUP_INVALID", "Choose a named rclone remote such as drive:canonfig; inline credentials and backend connection strings are not accepted");
     }
     root = `${destination.remote.replace(/\/+$/u, "")}/${namespace}`;
-    await tool("rclone", ["mkdir", `${root}/objects`]);
-    await tool("rclone", ["mkdir", `${root}/snapshots`]);
+    if (input.write) await tool("rclone", ["mkdir", `${root}/objects`]);
+    if (input.write) await tool("rclone", ["mkdir", `${root}/snapshots`]);
   }
   // A copy that was interrupted before put linked it into place leaves a `.partial-` file; it is never a record.
   const listNames = async (directory: string): Promise<ReadonlyArray<string>> => (destination.kind === "local"
-    ? await readdir(join(root, directory))
+    ? anchor === undefined ? [] : await readdir(join(root, directory))
     : (await tool("rclone", ["lsf", "--files-only", "--max-depth", "1", `${root}/${directory}`])).split("\n").filter(name => name !== ""))
     .filter(name => !name.includes(".partial-"));
   /** Never stage more than the record says: a stored object larger than expected is refused while it streams. */
   const get = async (name: string, output: string, maximumBytes: number): Promise<void> => {
     if (destination.kind === "local") {
-      if ((await lstat(join(root, name))).size > maximumBytes) throw new BackupIoError("BACKUP_VERIFY_FAILED", "A stored backup object is larger than its record says");
-      await copyFile(join(root, name), output, constants.COPYFILE_EXCL);
+      const path = join(root, name);
+      const info = await lstat(path, { bigint: true });
+      if (!info.isFile() || info.size > maximumBytes) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Invalid backup object type or size");
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const opened = await file.stat({ bigint: true });
+        if (!opened.isFile() || !sameIdentity(info, opened) || opened.size !== info.size) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Backup object changed during download");
+        await pipeline(file.createReadStream({ autoClose: false, end: maximumBytes - 1 }), createWriteStream(output, { flags: "wx", mode: 0o600 }), { signal: input.signal });
+      } finally { await file.close(); }
     } else await tool("rclone", ["cat", `${root}/${name}`], { output, maximumOutputBytes: maximumBytes });
   };
   const put = async (name: string, source: string): Promise<void> => {

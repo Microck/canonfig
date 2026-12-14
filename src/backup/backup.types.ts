@@ -82,7 +82,7 @@ export type BackupRequest =
   | { readonly action: "schedule" }
   /** `paused` saves the policy with its schedule off in the same write; otherwise saving turns it on. */
   | { readonly action: "configure"; readonly name: string; readonly policy: BackupPolicy; readonly allowCredentials?: boolean; readonly paused?: boolean }
-  | { readonly action: "configure-file"; readonly name: string; readonly file: string; readonly allowCredentials: boolean }
+  | { readonly action: "configure-file"; readonly name: string; readonly file: string; readonly paused?: boolean; readonly allowCredentials: boolean }
   | { readonly action: "check"; readonly name: string; readonly policy?: BackupPolicy }
   | { readonly action: "disable"; readonly name: string }
   | { readonly action: "enable"; readonly name: string }
@@ -90,7 +90,7 @@ export type BackupRequest =
   | { readonly action: "deny-credentials"; readonly name: string }
   | { readonly action: "password"; readonly name: string; readonly value?: Redacted.Redacted<string> }
   | { readonly action: "owners"; readonly name: string }
-  | { readonly action: "prune"; readonly name: string; readonly apply: boolean }
+  | { readonly action: "prune"; readonly name: string; readonly apply: boolean; readonly expected?: ReadonlyArray<string> }
   | { readonly action: "run"; readonly name: string; readonly scheduled?: boolean }
   | { readonly action: "list"; readonly name: string; readonly owner?: string }
   | { readonly action: "verify"; readonly name: string; readonly snapshot?: string; readonly owner?: string; readonly expectKey?: string }

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Schema } from "effect";
-import { GuiBackupList, GuiBackupOwners, GuiBackupStatus, GuiBackupWarnings, type GuiBackupRequest } from "../../../../src/gui/contract/backup";
+import { GuiBackupPrune, GuiBackupList, GuiBackupOwners, GuiBackupStatus, GuiBackupWarnings, type GuiBackupRequest } from "../../../../src/gui/contract/backup";
 import type { WorkspaceBackend } from "../../gui-client";
 import type { BackupSlice } from "../workspace-types";
 import { resourceState, useLiveActions, useLiveResource } from "./resource";
@@ -12,6 +12,7 @@ export function useLiveBackups(backend: WorkspaceBackend, reload: () => void): B
   const [listings, setListings] = useState<BackupSlice["listings"]>({});
   const [owners, setOwners] = useState<BackupSlice["owners"]>({});
   const run = async (input: GuiBackupRequest) => {
+    let removed: ReadonlyArray<string> | undefined;
     let warnings: ReadonlyArray<string> = [];
     const done = await actions.run(async signal => {
       const operation = await actions.operation("/api/backup", input, signal);
@@ -20,14 +21,15 @@ export function useLiveBackups(backend: WorkspaceBackend, reload: () => void): B
       if (input.action === "owners") setOwners(previous => ({ ...previous, [input.name]: Schema.decodeUnknownSync(GuiBackupOwners)(operation.result).owners }));
       // Save, resume and check run the destination preflight; what it could not settle comes back as warnings.
       if (input.action === "configure" || input.action === "enable" || input.action === "check") warnings = Schema.decodeUnknownSync(GuiBackupWarnings)(operation.result).warnings;
+      if (input.action === "prune") removed = Schema.decodeUnknownSync(GuiBackupPrune)(operation.result).removed;
       // A run, retention change or new destination makes that policy's listed copies stale.
-      if (input.action === "run" || input.action === "prune" || input.action === "configure") setListings(({ [input.name]: _stale, ...rest }) => rest);
+      if (input.action === "run" || (input.action === "prune" && input.apply) || input.action === "configure") setListings(({ [input.name]: _stale, ...rest }) => rest);
       // A saved policy may point at a new destination, whose writers have to be found again.
       if (input.action === "configure") setOwners(({ [input.name]: _stale, ...rest }) => rest);
     }, { reload: input.action !== "list" && input.action !== "owners" && input.action !== "check" });
     // A failed run or restore test is recorded too, so the page shows it rather than the last success.
     if (!done && (input.action === "run" || input.action === "drill")) reload();
-    return done ? { warnings } : null;
+    return done ? { warnings, removed } : null;
   };
   return { status: status.data, state: resourceState([status]), action: actions.state, listings, owners, run };
 }

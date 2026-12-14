@@ -134,6 +134,10 @@ export const captureBackupFiles = async (input: {
             // identity capture already does.
             const destination = join(directory, archivePath);
             await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+            const checkIdentity = async () => {
+              if (!sameIdentity(info, await lstat(source, { bigint: true }))) throw new BackupIoError("BACKUP_CONFLICT", "A harness database changed during capture");
+            };
+            await checkIdentity();
             const live = new DatabaseSync(source, { readOnly: true });
             try {
               // The snapshot is page_count × page_size bytes with the WAL folded in, so a database the budget can't
@@ -143,7 +147,13 @@ export const captureBackupFiles = async (input: {
               if (files.length >= input.policy.maximumFiles || bytes + pages * pageSize > input.policy.maximumBytes) {
                 throw new BackupIoError("BACKUP_INVALID", "Capture exceeds this policy's maximumFiles or maximumBytes");
               }
-              await sqliteBackup(live, destination);
+              await checkIdentity();
+              const deadline = AbortSignal.timeout(5 * 60_000);
+              await sqliteBackup(live, destination, { progress: () => {
+                input.signal.throwIfAborted();
+                deadline.throwIfAborted();
+              } });
+              await checkIdentity();
             } catch (error) {
               if (error instanceof BackupIoError) throw error;
               throw new BackupIoError("BACKUP_CONFLICT", `${archivePath} is a database its harness held busy. Close the harness or exclude the file, then back up again.`);

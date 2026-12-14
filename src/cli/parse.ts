@@ -487,10 +487,10 @@ const evaluateBackupCommand = ({ action, rest, format }: AreaContext): CliOutcom
     return command({ _tag: "Backup", request: { action } }, format);
   }
   if (action === "configure") {
-    const options = parseOptions(rest, new Set(["--policy"]), new Set(["--allow-credentials"]));
-    if (options.positionals.length !== 1) return invalid("Usage: canonfig backup configure <name> --policy <policy.json> [--allow-credentials]");
+    const options = parseOptions(rest, new Set(["--policy"]), new Set(["--allow-credentials", "--paused"]));
+    if (options.positionals.length !== 1) return invalid("Usage: canonfig backup configure <name> --policy <policy.json> [--allow-credentials] [--paused]");
     const name = decodeOption(Schema.decodeUnknownOption(BackupName), options.positionals[0]!, "backup policy name");
-    return command({ _tag: "Backup", request: { action: "configure-file", name, file: one(options, "--policy", true)!, allowCredentials: options.switches.has("--allow-credentials") } }, format);
+    return command({ _tag: "Backup", request: { action: "configure-file", name, paused: options.switches.has("--paused"), file: one(options, "--policy", true)!, allowCredentials: options.switches.has("--allow-credentials") } }, format);
   }
   if (action === "password" || action === "disable" || action === "enable" || action === "allow-credentials" || action === "deny-credentials" || action === "owners" || action === "prune" || action === "run" || action === "check") {
     const switches = action === "password" ? ["--stdin"] : action === "prune" ? ["--apply"] : action === "run" ? ["--scheduled"] : [];

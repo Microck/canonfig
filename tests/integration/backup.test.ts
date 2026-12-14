@@ -55,6 +55,8 @@ describe("portable backup recovery", () => {
     mkdirSync(join(machine.home, ".claude"), { recursive: true });
     mkdirSync(join(machine.home, ".codex"), { recursive: true });
     expect((await machine.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    // A managed-only backup must never read the unrelated authoring content.
+    writeFileSync(join(machine.folder, "AGENTS.md"), Buffer.alloc(20 * 1024 * 1024, 97));
     // Claude's projected instructions grow past the 8 MiB a backup reads from one harness file.
     writeFileSync(join(machine.home, ".claude", "CLAUDE.md"), Buffer.alloc(9 * 1024 * 1024, 97));
     await machine.configure({ folder: false, harnesses: { mode: "managed", targets: ["codex"] } });
@@ -72,8 +74,8 @@ describe("portable backup recovery", () => {
     await machine.run({ action: "restore", name: "daily", target: { kind: "home", path: included, recoverCredentials: false } });
     expect(readFileSync(join(included, ".claude", "skills", "notes", "SKILL.md"), "utf8")).toContain("name: notes");
     expect(existsSync(join(included, ".claude", "CLAUDE.md"))).toBe(false);
-    // Excluding one file inside a managed directory stops it being read, so an oversized one can't fail the backup.
-    writeFileSync(join(machine.home, ".claude", "skills", "notes", "SKILL.md"), Buffer.alloc(9 * 1024 * 1024, 97));
+    // A missing excluded file must not invalidate its unchanged sibling.
+    rmSync(join(machine.home, ".claude", "skills", "notes", "SKILL.md"));
     await machine.configure({ folder: false, harnesses: { mode: "managed", targets: ["claude-code"] }, exclude: ["harnesses/claude-code/.claude/skills/notes/SKILL.md"] });
     await machine.run({ action: "run", name: "daily" });
     const excluded = join(machine.root, "excluded");
@@ -359,6 +361,7 @@ describe("portable backup recovery", () => {
     const listing = await machine.list();
     expect(listing.snapshots.map(snapshot => snapshot.id)).not.toContain(first.id);
     expect(listing.snapshots).toHaveLength(1);
+    expect(await machine.fail({ action: "prune", name: "daily", apply: true, expected: [first.id] })).toMatchObject({ code: "BACKUP_CONFLICT" });
     const output = join(machine.root, "retained");
     await machine.run({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: false } });
     expect(readFileSync(join(output, ".canonfig", "AGENTS.md"), "utf8")).toBe("Second snapshot\n");
@@ -452,6 +455,19 @@ describe("backup preflight on save, enable and check", () => {
     expect(existsSync(later)).toBe(false);
   }, 60_000);
 
+  it("discovers and verifies another owner's backups without creating a writer directory", async () => {
+    const writer = fixture();
+    await writer.configure();
+    await writer.run({ action: "run", name: "daily" });
+    const reader = fixture();
+    expect(await reader.fail({ action: "check", name: "constructor" })).toMatchObject({ message: "No backup policy has that name" });
+    await reader.run({ action: "configure", name: "daily", policy: writer.policy, paused: true });
+    const { owner } = await writer.list();
+    expect(await reader.run({ action: "owners", name: "daily" })).toEqual({ owners: [owner] });
+    expect(await reader.run({ action: "verify", name: "daily", owner })).toMatchObject({ verified: true });
+    expect(readdirSync(join(writer.root, "destination", "canonfig-backup", "daily"))).toEqual([owner]);
+  });
+
   it("accepts a writable file Git repository, including the push check", async () => {
     const machine = fixture();
     const repository = join(machine.root, "backups.git");
@@ -460,6 +476,11 @@ describe("backup preflight on save, enable and check", () => {
     expect(await machine.configure({ destination: { kind: "git", remote: `file://${repository}` }, passwordReference: "recovery" })).toMatchObject({ warnings: [] });
     // The dry-run push created nothing at the destination.
     expect(spawnSync("git", ["--git-dir", repository, "for-each-ref"], { encoding: "utf8" }).stdout).toBe("");
+    await machine.run({ action: "run", name: "daily" });
+    const { owner, snapshots } = await machine.list();
+    const record = spawnSync("git", ["--git-dir", repository, "ls-tree", "--name-only", `refs/heads/canonfig-backup/daily/${owner}/records/${snapshots[0]!.id}`], { encoding: "utf8" });
+    expect(record.stdout.trim()).toBe("snapshot.json");
+    expect(await machine.run({ action: "verify", name: "daily" })).toMatchObject({ verified: true });
   }, 60_000);
 
   it.skipIf(!hasRclone)("refuses a missing rclone, an unknown remote name, and accepts a configured one", async () => {

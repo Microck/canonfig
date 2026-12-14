@@ -415,7 +415,7 @@ export interface BackupSlice {
   /** The writers with copies at each policy's destination, from its last `owners`. */
   owners: Readonly<Record<string, ReadonlyArray<string>>>;
   /** Resolves to the action's warnings once it succeeded (empty for actions without a preflight), or null when it failed. */
-  run: (request: GuiBackupRequest) => Promise<{ readonly warnings: ReadonlyArray<string> } | null>;
+  run: (request: GuiBackupRequest) => Promise<{ readonly warnings: ReadonlyArray<string>; readonly removed?: ReadonlyArray<string> } | null>;
 }
 
 /** The single store contract consumed by all workspace screens. */

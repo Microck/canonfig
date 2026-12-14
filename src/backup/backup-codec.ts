@@ -92,7 +92,7 @@ export const decodeBackup = async <A>(input: Omit<CodecInput, "preset" | "output
       }), bounded(input.maximumBytes), input.consume, { signal: input.signal });
     }
     return await runBackupTool(input.codec === "xz" ? "xz" : "zpaq-stream", input.codec === "xz" ? ["-d", "-c", "--memlimit-decompress=1GiB"] : ["d"], {
-      cwd: input.scratch, signal: input.signal, input: compressed, consume: input.consume, maximumOutputBytes: input.maximumBytes,
+      cwd: input.scratch, signal: AbortSignal.any([input.signal, AbortSignal.timeout(30 * 60_000)]), input: compressed, consume: input.consume, maximumOutputBytes: input.maximumBytes,
     });
   } finally { compressed.destroy(); source.destroy(); }
 };

@@ -32,8 +32,7 @@ const RECOVERY_LIMIT = 16 * 1024 * 1024;
  */
 const clearMachineWork = (database: DatabaseSync): void => {
   database.exec(`PRAGMA foreign_keys = OFF;
-    DELETE FROM mcp_qualification_receipts; DELETE FROM action_journal; DELETE FROM run_actions;
-    DELETE FROM drift_records; DELETE FROM deployment_receipts; DELETE FROM applied_resources;
+    DELETE FROM incomplete_runs; DELETE FROM deployment_receipts; DELETE FROM applied_resources;
     DELETE FROM harness_takeovers; DELETE FROM local_revisions; DELETE FROM synchronization_runs;
     DELETE FROM scheduled_invocations; DELETE FROM follower_sync_configuration;
     DELETE FROM enrollment_invitations; DELETE FROM pending_enrollments; DELETE FROM enrollment_credential_retirements;
@@ -171,7 +170,7 @@ export const restoreRecovery = async (input: {
     try {
       database.exec("PRAGMA trusted_schema = OFF; BEGIN IMMEDIATE");
       const keys = Schema.decodeUnknownSync(SourceReferences)(database.prepare("SELECT signing_key_reference, tls_key_reference, tls_certificate_reference FROM enrollment_source WHERE singleton = 1").get());
-      database.prepare("UPDATE enrollment_source SET signing_key_reference = ?, tls_key_reference = ?, tls_certificate_reference = ?, credential_namespace = NULL WHERE singleton = 1")
+      database.prepare("UPDATE enrollment_source SET signing_key_reference = ?, tls_key_reference = ?, tls_certificate_reference = ? WHERE singleton = 1")
         .run(referenceFor(keys.signing_key_reference), referenceFor(keys.tls_key_reference), referenceFor(keys.tls_certificate_reference));
       for (const [previous, next] of references) {
         database.prepare("UPDATE followers SET credential_reference = ? WHERE credential_reference = ?").run(next, previous);
