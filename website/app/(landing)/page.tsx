@@ -88,7 +88,7 @@ function Hero() {
           })}
         </h1>
         <p className="hero-lead intro" style={{ '--animation-delay': `${LEAD_DELAY_MS}ms` }}>
-          Keep your instructions, skills, MCP servers, hooks, and settings in <code>~/.canonfig/</code>. Canonfig translates that folder into each agent&apos;s native config files on one computer or across all of them.
+          Sync instructions, skills, MCP servers, and hooks from <code>~/.canonfig/</code>.
         </p>
         <div className="hero-install intro" style={{ '--animation-delay': `${LEAD_DELAY_MS + 90}ms` }}>
           <InstallBox defaultTab="npm" align="start" />
