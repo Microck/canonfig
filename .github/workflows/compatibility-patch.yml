@@ -37,12 +37,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.repair }}
         run: |
-          gh pr view "$PR" --json state,baseRefName,mergeCommit,reviewDecision,headRefOid,latestReviews > "$RUNNER_TEMP/repair.json"
+          # GraphQL binds $number from -F.
+          # shellcheck disable=SC2016
+          gh api graphql -F number="$PR" -f query='
+            query($number: Int!) {
+              repository(owner: "Microck", name: "canonfig") {
+                pullRequest(number: $number) {
+                  state baseRefName mergeCommit { oid } reviewDecision headRefOid
+                  latestOpinionatedReviews(first: 100) {
+                    nodes { state commit { oid } }
+                    pageInfo { hasNextPage }
+                  }
+                }
+              }
+            }' --jq '.data.repository.pullRequest' > "$RUNNER_TEMP/repair.json"
           jq -e --arg sha "$GITHUB_SHA" '
             .state == "MERGED" and .baseRefName == "main" and .mergeCommit.oid == $sha and
             .reviewDecision != "CHANGES_REQUESTED" and
-            (.headRefOid as $head | any(.latestReviews[]; .state == "APPROVED" and .commit.oid == $head)) and
-            all(.latestReviews[]; .state != "CHANGES_REQUESTED")
+            .latestOpinionatedReviews.pageInfo.hasNextPage == false and
+            (.headRefOid as $head | .latestOpinionatedReviews.nodes |
+              any(.[]; .state == "APPROVED" and .commit.oid == $head) and
+              all(.[]; .state != "CHANGES_REQUESTED"))
           ' "$RUNNER_TEMP/repair.json"
           gh pr checks "$PR"
           version=$(node -p "require('./package.json').version")
