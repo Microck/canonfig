@@ -11,6 +11,15 @@ for (const [path, text] of Object.entries(files)) {
   writeFileSync(path, text, { mode: path.endsWith(".sh") ? 0o755 : 0o644 });
 }
 
+function writeAlt(dir: string, entries: Record<string, string>) {
+  mkdirSync("/tmp/empty-home", { recursive: true });
+  for (const [rel, text] of Object.entries(entries)) {
+    const dest = dir + "/" + rel;
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, text, { mode: 0o644 });
+  }
+}
+
 function respond(res: ServerResponse, read: boolean, stream: boolean) {
   const input = { file_path: "/home/node/work/probe." + extension };
   const block = read ? { type: "tool_use", id: "toolu_111", name: "Read", input } : { type: "text", text: "finished" };
@@ -39,7 +48,7 @@ function respond(res: ServerResponse, read: boolean, stream: boolean) {
 
 async function behavior() {
   const claude = id === "claude-code";
-  mkdirSync("work");
+  mkdirSync("work", { recursive: true });
   writeFileSync("work/probe." + extension, "file-read-marker");
   const turns: string[] = [];
   const server = createServer(async (req, res) => {
@@ -60,7 +69,7 @@ async function behavior() {
     ["-p", "/check-command sample", "--allowedTools", "Read", "--no-session-persistence"] :
     ["exec", "-c", 'model_provider="fixture"', "-c",
       'model_providers.fixture={name="fixture",base_url="http://127.0.0.1:3111/v1",wire_api="responses",supports_websockets=false}',
-      "-m", "gpt-5.4", "--ephemeral", "--skip-git-repo-check", "probe"], {
+      "--ephemeral", "--skip-git-repo-check", "probe"], {
     cwd: "work", stdio: "ignore", env: { ...process.env, ANTHROPIC_BASE_URL: "http://127.0.0.1:3111",
       ANTHROPIC_API_KEY: "fixture", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
   });
@@ -68,13 +77,195 @@ async function behavior() {
   server.close();
   const [first, second] = turns;
   if (!first || (claude && (code !== 0 || !second?.includes("file-read-marker")))) throw new Error("Missing model turn");
+  const hookMarker = existsSync("/tmp/canonfig-hook-ran") ? readFileSync("/tmp/canonfig-hook-ran", "utf8").trim() : undefined;
+  let paths = false;
+  if (claude && files[".claude.json"]) {
+    writeAlt("/tmp/alt-claude", { ".claude.json": files[".claude.json"] });
+    const alt = spawnSync("claude", ["mcp", "get", "check-server"], {
+      encoding: "utf8", env: { ...process.env, HOME: "/tmp/empty-home", CLAUDE_CONFIG_DIR: "/tmp/alt-claude" },
+    });
+    paths = first.includes("check-instructions") && alt.status === 0 && alt.stdout.includes("check-server.mjs");
+  } else if (!claude && files[".codex/config.toml"]) {
+    writeAlt("/tmp/alt-codex", { "config.toml": files[".codex/config.toml"] });
+    const alt = spawnSync("codex", ["mcp", "get", "check-server"], {
+      encoding: "utf8", env: { ...process.env, HOME: "/tmp/empty-home", CODEX_HOME: "/tmp/alt-codex" },
+    });
+    paths = first.includes("check-instructions") && alt.status === 0 && alt.stdout.includes("check-server.mjs");
+  }
   return {
     instructions: first.includes("check-instructions"),
     skills: first.includes("Check skill discovery"),
     agents: first.includes("agent-discovered"),
     commands: first.includes("command-triggered"),
-    rules: !first.includes("Use check-rule.") && second?.includes("Use check-rule.") === (extension === "ts"),
+    rules: claude
+      ? !first.includes("Use check-rule.") && second?.includes("Use check-rule.") === (extension === "ts")
+      : first.includes("check-rule"),
+    hooks: hookMarker !== undefined,
+    preservation: claude ? hookMarker === "keep" : first.includes("gpt-5.4-preserved"),
+    paths,
+  };
+}
+
+async function discoverQwen() {
+  const mcpRun = spawnSync("qwen", ["mcp", "list"], { encoding: "utf8" });
+  if (mcpRun.error) throw mcpRun.error;
+  if (mcpRun.status !== 0) {
+    const diagnostic = mcpRun.stderr + mcpRun.stdout;
+    if (mcpRun.status === 1 && /invalid config|config(?:uration)? is invalid/i.test(diagnostic) &&
+      /\bmcp(?:Servers)?\.check-server\b/.test(diagnostic)) return { mcp: false };
+    throw new Error(diagnostic.slice(0, 400));
+  }
+  let paths = false;
+  if (files[".qwen/settings.json"]) {
+    writeAlt("/tmp/alt-qwen", { "settings.json": files[".qwen/settings.json"] });
+    const alt = spawnSync("qwen", ["mcp", "list"], {
+      encoding: "utf8", env: { ...process.env, HOME: "/tmp/empty-home", QWEN_HOME: "/tmp/alt-qwen" },
+    });
+    paths = alt.status === 0 && alt.stdout.includes("check-server: node check-server.mjs");
+  }
+  mkdirSync("work", { recursive: true });
+  writeFileSync("work/probe.txt", "file-read-marker");
+  const turns: string[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    turns.push(body);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (turns.length === 1) {
+      res.write("data: " + JSON.stringify({
+        id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "preserved-model",
+        choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: {
+          name: "read_file", arguments: JSON.stringify({ file_path: "/home/node/work/probe.txt" }),
+        } }] }, finish_reason: null }],
+      }) + "\n\n");
+      res.write("data: " + JSON.stringify({
+        id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "preserved-model",
+        choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+      }) + "\n\n");
+      res.end("data: [DONE]\n\n");
+    } else {
+      res.write("data: " + JSON.stringify({
+        id: "chatcmpl-2", object: "chat.completion.chunk", created: 1, model: "preserved-model",
+        choices: [{ index: 0, delta: { role: "assistant", content: "done" }, finish_reason: "stop" }],
+      }) + "\n\n");
+      res.end("data: [DONE]\n\n");
+    }
+  });
+  server.listen(3111, "127.0.0.1");
+  await once(server, "listening");
+  const child = spawn("qwen", [
+    "-p", "/check-command sample", "--auth-type", "openai",
+    "--openai-base-url", "http://127.0.0.1:3111/v1", "--openai-api-key", "fixture",
+  ], { cwd: "work", stdio: "ignore" });
+  const [code] = await once(child, "exit");
+  server.close();
+  const [first, second] = turns;
+  if (!first || code !== 0 || !second?.includes("file-read-marker")) throw new Error("Missing Qwen model turn");
+  return {
+    mcp: mcpRun.stdout.includes("check-server: node check-server.mjs"),
     hooks: existsSync("/tmp/canonfig-hook-ran"),
+    paths,
+    instructions: first.includes("check-instructions"),
+    rules: first.includes("check-rule"),
+    commands: first.includes("command-triggered"),
+    preservation: first.includes("preserved-model"),
+  };
+}
+
+async function discoverOmp() {
+  const base = "/usr/local/install/global/node_modules/@oh-my-pi/pi-coding-agent/src";
+  const omp = await import(base + "/index.ts");
+  const cap = await import(base + "/capability/index.ts");
+  await import(base + "/discovery/index.ts");
+  const home = "/home/node";
+  const agentDir: string = omp.getAgentDir();
+  const contextFiles: Array<{ content: string }> = await omp.discoverContextFiles("/tmp", home);
+  const rules: { items: Array<{ name: string }> } = await cap.loadCapability("rules", { cwd: "/tmp", home });
+  const skills: { skills: Array<{ name: string }> } = await omp.discoverSkills("/tmp", home);
+  const agents: { items?: Array<{ name: string }>; agents?: Array<{ name: string }> } = await omp.discoverAgents("/tmp", home);
+  const commands: Array<{ name: string; content: string }> = await omp.discoverSlashCommands("/tmp", home);
+  const mcps: { items: Array<{ name: string; args?: string[] }> } = await cap.loadCapability("mcps", { cwd: "/tmp", home });
+  const ext: { extensions: Array<{ path: string; handlers: Map<string, unknown> }>; errors: unknown[] } =
+    await omp.discoverAndLoadExtensions([], "/tmp", agentDir);
+  const settings = await omp.Settings.init({ cwd: "/tmp", agentDir });
+  const globalSettings = settings.getGlobalSettings();
+  const agentList = agents.items ?? agents.agents ?? [];
+  return {
+    paths: Object.hasOwn(files, agentDir.slice("/home/node/".length) + "/AGENTS.md"),
+    instructions: contextFiles.some(file => file.content.includes("check-instructions")),
+    rules: rules.items.some(rule => rule.name === "check-rule"),
+    skills: skills.skills.some(skill => skill.name === "check-skill"),
+    agents: agentList.some(agent => agent.name === "check-agent"),
+    commands: commands.some(cmd => cmd.name === "check-command" && cmd.content.includes("command-triggered")),
+    hooks: ext.errors.length === 0 && ext.extensions.some(item => item.path.endsWith("/extensions/canonfig.ts") && item.handlers.has("tool_result")),
+    mcp: mcps.items.some(server => server.name === "check-server" && server.args?.includes("check-server.mjs") === true),
+    settings: globalSettings.hideThinkingBlock === true,
+    preservation: globalSettings.defaultThinkingLevel === "low",
+  };
+}
+
+function discoverGrok() {
+  mkdirSync("work", { recursive: true });
+  const inspect = JSON.parse(execFileSync("grok", ["inspect", "--json"], { cwd: "work", encoding: "utf8" }));
+  const mcpList = execFileSync("grok", ["mcp", "list"], { cwd: "work", encoding: "utf8" });
+  let altOk = false;
+  if (files[".grok/config.toml"]) {
+    writeAlt("/tmp/alt-grok", { "config.toml": files[".grok/config.toml"] });
+    const alt = spawnSync("grok", ["inspect", "--json"], {
+      cwd: "work", encoding: "utf8", env: { ...process.env, HOME: "/tmp/empty-home", GROK_HOME: "/tmp/alt-grok" },
+    });
+    if (alt.status === 0) {
+      const altJson = JSON.parse(alt.stdout);
+      altOk = altJson.configSources?.layers?.some((layer: { path: string }) => layer.path === "/tmp/alt-grok/config.toml") === true;
+    }
+  }
+  const hasAgentsMd = inspect.projectInstructions?.some((item: { path: string }) => item.path === "/home/node/.grok/AGENTS.md") === true;
+  const agentsText = existsSync("/home/node/.grok/AGENTS.md") ? readFileSync("/home/node/.grok/AGENTS.md", "utf8") : "";
+  const noWarnings = !inspect.configWarnings?.length;
+  const compatCell = (vendor: string) => inspect.externalCompat?.cells?.some(
+    (cell: { vendor: string; surface: string; enabled: boolean; source: string }) =>
+      cell.vendor === vendor && cell.surface === "skills" && cell.enabled === false && cell.source === "config",
+  ) === true;
+  return {
+    paths: inspect.configSources?.layers?.some((layer: { path: string }) => layer.path === "/home/node/.grok/config.toml") === true && altOk,
+    instructions: hasAgentsMd && agentsText.includes("check-instructions"),
+    rules: hasAgentsMd && agentsText.includes("check-rule"),
+    skills: inspect.skills?.some((skill: { name: string }) => skill.name === "check-skill") === true,
+    commands: inspect.skills?.some((skill: { name: string; source?: { path?: string } }) =>
+      skill.name === "check-command" && skill.source?.path?.endsWith("/commands/check-command.md")) === true,
+    agents: inspect.agents?.some((agent: { name: string; description?: string }) =>
+      agent.name === "check-agent" && agent.description?.includes("agent-discovered")) === true,
+    hooks: inspect.hooks?.some((hook: { event: string; hookType: string }) =>
+      hook.event === "post_tool_use" && hook.hookType === "command") === true,
+    mcp: inspect.mcpServers?.some((server: { name: string }) => server.name === "check-server") === true &&
+      mcpList.includes("check-server: node check-server.mjs"),
+    settings: noWarnings && compatCell("claude"),
+    preservation: noWarnings && compatCell("cursor"),
+  };
+}
+
+function discoverCopilot() {
+  const instr = execFileSync("copilot", ["instruction", "list"], { encoding: "utf8" });
+  const skills = execFileSync("copilot", ["skill", "list"], { encoding: "utf8" });
+  const mcp = execFileSync("copilot", ["mcp", "get", "check-server"], { encoding: "utf8" });
+  const cfg = JSON.parse(execFileSync("copilot", ["config", "--list", "--json"], { encoding: "utf8" }));
+  let altOk = false;
+  if (files[".copilot/copilot-instructions.md"]) {
+    writeAlt("/tmp/alt-copilot", { "copilot-instructions.md": files[".copilot/copilot-instructions.md"] });
+    const alt = spawnSync("copilot", ["instruction", "list"], {
+      encoding: "utf8", env: { ...process.env, HOME: "/tmp/empty-home", COPILOT_HOME: "/tmp/alt-copilot" },
+    });
+    altOk = alt.status === 0 && alt.stdout.includes("/tmp/alt-copilot/copilot-instructions.md");
+  }
+  return {
+    paths: instr.includes("/home/node/.copilot/copilot-instructions.md") && altOk,
+    instructions: instr.includes("/home/node/.copilot/copilot-instructions.md"),
+    rules: instr.includes("check-rule.instructions.md"),
+    skills: skills.includes("check-skill"),
+    commands: skills.includes("check-command"),
+    mcp: mcp.includes("check-server.mjs"),
+    settings: cfg.banner === "never",
+    preservation: cfg.theme === "dim",
   };
 }
 
@@ -82,19 +273,41 @@ console.log(JSON.stringify(extension ? await behavior() : await discover()));
 
 async function discover() {
   if (id === "pi") {
-    const modulePath = "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/index.js";
-    const pi = await import(modulePath);
-    const loader = new pi.DefaultResourceLoader({ cwd: "/tmp", agentDir: pi.getAgentDir(), noExtensions: true });
+    const root = "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist";
+    const pi = await import(root + "/index.js");
+    const mcpMod = await import(root + "/core/mcp-servers.js");
+    const agentDir: string = pi.getAgentDir();
+    const loader = new pi.DefaultResourceLoader({ cwd: "/tmp", agentDir, noExtensions: false });
     await loader.reload();
+    const agentsFiles: Array<{ content: string }> = loader.getAgentsFiles().agentsFiles;
+    const ext = loader.getExtensions();
+    const sm = pi.SettingsManager.create("/tmp", agentDir);
+    const globalSettings = sm.getGlobalSettings();
+    const mcpPath = agentDir + "/mcp.json";
+    let mcpOk = false;
+    if (existsSync(mcpPath)) {
+      const parsed = JSON.parse(readFileSync(mcpPath, "utf8"));
+      const validated = mcpMod.validateMcpServerConfig("check-server", parsed.mcpServers?.["check-server"]);
+      mcpOk = Array.isArray(validated?.args) && validated.args.includes("check-server.mjs");
+    }
     return {
-      instructions: loader.getAgentsFiles().agentsFiles.some((file: { content: string }) => file.content.includes("check-instructions")),
+      instructions: agentsFiles.some(file => file.content.includes("check-instructions")),
+      rules: agentsFiles.some(file => file.content.includes("check-rule")),
       skills: loader.getSkills().skills.some((skill: { name: string }) => skill.name === "check-skill"),
       commands: loader.getPrompts().prompts.some((prompt: { content: string }) => prompt.content.includes("command-triggered")),
-      paths: Object.hasOwn(files, pi.getAgentDir().slice("/home/node/".length) + "/AGENTS.md"),
+      hooks: ext.errors.length === 0 && ext.extensions.some((item: { path: string; handlers: Map<string, unknown> }) =>
+        item.path.endsWith("/extensions/canonfig.ts") && item.handlers.has("tool_result")),
+      mcp: mcpOk,
+      settings: globalSettings.defaultModel === "check-model",
+      preservation: globalSettings.theme === "dark",
+      paths: Object.hasOwn(files, agentDir.slice("/home/node/".length) + "/AGENTS.md"),
     };
   }
-  const qwen = id === "qwen";
-  const configRun = spawnSync(id!, qwen ? ["mcp", "list"] : ["debug", "config"], { encoding: "utf8" });
+  if (id === "qwen") return discoverQwen();
+  if (id === "oh-my-pi") return discoverOmp();
+  if (id === "grok-build") return discoverGrok();
+  if (id === "copilot-cli") return discoverCopilot();
+  const configRun = spawnSync(id!, ["debug", "config"], { encoding: "utf8" });
   if (configRun.error) throw configRun.error;
   if (configRun.status !== 0) {
     // A config rejection blocks the other reads. Only the named feature can qualify for repair.
@@ -103,7 +316,6 @@ async function discover() {
       /\bmcp(?:Servers)?\.check-server\b/.test(diagnostic)) return { mcp: false };
     throw new Error(diagnostic.slice(0, 400));
   }
-  if (qwen) return { mcp: configRun.stdout.includes("check-server: node check-server.mjs") };
   const debug = (what: string) => execFileSync(id!, ["debug", what], { encoding: "utf8" });
   const config = JSON.parse(configRun.stdout);
   return {
@@ -112,5 +324,7 @@ async function discover() {
     commands: config.command?.["check-command"]?.template?.includes("command-triggered") === true,
     skills: JSON.parse(debug("skill")).some((skill: { name: string }) => skill.name === "check-skill"),
     mcp: config.mcp?.["check-server"]?.command?.includes("check-server.mjs") === true,
+    settings: config.model === "openai/check-model",
+    preservation: config.username === "canonfig-keep",
   };
 }

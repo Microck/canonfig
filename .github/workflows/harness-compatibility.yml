@@ -14,7 +14,7 @@ jobs:
   monitor:
     if: github.repository == 'Microck/canonfig' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:

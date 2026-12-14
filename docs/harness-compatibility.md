@@ -2,7 +2,7 @@
 
 A release or documentation change is a reason to check a harness. It does not prove that sync broke.
 
-The scheduled check follows each adapter's documentation links and compares two stable Linux releases for six harnesses. Each CLI runs without external network access in a disposable home. The monitor also fingerprints configuration and discovery code in the Codex, Qwen, Pi, Oh My Pi, Hermes, OpenCode, Kilo and Kimi repositories. Source changes alone never trigger repairs.
+The scheduled check follows each adapter's documentation links and compares two stable Linux releases for nine harnesses. Each CLI runs without external network access in a disposable home. The monitor also fingerprints configuration and discovery code in the Codex, Qwen, Pi, Oh My Pi, Hermes, OpenCode, Kilo and Kimi repositories. Source changes alone never trigger repairs.
 
 Only a working previous version and a reproducible rejection by the current version qualify for repair. The current CLI must also pass the same check with a known-good native fixture. An installation failure, timeout, or change to the inspection command needs investigation. A passing MCP check says nothing about other surfaces.
 
@@ -44,16 +44,19 @@ The Agent Skills reference validator reads projected skill metadata, including c
 
 | Harness | Checks on both releases |
 | --- | --- |
-| Codex | MCP lookup, instructions and agent description in the model request |
-| Claude Code | MCP lookup, instructions, skill and agent descriptions, slash command expansion, conditional rule and hook execution |
-| OpenCode and Kilo | Config directory, agent prompt, command template, skill discovery and MCP argument through native debug commands |
-| Pi | Agent directory, instructions, skill and prompt template through Pi's resource loader |
-| Qwen | MCP argument from the CLI server list |
+| Codex | MCP lookup, `CODEX_HOME` path override, preserved `model`, instructions, translated rule link and agent description in the model request |
+| Claude Code | MCP lookup, `CLAUDE_CONFIG_DIR` path override, instructions, skill and agent descriptions, slash command expansion, conditional rule, hook execution and preserved `env` |
+| OpenCode and Kilo | Config directory, agent prompt, command template, skill discovery, MCP argument, projected `model` and preserved `username` through native debug commands |
+| Pi | Agent directory, instructions, translated rule link, skill, prompt template, extension loading, MCP schema validation, projected `defaultModel` and preserved `theme` through Pi's modules |
+| Qwen | MCP argument and `QWEN_HOME` path override, plus instructions, translated rule link, slash command expansion, hook execution and preserved `model.name` against a loopback endpoint |
+| Oh My Pi | Agent directory, instructions, rules, skill, agent, slash command, extension loading, MCP config, projected `hideThinkingBlock` and preserved `defaultThinkingLevel` through Oh My Pi's Bun modules |
+| Grok Build | Config path and `GROK_HOME` override, instructions, translated rule link, skill, command, agent, hook, MCP server, projected and preserved `[compat]` settings with zero warnings through `grok inspect --json` and `grok mcp list` |
+| GitHub Copilot CLI | Instructions, conditional rules, skill and translated command discovery, MCP argument, `COPILOT_HOME` path override, projected `banner` and preserved `theme` through Copilot CLI commands |
 
-The remaining harnesses have no versioned reader in this job. A listed agent or skill proves discovery only. Translated rule indexes, extensions, desktop-only behavior and settings without a matching reader still need separate verification. The OpenCode and Kilo readers omit plugins and remove the unrelated test key before loading the strict config.
+The remaining harnesses have no versioned Linux reader in this job (Cursor, Devin and Antigravity are desktop or cloud products; Kimi's legacy PyPI CLI is deprecated; Amp uses non-semver versions; Factory Droid and Hermes are not yet packaged in this runner). A listed agent, hook or skill proves discovery only. Desktop-only behavior, OpenCode/Kilo plugin execution and instructions, Qwen agent discovery, and Copilot CLI agents/hooks still need separate verification. The OpenCode and Kilo readers omit plugins during `debug config`.
 
 ## What the checks prove
 
-The local preservation check runs two real syncs against SQLite in a disposable Linux home. It checks an unrelated key and compares the resulting config bytes. This tests Canonfig alone. Schema checks validate file structure, native checks inspect the harness's own discovery output, and behavioral checks inspect what the harness sends to a loopback model endpoint or executes locally. Missing readers remain visible.
+The local preservation check runs two real syncs against SQLite in a disposable Linux home. It checks an unrelated key and compares the resulting config bytes. For the nine native harnesses, preservation is also verified independently by reading the preserved key back through the harness itself (or observing its effect in the model request or hook environment). Schema checks validate file structure, native checks inspect the harness's own discovery output, and behavioral checks inspect what the harness sends to a loopback model endpoint or executes locally. Missing readers remain visible.
 
-The behavioral checks use synthetic files and no external network. Claude Code reads a TypeScript file and a Python file in separate containers. The rule must appear only after the TypeScript read. A marker file records hook execution. Codex and Claude Code send their instructions to the local endpoint. Changes to tracked upstream source files only appear in the report.
+The behavioral checks use synthetic files and no external network. Claude Code reads a TypeScript file and a Python file in separate containers. The rule must appear only after the TypeScript read. A marker file records hook execution and the preserved environment variable. Codex, Claude Code and Qwen send their instructions to the local endpoint. Changes to tracked upstream source files only appear in the report.

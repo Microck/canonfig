@@ -23,7 +23,7 @@ jobs:
   prepare:
     if: github.repository == 'Microck/canonfig' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -63,10 +63,10 @@ jobs:
           version=$(node -p "require('./package.json').version")
           test "$(git rev-parse HEAD^)" = "$(git rev-parse "v$version^{commit}")"
           files=$(git diff --name-only HEAD^ HEAD)
-          test "$(grep -Ec '^src/projection/adapters/(claude|codex|pi|opencode|kilo|qwen)\.ts$' <<< "$files")" = 1
+          test "$(grep -Ec '^src/projection/adapters/(claude|codex|pi|opencode|kilo|qwen|omp|grok|copilot)\.ts$' <<< "$files")" = 1
           grep -qx 'CHANGELOG.md' <<< "$files"
           grep -q '^tests/.*\.test\.ts$' <<< "$files"
-          if grep -Ev '^(src/projection/adapters/(claude|codex|pi|opencode|kilo|qwen)\.ts|tests/.*\.test\.ts|CHANGELOG\.md)$' <<< "$files"; then exit 1; fi
+          if grep -Ev '^(src/projection/adapters/(claude|codex|pi|opencode|kilo|qwen|omp|grok|copilot)\.ts|tests/.*\.test\.ts|CHANGELOG\.md)$' <<< "$files"; then exit 1; fi
       - run: npm ci --ignore-scripts
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:

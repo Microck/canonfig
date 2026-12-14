@@ -10,9 +10,7 @@ import { isNativeTarget, packages, probe, type NativeTarget, type Verdict } from
 type ReleaseSources = Partial<Record<TargetId, string>>;
 const npmSources = {
   cursor: undefined, devin: undefined, antigravity: undefined, hermes: undefined, kimi: undefined,
-  ...packages, amp: "@sourcegraph/amp",
-  "oh-my-pi": "@oh-my-pi/pi-coding-agent", "factory-droid": "@factory/cli",
-  "copilot-cli": "@github/copilot", "grok-build": "@xai-official/grok",
+  ...packages, amp: "@sourcegraph/amp", "factory-droid": "@factory/cli",
 } satisfies ReleaseSources;
 
 
@@ -98,14 +96,14 @@ async function monitor() {
     }));
     lines.push(...observations.filter((line): line is string => !!line));
     if (observations.every(line => line?.startsWith("- Unavailable"))) failed = true;
-    const { rows, mcpPath } = await checkSurfaces(adapter, true);
+    const { rows, mcpPath, settingsPath } = await checkSurfaces(adapter, true);
     coverage[id] = rows;
     for (const row of rows) row.level = row.upstream === "unverifiable" ? "local" : "schema";
     const preservation = rows.find(row => row.feature === "preservation")!;
     let files;
     try {
       if (!mcpPath) throw new Error("Missing MCP destination");
-      files = await syncFixture(adapter, mcpPath);
+      files = await syncFixture(adapter, mcpPath, settingsPath);
       preservation.detail += " · two converged syncs, identical MCP config and preserved local key";
     } catch (error) {
       preservation.local = "failed";
@@ -126,7 +124,9 @@ async function monitor() {
           if (row.local === "verified" && confirmed(priorVerdict, verdict)) regressions.push({ id, feature, previous, latest });
           if (priorVerdict !== "pass" || verdict !== "pass") failed = true;
           if (row.upstream === "failed" || verdict === "inconclusive") continue;
-          row.level = (id === "codex" || id === "claude-code") && feature !== "mcp" ? "behavioral" : "native";
+          const behavioral = ((id === "codex" || id === "claude-code") && feature !== "mcp") ||
+            (id === "qwen" && ["instructions", "rules", "commands", "hooks", "preservation"].includes(feature));
+          row.level = behavioral ? "behavioral" : "native";
           row.upstream = verdict === "pass" ? "verified" : "failed";
         }
       } catch (error) {

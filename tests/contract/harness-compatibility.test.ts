@@ -56,18 +56,32 @@ it("distinguishes invalid settings from keys a schema does not describe", () => 
 
 it("limits repair requests to features with controlled probes", () => {
   expect(repairRequest("claude-code", "1.0.0", "1.0.1", "rules").title).toContain("rules");
-  expect(() => repairRequest("codex", "1.0.0", "1.0.1", "rules")).toThrow("Invalid regression evidence");
+  expect(repairRequest("grok-build", "1.0.0", "1.0.1", "hooks").title).toContain("hooks");
+  expect(repairRequest("oh-my-pi", "1.0.0", "1.0.1", "rules").title).toContain("rules");
+  expect(() => repairRequest("opencode", "1.0.0", "1.0.1", "hooks")).toThrow("Invalid regression evidence");
 });
 
 it("keeps the seeded config inside the disposable home", async () => {
   await expect(syncFixture(adapterFor("codex"), "../config.toml")).rejects.toThrow("outside fixture home");
+  await expect(syncFixture(adapterFor("claude-code"), ".claude.json", "../settings.json")).rejects.toThrow("outside fixture home");
 });
 
 it("reads back the projected Claude files after two real syncs", async () => {
-  const files = await syncFixture(adapterFor("claude-code"), ".claude.json");
+  const files = await syncFixture(adapterFor("claude-code"), ".claude.json", ".claude/settings.json");
   expect(JSON.parse(files[".claude.json"]!)).toMatchObject({
     local_key: "keep", mcpServers: { "check-server": { args: ["check-server.mjs"] } },
   });
+  expect(JSON.parse(files[".claude/settings.json"]!)).toMatchObject({
+    env: { CANONFIG_PRESERVED: "keep" },
+  });
   expect(files[".claude/settings.json"]).toContain("/home/node/.canonfig/.runtime/hook-runner");
   expect(Object.keys(files).some(path => path.includes("state.sqlite"))).toBe(false);
+});
+
+it("handles separate settings paths on harnesses without a native seed", async () => {
+  const adapter = adapterFor("factory-droid");
+  const { mcpPath, settingsPath } = await checkSurfaces(adapter);
+  expect(mcpPath).toBeTruthy();
+  expect(settingsPath).toBeTruthy();
+  await expect(syncFixture(adapter, mcpPath!, settingsPath)).resolves.toEqual({});
 });
