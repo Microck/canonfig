@@ -5,7 +5,7 @@ import { adapterFor, BUILTIN_ADAPTERS } from "../../src/projection/adapters/inde
 import { checkSurfaces } from "../../tools/compatibility/surfaces.ts";
 import { patchVersion } from "../../tools/compatibility/patch.ts";
 import { expect, it } from "vitest";
-import { confirmed, stablePair } from "../../tools/compatibility/monitor.ts";
+import { confirmed, stableGithubPair, stablePair } from "../../tools/compatibility/monitor.ts";
 import { fixture } from "../../tools/compatibility/probe.ts";
 import { repairRequest } from "../../tools/compatibility/repair.ts";
 
@@ -14,6 +14,12 @@ it("compares the stable predecessor with the release tagged latest", () => {
     .toEqual(["1.9.9", "1.10.0"]);
   expect(stablePair(["0.0.1797242262-g03eae9", "0.0.1797249645-g0a715d", "0.0.1797264054-g4f961c"], "0.0.1797264054-g4f961c"))
     .toEqual(["0.0.1797249645-g0a715d", "0.0.1797264054-g4f961c"]);
+  expect(stableGithubPair([
+    { tag_name: "v1.1.0", prerelease: true, draft: false },
+    { tag_name: "v1.0.5", prerelease: false, draft: true },
+    { tag_name: "v1.0.4", prerelease: false, draft: false },
+    { tag_name: "v1.0.3", prerelease: false, draft: false },
+  ], "v1.0.4")).toEqual(["1.0.3", "1.0.4"]);
   expect(() => stablePair(["1.0.0"], "1.0.0")).toThrow("Missing stable release pair");
 });
 

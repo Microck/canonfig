@@ -50,14 +50,28 @@ async function retrieve(url: string) {
   return response;
 }
 
+export function stableGithubPair(
+  releases: ReadonlyArray<{ readonly tag_name: string; readonly prerelease: boolean; readonly draft: boolean }>,
+  latestTag: string,
+) {
+  const stable = releases
+    .filter(item => !item.draft && !item.prerelease && /^v\d+\.\d+\.\d+$/.test(item.tag_name))
+    .map(item => item.tag_name.slice(1));
+  if (!/^v\d+\.\d+\.\d+$/.test(latestTag)) throw new Error("Missing stable release pair");
+  return stablePair(stable, latestTag.slice(1));
+}
+
 async function versions(id: NativeTarget) {
   if (id === "hermes") {
-    const releases = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ tag_name: Schema.String })))(
-      await (await retrieve("https://api.github.com/repos/NousResearch/hermes-agent/releases?per_page=30")).json(),
+    const releaseSchema = Schema.Struct({ tag_name: Schema.String, prerelease: Schema.Boolean, draft: Schema.Boolean });
+    const [releases, latest] = await Promise.all([
+      retrieve("https://api.github.com/repos/NousResearch/hermes-agent/releases?per_page=30").then(res => res.json()),
+      retrieve("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest").then(res => res.json()),
+    ]);
+    return stableGithubPair(
+      Schema.decodeUnknownSync(Schema.Array(releaseSchema))(releases),
+      Schema.decodeUnknownSync(releaseSchema)(latest).tag_name,
     );
-    const stable = releases.map(item => item.tag_name).filter(tag => /^v\d+\.\d+\.\d+$/.test(tag)).map(tag => tag.slice(1));
-    if (stable.length < 2) throw new Error("Missing stable release pair");
-    return stablePair(stable, stable[0]!);
   }
   const metadata = Schema.decodeUnknownSync(Schema.Struct({
     versions: Schema.Record(Schema.String, Schema.Unknown),

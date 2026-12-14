@@ -111,6 +111,7 @@ RUN apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
 WORKDIR /home/node
 USER node
 ENV PATH="/home/node/.local/bin:/home/node/.kimi-code/bin:$PATH"
+ARG LIVE_RUN=${Date.now()}
 RUN ${installer}
 `);
 }
