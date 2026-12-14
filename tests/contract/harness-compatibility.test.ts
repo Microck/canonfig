@@ -1,3 +1,4 @@
+import { syncFixture } from "../../tools/compatibility/sync.ts";
 import { Ajv } from "ajv";
 import { schemaEvidence } from "../../tools/compatibility/references.ts";
 import { adapterFor, BUILTIN_ADAPTERS } from "../../src/projection/adapters/index.ts";
@@ -20,7 +21,7 @@ it("only submits a reproducible new rejection for repair", () => {
   expect(confirmed("rejected", "rejected")).toBe(false);
   expect(confirmed("pass", "inconclusive")).toBe(false);
   expect(confirmed("pass", "pass")).toBe(false);
-  expect(() => repairRequest("unknown", "1.0.0", "1.0.1")).toThrow("Invalid regression evidence");
+  expect(() => repairRequest("unknown", "1.0.0", "1.0.1", "mcp")).toThrow("Invalid regression evidence");
 });
 
 it.each(["codex", "claude-code"] as const)("projects the marker into the native %s config", id => {
@@ -35,7 +36,8 @@ it("requires release notes before incrementing the patch version", () => {
 });
 
 it.each(BUILTIN_ADAPTERS.map(adapter => [adapter.descriptor.id] as const))("checks every declared %s surface", async id => {
-  const rows = await checkSurfaces(adapterFor(id));
+  const { rows, mcpPath } = await checkSurfaces(adapterFor(id));
+  expect(mcpPath).toBeTruthy();
   const features = Object.entries(adapterFor(id).descriptor.capabilities)
     .filter(([, level]) => level !== "unsupported").map(([name]) => name);
   expect(rows.map(row => row.feature)).toEqual(expect.arrayContaining([...features, "paths", "preservation"]));
@@ -50,4 +52,22 @@ it("distinguishes invalid settings from keys a schema does not describe", () => 
   expect(schemaEvidence(validate, keys, { model: false }, "vendor")).toBe("failed");
   expect(schemaEvidence(validate, keys, { hooks: [] }, "community")).toBe("unverifiable");
   expect(schemaEvidence(validate, keys, { hooks: [] }, "vendor")).toBe("failed");
+});
+
+it("limits repair requests to features with controlled probes", () => {
+  expect(repairRequest("claude-code", "1.0.0", "1.0.1", "rules").title).toContain("rules");
+  expect(() => repairRequest("codex", "1.0.0", "1.0.1", "rules")).toThrow("Invalid regression evidence");
+});
+
+it("keeps the seeded config inside the disposable home", async () => {
+  await expect(syncFixture(adapterFor("codex"), "../config.toml")).rejects.toThrow("outside fixture home");
+});
+
+it("reads back the projected Claude files after two real syncs", async () => {
+  const files = await syncFixture(adapterFor("claude-code"), ".claude.json");
+  expect(JSON.parse(files[".claude.json"]!)).toMatchObject({
+    local_key: "keep", mcpServers: { "check-server": { args: ["check-server.mjs"] } },
+  });
+  expect(files[".claude/settings.json"]).toContain("/home/node/.canonfig/.runtime/hook-runner");
+  expect(Object.keys(files).some(path => path.includes("state.sqlite"))).toBe(false);
 });

@@ -6,14 +6,28 @@ const api = (path: string, body: string, token = process.env.GH_TOKEN) => execFi
   ["api", "repos/" + repo + path, "--input", "-"],
   { encoding: "utf8", input: body, env: { ...process.env, GH_TOKEN: token } });
 
-export function repairRequest(id: string, previous: string, latest: string) {
-  if (!["codex", "claude-code"].includes(id) || ![previous, latest].every(v => /^\d+\.\d+\.\d+$/.test(v))) {
+export const controlled = {
+  opencode: ["agents", "commands", "skills", "paths", "mcp"],
+  kilo: ["agents", "commands", "skills", "paths", "mcp"],
+  pi: ["paths", "instructions", "skills", "commands"],
+  qwen: ["mcp"],
+  codex: ["mcp", "instructions", "agents"],
+  "claude-code": ["mcp", "instructions", "rules", "agents", "commands", "skills", "hooks"],
+};
+
+export function hasControl(id: string): id is keyof typeof controlled {
+  return Object.hasOwn(controlled, id);
+}
+
+export function repairRequest(id: string, previous: string, latest: string, feature: string) {
+  if (!hasControl(id) || !controlled[id].includes(feature) ||
+    ![previous, latest].every(v => String(v) === v && /^\d+\.\d+\.\d+$/.test(v))) {
     throw new Error("Invalid regression evidence");
   }
   return {
-    title: `[compatibility] ${id} rejected projected MCP configuration in ${latest}`,
+    title: `[compatibility] ${id} rejected projected ${feature === "mcp" ? "MCP configuration" : feature} in ${latest}`,
     body: [
-      `The native MCP check passed on ${previous}. It failed twice on ${latest}, which could read its own configuration.`,
+      `The native ${feature} check passed on ${previous}. It failed twice on ${latest}, which passed an independent control.`,
       `[Check report](https://github.com/${repo}/actions/runs/${process.env.GITHUB_RUN_ID})`,
       `Reproduce with node --import tsx tools/compatibility/probe.ts ${id} ${previous} ${latest}.`,
       "Identify the upstream change. Add a failing test, fix only this adapter and add an Unreleased changelog entry. Verify both versions, preservation of local settings and a second sync. Leave ownership, authentication, workflows and release files alone. If this requires a migration or a broader change, explain why and stop.",
@@ -22,8 +36,8 @@ export function repairRequest(id: string, previous: string, latest: string) {
 }
 
 if (import.meta.main) {
-  for (const { id, previous, latest } of JSON.parse(readFileSync("regressions.json", "utf8"))) {
-    const request = repairRequest(id, previous, latest);
+  for (const { id, previous, latest, feature } of JSON.parse(readFileSync("regressions.json", "utf8"))) {
+    const request = repairRequest(id, previous, latest, feature);
     const existing = execFileSync("gh", ["api", "--paginate", `repos/${repo}/issues?state=all&creator=github-actions%5Bbot%5D&per_page=100`,
       "--jq", ` .[] | select(.title == "${request.title}") | [.number, .state, (.assignees | length)] | @tsv`], { encoding: "utf8" });
     const [number, state, count] = existing.trim().split("\t");
