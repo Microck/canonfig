@@ -59,12 +59,12 @@ import {
 } from "./kit";
 import { Column, ConfirmDialog } from "./settings";
 import { EnrollmentOnboarding } from "@/onboarding/enrollment-controller";
-import { followerScheduleKey, secretsRefreshKey } from "./shared-keys";
+import { followerScheduleKey, preservationKey, secretsRefreshKey } from "./shared-keys";
 import { ScheduleFields, nextCheck, scheduleError, type Schedule } from "./schedule";
 import { FollowerOperationEvidence, TunnelEvidence } from "./follower-evidence";
 import { LocalAuthoringEditor } from "./follower-authoring";
 import { record, text } from "./live/follower";
-import { LocalPreservationControls, type PreservationPreferences } from "./local-preservation";
+import { LocalPreservationControls } from "./local-preservation";
 export { FollowerOperationEvidence } from "./follower-evidence";
 import { TunnelConfigure, useTunnelConfigureDraft } from "./tunnel-configure";
 
@@ -86,7 +86,7 @@ const DEFAULT_TIME = "09:00";
  * that settle them are `ws.later`, which the workspace cancels when the role changes.
  */
 const checkingKey = sharedKey(false);
-const preservationKey = sharedKey<PreservationPreferences>({ excludeSkills: [], preserveMcp: false });
+
 /**
  * Why this machine can't sync right now, or null. `stopped`: Stop syncing ended it, which blocks
  * every sync action (apply, checking, recovery, schedule, secrets).

@@ -16,10 +16,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { AnimatedNumber, Hint, Mono, StateLabel, StatusMark, Term } from "@/shared/shared";
 import { DEMO, PLAIN, SECRETS_GROUP, type Follower, type MachineHealthView } from "@/shared/metadata";
 import { CHECK_LABEL, probeResult } from "./administration-types";
-import { SOURCE_ID } from "@/shared/machine-map/model";
+import { fromPublishedLook, resolveLook, SOURCE_ID, useMapStore } from "@/shared/machine-map/model";
 import { shq } from "@/shared/shell";
 import { useWorkspace, type Invitation } from "./store";
 import { ErrorNotice } from "../live/session";
+import { FollowerOperationEvidence } from "./follower-evidence";
 import { requestError } from "./live/resource";
 import type { GuiRequestError } from "../gui-client";
 import type { GuiInvitationDownload } from "../../../src/gui/contract/enrollment";
@@ -141,7 +142,22 @@ function SourceMachinesView() {
   const colsMin = current ? COLS_NARROW_MIN : COLS_MIN;
   const upToDate = ws.followers.filter((f) => f.state === "converged" && f.revision === ws.latest).length;
   const map = ws.machinesMode === "map";
+  const mapStoreState = useMapStore();
   const [customizeId, setCustomizeId] = useState<string | null>(null);
+  const [activeMachineId, setActiveMachineId] = useState<string | null>(null);
+  const effectiveActiveId = map ? activeMachineId : null;
+  const activeMachineName =
+    effectiveActiveId === null
+      ? null
+      : effectiveActiveId === SOURCE_ID
+        ? resolveLook(SOURCE_ID, ws.sourceMachine.hostname, ws.sourceMachine.platform, {
+            ...fromPublishedLook(ws.sourceMachine.look),
+            ...mapStoreState.looks[SOURCE_ID],
+          }).name
+        : (() => {
+            const f = ws.followers.find((x) => x.id === effectiveActiveId);
+            return f ? resolveLook(f.id, f.name, f.platform, mapStoreState.looks[f.id]).name : null;
+          })();
   const close = () => setSelected(null);
   // "Customize look" lives on the map, so the list switches to it first.
   const customize = (id: string) => {
@@ -159,7 +175,21 @@ function SourceMachinesView() {
   return (
     <>
       <PageHeader
-        crumbs={["Machines"]}
+        crumbs={
+          activeMachineName
+            ? [
+                <button
+                  key="machines-root"
+                  type="button"
+                  onClick={() => setActiveMachineId(null)}
+                  className="-my-2 inline-flex min-h-10 cursor-pointer items-center px-1 underline-offset-4 pointer-coarse:min-h-11 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                >
+                  Machines
+                </button>,
+                activeMachineName,
+              ]
+            : ["Machines"]
+        }
         actions={
           <Button size="sm" variant="primary" onClick={() => ws.setInviteOpen(true)} data-tour="machines-add">
             Add machine
@@ -185,6 +215,16 @@ function SourceMachinesView() {
       <Body page={ws.machinesMode} detail={detail}>
         {map ? (
           <div data-tour="machine-map" className="flex h-full flex-col">
+            {ws.profileLive?.error && (
+              <div className="shrink-0 border-b border-border px-[18px] py-3">
+                <ErrorNotice error={ws.profileLive.error} />
+              </div>
+            )}
+            {(ws.followerLive?.operationName === "Restore backup" || ws.followerLive?.command.kind === "ObservationLost") && (
+              <div className="shrink-0 border-b border-border">
+                <FollowerOperationEvidence />
+              </div>
+            )}
             <MachineMap
               role="source"
               followers={ws.followers}
@@ -195,6 +235,8 @@ function SourceMachinesView() {
               onInvite={() => ws.setInviteOpen(true)}
               customizeId={customizeId}
               onCustomizeChange={setCustomizeId}
+              activeMachineId={effectiveActiveId}
+              onActiveMachineChange={setActiveMachineId}
               className="min-h-0 flex-1"
             />
             <Invitations />
@@ -318,16 +360,47 @@ function Invitations() {
 function FollowerMachinesView() {
   const ws = useWorkspace();
   const map = ws.machinesMode === "map";
+  const mapStoreState = useMapStore();
   const [joining, setJoining] = useState(false);
   const [customizeId, setCustomizeId] = useState<string | null>(null);
+  const [activeMachineId, setActiveMachineId] = useState<string | null>(null);
   const open = (id: string) => ws.enrollment
     ? ws.navigate(workspaceHref("follower", "machines", { machinesMode: ws.machinesMode, focus: id }))
     : ws.setView(id === SOURCE_ID ? "tunnel" : "machine");
   if (joining && ws.enrollmentBackend && ws.session) return <EnrollmentOnboarding backend={ws.enrollmentBackend} session={ws.session} onCancel={() => setJoining(false)} />;
   const self = ws.selfFollower;
+  const effectiveActiveId = map ? activeMachineId : null;
+  const activeMachineName =
+    effectiveActiveId === null
+      ? null
+      : effectiveActiveId === SOURCE_ID
+        ? resolveLook(SOURCE_ID, ws.sourceMachine.hostname, ws.sourceMachine.platform, {
+            ...fromPublishedLook(ws.sourceMachine.look),
+            ...mapStoreState.looks[SOURCE_ID],
+          }).name
+        : self && effectiveActiveId === self.id
+          ? resolveLook(self.id, self.name, self.platform, mapStoreState.looks[self.id]).name
+          : null;
   return (
     <>
-      <PageHeader crumbs={["Machines"]} actions={ws.enrollment && <Button size="sm" variant="outline" onClick={() => setJoining(true)}>Replace enrollment</Button>} />
+      <PageHeader
+        crumbs={
+          activeMachineName
+            ? [
+                <button
+                  key="machines-root"
+                  type="button"
+                  onClick={() => setActiveMachineId(null)}
+                  className="-my-2 inline-flex min-h-10 cursor-pointer items-center px-1 underline-offset-4 pointer-coarse:min-h-11 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                >
+                  Machines
+                </button>,
+                activeMachineName,
+              ]
+            : ["Machines"]
+        }
+        actions={ws.enrollment && <Button size="sm" variant="outline" onClick={() => setJoining(true)}>Replace enrollment</Button>}
+      />
       <Toolbar>
         <ToolbarTab active={map} href={workspaceHref("follower", "machines")}>
           <TreeStructure bold={map} className="size-3.5" /> Map
@@ -341,6 +414,11 @@ function FollowerMachinesView() {
         ws.navigate(workspaceHref("follower", "machines", { focus: ws.focus }));
       }} /> : undefined}>
         {!self ? <EmptyState title="Enrollment unavailable" body="Reload to read this machine's enrollment." /> : map ? <div data-tour="machine-map" className="flex h-full flex-col">
+          {(ws.followerLive?.operationName === "Restore backup" || ws.followerLive?.command.kind === "ObservationLost") && (
+            <div className="shrink-0 border-b border-border">
+              <FollowerOperationEvidence />
+            </div>
+          )}
           <MachineMap
             role="follower"
             followers={[self]}
@@ -350,6 +428,8 @@ function FollowerMachinesView() {
             onOpenMachine={open}
             customizeId={customizeId}
             onCustomizeChange={setCustomizeId}
+            activeMachineId={effectiveActiveId}
+            onActiveMachineChange={setActiveMachineId}
             className="min-h-0 flex-1"
           />
         </div> : (

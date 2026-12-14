@@ -2,6 +2,7 @@ import { version } from "../../../package.json";
 import type { SurfaceCategory } from "../../../src/projection/model";
 export { SURFACE_CATEGORIES, type SurfaceCategory } from "../../../src/projection/model";
 import type { GuiRevisions } from "../../../src/gui/contract/profile";
+import type { MachineHarness } from "./machine-map/harnesses";
 
 // Shared labels and presentation types. No demo records or simulated actions.
 export type Role = "source" | "follower" | "unconfigured";
@@ -65,6 +66,8 @@ export interface Follower {
   resources?: Record<string, FollowerState | "excluded">;
   /** Its latest `canonfig doctor` report, when it has sent one. */
   health?: MachineHealthView;
+  /** Reported harness inventory from this machine's latest health check, or demo fixtures. */
+  harnesses?: readonly MachineHarness[];
 }
 
 /** A machine's latest doctor report, reduced to what needs attention. */

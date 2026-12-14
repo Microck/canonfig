@@ -3,6 +3,7 @@ Canonfig is a one-way configuration synchronizer for AI agent harnesses across L
 ## CLI, GUI, and demo parity
 
 - When adding a CLI command or flag for routine setup, operation, review, or recovery, add or extend the matching live GUI workflow (Source and Follower roles as applicable) in the same change. Keep scripting, machine-readable output, process supervision, and low-level overrides CLI-only.
+- Do not instruct users to run CLI commands in the GUI unless strictly necessary; routine setup, review, sync, and recovery actions must be completable directly in the GUI.
 - Keep the public `/demo/` build in parity with the live GUI by sharing `ui/src/workspace/` screens and updating simulated state/actions when a demo workflow changes.
 - For GUI visual rules not covered by `npm run ui:lint`, read [ui/DESIGN.md](ui/DESIGN.md).
 
