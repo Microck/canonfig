@@ -9,7 +9,6 @@ import type { HarnessAdapter } from "../../src/projection/harness.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { sampleFiles } from "./surfaces.ts";
-import { hasControl } from "./repair.ts";
 
 interface Seed {
   readonly text: string;
@@ -106,7 +105,6 @@ export async function syncFixture(adapter: HarnessAdapter, config: string, setti
     }
   }
   const files: Record<string, string> = {};
-  if (!hasControl(id)) return files;
   for (const file of await readdir(home, { recursive: true, withFileTypes: true })) {
     if (!file.isFile()) continue;
     const relative = join(file.parentPath, file.name).slice(home.length + 1);

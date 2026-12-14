@@ -12,6 +12,12 @@ Canonfig is a one-way configuration synchronizer for AI agent harnesses across L
 - Add a user-facing bullet under `## Unreleased` and a `###` topic heading at the top of `CHANGELOG.md` (creating `## Unreleased` if absent) for changes to commands, flags, exit codes, GUI flows, file formats, or user-visible bug fixes. Skip refactors, tests, CI, and website-only changes.
 - Write one full sentence per change, put commands and paths in backticks, omit PR numbers, and never edit a released section ([docs/release-runbook.md](docs/release-runbook.md)).
 
+## Adding a harness
+
+- Whenever you add a Target Harness adapter, add matching compatibility coverage in `tools/compatibility/` (`monitor.ts`, `probe.ts`, `reader.ts`, `repair.ts`, `surfaces.ts`, `sync.ts`) in the same PR.
+- Add release and documentation/source monitoring, plus an isolated Docker native or behavioral reader covering every declared surface that can be verified offline (paths, instructions, rules, skills, agents, commands, hooks, MCP, settings, preservation).
+- If the harness publishes versioned Linux releases, register it as a two-version target with a known-good independent control in `probe.ts` and `repair.ts`, and add its adapter filename to `.github/workflows/compatibility-patch.yml`. If it only exposes a latest binary, register it as a single-version live target. Document any remaining unverifiable surfaces in [docs/harness-compatibility.md](docs/harness-compatibility.md).
+
 ## Verification
 
 - CLI/root: `npm run typecheck && npm run lint && npm test`

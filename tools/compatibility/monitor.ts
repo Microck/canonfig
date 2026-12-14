@@ -5,12 +5,12 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { BUILTIN_ADAPTERS } from "../../src/projection/adapters/index.ts";
 import type { TargetId } from "../../src/projection/model.ts";
 import { syncFixture } from "./sync.ts";
-import { isNativeTarget, packages, probe, type NativeTarget, type Verdict } from "./probe.ts";
+import { isLiveTarget, isNativeTarget, packages, probe, probeLive, type NativeTarget, type Verdict } from "./probe.ts";
 
 type ReleaseSources = Partial<Record<TargetId, string>>;
 const npmSources = {
   cursor: undefined, devin: undefined, antigravity: undefined, hermes: undefined, kimi: undefined,
-  ...packages, amp: "@sourcegraph/amp", "factory-droid": "@factory/cli",
+  ...packages,
 } satisfies ReleaseSources;
 
 
@@ -30,7 +30,7 @@ const sourceFiles = new Map<string, string[]>(Object.entries({
 }));
 
 export function stablePair(versions: string[], latest: string) {
-  const stable = versions.filter(v => /^\d+\.\d+\.\d+$/.test(v))
+  const stable = versions.filter(v => /^\d+\.\d+\.\d+(?:-g[0-9a-f]+)?$/.test(v))
     .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
   const index = stable.indexOf(latest);
   if (index < 1) throw new Error("Missing stable release pair");
@@ -38,12 +38,41 @@ export function stablePair(versions: string[], latest: string) {
 }
 
 async function retrieve(url: string) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+  const headers: Record<string, string> = {};
+  if (url.startsWith("https://api.github.com/")) {
+    headers["User-Agent"] = "canonfig-compatibility-monitor";
+    headers.Accept = "application/vnd.github+json";
+    const token = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
+    if (token) headers.Authorization = "Bearer " + token;
+  }
+  const response = await fetch(url, { signal: AbortSignal.timeout(20_000), headers });
   if (!response.ok) throw new Error(String(response.status));
   return response;
 }
 
+export function stableGithubPair(
+  releases: ReadonlyArray<{ readonly tag_name: string; readonly prerelease: boolean; readonly draft: boolean }>,
+  latestTag: string,
+) {
+  const stable = releases
+    .filter(item => !item.draft && !item.prerelease && /^v\d+\.\d+\.\d+$/.test(item.tag_name))
+    .map(item => item.tag_name.slice(1));
+  if (!/^v\d+\.\d+\.\d+$/.test(latestTag)) throw new Error("Missing stable release pair");
+  return stablePair(stable, latestTag.slice(1));
+}
+
 async function versions(id: NativeTarget) {
+  if (id === "hermes") {
+    const releaseSchema = Schema.Struct({ tag_name: Schema.String, prerelease: Schema.Boolean, draft: Schema.Boolean });
+    const [releases, latest] = await Promise.all([
+      retrieve("https://api.github.com/repos/NousResearch/hermes-agent/releases?per_page=30").then(res => res.json()),
+      retrieve("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest").then(res => res.json()),
+    ]);
+    return stableGithubPair(
+      Schema.decodeUnknownSync(Schema.Array(releaseSchema))(releases),
+      Schema.decodeUnknownSync(releaseSchema)(latest).tag_name,
+    );
+  }
   const metadata = Schema.decodeUnknownSync(Schema.Struct({
     versions: Schema.Record(Schema.String, Schema.Unknown),
     "dist-tags": Schema.Struct({ latest: Schema.String }),
@@ -112,9 +141,11 @@ async function monitor() {
     if (files && isNativeTarget(id)) {
       try {
         const [previous, latest] = await versions(id);
-        const registry = "https://registry.npmjs.org/" + packages[id] + "/latest";
-        state[registry] = latest;
-        if (prior[registry] && prior[registry] !== latest) lines.push("- Changed " + registry + " " + latest);
+        if (id !== "hermes") {
+          const registry = "https://registry.npmjs.org/" + packages[id] + "/latest";
+          state[registry] = latest;
+          if (prior[registry] && prior[registry] !== latest) lines.push("- Changed " + registry + " " + latest);
+        }
         const before = probe(id, previous, files);
         const after = probe(id, latest, files);
         for (const [feature, verdict] of Object.entries(after)) {
@@ -125,13 +156,31 @@ async function monitor() {
           if (priorVerdict !== "pass" || verdict !== "pass") failed = true;
           if (row.upstream === "failed" || verdict === "inconclusive") continue;
           const behavioral = ((id === "codex" || id === "claude-code") && feature !== "mcp") ||
-            (id === "qwen" && ["instructions", "rules", "commands", "hooks", "preservation"].includes(feature));
+            (id === "qwen" && ["instructions", "rules", "commands", "hooks", "preservation"].includes(feature)) ||
+            (id === "copilot-cli" && ["agents", "hooks"].includes(feature)) ||
+            (id === "opencode" && ["instructions", "rules"].includes(feature));
           row.level = behavioral ? "behavioral" : "native";
           row.upstream = verdict === "pass" ? "verified" : "failed";
         }
       } catch (error) {
         console.error(id, error);
         lines.push("- Native inspection unavailable");
+        failed = true;
+      }
+    } else if (files && isLiveTarget(id)) {
+      try {
+        const after = probeLive(id, files);
+        for (const [feature, verdict] of Object.entries(after)) {
+          const row = rows.find(item => item.feature === feature)!;
+          row.detail += ` · latest ${verdict}`;
+          if (verdict !== "pass") failed = true;
+          if (row.upstream === "failed" || verdict === "inconclusive") continue;
+          row.level = "native";
+          row.upstream = verdict === "pass" ? "verified" : "failed";
+        }
+      } catch (error) {
+        console.error(id, error);
+        lines.push("- Live CLI inspection unavailable");
         failed = true;
       }
     }

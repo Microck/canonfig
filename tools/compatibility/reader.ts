@@ -244,7 +244,7 @@ function discoverGrok() {
   };
 }
 
-function discoverCopilot() {
+async function discoverCopilot() {
   const instr = execFileSync("copilot", ["instruction", "list"], { encoding: "utf8" });
   const skills = execFileSync("copilot", ["skill", "list"], { encoding: "utf8" });
   const mcp = execFileSync("copilot", ["mcp", "get", "check-server"], { encoding: "utf8" });
@@ -257,15 +257,137 @@ function discoverCopilot() {
     });
     altOk = alt.status === 0 && alt.stdout.includes("/tmp/alt-copilot/copilot-instructions.md");
   }
+  mkdirSync("work", { recursive: true });
+  writeFileSync("work/probe.txt", "file-read-marker");
+  const turns: string[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    turns.push(body);
+    const reqJson = JSON.parse(body);
+    const toolNames: string[] = (reqJson.tools ?? []).map((tool: { function?: { name?: string }; name?: string }) => tool.function?.name ?? tool.name ?? "");
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (turns.length === 1) {
+      const toolName = toolNames.find(name => /view|read/i.test(name)) ?? "view";
+      res.write("data: " + JSON.stringify({
+        id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "gpt-4o",
+        choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: {
+          name: toolName, arguments: JSON.stringify({ path: "/home/node/work/probe.txt" }),
+        } }] }, finish_reason: null }],
+      }) + "\n\n");
+      res.write("data: " + JSON.stringify({
+        id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "gpt-4o",
+        choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }) + "\n\n");
+      res.end("data: [DONE]\n\n");
+    } else {
+      res.write("data: " + JSON.stringify({
+        id: "chatcmpl-2", object: "chat.completion.chunk", created: 1, model: "gpt-4o",
+        choices: [{ index: 0, delta: { role: "assistant", content: "done" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }) + "\n\n");
+      res.end("data: [DONE]\n\n");
+    }
+  });
+  server.listen(3111, "127.0.0.1");
+  await once(server, "listening");
+  const child = spawn("copilot", ["-p", "probe", "--agent", "check-agent", "--allow-all"], {
+    cwd: "work",
+    env: { ...process.env, COPILOT_PROVIDER_BASE_URL: "http://127.0.0.1:3111/v1", COPILOT_MODEL: "gpt-4o", COPILOT_PROVIDER_API_KEY: "fixture" },
+    stdio: "ignore",
+  });
+  await once(child, "exit");
+  server.close();
+  const [first] = turns;
   return {
     paths: instr.includes("/home/node/.copilot/copilot-instructions.md") && altOk,
     instructions: instr.includes("/home/node/.copilot/copilot-instructions.md"),
     rules: instr.includes("check-rule.instructions.md"),
     skills: skills.includes("check-skill"),
     commands: skills.includes("check-command"),
+    agents: first?.includes("Run check-agent.") === true,
+    hooks: existsSync("/tmp/canonfig-hook-ran"),
     mcp: mcp.includes("check-server.mjs"),
     settings: cfg.banner === "never",
     preservation: cfg.theme === "dim",
+  };
+}
+
+function discoverDroid() {
+  const mcp = spawnSync("droid", ["mcp", "list"], { encoding: "utf8" });
+  const doc = spawnSync("droid", ["doctor"], { encoding: "utf8" });
+  const mcpOut = mcp.stdout + mcp.stderr;
+  const docOut = doc.stdout + doc.stderr;
+  return {
+    paths: docOut.includes("~/.factory"),
+    mcp: mcpOut.includes("check-server") && mcpOut.includes("stdio"),
+    hooks: docOut.includes("PostToolUse hook"),
+    settings: docOut.includes("Configuration files") && !docOut.includes("× Configuration"),
+  };
+}
+
+function discoverAmp() {
+  const mcp = spawnSync("amp", ["mcp", "list"], { encoding: "utf8" });
+  const out = mcp.stdout + mcp.stderr;
+  return {
+    paths: out.includes("~/.config/amp/settings.json"),
+    mcp: out.includes("check-server") && out.includes("check-server.mjs"),
+  };
+}
+
+function discoverKimi() {
+  const doc = spawnSync("kimi", ["doctor"], { encoding: "utf8" });
+  const out = doc.stdout + doc.stderr;
+  let altOk = false;
+  if (files[".kimi-code/config.toml"]) {
+    writeAlt("/tmp/alt-kimi", { "config.toml": files[".kimi-code/config.toml"] });
+    const alt = spawnSync("kimi", ["doctor"], {
+      encoding: "utf8", env: { ...process.env, HOME: "/tmp/empty-home", KIMI_CODE_HOME: "/tmp/alt-kimi" },
+    });
+    altOk = alt.status === 0 && (alt.stdout + alt.stderr).includes("/tmp/alt-kimi/config.toml");
+  }
+  const ok = doc.status === 0 && out.includes("OK config.toml") && out.includes("/home/node/.kimi-code/config.toml");
+  const text = existsSync("/home/node/.kimi-code/config.toml") ? readFileSync("/home/node/.kimi-code/config.toml", "utf8") : "";
+  return {
+    paths: ok && altOk,
+    settings: ok && text.includes("check-model"),
+    hooks: ok && text.includes("PostToolUse"),
+  };
+}
+
+function discoverDevin() {
+  const mcp = spawnSync("devin", ["mcp", "list"], { encoding: "utf8" });
+  const rules = spawnSync("devin", ["rules", "list"], { encoding: "utf8" });
+  const skills = spawnSync("devin", ["skills", "list"], { encoding: "utf8" });
+  const mcpOut = mcp.stdout + mcp.stderr;
+  const rulesOut = rules.stdout + rules.stderr;
+  const skillsOut = skills.stdout + skills.stderr;
+  return {
+    paths: rulesOut.includes("/home/node/.config/devin/AGENTS.md") && mcpOut.includes("~/.config/devin/mcp_config.json"),
+    instructions: rulesOut.includes("/home/node/.config/devin/AGENTS.md"),
+    rules: rulesOut.includes("check-rule"),
+    skills: skillsOut.includes("check-skill"),
+    commands: skillsOut.includes("check-command"),
+    mcp: mcpOut.includes("check-server") && mcpOut.includes("check-server.mjs"),
+  };
+}
+
+function discoverCursor() {
+  const mcp = spawnSync("cursor-agent", ["mcp", "list"], { encoding: "utf8" });
+  const out = mcp.stdout + mcp.stderr;
+  return {
+    paths: out.includes("check-server"),
+    mcp: out.includes("check-server"),
+  };
+}
+
+function discoverAntigravity() {
+  const agents = spawnSync("agy", ["agents"], { encoding: "utf8" });
+  const out = agents.stdout + agents.stderr;
+  return {
+    paths: agents.status === 0 && out.includes("check-agent"),
+    agents: agents.status === 0 && out.includes("check-agent"),
   };
 }
 
@@ -307,6 +429,12 @@ async function discover() {
   if (id === "oh-my-pi") return discoverOmp();
   if (id === "grok-build") return discoverGrok();
   if (id === "copilot-cli") return discoverCopilot();
+  if (id === "factory-droid") return discoverDroid();
+  if (id === "amp") return discoverAmp();
+  if (id === "kimi") return discoverKimi();
+  if (id === "devin") return discoverDevin();
+  if (id === "cursor") return discoverCursor();
+  if (id === "antigravity") return discoverAntigravity();
   const configRun = spawnSync(id!, ["debug", "config"], { encoding: "utf8" });
   if (configRun.error) throw configRun.error;
   if (configRun.status !== 0) {
@@ -318,8 +446,42 @@ async function discover() {
   }
   const debug = (what: string) => execFileSync(id!, ["debug", what], { encoding: "utf8" });
   const config = JSON.parse(configRun.stdout);
+  const cfgPath = `.config/${id}/${id}.json`;
+  let instructions = false;
+  let rules = false;
+  if (id === "opencode" && existsSync(cfgPath)) {
+    const loopbackCfg = {
+      ...JSON.parse(readFileSync(cfgPath, "utf8")),
+      provider: { openai: { options: { baseURL: "http://127.0.0.1:3111/v1", apiKey: "fixture" } } },
+      model: "openai/gpt-4o",
+    };
+    writeFileSync(cfgPath, JSON.stringify(loopbackCfg));
+    mkdirSync("work", { recursive: true });
+    const bodies: string[] = [];
+    const server = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      bodies.push(body);
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Inspection complete" } }));
+    });
+    server.listen(3111, "127.0.0.1");
+    await once(server, "listening");
+    const child = spawn(id!, ["run", "--pure", "probe"], {
+      cwd: "work", env: { ...process.env, OPENAI_API_KEY: "fixture" }, stdio: "ignore",
+    });
+    const timer = setTimeout(() => { child.kill(); }, 20_000);
+    await once(child, "exit");
+    clearTimeout(timer);
+    server.close();
+    const all = bodies.join("\n");
+    instructions = all.includes("check-instructions");
+    rules = all.includes("check-rule");
+  }
   return {
     paths: Object.hasOwn(files, /^config\s+\/home\/node\/(.+)$/m.exec(debug("paths"))?.[1] + "/AGENTS.md"),
+    instructions,
+    rules,
     agents: config.agent?.["check-agent"]?.prompt?.includes("Run check-agent.") === true,
     commands: config.command?.["check-command"]?.template?.includes("command-triggered") === true,
     skills: JSON.parse(debug("skill")).some((skill: { name: string }) => skill.name === "check-skill"),

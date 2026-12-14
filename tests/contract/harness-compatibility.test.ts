@@ -5,13 +5,21 @@ import { adapterFor, BUILTIN_ADAPTERS } from "../../src/projection/adapters/inde
 import { checkSurfaces } from "../../tools/compatibility/surfaces.ts";
 import { patchVersion } from "../../tools/compatibility/patch.ts";
 import { expect, it } from "vitest";
-import { confirmed, stablePair } from "../../tools/compatibility/monitor.ts";
+import { confirmed, stableGithubPair, stablePair } from "../../tools/compatibility/monitor.ts";
 import { fixture } from "../../tools/compatibility/probe.ts";
 import { repairRequest } from "../../tools/compatibility/repair.ts";
 
 it("compares the stable predecessor with the release tagged latest", () => {
   expect(stablePair(["1.10.0", "1.9.9", "1.10.0-beta", "1.12.0", "1.8.0"], "1.10.0"))
     .toEqual(["1.9.9", "1.10.0"]);
+  expect(stablePair(["0.0.1797242262-g03eae9", "0.0.1797249645-g0a715d", "0.0.1797264054-g4f961c"], "0.0.1797264054-g4f961c"))
+    .toEqual(["0.0.1797249645-g0a715d", "0.0.1797264054-g4f961c"]);
+  expect(stableGithubPair([
+    { tag_name: "v1.1.0", prerelease: true, draft: false },
+    { tag_name: "v1.0.5", prerelease: false, draft: true },
+    { tag_name: "v1.0.4", prerelease: false, draft: false },
+    { tag_name: "v1.0.3", prerelease: false, draft: false },
+  ], "v1.0.4")).toEqual(["1.0.3", "1.0.4"]);
   expect(() => stablePair(["1.0.0"], "1.0.0")).toThrow("Missing stable release pair");
 });
 
@@ -58,7 +66,10 @@ it("limits repair requests to features with controlled probes", () => {
   expect(repairRequest("claude-code", "1.0.0", "1.0.1", "rules").title).toContain("rules");
   expect(repairRequest("grok-build", "1.0.0", "1.0.1", "hooks").title).toContain("hooks");
   expect(repairRequest("oh-my-pi", "1.0.0", "1.0.1", "rules").title).toContain("rules");
+  expect(repairRequest("hermes", "1.0.3", "1.0.4", "hooks").title).toContain("hooks");
+  expect(repairRequest("amp", "0.0.1797249645-g0a715d", "0.0.1797264054-g4f961c", "mcp").title).toContain("MCP");
   expect(() => repairRequest("opencode", "1.0.0", "1.0.1", "hooks")).toThrow("Invalid regression evidence");
+  expect(() => repairRequest("devin", "1.0.0", "1.0.1", "mcp")).toThrow("Invalid regression evidence");
 });
 
 it("keeps the seeded config inside the disposable home", async () => {
@@ -79,9 +90,10 @@ it("reads back the projected Claude files after two real syncs", async () => {
 });
 
 it("handles separate settings paths on harnesses without a native seed", async () => {
-  const adapter = adapterFor("factory-droid");
+  const adapter = adapterFor("cursor");
   const { mcpPath, settingsPath } = await checkSurfaces(adapter);
   expect(mcpPath).toBeTruthy();
   expect(settingsPath).toBeTruthy();
-  await expect(syncFixture(adapter, mcpPath!, settingsPath)).resolves.toEqual({});
+  const files = await syncFixture(adapter, mcpPath!, settingsPath);
+  expect(files[mcpPath!]).toContain("check-server");
 });
