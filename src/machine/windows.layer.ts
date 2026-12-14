@@ -20,14 +20,9 @@ import {
 import { homedir } from "node:os";
 import { win32 } from "node:path";
 
-import { Effect, Layer, Redacted, Schema } from "effect";
+import { Effect, Layer } from "effect";
 
 import {
-  CredentialReference,
-  type CredentialReference as CredentialReferenceType,
-} from "../domain/brand.ts";
-import {
-  CredentialStorageError,
   ExecutableNotFoundError,
   HumanActionRequiredError,
   InvalidMachinePathError,
@@ -37,23 +32,22 @@ import {
   type MachineStateError,
 } from "./machine-state.errors.ts";
 import { MachineState } from "./machine-state.service.ts";
-import { windowsCredentialScript, windowsCredentialTimeoutMilliseconds, windowsPowerShellExecutable } from "./windows-credentials.ts";
-import { relocateFileContent, writeFileContent } from "./file-content.ts";
-import { openAnchoredDirectory, sameIdentity } from "./anchored-directory.ts";
+import { createPrivateCredentialStore } from "./credential-store.ts";
+import { writeFileContent } from "./file-content.ts";
 import { linuxMachineStateLayer } from "./linux.layer.ts";
 import { installDestinationDirectories } from "./install-destinations.ts";
+import { sameIdentity } from "./regular-file.ts";
+import { windowsPowerShellExecutable } from "./system-executable.ts";
+
+export { windowsPowerShellExecutable };
 import {
-  guardEntryName,
   removeTemporaryEntriesAt,
   temporaryEntryName,
 } from "./temporary-entries.ts";
 import type {
-  CredentialPolicy,
-  CredentialStorageCapability,
   FilePermissions,
   FilePermissionPolicy,
   FileIdentity,
-  FilePermissionSnapshot,
   FileContent,
   MachinePath,
   NormalizePathInput,
@@ -72,17 +66,27 @@ import type {
 } from "./machine-state.types.ts";
 
 export interface WindowsMachineStateOptions {
-  readonly credentialPolicy?: CredentialPolicy | undefined;
-  readonly credentialStoreAccess?: "auto" | "unavailable" | undefined;
+  /** Override the outside-folder private credentials directory (defaults to %LOCALAPPDATA%\canonfig\credentials). */
+  readonly credentialDirectory?: string | undefined;
+  /** Test seam: when false, reports private credential storage unavailable. */
+  readonly credentialAvailable?: boolean | undefined;
   readonly environment?: ReadonlyArray<ProcessEnvironmentEntry> | undefined;
   readonly schedulerBackend?: SchedulerBackend | undefined;
   readonly schedulerTimeoutMilliseconds?: number | undefined;
-  /** Test seam invoked after the managed root is identified but before custody. */
-  readonly beforeSafeRootMutation?: (() => Promise<void>) | undefined;
+  /**
+   * Reads the saved Machine and User PATH. Defaults to asking Windows; tests
+   * supply it so they never read or change the real registry.
+   */
+  readonly readPersistedPath?: (() => Effect.Effect<string>) | undefined;
 }
 
-const decode = Schema.decodeUnknownSync;
 class MissingPermissionIntent extends Error {}
+
+
+
+/** A single-quoted PowerShell string: only `'` needs escaping, by doubling. */
+const powershellLiteral = (value: string): string =>
+  `'${value.replaceAll("'", "''")}'`;
 
 const environmentEntries = (): ReadonlyArray<ProcessEnvironmentEntry> =>
   Object.entries(process.env).flatMap(([name, value]) =>
@@ -102,8 +106,6 @@ export const windowsAccountPrincipal = (
   const userName = environmentValue(environment, "USERNAME")
     ?? process.env.USERNAME
     ?? win32.basename(home);
-  // USERDOMAIN can be the workgroup name in OpenSSH sessions. USERDNSDOMAIN
-  // identifies an actual domain login; local accounts belong to COMPUTERNAME.
   const domain = environmentValue(environment, "USERDNSDOMAIN") === undefined
     ? environmentValue(environment, "COMPUTERNAME")
     : environmentValue(environment, "USERDOMAIN");
@@ -117,12 +119,6 @@ const errorCode = (cause: unknown): string | undefined =>
 
 export const windowsFileSystemKey = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem";
 
-/**
- * The path limit `reg query <FileSystem> /v LongPathsEnabled` reports. Any
- * answer other than an enabled DWORD, including a missing value or a failed
- * query, leaves MAX_PATH (260, terminating NUL included) in force. Enabled
- * long paths lift Win32 file calls to the 32,767-character Unicode limit.
- */
 export const windowsPathLimitFromRegistry = (output: string | undefined): PathLengthLimit =>
   output !== undefined
     && /^\s*LongPathsEnabled\s+REG_DWORD\s+0x0*[1-9a-f][0-9a-f]*\s*$/imu.test(output)
@@ -134,7 +130,6 @@ export const windowsSymlinkPrerequisite =
   + "(Settings > System > For developers) or the SeCreateSymbolicLinkPrivilege user right "
   + "(\"Create symbolic links\"); enable one for this account, sign in again, then retry";
 
-/** Node names the failed syscall in the message: `EPERM: ..., symlink 'a' -> 'b'`. */
 const withSymlinkPrerequisite = (error: MachineStateError): MachineStateError =>
   error._tag === "MachineFilesystemError" && /\bEPERM\b.*\bsymlink\b/u.test(error.message)
     ? new MachineFilesystemError({
@@ -248,68 +243,12 @@ const validateSingleLine = (
       message: `${field} must be non-empty, single-line, and contain no NUL bytes`,
     }));
 
-const powershellLiteral = (value: string): string =>
-  `'${value.replaceAll("'", "''")}'`;
-
-// Native permission snapshots and restores start a fresh PowerShell process.
-// The first restore can also compile its helper with csc.exe. These bounds
-// catch hung processes rather than tracking normal startup time: antimalware
-// and guest I/O contention can make even a plain ACL read exceed 10 seconds.
-// Scheduler PowerShell scripts use the same 60-second bound.
-const nativePermissionTimeoutMilliseconds = 60_000;
-
-// Windows PowerShell uses the .NET Framework static ACL methods; PowerShell
-// Core exposes the same operations through FileSystemAclExtensions.
-const readWindowsAcl = (nativeType: "File" | "Directory"): ReadonlyArray<string> => [
-  `$item=[IO.${nativeType}Info]::new($path)`,
-  `$acl=if($PSVersionTable.PSEdition -eq 'Core'){[IO.FileSystemAclExtensions]::GetAccessControl($item,$sections)}else{[IO.${nativeType}]::GetAccessControl($path,$sections)}`,
-];
-
-// BackupWrite restores captured ACLs verbatim. SetAccessControl recalculates
-// inheritance from the temporary guard parent and propagates changes to children.
-// Open only the permission rights needed for restoration; do not enable privileges.
-const nativePermissionRestore = `
-using System;
-using System.ComponentModel;
-using System.IO;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class CanonfigPermissionRestore {
-  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-  static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
-  [DllImport("kernel32.dll", SetLastError=true)]
-  static extern bool BackupWrite(SafeFileHandle file, byte[] bytes, uint length, out uint written, bool abort, bool security, ref IntPtr context);
-  public static void Restore(string path, byte[] descriptor) {
-    // READ_CONTROL | WRITE_DAC | WRITE_OWNER; share read/write/delete;
-    // OPEN_EXISTING; BACKUP_SEMANTICS (directories) | OPEN_REPARSE_POINT.
-    using (var handle = CreateFileW(path, 0x000e0000, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
-      if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
-      byte[] stream;
-      using (var buffer = new MemoryStream()) {
-        using (var writer = new BinaryWriter(buffer)) {
-          // WIN32_STREAM_ID for BACKUP_SECURITY_DATA, followed by its descriptor.
-          writer.Write((uint)3); writer.Write((uint)0); writer.Write((long)descriptor.Length);
-          writer.Write((uint)0); writer.Write(descriptor); stream = buffer.ToArray();
-        }
-      }
-      IntPtr context = IntPtr.Zero; uint written;
-      try {
-        if (!BackupWrite(handle, stream, (uint)stream.Length, out written, false, true, ref context))
-          throw new Win32Exception(Marshal.GetLastWin32Error());
-        if (written != stream.Length) throw new IOException("Incomplete security stream write");
-      } finally { BackupWrite(handle, null, 0, out written, true, false, ref context); }
-    }
-  }
-}
-`;
-
-// Names the cached helper assembly after its source, so a change to the C#
-// above lands in a new file instead of loading a stale build.
-const nativePermissionRestoreDigest = createHash("sha256")
-  .update(nativePermissionRestore)
-  .digest("hex")
-  .slice(0, 16);
-
+// Native permission snapshots and restores share one PowerShell worker per
+// layer. The first request also starts it and the first restore can compile
+// its helper with csc.exe. This bound catches a hung worker rather than
+// tracking normal startup time: antimalware and guest I/O contention can make
+// even a plain ACL read exceed 10 seconds. Scheduler PowerShell scripts use
+// the same 60-second bound.
 const weekdayXmlNames = {
   Sun: "Sunday",
   Mon: "Monday",
@@ -378,8 +317,41 @@ const taskCalendar = (
 // before the credential script runs; use the same Normal class as foreground sync.
 const windowsTaskPriority = 4;
 
+/**
+ * Runs the scheduled sync without a console window and exits with its exit
+ * code. The task runs in the user's session (credential access needs the
+ * interactive logon), where node.exe, a console program, would get a visible
+ * console for the whole run, renamed by every cmd child such as `npm ls`.
+ * wscript.exe has no console; Run(line, 0, true) starts the command hidden and
+ * returns its exit code, which conhost --headless would replace with 0. The
+ * quoting is windowsCommandLineArgument's, in JScript (ES3).
+ */
+export const windowsScheduleLauncher = [
+  "// Canonfig scheduled sync launcher: runs its arguments with no window and exits with their code.",
+  "function repeat(text, count) { var out = \"\"; while (count-- > 0) out += text; return out; }",
+  "function quote(value) {",
+  "  if (value.length > 0 && !/[\\s\"]/.test(value)) return value;",
+  "  var out = \"\\\"\", slashes = 0;",
+  "  for (var i = 0; i < value.length; i++) {",
+  "    var c = value.charAt(i);",
+  "    if (c === \"\\\\\") { slashes++; continue; }",
+  "    out += c === \"\\\"\" ? repeat(\"\\\\\", slashes * 2 + 1) + c : repeat(\"\\\\\", slashes) + c;",
+  "    slashes = 0;",
+  "  }",
+  "  return out + repeat(\"\\\\\", slashes * 2) + \"\\\"\";",
+  "}",
+  "var words = [];",
+  "for (var i = 0; i < WScript.Arguments.length; i++) words.push(quote(WScript.Arguments(i)));",
+  "WScript.Quit(new ActiveXObject(\"WScript.Shell\").Run(words.join(\" \"), 0, true));",
+  "",
+].join("\r\n");
+
+/** Task Scheduler expands %SystemRoot%; the task XML keeps it literally. */
+const windowsScriptHost = String.raw`%SystemRoot%\System32\wscript.exe`;
+
 const renderTaskSchedulerJob = (
   job: SchedulerJob,
+  launcher: string,
 ): Effect.Effect<RenderedSchedulerJob, MachineStateError> =>
   Effect.gen(function*() {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/u.test(job.name)) {
@@ -410,8 +382,8 @@ const renderTaskSchedulerJob = (
       mechanism: "task-scheduler",
       serviceName: taskName,
       service: [
-        `$Action = New-ScheduledTaskAction -Execute ${powershellLiteral(executable.absolute)} `
-          + `-Argument ${powershellLiteral(commandLine)}`,
+        `$Action = New-ScheduledTaskAction -Execute ${powershellLiteral(windowsScriptHost)} `
+          + `-Argument ${powershellLiteral(`//B //Nologo //E:jscript ${windowsCommandLineArgument(launcher)} ${windowsCommandLineArgument(executable.absolute)} ${commandLine}`)}`,
         `$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive`,
         `$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)`,
         `$Settings.Priority = ${windowsTaskPriority}`,
@@ -613,45 +585,6 @@ export const windowsTaskProbeReportsAbsence = (
   result: Pick<ProcessResult, "exitCode">,
 ): boolean => result.exitCode === 3;
 
-const credentialKey = (
-  reference: CredentialReferenceType,
-): Effect.Effect<string, CredentialStorageError> => {
-  const prefix = "credential-manager:";
-  const value = String(reference);
-  if (!value.startsWith(prefix) || value.length === prefix.length) {
-    return Effect.fail(new CredentialStorageError({
-      operation: "resolve credential reference",
-      reference: value,
-      message: "credential reference is not owned by Windows Credential Manager",
-    }));
-  }
-  return Effect.succeed(value.slice(prefix.length));
-};
-
-const localCredentialPath = (
-  reference: CredentialReferenceType,
-  root: string,
-): Effect.Effect<string, CredentialStorageError> => {
-  const prefix = "local-file:";
-  const value = String(reference);
-  if (!value.startsWith(prefix)) {
-    return Effect.fail(new CredentialStorageError({
-      operation: "resolve credential reference",
-      reference: value,
-      message: "credential reference is not owned by the local-file provider",
-    }));
-  }
-  const path = win32.resolve(value.slice(prefix.length));
-  if (win32.dirname(path).toLowerCase() !== root.toLowerCase()) {
-    return Effect.fail(new CredentialStorageError({
-      operation: "resolve credential reference",
-      reference: value,
-      message: "credential reference is outside the configured credential directory",
-    }));
-  }
-  return Effect.succeed(path);
-};
-
 export const windowsMachineStateLayer = (
   options: WindowsMachineStateOptions = {},
 ): Layer.Layer<MachineState> => {
@@ -659,10 +592,6 @@ export const windowsMachineStateLayer = (
   const home = environmentValue(environment, "USERPROFILE")
     ?? environmentValue(environment, "HOME")
     ?? homedir();
-  const policy = options.credentialPolicy ?? { kind: "secure-store" };
-  const localCredentialRoot = policy.kind === "local-file"
-    ? win32.resolve(policy.path)
-    : undefined;
   const powershell = windowsPowerShellExecutable({
     CANONFIG_POWERSHELL: environmentValue(environment, "CANONFIG_POWERSHELL"),
     ProgramFiles: environmentValue(environment, "ProgramFiles"),
@@ -688,10 +617,13 @@ export const windowsMachineStateLayer = (
     );
   const localAppData = environmentValue(environment, "LOCALAPPDATA")
     ?? win32.join(home, "AppData", "Local");
+  const credentialDirectory = options.credentialDirectory
+    ?? win32.join(localAppData, "canonfig", "credentials");
   const currentUser = windowsAccountPrincipal(environment, home);
   const schedulerTimeoutMilliseconds = options.schedulerTimeoutMilliseconds ?? 60_000;
   const base = linuxMachineStateLayer({
-    credentialPolicy: policy,
+    credentialDirectory,
+    credentialAvailable: options.credentialAvailable,
     environment,
   });
 
@@ -725,12 +657,27 @@ export const windowsMachineStateLayer = (
               : Effect.fail(new MachineFilesystemError({
                 operation: "restrict Windows ACL",
                 path,
-                message: "icacls did not apply the requested current-user ACL",
+                message: `icacls did not apply the requested current-user ACL (exit ${result.exitCode}): ${
+                  new TextDecoder().decode(result.standardError).trim()
+                  || new TextDecoder().decode(result.standardOutput).trim()
+                }`,
               }))
           ),
         );
-      // Read once per process: changing LongPathsEnabled needs a new process
-      // to take effect anyway. A failed query keeps MAX_PATH.
+      const usePrivateAcl = process.platform === "win32"
+        || environmentValue(environment, "CANONFIG_ICACLS") !== undefined;
+      const credentials = createPrivateCredentialStore({
+        platform: "windows",
+        directory: credentialDirectory,
+        restrictDirectory: usePrivateAcl
+          ? (directory) => setPrivateAcl(directory, true)
+          : undefined,
+        restrictFile: usePrivateAcl
+          ? (file) => setPrivateAcl(file, false)
+          : undefined,
+        available: options.credentialAvailable,
+        unavailableRecovery: `Ensure ${credentialDirectory} is writable by this account, then retry.`,
+      });
       const pathLengthLimit = yield* Effect.cached(
         machine.runProcess({
           executable: { platform: "linux", absolute: reg },
@@ -794,163 +741,127 @@ export const windowsMachineStateLayer = (
           }),
         );
       };
+      const confirmWindowsEntry = (path: string, expected: FileIdentity) =>
+        Effect.tryPromise({
+          try: async () => {
+            const visible = await lstat(path, { bigint: true });
+            if (visible.isSymbolicLink() || !sameIdentity(visible, expected)) {
+              throw new Error("the path no longer names the expected filesystem entry");
+            }
+          },
+          catch: (cause) => filesystemFailure("confirm Windows entry identity", path, cause),
+        });
       const secureDirectory = (
         path: string,
         permissionPolicy: FilePermissionPolicy,
-      ): Effect.Effect<void, MachineStateError> =>
+      ): Effect.Effect<FileIdentity, MachineStateError> =>
         Effect.gen(function*() {
           yield* Effect.tryPromise({
             try: () => mkdir(path, { recursive: true }).then(() => undefined),
             catch: (cause) => filesystemFailure("ensure Windows directory", path, cause),
           });
-          // Final rollback permissions must not reapply a managed ACL: that
-          // would propagate into children whose snapshots are already restored.
-          if (permissionPolicy.permissions === undefined) yield* setPrivateAcl(path, true);
+          yield* setPrivateAcl(path, true);
           yield* writeSemanticMode(path, permissionPolicy.permissions?.mode ?? permissionPolicy.mode ?? 0o700);
-          if (permissionPolicy.permissions !== undefined) {
-            yield* restoreNativePermissions(path, permissionPolicy.permissions, true);
-          }
+          return yield* Effect.tryPromise({
+            try: async () => {
+              const info = await lstat(path, { bigint: true });
+              return { dev: info.dev, ino: info.ino };
+            },
+            catch: (cause) => filesystemFailure("inspect Windows directory", path, cause),
+          });
         });
       const ensureFileParent = (
         parent: string,
-      ): Effect.Effect<void, MachineStateError> => Effect.gen(function*() {
-        const missing = yield* Effect.tryPromise({
-          try: async () => {
-            try {
-              await stat(parent);
-              return false;
-            } catch (cause) {
-              if (errorCode(cause) === "ENOENT" && win32.dirname(parent) !== parent) return true;
-              throw cause;
-            }
-          },
-          catch: (cause) => filesystemFailure("inspect Windows file parent", parent, cause),
+      ): Effect.Effect<void, MachineStateError> =>
+        Effect.gen(function*() {
+          const exists = yield* Effect.tryPromise({
+            try: async () => {
+              try {
+                await stat(parent);
+                return true;
+              } catch (cause) {
+                if (errorCode(cause) === "ENOENT" && win32.dirname(parent) !== parent) return false;
+                throw cause;
+              }
+            },
+            catch: (cause) => filesystemFailure("inspect Windows file parent", parent, cause),
+          });
+          if (exists) return;
+          const ancestor = win32.dirname(parent);
+          yield* ensureFileParent(ancestor);
+          const staging = yield* Effect.tryPromise({
+            try: async () => {
+              const candidate = win32.join(ancestor, temporaryEntryName());
+              await mkdir(candidate);
+              return candidate;
+            },
+            catch: (cause) => filesystemFailure("stage Windows directory", parent, cause),
+          });
+          yield* setPrivateAcl(staging, true).pipe(
+            Effect.andThen(Effect.tryPromise({
+              try: () => rename(staging, parent),
+              catch: (cause) => filesystemFailure("publish Windows directory", parent, cause),
+            })),
+            Effect.ensuring(Effect.promise(() => rmdir(staging).catch(() => undefined))),
+          );
         });
-        if (!missing) return;
-        const ancestor = win32.dirname(parent);
-        yield* ensureFileParent(ancestor);
-        const staging = yield* Effect.tryPromise({
-          try: async () => {
-            const staging = win32.join(ancestor, temporaryEntryName());
-            await mkdir(staging);
-            return staging;
-          },
-          catch: (cause) => filesystemFailure("stage Windows directory", parent, cause),
-        });
-        // A new parent becomes visible at its final path only after protection.
-        // Concurrent creators may fail at rename, but cannot use an unprotected parent.
-        yield* setPrivateAcl(staging, true).pipe(
-          Effect.andThen(Effect.tryPromise({
-            try: () => rename(staging, parent),
-            catch: (cause) => filesystemFailure("publish Windows directory", parent, cause),
-          })),
-          Effect.ensuring(Effect.promise(() => rmdir(staging).catch(() => undefined))),
-        );
-      });
       const secureAtomicWrite = (
         path: string,
         content: FileContent,
         permissionPolicy: FilePermissionPolicy,
-        placement: { readonly anchor?: string | undefined; readonly noReplace?: boolean | undefined } = {},
+        noReplace?: boolean | undefined,
       ): Effect.Effect<FileIdentity, MachineStateError> => {
         const parent = win32.dirname(path);
         return Effect.gen(function*() {
-          // An anchored write publishes into the existing directory reached
-          // from its anchor without links, and never creates that directory.
-          const anchored = placement.anchor === undefined
-            ? undefined
-            : yield* Effect.tryPromise({
-              try: () => openAnchoredDirectory(placement.anchor!, parent),
-              catch: (cause) => filesystemFailure("open anchored Windows directory", parent, cause),
-            });
-          // A file resource does not own its existing parent or siblings. Restrict
-          // an empty staging directory before creating any content inside it.
-          if (anchored === undefined) yield* ensureFileParent(parent);
+          yield* ensureFileParent(parent);
           const staging = yield* Effect.tryPromise({
             try: async () => {
-              const staging = win32.join(parent, temporaryEntryName());
-              await mkdir(staging);
-              return staging;
+              const directory = win32.join(parent, temporaryEntryName());
+              await mkdir(directory);
+              return directory;
             },
             catch: (cause) => filesystemFailure("stage Windows file", path, cause),
           });
           const temporary = win32.join(staging, "content");
           return yield* Effect.gen(function*() {
             yield* setPrivateAcl(staging, true);
-            yield* Effect.tryPromise({
+            const written = yield* Effect.tryPromise({
               try: async () => {
                 let handle: Awaited<ReturnType<typeof open>> | undefined;
                 try {
                   handle = await open(temporary, "wx");
                   await writeFileContent(handle, content);
                   await handle.sync().catch((cause: NodeJS.ErrnoException) => {
-                    if (cause.code !== "EPERM" && cause.code !== "EINVAL") throw cause;
+                    if (cause.code === "EPERM" || cause.code === "EINVAL") return;
+                    throw cause;
                   });
+                  const { dev, ino } = await handle.stat({ bigint: true });
                   await handle.close();
                   handle = undefined;
+                  return { dev, ino };
                 } finally {
-                  if (handle !== undefined) {
-                    await handle.close().catch(() => undefined);
-                  }
+                  if (handle !== undefined) await handle.close().catch(() => undefined);
                 }
               },
-              catch: (cause) =>
-                filesystemFailure("atomically write Windows file", path, cause),
+              catch: (cause) => filesystemFailure("atomically write Windows file", path, cause),
             });
             yield* setPrivateAcl(temporary, false);
-            if (placement.noReplace !== true) {
+            if (noReplace !== true) {
               yield* Effect.tryPromise({
                 try: () => prepareWindowsManagedLeafKind(path, "non-directory"),
-                catch: (cause) =>
-                  filesystemFailure("prepare Windows file replacement", path, cause),
+                catch: (cause) => filesystemFailure("prepare Windows file replacement", path, cause),
               });
             }
-            const published = yield* Effect.tryPromise({
+            const published: FileIdentity = { dev: written.dev, ino: written.ino };
+            yield* Effect.tryPromise({
               try: async () => {
-                const written = await lstat(temporary, { bigint: true });
-                await anchored?.verify();
-                // A hard link fails with EEXIST when the name exists, even
-                // when another process created it after an earlier check.
-                if (placement.noReplace === true) await link(temporary, path);
+                if (noReplace === true) await link(temporary, path);
                 else await rename(temporary, path);
-                // From here the file is visible at `path`, so a failure must
-                // say what the name holds now instead of reading as nothing
-                // written.
-                const identity: FileIdentity = { dev: written.dev, ino: written.ino };
-                if (anchored !== undefined) {
-                  try {
-                    await anchored.verify();
-                    if (!sameIdentity(await lstat(path, { bigint: true }), written)) {
-                      throw new Error(`${path} no longer names the file Canonfig published`);
-                    }
-                  } catch (cause) {
-                    throw new UnconfirmedPublicationError({
-                      path,
-                      state: "replaced",
-                      published: identity,
-                      message: cause instanceof Error ? cause.message : String(cause),
-                    });
-                  }
-                }
-                return identity;
               },
-              catch: (cause) =>
-                cause instanceof UnconfirmedPublicationError
-                  ? cause
-                  : filesystemFailure("replace Windows file", path, cause),
+              catch: (cause) => filesystemFailure("replace Windows file", path, cause),
             });
-            // The staged file already carries the private ACL, so a failure
-            // here leaves the complete file in place with that ACL.
-            yield* Effect.gen(function*() {
-              yield* writeSemanticMode(path, permissionPolicy.permissions?.mode ?? permissionPolicy.mode ?? 0o600);
-              if (permissionPolicy.permissions !== undefined) {
-                // Restore native permissions before releasing the guarded mutation.
-                // Keep the complete content private until this final step succeeds.
-                yield* restoreNativePermissions(path, permissionPolicy.permissions, false);
-              } else {
-                yield* setPrivateAcl(path, false);
-              }
-            }).pipe(
+            yield* writeSemanticMode(path, permissionPolicy.permissions?.mode ?? permissionPolicy.mode ?? 0o600).pipe(
+              Effect.andThen(setPrivateAcl(path, false)),
               Effect.mapError((error) =>
                 new UnconfirmedPublicationError({
                   path,
@@ -965,7 +876,7 @@ export const windowsMachineStateLayer = (
             Effect.ensuring(Effect.promise(() =>
               rm(temporary, { force: true }).catch(() => undefined).then(() =>
                 rmdir(staging).catch(() => undefined)
-              ).then(() => anchored?.close())
+              )
             )),
           );
         }).pipe(Effect.uninterruptible);
@@ -990,13 +901,7 @@ export const windowsMachineStateLayer = (
         }
         return Effect.tryPromise({
           try: async () => {
-            const rootBefore = await lstat(root);
             const actualRoot = await realpath(root);
-            const rootAfter = await lstat(root);
-            if (rootBefore.dev !== rootAfter.dev || rootBefore.ino !== rootAfter.ino) {
-              throw new Error("managed root identity changed during validation");
-            }
-
             const ancestors: Array<string> = [];
             for (let ancestor = win32.dirname(path);; ancestor = win32.dirname(ancestor)) {
               ancestors.push(ancestor);
@@ -1030,10 +935,6 @@ export const windowsMachineStateLayer = (
             filesystemFailure("validate managed path containment", path, cause),
         });
       };
-      // Runs one filesystem step of a managed-root mutation. Only raw fs calls
-      // go through here: the typed effects the mutation composes (ACL restore,
-      // process timeouts, containment checks) are yielded directly so their
-      // tags reach the caller instead of being rewrapped as filesystem errors.
       const mutationStep = <A>(
         path: string,
         run: () => Promise<A>,
@@ -1042,44 +943,9 @@ export const windowsMachineStateLayer = (
           try: run,
           catch: (cause) => filesystemFailure("mutate managed path", path, cause),
         });
-      const applyGuardedMutation = (
-        mutation: SafeRootMutationInput["mutation"],
-        path: string,
-        guardedTarget: string,
-        nested: boolean,
-      ): Effect.Effect<boolean, MachineStateError> => {
-        if (mutation.kind === "remove") {
-          return mutationStep(path, () => removeWindowsManagedLeaf(guardedTarget)).pipe(
-            Effect.as(nested),
-          );
-        }
-        if (mutation.kind === "directory") {
-          return mutationStep(path, () => prepareWindowsManagedLeafKind(guardedTarget, "directory")).pipe(
-            Effect.andThen(secureDirectory(guardedTarget, mutation)),
-            Effect.as(true),
-          );
-        }
-        if (mutation.kind === "write") {
-          return secureAtomicWrite(guardedTarget, mutation.content, mutation).pipe(
-            Effect.as(true),
-          );
-        }
-        return mutationStep(path, async () => {
-          await prepareWindowsManagedLeafKind(guardedTarget, "non-directory");
-          await mkdir(win32.dirname(guardedTarget), { recursive: true });
-          const temporary = win32.join(win32.dirname(guardedTarget), temporaryEntryName());
-          try {
-            await symlink(mutation.target, temporary);
-            await rename(temporary, guardedTarget);
-          } finally {
-            await unlink(temporary).catch(() => undefined);
-          }
-          return true;
-        });
-      };
       const mutateWithinRoot = (
         input: SafeRootMutationInput,
-      ): Effect.Effect<void, MachineStateError> =>
+      ): Effect.Effect<FileIdentity | void, MachineStateError> =>
         Effect.gen(function*() {
           const rootPath = yield* requireWindowsPath(input.root);
           const targetPath = yield* requireWindowsPath(input.path);
@@ -1094,120 +960,51 @@ export const windowsMachineStateLayer = (
           }
           const root = rootPath.absolute;
           const path = targetPath.absolute;
-          if (
-            !isWithinRoot(root, path)
-            || path.toLowerCase() === root.toLowerCase()
-          ) {
+          if (!isWithinRoot(root, path) || path.toLowerCase() === root.toLowerCase()) {
             return yield* new MachineFilesystemError({
               operation: "mutate managed path",
               path,
               message: `path is not a descendant of managed root ${root}`,
             });
           }
-          const step = <A>(run: () => Promise<A>) => mutationStep(path, run);
-          const rootBefore = yield* step(async () => {
-            const before = await lstat(root);
-            if (before.isSymbolicLink()) {
-              throw new Error("managed root must not be a reparse point");
-            }
-            await options.beforeSafeRootMutation?.();
-            const after = await lstat(root);
-            if (
-              after.isSymbolicLink()
-              || before.dev !== after.dev
-              || before.ino !== after.ino
-            ) {
-              throw new Error("managed root identity changed before mutation");
-            }
-            return before;
-          });
-
-          const relativePath = win32.relative(root, path);
-          const [topName, ...tail] = relativePath.split(/[\\/]/u);
-          const guard = win32.join(root, guardEntryName());
-          const visibleTop = win32.join(root, topName!);
-          const heldTop = win32.join(guard, topName!);
-          // True while the top-level entry lives under the guard. The mutation
-          // moves it back on success and on failure; if even that fails the
-          // guard directory stays behind so the content is not lost.
-          let held = false;
-          const releaseHeld = step(async () => {
-            await rename(heldTop, visibleTop);
-            held = false;
-          });
-          yield* step(() => mkdir(guard));
-          yield* Effect.gen(function*() {
-            const present = yield* step(async () => {
-              try {
-                const top = await lstat(visibleTop);
-                if (tail.length > 0 && top.isSymbolicLink()) {
-                  throw new Error(`managed ancestor is a reparse point: ${visibleTop}`);
-                }
-                await rename(visibleTop, heldTop);
-                held = true;
-                if (tail.length > 0 && (await lstat(heldTop)).isSymbolicLink()) {
-                  throw new Error(`managed ancestor is a reparse point: ${visibleTop}`);
-                }
-              } catch (cause) {
-                if (errorCode(cause) !== "ENOENT") throw cause;
-                if (input.mutation.kind === "remove") return false;
-                if (tail.length > 0) {
-                  await mkdir(heldTop, { recursive: true });
-                  held = true;
-                }
-              }
-              return true;
-            });
-            if (!present) return;
-            const guardedTarget = tail.length === 0
-              ? heldTop
-              : win32.join(heldTop, ...tail);
-            if (tail.length > 0) {
-              yield* validatePathWithinRoot(heldTop, guardedTarget);
-            }
-            held = yield* applyGuardedMutation(
-              input.mutation.kind === "write"
-                ? { ...input.mutation, content: relocateFileContent(input.mutation.content, visibleTop, heldTop) }
-                : input.mutation,
-              path,
-              guardedTarget,
-              tail.length > 0,
-            );
-            yield* step(async () => {
-              const visibleRoot = await lstat(root);
-              if (
-                visibleRoot.isSymbolicLink()
-                || visibleRoot.dev !== rootBefore.dev
-                || visibleRoot.ino !== rootBefore.ino
-              ) {
-                throw new Error("managed root identity changed during mutation");
-              }
-            });
-            if (held) yield* releaseHeld;
-          }).pipe(
-            // A failed move back keeps the guard and reports the move failure.
-            Effect.tapCause(() => held ? releaseHeld : Effect.void),
-            Effect.ensuring(Effect.suspend(() =>
-              held
-                ? Effect.void
-                : Effect.promise(() => rm(guard, { recursive: true, force: true }).catch(() => undefined))
-            )),
+          yield* validatePathWithinRoot(root, path).pipe(
+            Effect.mapError((error) =>
+              error._tag === "MachineFilesystemError"
+                ? new MachineFilesystemError({
+                  operation: "mutate managed path",
+                  path: error.path,
+                  message: error.message,
+                })
+                : error
+            ),
           );
+          const rootStats = yield* mutationStep(path, () => lstat(root));
+          if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+            return yield* filesystemFailure("mutate managed path", path, "managed root must be a real directory");
+          }
+          if (input.mutation.kind === "remove") {
+            yield* mutationStep(path, () => removeWindowsManagedLeaf(path));
+            return;
+          }
+          if (input.mutation.kind === "directory") {
+            yield* mutationStep(path, () => prepareWindowsManagedLeafKind(path, "directory"));
+            return yield* secureDirectory(path, input.mutation);
+          }
+          if (input.mutation.kind === "write") {
+            return yield* secureAtomicWrite(path, input.mutation.content, input.mutation);
+          }
+          yield* mutationStep(path, async () => {
+            await prepareWindowsManagedLeafKind(path, "non-directory");
+            await mkdir(win32.dirname(path), { recursive: true });
+            const temporary = win32.join(win32.dirname(path), temporaryEntryName());
+            try {
+              await symlink(linkTarget!, temporary);
+              await rename(temporary, path);
+            } finally {
+              await unlink(temporary).catch(() => undefined);
+            }
+          });
         }).pipe(Effect.uninterruptible, Effect.mapError(withSymlinkPrerequisite));
-      const secureStoreAvailable = Effect.promise(() =>
-        options.credentialStoreAccess !== "unavailable"
-          && process.platform === "win32"
-          ? access(powershell).then(() => true).catch(() => false)
-          : Promise.resolve(false)
-      );
-      const requirePowerShell = Effect.gen(function*() {
-        if (yield* secureStoreAvailable) return powershell;
-        return yield* new HumanActionRequiredError({
-          action: "configure Windows credential storage",
-          recovery:
-            "Run on Windows with Credential Manager available, or explicitly select the local-file credential policy.",
-        });
-      });
       const runPowerShell = (
         script: string,
         timeoutMilliseconds: number,
@@ -1228,68 +1025,38 @@ export const windowsMachineStateLayer = (
           timeoutMilliseconds,
           maximumOutputBytes: 1024 * 1024,
         });
-      const runCredentialScript = (
-        script: string,
-        additions: ReadonlyArray<ProcessEnvironmentEntry>,
-        standardInput?: Uint8Array | undefined,
-      ) => runPowerShell(script, windowsCredentialTimeoutMilliseconds, additions, standardInput);
-      const permissionSections = "[Security.AccessControl.AccessControlSections]'Access,Owner,Group'";
-      // The executor restores one path per MachineState call, so each restore
-      // is its own powershell.exe. Compiling the helper in every one of them
-      // cost 395-891ms per path; a mirror rollback with N owned paths paid it
-      // N times. Instead the first restore on a machine compiles the helper
-      // into the data directory and every later restore, in this process or
-      // the next, loads that DLL. Assembly.LoadFrom is the loader on purpose:
-      // measured on an idle Windows 11 VM, five samples each, it added 25-100ms
-      // over a bare powershell.exe where Add-Type -LiteralPath added 170-290ms
-      // and the compile 250-350ms. Compile into a random sibling and rename it
-      // into place so a concurrent canonfig never loads a half-written file;
-      // losing that race means the winner's identical build is already there.
-      // A corrupt cached file fails the restore with the file named in the
-      // error; deleting it is the recovery.
-      const nativePermissionRestoreAssembly = win32.join(
+      const readPersistedPath = options.readPersistedPath ?? (() =>
+        runPowerShell(
+          "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')))",
+          10_000,
+        ).pipe(
+          Effect.map((result) =>
+            result.exitCode === 0
+              ? Buffer.from(new TextDecoder().decode(result.standardOutput).trim(), "base64").toString("utf8")
+              : ""
+          ),
+          Effect.catch(() => Effect.succeed("")),
+        ));
+      const scheduleLauncher = win32.join(
         localAppData,
         "canonfig",
         "native",
-        `CanonfigPermissionRestore-${nativePermissionRestoreDigest}.dll`,
+        `CanonfigScheduleLaunch-${createHash("sha256").update(windowsScheduleLauncher).digest("hex").slice(0, 16)}.js`,
       );
-      const restoreNativePermissions = Effect.fn("MachineState.restoreNativePermissions")(
-        function*(path: string, snapshot: FilePermissionSnapshot, directory: boolean) {
-          if (snapshot.platform !== "windows") {
-            return yield* filesystemFailure("restore Windows permissions", path, "expected a Windows permission snapshot");
-          }
-          const nativeType = directory ? "Directory" : "File";
-          const restored = yield* runPowerShell([
-            "$ErrorActionPreference='Stop'",
-            `$path=${powershellLiteral(path)}`,
-            `$sections=${permissionSections}`,
-            `$expected=${powershellLiteral(snapshot.securityDescriptor)}`,
-            `$assembly=${powershellLiteral(nativePermissionRestoreAssembly)}`,
-            "if(-not (Test-Path -LiteralPath $assembly)){"
-              + "$directory=Split-Path -Parent $assembly;"
-              + "$null=New-Item -ItemType Directory -Force -Path $directory;"
-              + "$staging=Join-Path $directory ([IO.Path]::GetRandomFileName()+'.dll');"
-              + `Add-Type -TypeDefinition ${powershellLiteral(nativePermissionRestore)} -OutputAssembly $staging;`
-              + "try{Move-Item -LiteralPath $staging -Destination $assembly}"
-              + "catch{Remove-Item -LiteralPath $staging -Force;if(-not (Test-Path -LiteralPath $assembly)){throw}}"
-              + "}",
-            "$null=[Reflection.Assembly]::LoadFrom($assembly)",
-            "$security=New-Object Security.AccessControl.RawSecurityDescriptor($expected)",
-            "$binary=New-Object byte[] $security.BinaryLength",
-            "$security.GetBinaryForm($binary,0)",
-            "[CanonfigPermissionRestore]::Restore($path,$binary)",
-            ...readWindowsAcl(nativeType),
-            "$actual=$acl.GetSecurityDescriptorSddlForm($sections)",
-            "if($actual -cne $expected){throw 'Restored owner, group or access rules differ from the permission snapshot'}",
-          ].join(";"), nativePermissionTimeoutMilliseconds);
-          if (restored.exitCode !== 0) {
-            return yield* filesystemFailure(
-              "restore Windows permissions", path,
-              new TextDecoder().decode(restored.standardError).trim() || "Windows refused the captured permission snapshot",
-            );
+      const writeScheduleLauncher = Effect.tryPromise({
+        try: async () => {
+          await mkdir(win32.dirname(scheduleLauncher), { recursive: true });
+          const staging = `${scheduleLauncher}.${randomBytes(6).toString("hex")}.tmp`;
+          await writeFile(staging, windowsScheduleLauncher);
+          try {
+            await rename(staging, scheduleLauncher);
+          } catch (error) {
+            await rm(staging, { force: true });
+            throw error;
           }
         },
-      );
+        catch: (cause) => filesystemFailure("write the scheduled sync launcher", scheduleLauncher, cause),
+      });
       const runSchedulerCommand = (arguments_: ReadonlyArray<string>) =>
         machine.runProcess({
           executable: { platform: "linux", absolute: schtasks },
@@ -1451,8 +1218,11 @@ export const windowsMachineStateLayer = (
                 && weekdaysMatch;
               const registration = windowsTaskRegistration(xml);
               const identity = registeredSchedulerIdentity(xml, registration.registeredAt);
-              return taskRuntimeState(expected.serviceName).pipe(
-                Effect.map((runtime): SchedulerInspection => ({
+              // A deleted launcher makes the task fail at every run: drift, so
+              // the reconciler writes it again.
+              const launcherPresent = Effect.promise(() => access(scheduleLauncher).then(() => true, () => false));
+              return Effect.all([taskRuntimeState(expected.serviceName), launcherPresent]).pipe(
+                Effect.map(([runtime, launcherExists]): SchedulerInspection => ({
                   installed: true,
                   generation: identity?.generation,
                   installedAt: identity?.installedAt,
@@ -1462,7 +1232,8 @@ export const windowsMachineStateLayer = (
                     && xmlElement(xml, "Arguments") === desired.arguments
                     && xmlElement(settings, "Priority") === String(windowsTaskPriority)
                     && windowsTaskBatteryPolicyMatches(settings)
-                    && calendarMatches,
+                    && calendarMatches
+                    && launcherExists,
                   calendarMatches,
                   bindingInspected: true,
                   installedCommand: installedWindowsCommand(command, xmlElement(xml, "Arguments")),
@@ -1523,13 +1294,30 @@ export const windowsMachineStateLayer = (
               field: "definition",
               message: "rendered Task Scheduler definition is invalid",
             }))
-            : createScheduledTask(
+            : writeScheduleLauncher.pipe(Effect.andThen(createScheduledTask(
               definition.serviceName,
               // The registration time lets `schedule status` tell a run
               // skipped while logged off from one before the task existed.
               windowsTaskXml(desired, currentUser, new Date().toISOString().replace(/\.\d{3}Z$/u, "Z")),
-            );
+            )));
         },
+        start: (definition) => Effect.gen(function*() {
+          const query = yield* queryScheduledTask(definition.serviceName);
+          if (query.exitCode !== 0) {
+            return yield* schedulerAccessError("start the Canonfig scheduled task");
+          }
+          const settings = xmlElement(decodeWindowsTaskXml(query.standardOutput), "Settings") ?? "";
+          if (xmlElement(settings, "Enabled") === "false") {
+            return yield* new HumanActionRequiredError({
+              action: "start the Canonfig scheduled task",
+              recovery: "The task is disabled. Run `canonfig schedule set` to restore it before retrying.",
+            });
+          }
+          const result = yield* runSchedulerCommand(["/Run", "/TN", definition.serviceName]);
+          if (result.exitCode !== 0) {
+            return yield* schedulerAccessError("start the Canonfig scheduled task");
+          }
+        }),
         remove: (definition) =>
           removeScheduledTaskIfPresent(
             definition.serviceName,
@@ -1571,30 +1359,15 @@ export const windowsMachineStateLayer = (
         pathLengthLimit: () => pathLengthLimit,
         ensureDirectory: (input) =>
           requireWindowsPath(input.path).pipe(
-            Effect.flatMap((path) =>
-              secureDirectory(path.absolute, input)
-            ),
+            Effect.flatMap((path) => secureDirectory(path.absolute, input).pipe(Effect.asVoid)),
           ),
         atomicWrite: (input) =>
-          Effect.all({
-            path: requireWindowsPath(input.path),
-            anchor: input.anchor === undefined ? Effect.succeed(undefined) : requireWindowsPath(input.anchor),
-          }).pipe(
-            Effect.flatMap(({ path, anchor }) =>
-              secureAtomicWrite(
-                path.absolute,
-                input.content,
-                input,
-                { anchor: anchor?.absolute, noReplace: input.noReplace },
-              )
-            ),
+          requireWindowsPath(input.path).pipe(
+            Effect.flatMap((path) => secureAtomicWrite(path.absolute, input.content, input, input.noReplace)),
           ),
         readFile: (input) =>
-          Effect.all({
-            path: requireWindowsPath(input.path),
-            anchor: input.anchor === undefined ? Effect.succeed(undefined) : requireWindowsPath(input.anchor),
-          }).pipe(
-            Effect.flatMap(({ path, anchor }) => machine.readFile({ ...input, path, anchor })),
+          requireWindowsPath(input.path).pipe(
+            Effect.flatMap((path) => machine.readFile({ ...input, path })),
           ),
         removeFile: (input) =>
           requireWindowsPath(input.path).pipe(
@@ -1606,12 +1379,11 @@ export const windowsMachineStateLayer = (
           ),
         removeTemporaryEntries: (input: RemoveTemporaryEntriesInput) =>
           requireWindowsPath(input.directory).pipe(
-            Effect.flatMap((directory) =>
+            Effect.flatMap((path) =>
               Effect.tryPromise({
-                try: () => removeTemporaryEntriesAt(directory.absolute, input.recursive, win32),
-                catch: (cause) =>
-                  filesystemFailure("remove temporary entries", directory.absolute, cause),
-              })
+                try: () => removeTemporaryEntriesAt(path.absolute, input.recursive, win32),
+                catch: (cause) => filesystemFailure("remove temporary entries", path.absolute, cause),
+              }).pipe(Effect.uninterruptible)
             ),
           ),
         validatePathWithinRoot: (input) =>
@@ -1619,9 +1391,7 @@ export const windowsMachineStateLayer = (
             root: requireWindowsPath(input.root),
             path: requireWindowsPath(input.path),
           }).pipe(
-            Effect.flatMap(({ root, path }) =>
-              validatePathWithinRoot(root.absolute, path.absolute)
-            ),
+            Effect.flatMap(({ root, path }) => validatePathWithinRoot(root.absolute, path.absolute)),
           ),
         mutateWithinRoot,
         replaceSymlink: (input) =>
@@ -1630,50 +1400,40 @@ export const windowsMachineStateLayer = (
             Effect.mapError(withSymlinkPrerequisite),
           ),
         readSymlink: (path) =>
-          requireWindowsPath(path).pipe(
-            Effect.flatMap(machine.readSymlink),
-          ),
+          requireWindowsPath(path).pipe(Effect.flatMap(machine.readSymlink)),
         inspectPath: (path) =>
           requireWindowsPath(path).pipe(Effect.flatMap(machine.inspectPath)),
         listDirectory: (path) =>
           requireWindowsPath(path).pipe(Effect.flatMap(machine.listDirectory)),
         setPermissions: (input) =>
           requireWindowsPath(input.path).pipe(
-            Effect.flatMap((path) =>
-              Effect.tryPromise({
-                try: () => stat(path.absolute),
-                catch: (cause) =>
-                  filesystemFailure("inspect Windows file type", path.absolute, cause),
-              }).pipe(
+            Effect.flatMap((path) => {
+              const expected = input.identity === undefined ? Effect.void : confirmWindowsEntry(path.absolute, input.identity);
+              return expected.pipe(
+                Effect.andThen(Effect.tryPromise({
+                  try: () => stat(path.absolute),
+                  catch: (cause) => filesystemFailure("inspect Windows file type", path.absolute, cause),
+                })),
                 Effect.flatMap((metadata) =>
-                  input.permissions === undefined
-                    ? setPrivateAcl(path.absolute, metadata.isDirectory()).pipe(
-                      Effect.andThen(writeSemanticMode(path.absolute, input.mode)),
-                    )
-                    : writeSemanticMode(path.absolute, input.permissions.mode).pipe(
-                      Effect.andThen(restoreNativePermissions(path.absolute, input.permissions, metadata.isDirectory())),
-                    )
+                  setPrivateAcl(path.absolute, metadata.isDirectory()).pipe(
+                    Effect.andThen(writeSemanticMode(
+                      path.absolute,
+                      input.permissions === undefined ? input.mode : input.permissions.mode,
+                    )),
+                  )
                 ),
-              )
-            ),
+              );
+            }),
           ),
         permissions: (path) =>
           requireWindowsPath(path).pipe(
             Effect.flatMap((nativePath) =>
               Effect.tryPromise({
                 try: () => lstat(nativePath.absolute),
-                catch: (cause) =>
-                  filesystemFailure(
-                    "inspect Windows permissions",
-                    nativePath.absolute,
-                    cause,
-                  ),
+                catch: (cause) => filesystemFailure("inspect Windows permissions", nativePath.absolute, cause),
               }).pipe(
                 Effect.flatMap((metadata) =>
-                  readSemanticMode(
-                    nativePath.absolute,
-                    metadata.isDirectory() ? 0o700 : 0o600,
-                  )
+                  readSemanticMode(nativePath.absolute, metadata.isDirectory() ? 0o700 : 0o600)
                 ),
                 Effect.map((mode): FilePermissions => ({
                   mode,
@@ -1682,29 +1442,20 @@ export const windowsMachineStateLayer = (
               )
             ),
           ),
-        snapshotPermissions: Effect.fn("MachineState.snapshotPermissions")(function*(path: MachinePath) {
-          const nativePath = yield* requireWindowsPath(path);
-          const metadata = yield* Effect.tryPromise({
-            try: () => lstat(nativePath.absolute),
-            catch: (cause) => filesystemFailure("inspect Windows permissions", nativePath.absolute, cause),
-          });
-          const mode = yield* readSemanticMode(nativePath.absolute, metadata.isDirectory() ? 0o700 : 0o600);
-          const captured = yield* runPowerShell([
-            "$ErrorActionPreference='Stop'",
-            `$sections=${permissionSections}`,
-            `$path=${powershellLiteral(nativePath.absolute)}`,
-            ...readWindowsAcl(metadata.isDirectory() ? "Directory" : "File"),
-            "$acl.GetSecurityDescriptorSddlForm($sections)",
-          ].join(";"), nativePermissionTimeoutMilliseconds);
-          const securityDescriptor = new TextDecoder().decode(captured.standardOutput).trim();
-          if (captured.exitCode !== 0 || securityDescriptor.length === 0) {
-            return yield* filesystemFailure(
-              "capture Windows permissions", nativePath.absolute,
-              new TextDecoder().decode(captured.standardError).trim() || "Windows did not return a permission snapshot",
-            );
-          }
-          return { platform: "windows" as const, mode, securityDescriptor };
-        }),
+        snapshotPermissions: (path) =>
+          requireWindowsPath(path).pipe(
+            Effect.flatMap((nativePath) =>
+              Effect.tryPromise({
+                try: () => lstat(nativePath.absolute),
+                catch: (cause) => filesystemFailure("inspect Windows permissions", nativePath.absolute, cause),
+              }).pipe(
+                Effect.flatMap((metadata) =>
+                  readSemanticMode(nativePath.absolute, metadata.isDirectory() ? 0o700 : 0o600)
+                ),
+                Effect.map((mode) => ({ platform: "windows" as const, mode })),
+              )
+            ),
+          ),
         findExecutable: (query) => {
           if (
             query.name.length === 0
@@ -1731,8 +1482,8 @@ export const windowsMachineStateLayer = (
                 .filter((entry) => entry.length > 0)
                 .map(windowsPath)),
           ];
-          return Effect.gen(function*() {
-            for (const directory of directories) {
+          const search = (candidates: ReadonlyArray<MachinePath>) => Effect.gen(function*() {
+            for (const directory of candidates) {
               yield* requireWindowsPath(directory);
               for (const name of names) {
                 const candidate = win32.join(directory.absolute, name);
@@ -1744,9 +1495,22 @@ export const windowsMachineStateLayer = (
                 }
               }
             }
+            return undefined;
+          });
+          return Effect.gen(function*() {
+            const found = yield* search(directories);
+            if (found !== undefined) return found;
+            const searched = new Set(directories.map((directory) => directory.absolute.toLowerCase()));
+            const consultSaved = query.searchPath === undefined && query.includeSavedPath === true;
+            const persisted = !consultSaved ? [] : (yield* readPersistedPath())
+              .split(";")
+              .filter((entry) => entry.length > 0 && win32.isAbsolute(entry) && !searched.has(entry.toLowerCase()))
+              .map(windowsPath);
+            const late = yield* search(persisted);
+            if (late !== undefined) return late;
             return yield* new ExecutableNotFoundError({
               executable: query.name,
-              searched: [...new Set(directories.map((directory) => directory.absolute))],
+              searched: [...new Set([...directories, ...persisted].map((directory) => directory.absolute))],
             });
           });
         },
@@ -1765,154 +1529,15 @@ export const windowsMachineStateLayer = (
           requireWindowsPath(input.path).pipe(
             Effect.flatMap((path) => machine.digestFile({ ...input, path })),
           ),
-        credentialCapability: (): Effect.Effect<
-          CredentialStorageCapability,
-          MachineStateError
-        > => {
-          if (localCredentialRoot !== undefined) {
-            return Effect.succeed({
-              kind: "local-file",
-              path: windowsPath(localCredentialRoot),
-            });
-          }
-          return secureStoreAvailable.pipe(Effect.map((available) =>
-            available
-              ? {
-                kind: "secure-noninteractive" as const,
-                provider: "credential-manager" as const,
-                verification: "provider-presence" as const,
-              }
-              : {
-                kind: "unavailable" as const,
-                recovery:
-                  "Run on Windows with Credential Manager available, or explicitly select the local-file credential policy.",
-              }
-          ));
-        },
-        storeCredential: (input) => {
-          if (localCredentialRoot !== undefined) {
-            if (input.name.trim().length === 0) {
-              return Effect.fail(new CredentialStorageError({
-                operation: "store credential",
-                reference: "local-file",
-                message: "credential name must not be empty",
-              }));
-            }
-            const name = createHash("sha256").update(input.name).digest("hex");
-            const path = win32.join(localCredentialRoot, `${name}.credential`);
-            // Credential storage owns this directory; ordinary file writes do not.
-            return secureDirectory(localCredentialRoot, { mode: 0o700 }).pipe(
-              Effect.andThen(input.beforeStore?.(decode(CredentialReference)(`local-file:${path}`)) ?? Effect.void),
-              Effect.andThen(secureAtomicWrite(
-                path,
-                new TextEncoder().encode(Redacted.value(input.value)),
-                { mode: 0o600 },
-              )),
-              Effect.as(decode(CredentialReference)(`local-file:${path}`)),
-            );
-          }
-          if (input.name.trim().length === 0) {
-            return Effect.fail(new CredentialStorageError({
-              operation: "store credential",
-              reference: "credential-manager",
-              message: "credential name must not be empty",
-            }));
-          }
-          const key = createHash("sha256").update(input.name).digest("hex");
-          return requirePowerShell.pipe(
-            Effect.andThen(input.beforeStore?.(decode(CredentialReference)(`credential-manager:${key}`)) ?? Effect.void),
-            Effect.flatMap(() =>
-              runCredentialScript(windowsCredentialScript("store"), [
-                { name: "CANONFIG_TARGET", value: `dev.canonfig.${key}` },
-              ], new TextEncoder().encode(Redacted.value(input.value)))
-            ),
-            Effect.flatMap((result) =>
-              result.exitCode === 0
-                ? Effect.succeed(
-                  decode(CredentialReference)(`credential-manager:${key}`),
-                )
-                : Effect.fail(new HumanActionRequiredError({
-                  action: "unlock Windows Credential Manager",
-                  recovery: "Sign in interactively and make Credential Manager available, then retry.",
-                }))
-            ),
-          );
-        },
-        loadCredential: (input) => {
-          if (localCredentialRoot !== undefined) {
-            return Effect.gen(function*() {
-              const path = yield* localCredentialPath(
-                input.reference,
-                localCredentialRoot,
-              );
-              const metadata = yield* Effect.tryPromise({
-                try: () => stat(path),
-                catch: (cause) =>
-                  filesystemFailure("inspect local credential", path, cause),
-              });
-              if (metadata.size > 1024 * 1024) {
-                return yield* new CredentialStorageError({
-                  operation: "load credential",
-                  reference: String(input.reference),
-                  message: "credential exceeds the local-file size limit",
-                });
-              }
-              const content = yield* Effect.tryPromise({
-                try: () => readFile(path),
-                catch: (cause) =>
-                  filesystemFailure("read local credential", path, cause),
-              });
-              return Redacted.make(new TextDecoder("utf-8", { ignoreBOM: true }).decode(content));
-            });
-          }
-          return Effect.gen(function*() {
-            const key = yield* credentialKey(input.reference);
-            yield* requirePowerShell;
-            const result = yield* runCredentialScript(windowsCredentialScript("load"), [
-              { name: "CANONFIG_TARGET", value: `dev.canonfig.${key}` },
-            ]);
-            if (result.exitCode !== 0) {
-              return yield* new HumanActionRequiredError({
-                action: "provide Windows credential",
-                recovery: "Store the required credential in Windows Credential Manager, then retry.",
-              });
-            }
-            return Redacted.make(Buffer.from(result.standardOutput).toString("utf8"));
-          });
-        },
-        removeCredential: (reference) => {
-          if (localCredentialRoot !== undefined) {
-            return localCredentialPath(reference, localCredentialRoot).pipe(
-              Effect.flatMap((path) =>
-                Effect.tryPromise({
-                  try: () => unlink(path).catch((cause: unknown) => {
-                    if (!(cause instanceof Error && "code" in cause && cause.code === "ENOENT")) throw cause;
-                  }),
-                  catch: (cause) =>
-                    filesystemFailure("remove local credential", path, cause),
-                })
-              ),
-            );
-          }
-          return Effect.gen(function*() {
-            const key = yield* credentialKey(reference);
-            yield* requirePowerShell;
-            const result = yield* runCredentialScript(windowsCredentialScript("remove"), [
-              { name: "CANONFIG_TARGET", value: `dev.canonfig.${key}` },
-            ]);
-            if (result.exitCode !== 0) {
-              return yield* new CredentialStorageError({
-                operation: "remove credential",
-                reference: String(reference),
-                message: "Windows Credential Manager did not remove the credential",
-              });
-            }
-          });
-        },
-        renderSchedulerJob: renderTaskSchedulerJob,
+        credentialCapability: credentials.capability,
+        storeCredential: credentials.store,
+        loadCredential: credentials.load,
+        removeCredential: credentials.remove,
+        renderSchedulerJob: (job) => renderTaskSchedulerJob(job, scheduleLauncher),
         inspectSchedulerJob: scheduler.inspect,
         snapshotSchedulerJob: scheduler.snapshot,
         installSchedulerJob: scheduler.install,
+        startSchedulerJob: scheduler.start,
         removeSchedulerJob: scheduler.remove,
         restoreSchedulerJob: scheduler.restore,
       });

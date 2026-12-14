@@ -15,7 +15,8 @@ const SHIELD_TIP: TourStep = {
   body: "Approving a plugin pins its exact files. If any of them change, the plugin stays off until you review it again.",
 };
 
-export const PAGE_TIPS: Record<"source" | "follower", Partial<Record<View, TourStep>>> = {
+export const PAGE_TIPS: Record<"source" | "follower" | "unconfigured", Partial<Record<View, TourStep>>> = {
+  unconfigured: {},
   source: {
     profile: {
       target: ["page-help"],
@@ -27,23 +28,18 @@ export const PAGE_TIPS: Record<"source" | "follower", Partial<Record<View, TourS
       title: "Your machines at a glance",
       body: "The line colour shows each machine's state; hover a line to see why. Double-click a machine to open it, or use the brush to name it and pick an icon.",
     },
-    backups: {
-      target: ["page-help"],
-      title: "What a restore does",
-      body: "Restoring puts back what a harness had before Canonfig first wrote to it, then excludes that harness on this machine so the next sync leaves it alone.",
-    },
     shield: SHIELD_TIP,
   },
   follower: {
     sync: {
       target: ["page-help"],
-      title: "Nothing changes until you apply",
-      body: "This list is exactly what the update would do here. A file you edited stays as you left it, and what Canonfig writes from it holds until the edit moves to your local folder or the Source publishes it.",
+      title: "Review changes before applying",
+      body: "Check for updates shows what would change. If a file you edited conflicts with the update, Canonfig keeps your edit and the update can stop. Resolve the conflict before checking again.",
     },
     local: {
       target: ["page-help"],
       title: "Items only this machine has",
-      body: "Everything here lives in ~/.canonfig/local and never goes to the Source. Canonfig adds it to what the Source publishes, but only in the categories the Source allows.",
+      body: "Everything here lives in ~/.canonfig/local and never goes to the Source. Local items automatically override published items of the same name on this machine.",
     },
     backups: {
       target: ["page-help"],

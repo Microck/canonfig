@@ -1,6 +1,6 @@
 import type { MachinePlatform } from "../machine/machine-state.types.ts";
 import {
-  type NormalizedSyncSchedule,
+  type SyncSchedule,
   scheduleWeekdays,
 } from "./schedule-manager.types.ts";
 
@@ -86,7 +86,7 @@ const instantAt = (
 };
 
 /** The zone a schedule's local time is read in. */
-export const resolvedScheduleTimezone = (schedule: NormalizedSyncSchedule): string =>
+export const resolvedScheduleTimezone = (schedule: SyncSchedule): string =>
   schedule.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 interface ScheduledDay {
@@ -96,7 +96,7 @@ interface ScheduledDay {
 
 /** Each day, from `firstOffset` days after today in the schedule's zone, the schedule selects. */
 function* scheduledDays(
-  schedule: Exclude<NormalizedSyncSchedule, { readonly kind: "custom" }>,
+  schedule: Exclude<SyncSchedule, { readonly kind: "custom" }>,
   timezone: string,
   now: number,
   days: number,
@@ -120,14 +120,17 @@ function* scheduledDays(
   }
 }
 
+// A spring-forward gap can skip the only selected day in a week.
+const searchDays = 14;
+
 /** When the native scheduler next starts the job, if canonfig can compute it. */
 export const nextScheduledRun = (
-  schedule: NormalizedSyncSchedule,
+  schedule: SyncSchedule,
   now: number = Date.now(),
 ): string | undefined => {
   if (schedule.kind === "custom") return undefined;
   const timezone = resolvedScheduleTimezone(schedule);
-  for (const day of scheduledDays(schedule, timezone, now, 8)) {
+  for (const day of scheduledDays(schedule, timezone, now, searchDays)) {
     if (day.instant !== undefined && day.instant > now) {
       return new Date(day.instant).toISOString();
     }
@@ -137,16 +140,16 @@ export const nextScheduledRun = (
 
 /**
  * The most recent start the calendar selected at or before `now`, if canonfig
- * can compute it. A weekly schedule selects at least one day in any 8.
+ * can compute it.
  */
 export const previousScheduledRun = (
-  schedule: NormalizedSyncSchedule,
+  schedule: SyncSchedule,
   now: number = Date.now(),
 ): string | undefined => {
   if (schedule.kind === "custom") return undefined;
   const timezone = resolvedScheduleTimezone(schedule);
   let previous: number | undefined;
-  for (const day of scheduledDays(schedule, timezone, now, 0, -8)) {
+  for (const day of scheduledDays(schedule, timezone, now, 0, -searchDays)) {
     if (day.instant !== undefined && day.instant <= now) previous = day.instant;
   }
   return previous === undefined ? undefined : new Date(previous).toISOString();
@@ -164,7 +167,7 @@ const gapBehavior = {
  * does then. Undefined when every selected day has the time.
  */
 export const daylightSavingGapWarning = (
-  schedule: NormalizedSyncSchedule,
+  schedule: SyncSchedule,
   platform: MachinePlatform,
   now: number = Date.now(),
 ): string | undefined => {

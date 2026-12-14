@@ -146,7 +146,6 @@ const invokeExecutable = (
     environment: {
       ...process.env,
       HOME: homeRoot,
-      DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/canonfig-release-validation-bus",
       PATH: `${dirname(executable)}:${process.env.PATH ?? ""}`,
     },
     timeoutMilliseconds: 60_000,
@@ -156,7 +155,7 @@ const validatePackageMetadata = (metadataPath: string): void => {
   const metadata = Schema.decodeUnknownSync(PackageMetadata)(
     JSON.parse(readFileSync(metadataPath, "utf8")),
   );
-  if (metadata.name !== "@microck/canonfig" || metadata.version !== "7.2.0") {
+  if (metadata.name !== "@microck/canonfig" || metadata.version !== "8.1.0") {
     fail(`unexpected package identity: ${metadata.name}@${metadata.version}`);
   }
   if (metadata.license !== "MIT") fail(`unexpected package license: ${metadata.license}`);
@@ -167,17 +166,16 @@ const validatePackageMetadata = (metadataPath: string): void => {
     fail("package bin must map canonfig to dist/runtime/main.js");
   }
   const runtimeDependencies = Object.keys(metadata.dependencies).sort();
-  // Sigstore dependencies verify npm provenance for Fleet Updates.
+  // Yauzl extracts verified zip binary tool archives.
   const expectedRuntimeDependencies = [
     "@canonfig/effect-platform-node-shared",
     "@canonfig/effect-sql-sqlite-node",
-    "@sigstore/bundle",
     "effect",
     "jsonc-parser",
     "selfsigned",
-    "sigstore",
     "smol-toml",
     "yaml",
+    "yauzl",
   ];
   if (JSON.stringify(runtimeDependencies) !== JSON.stringify(expectedRuntimeDependencies)) {
     fail(`unexpected runtime dependencies: ${runtimeDependencies.join(", ")}`);
@@ -193,7 +191,7 @@ const validatePackageMetadata = (metadataPath: string): void => {
 const validatePackageContents = (
   artifact: typeof PackedArtifact.Type,
 ): void => {
-  if (artifact.name !== "@microck/canonfig" || artifact.version !== "7.2.0") {
+  if (artifact.name !== "@microck/canonfig" || artifact.version !== "8.1.0") {
     fail(`unexpected packed identity: ${artifact.name}@${artifact.version}`);
   }
   // The shared live screens include full authoring, enrollment, synchronization,
@@ -205,7 +203,10 @@ const validatePackageContents = (
   // 4,686,043. Tailnet transport, fleet updates, Shield and backups add about
   // 93 KB packed and 430 KB unpacked together (measured per branch in CI), so the
   // ceilings fit all four with about 55 KB packed and 180 KB unpacked headroom.
-  if (artifact.size > 1_450_000 || artifact.unpackedSize > 5_300_000) {
+  // CLI agent ergonomics and prompt hooks for every harness used that packed
+  // headroom (7.10.2 plus prompt hooks: 1,450,843 / 5,242,606), so the packed
+  // ceiling rises by 50 KB to leave room for the next features.
+  if (artifact.size > 1_500_000 || artifact.unpackedSize > 5_300_000) {
     fail(
       `package exceeds release budget: ${artifact.size} packed, ${artifact.unpackedSize} unpacked`,
     );
@@ -259,7 +260,7 @@ const validateBinary = (executable: string): void => {
 
   const version = invokeExecutable(executable, ["--version"]);
   requireSuccess("packed executable version", version);
-  if (version.stdout !== "7.2.0\n" || version.stderr !== "") {
+  if (version.stdout !== "8.1.0\n" || version.stderr !== "") {
     fail("packed executable version output is invalid");
   }
 
@@ -379,7 +380,7 @@ try {
   validateBinary(resolve(installRoot, "node_modules/.bin/canonfig"));
 
   const repositoryRoots = [
-    "GLOSSARY.md",
+    "AGENTS.md",
     "README.md",
     "package.json",
     "package-lock.json",

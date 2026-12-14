@@ -26,7 +26,7 @@ in each harness is in the [harness reference](/docs/reference/harnesses).
   local/                  this machine's own items, never published
   .backups/               takeover snapshots
   .runtime/               the generated hook runner
-  state.sqlite  setup.json  canonfig.log  installers/  skills-sources.json  tunnel/  cache/
+  state.sqlite  setup.json  canonfig.log  skills-sources.json  tunnel/  cache/
 ```
 
 The authored files listed below are the **authoring allowlist**. Publication
@@ -46,9 +46,8 @@ entries are never published or replaced by a sync.
 | `.backups/` | No | Takeover snapshots, of harnesses and of folder entries `canonfig import --replace` replaced. See [Restore a harness from a backup](/docs/how-to/restore-from-a-backup). |
 | `.runtime/` | No | `hook-runner.mjs`, which every projected hook calls. |
 | `state.sqlite` | No | Enrollment, Profile Revisions, run journal, Applied Resource Records, and the export and import journal. |
-| `setup.json` | No | The `canonfig setup` plan, approval, and progress. |
+| `setup.json` | No | The `canonfig setup` plan and apply results. |
 | `canonfig.log` | No | The command log. |
-| `installers/` | No | Installer bindings. |
 | `skills-sources.json` | No | Where tracked upstream skills came from. |
 | `tunnel/`, `cache/` | No | The managed SSH tunnel record and downloaded revision files. |
 | `.shield/` | No | Last ingestion receipt, with paths and digests only. |
@@ -105,7 +104,7 @@ authored items; see [Enrollment](#enrollment).
   "credentials": { "docs-token": { "reference": "DOCS_MCP_TOKEN" } },
   "groups": { "work": ["mcp/docs"] },
   "scheduleDefault": "daily@09:00",
-  "local": { "allow": ["skills", "mcp", "settings"] }
+  "local": { "appendLocal": ["instructions", "skills"] }
 }
 ```
 
@@ -117,7 +116,7 @@ does not list is an error, so a typo fails instead of being ignored.
 | `version` | Yes | `1` | The file format. |
 | `profile` | To publish | `{ "id": string, "name": string }` | The Machine Profile this folder publishes. `id` starts with a letter or digit and contains letters, digits, `.`, `_`, `:`, and `-`. Projection does not use it. |
 | `harnesses` | Yes | array of harness ids | The Target Harnesses to project into. Ids are listed in the [harness reference](/docs/reference/harnesses). |
-| `mcp` | No | object: name to [MCP server](#mcp-servers) | MCP servers every listed harness gets. |
+| `mcp` | No | object: name to [MCP server](#mcp-servers) | MCP servers to project into the listed harnesses. |
 | `hooks` | No | array of [hooks](#hooks) | Lifecycle hooks, in the order they run. |
 | `settings` | No | object: harness id to object of key path to value | Keys written into that harness's settings file. See [Settings](#settings). |
 | `surfaces` | No | object: harness id to array of categories | Gives a listed harness only these categories: any of `instructions`, `rules`, `skills`, `agents`, `commands`, `hooks`, `mcp`, `settings`. A harness not named gets every category. Naming a harness that `harnesses` does not list fails validation. See [Give a harness only some categories](/docs/how-to/choose-harnesses#give-a-harness-only-some-categories). |
@@ -125,8 +124,8 @@ does not list is an error, so a typo fails instead of being ignored.
 | `credentials` | No | object: id to `{ "reference": string }` | A credential each Follower Machine must already hold, by name. The value never leaves the Follower Machine. |
 | `groups` | No | object: group name to array of item references | Items only Follower Machines in that Follower Group receive. See [Groups](#groups). |
 | `scheduleDefault` | No | `daily@HH:mm` or `weekly:Mon,Thu@HH:mm` | A suggested schedule. Sync never installs it; a Follower Machine accepts it with `canonfig schedule set --default`. |
-| `local` | No | `{ "allow"?: array, "appendLocal"?: array }` | `allow`: which categories machines may add in `local/`: any of `instructions`, `rules`, `skills`, `agents`, `commands`, `mcp`, `settings`. `appendLocal`: `instructions`, `skills`, or both; those harness outputs keep each machine's own text and skills (see [Keep a machine's own instructions and skills](/docs/how-to/keep-local-content)). Default: none. |
-| `resources` | No | object: id to resource | Files, directories, and config keys outside every harness. See [Manage files outside the harnesses](/docs/how-to/manage-files-outside-harnesses). |
+| `local` | No | `{ "appendLocal"?: array }` | `appendLocal`: `instructions`, `skills`, or both; those harness outputs keep each machine's own text and skills (see [Keep a machine's own instructions and skills](/docs/how-to/keep-local-content)). Default: none. |
+| `resources` | No | object: id to resource | Files, directories, and config keys outside every harness. A `config` resource's key values can hold `{ "fromSecret": name }`. See [Manage files outside the harnesses](/docs/how-to/manage-files-outside-harnesses). |
 
 Names used as object keys (MCP servers, hook ids, tools, credentials, groups)
 start with a letter or digit and contain only letters, digits, `-`, and `_`.
@@ -136,7 +135,7 @@ start with a letter or digit and contain only letters, digits, `-`, and `_`.
 ```jsonc
 "mcp": {
   "git": { "transport": "stdio", "command": "uvx", "args": ["mcp-server-git"], "env": { "GIT_AUTHOR": "dana" } },
-  "docs": { "transport": "streamable-http", "url": "https://docs.example.com/mcp" }
+  "docs": { "transport": "streamable-http", "url": "https://docs.example.com/mcp", "harnesses": ["codex", "claude-code"] }
 }
 ```
 
@@ -149,10 +148,22 @@ start with a letter or digit and contain only letters, digits, `-`, and `_`.
 | `cwd` | `stdio` | string | Working directory. |
 | `url` | `streamable-http`, `sse` | string | Required. |
 | `headers` | `streamable-http`, `sse` | object of [secret values](#secret-values) | HTTP headers. |
+| `proxy` | `streamable-http` | `true` | Route through this machine's shared proxy. Requires a `fromSecret` header and HTTPS or loopback HTTP. |
 | `enabled` | all | boolean | `false` keeps the server in the file but projects nothing. |
+| `harnesses` | all | non-empty array of [harness IDs](/docs/reference/harnesses) | Limits projection of this server to those harnesses. Omit the field to include every eligible harness. |
 | `timeoutMs` | all | positive integer | Timeout in milliseconds, where the harness has one. |
 | `enabledTools`, `disabledTools` | all | array of strings | Tool filters, where the harness has them. |
-| `requires` | all | array of `tools/<id>` | Tools to install and verify before the server is projected. Each must be declared under `tools`. |
+| `requires` | all | array of `tools/<id>` | Tools to install and verify before projecting this server. Each must be declared under `tools`. A server outside all eligible harnesses adds no projection dependency. |
+
+The server's list further limits the profile's harness selection and the
+`mcp` category in `surfaces`. You can name a supported harness before adding
+it to the profile. The next sync removes a previously projected server from
+a harness that no longer receives it, subject to the usual drift checks and
+local preservation settings.
+
+The field also works in `local/local.jsonc` for locally authored servers.
+A local server with the same name automatically shadows the published server's
+entire declaration, including its harness list.
 
 A harness that cannot express a field, or the `sse` transport, gets a warning
 in the plan naming the server; Canonfig does not write the field somewhere
@@ -161,17 +172,53 @@ lacks.
 
 ### Secret values
 
-An `env` or `headers` value is either a literal string or an environment
-reference:
+An `env` or `headers` value is a literal string, an environment reference, or a
+shared-secret reference:
 
 ```jsonc
 { "fromEnv": "DOCS_MCP_TOKEN" }
 { "fromEnv": "DOCS_REGION", "default": "eu" }
+{ "fromSecret": "docs-token" }
 ```
 
-A reference names a variable that the harness reads on each machine when it
-starts the server; Canonfig never copies the value. A literal that looks like a
-credential stops publication; see [Publication failures](#publication-failures).
+`fromSecret` uses the same name as `canonfig secrets set`: 1 to 128 characters,
+starting with a letter or digit, followed by letters, digits, `.`, `_`, `:`,
+or `-`. It cannot have a default or be combined with `fromEnv`. Both
+`canonfig.jsonc` and `local/local.jsonc` MCP entries accept it.
+A `config` resource accepts it in its key values too: sync writes the value
+into the target file and keeps that file private to its owner. See
+[Put a shared secret in a config file](/docs/how-to/manage-files-outside-harnesses#put-a-shared-secret-in-a-config-file).
+
+If any value uses `fromSecret` and the entry omits `proxy`, every harness receives a stdio command for
+`canonfig mcp run <name>`, bound to the absolute installed Node executable and
+CLI entrypoint. The launcher reads this machine's applied folder, applies local
+items that shadow published names, and resolves credentials only at launch.
+It bridges remote servers through pinned `mcp-remote@0.16.6`, using an installed
+`npx` JavaScript entrypoint with the same Node executable. If npm is unavailable,
+install it for that Node installation before restarting the server.
+On Windows, stdio commands must be native executables, not `.cmd` or `.bat`
+wrappers. For a JavaScript server, configure `node.exe` as the command and its
+JavaScript entrypoint as the first argument. The launcher does not use a shell.
+References, never resolved values, go into publications and exports. Harness
+configs and plans for the stdio launcher contain only its binding.
+
+For `proxy: true`, each harness gets a loopback HTTP URL and a local route token.
+Start [`canonfig mcp proxy`](/docs/reference/cli#shared-mcp-proxy) before syncing.
+The proxy reads `fromEnv` from its own launch environment and looks up
+`fromSecret` on each request. Upstream header values stay out of projections,
+publications, and exports.
+
+For those servers, projection forwards every `fromEnv` source name symbolically,
+including header references. On Linux it also forwards `DBUS_SESSION_BUS_ADDRESS`
+and `XDG_RUNTIME_DIR` so the launcher can reach the login credential store.
+No environment values are read during projection. `fromEnv` reads the launcher's
+environment and honors its optional `default`. Configured environment keys replace
+inherited keys case-insensitively on Windows only.
+Without `fromSecret`, projection stays unchanged:
+the harness reads environment references when it starts the server.
+A literal that looks like a credential stops publication; see
+[Publication failures](#publication-failures).
+See [Share MCP credentials](/docs/how-to/share-mcp-credentials) for setup.
 
 ### Hooks
 
@@ -232,12 +279,13 @@ lists each harness's settings file and reserved keys.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `executable` | Yes | The command name or entry file the tool provides. Planning checks it. |
-| `recipes` | Yes | One Installation Recipe per platform: `platform` (`linux`, `macos`, `windows`), `method`, `package`, and `version`. |
+| `recipes` | Yes | One Installation Recipe per platform: `platform` (`linux`, `macos`, `windows`), `method`, `package`, and `version`. Optional `versionPolicy`: `"at-least"` (default) keeps a newer installed version, `"exact"` installs the pin over any other version. |
+| `env` | No | Environment variable names mapped to `{ "fromSecret": "<name>" }`. `canonfig tool run` resolves the values on the machine that runs the tool. |
 | `login` | No | `{ "required": false }`, or `{ "required": true, "howTo": string }` for a tool that needs a person to sign in. |
 | `agentInstall` | No | `{ "paths": [string, ...], "origins"?: [https-origin, ...] }`: where a Configuration Agent may install the tool when no recipe fits. |
-| `verify` | No | `command`, `executable-present`, or `mcp-qualification`. Default: `executable-present` on `executable`. |
+| `verify` | No | `command` or `executable-present`. Default: `executable-present` on `executable`. |
 
-`method` is `apt`, `brew`, `bun`, `cargo`, `npm`, `pnpm`, `uv`, `winget`, or
+`method` is `apt`, `binary`, `brew`, `bun`, `cargo`, `npm`, `pnpm`, `uv`, `winget`, or
 `source`. Every method except `source` needs an exact `version`. Recipe
 fields, verification, and logins are explained in
 [How Canonfig installs and verifies tools](/docs/explanation/tools-and-recipes).
@@ -352,8 +400,8 @@ verification as other folder items. Review records an explicit decision, not
 an audit of third-party code. Hooks run with the harness's user privileges.
 
 `groups` can select `plugins/<id>`; the package and its declaration travel
-together. Followers put local packages under `local/plugins/<id>/` when
-`local.allow` includes `plugins`. A matching id needs a Local Overlay. A
+together. Followers put local packages under `local/plugins/<id>/`.
+A local package shadows the published package with the same id. A
 Follower can decline a published package with `canonfig shield exclude <id>`
 and sync, without editing its mirror. `shield include <id>` reverses that choice.
 
@@ -380,33 +428,16 @@ takes these keys:
 | --- | --- | --- |
 | `mcp` | object: name to [MCP server](#mcp-servers) | MCP servers only this machine adds. |
 | `settings` | object: harness id to object of key path to value | Settings keys only this machine adds. |
-| `excludeHarnesses` | array of harness ids | Harnesses this machine never projects, even when listed. `canonfig harnesses exclude` and `canonfig restore` edit it. |
-| `excludeResources` | array of resource ids | Authored resources this machine never projects. `canonfig restore` adds the ones it gives back. |
-| `excludePlugins` | array of plugin ids | Native Plugins this machine declines. `canonfig shield exclude` and `include` edit it. |
-| `shield` | object with `enabled` and `hard` booleans | This machine's install-redirection policy. See [Shield](/docs/reference/cli#shield). |
-| `excludeSkills` | array of skill names | Skill directories this machine keeps local in every harness, including shared skills. Requires Source `local.appendLocal` to include `skills`. Excluded skills are not written, checked, or deleted, even if previously managed. Source copies can remain in the canonical mirror. Removing an exclusion does not adopt a local copy; overlapping local content stops sync. |
-| `preserveMcp` | boolean | `true` keeps native MCP configuration outside projection on this machine, including servers or options the canonical format cannot represent. It applies to future Source additions too. Other harness settings still follow the Source. Default `false`. |
-| `overlays` | array of `<category>/<name>` or `settings/<harness>#<key>` | Local Overlays: published items this machine's local item replaces. Key claims: settings keys Canonfig never writes, removes, or checks on this machine, while the other keys of that settings file follow the Source. `canonfig overlay set` and `remove` edit it. See [Replace a published item on one machine](/docs/how-to/use-local-overlays). |
+| `exclusions` | object: `{ harnesses?, resources?, skills?, mcp? }` | Machine-local exclusions. `harnesses`: harness ids never projected on this machine (`canonfig harnesses exclude` and `canonfig restore` edit it). `resources`: authored resource ids never projected (`canonfig restore` adds resources it gives back). `skills`: skill directories kept local in every harness (requires Source `local.appendLocal` to include `skills`; use `canonfig local skills list`, `add <name>`, or `remove <name>`). `mcp`: `true` or a non-empty array of harness ids whose native MCP configuration stays outside projection (use `canonfig local mcp status`, `preserve`, or `project`). |
 | `backups` | boolean | `false` turns harness takeover snapshots off on this machine; `canonfig import --replace` still snapshots the folder entries it replaces. Default `true`. |
 
-The Source Machine decides which categories local items may add, with
-`local.allow` in `canonfig.jsonc`. A local category that `local.allow` does not
-name is skipped and reported in the plan:
-
-> local/skills/ is not admitted by canonfig.jsonc local.allow and was not projected
-
-`excludeHarnesses`, `excludeResources`, `excludePlugins`, `shield` and `backups`
-always apply: a Source Machine cannot turn off a Follower Machine's local policy.
-`local.allow` applies the same way. See
+Local items always load on both Source and Follower Machines. A local rule,
+skill, subagent, command, or MCP server with the same name as a published item
+automatically shadows the published item on this machine, and a local setting
+key overrides overlapping published keys while leaving other published keys
+intact. Sync plans emit an informational `LOCAL_SHADOWS_PUBLISHED` diagnostic
+for every shadowed item or setting key. See
 [Add items only one machine uses](/docs/how-to/add-machine-local-items).
-
-A local item with the same name as a published one stops the run with Human
-Action Required (exit 3), because Canonfig will not choose between them:
-
-| Message | Fix |
-| --- | --- |
-| `<path>: local <kind> <name> has the same name as a published one; rename or remove one of them, or let yours replace it on this machine with 'canonfig overlay set <category>/<name>'` (kind is `rule`, `skill`, `agent`, `command`, or `MCP server`) | Rename the local item, ask the Source Machine to drop the published one, or set a Local Overlay. |
-| `<path>: local setting <harness> <key> overlaps published setting <key>; remove one of them, or let yours replace it on this machine with 'canonfig overlay set settings/<harness>'` | Remove the local key, or set a Local Overlay. |
 
 ## Enrollment
 
@@ -475,7 +506,7 @@ failure exits 2 and nothing is signed. Most messages start with
 | `<path> <file> needs path segments of letters, digits, '.', '_' or '-', none of them only dots` | Rename the file under `hooks/` or `files/`. A `:` or a name of only dots cannot reach a follower. |
 | `<path> mcp.<name> requires <tools/id>, which "tools" does not declare` | Declare the tool, or drop it from `requires`. |
 | `<path> groups.<group> names <reference>, which the folder does not declare` | Fix the reference, or add the item. |
-| `config resource <id> at <path> contains a literal credential [REDACTED]; ...` | Replace the value with a `{ "fromEnv": ... }` reference, or store it with `canonfig secrets set`. |
+| `config resource <id> at <path> contains a literal credential [REDACTED]; ...` | Replace the value with a `{ "fromEnv": ... }` reference, or store it with `canonfig secrets set` and write `{ "fromSecret": ... }` in its place. |
 | `installer <method> requires an exact "version" so every follower installs the same build` | Add the exact version to the recipe. |
 
 Publishing content equal to the latest Profile Revision returns that

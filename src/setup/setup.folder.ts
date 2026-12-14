@@ -4,16 +4,18 @@ import { join } from "node:path";
 import { Effect, Schema } from "effect";
 
 import { ConfigValue } from "../domain/resource.ts";
+import { localProjectionFollower } from "../domain/synchronization.ts";
 import type { SetupImportRequest } from "../cli/setup-commands.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import { canonicalJson, sha256Hex, type JsonValue } from "../profile/profile-codec.ts";
+import type { JsonValue } from "../profile/profile-codec.ts";
 import { detectHarnesses } from "../projection/detect.ts";
-import { CanonicalFolderError, readFolderConfig } from "../projection/folder.ts";
+import { CanonicalFolderError, readFolderConfig, readFolderSkillNames } from "../projection/folder.ts";
 import {
   existingFolderItems,
   ImportChangedError,
   ImportSizeLimitError,
   importContentBytes,
+  projectedImportCollisions,
   readImportContent,
   scanImports,
   selectImports,
@@ -29,17 +31,16 @@ import { rootContext, sharedSkillsOwner } from "../projection/plan.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
 import { editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
 import { SetupError } from "./setup.errors.ts";
-import type { SetupImportReview, SetupPlanItem, SetupStageRecord } from "./setup.types.ts";
+import type { SetupImportReview, SetupPlanItem } from "./setup.types.ts";
 
 /**
- * The `harnesses` stage of a full Source setup: choose the harnesses
+ * Full Source setup folder planning and apply: choose the harnesses
  * `~/.canonfig/canonfig.jsonc` lists, scaffold the folder, and import what
  * the selected harnesses already hold before Canonfig takes them over.
  *
- * Planning reads harness files (never their never-touch paths) and nothing is
- * written until the approved plan applies. Approval covers the harness list
- * and every chosen import item by digest; apply re-reads each item and stops
- * when one changed since planning.
+ * Planning reads harness files (never their never-touch paths) and writes
+ * nothing until `setup apply`. The plan digest covers the harness list and
+ * every chosen import item; apply re-reads each item and stops if one changed.
  */
 
 type Environment = (name: string) => string | undefined;
@@ -70,7 +71,6 @@ export interface SourceFolderPlan {
   readonly items: ReadonlyArray<SetupPlanItem>;
   readonly decisions: ReadonlyArray<string>;
   readonly imports: SetupImportReview;
-  readonly stage: Omit<SetupStageRecord, "completedAt">;
 }
 
 export interface SourceFolderInput {
@@ -132,12 +132,18 @@ const reviewImports = (input: SourceFolderInput, selected: ReadonlyArray<TargetI
     )).map((takeover) => takeover.harness));
     const scanned = selected.filter((harness) => !takenOver.has(harness));
     const context = yield* contextFor(input.environment);
+    const appliedResources = yield* repository.loadAppliedResources(localProjectionFollower).pipe(
+      Effect.mapError((cause) => fail("setup harnesses", `applied resources could not be read: ${cause.message}`, "state")),
+    );
     const scan: ImportScan = yield* Effect.tryPromise({
-      try: () => scanImports({ context, harnesses: scanned, folder: input.folder }),
+      try: () => scanImports({ context, harnesses: scanned, folder: input.folder, appliedResources }),
       catch: (error) => folderFailure(error instanceof Error ? error : new Error(String(error))),
     });
-    const existing = yield* Effect.tryPromise({ try: () => existingFolderItems(input.folder), catch: (error) => folderFailure(error instanceof Error ? error : new Error(String(error))) });
-    const choice = selectImports(scan, existing, importSelection(input.imports));
+    const [existing, folderSkills] = yield* Effect.tryPromise({
+      try: () => Promise.all([existingFolderItems(input.folder), readFolderSkillNames(input.folder)]),
+      catch: (error) => folderFailure(error instanceof Error ? error : new Error(String(error))),
+    });
+    const choice = selectImports(scan, existing, importSelection(input.imports), folderSkills);
     if (choice.unknown.length > 0) {
       return yield* fail(
         "setup harnesses",
@@ -178,8 +184,9 @@ const reviewImports = (input: SourceFolderInput, selected: ReadonlyArray<TargetI
           ...skip, path: displayPath(skip.path), reason: skip.reason.replaceAll(context.home, "~"),
         })),
         collisions: choice.collisions.map((collision) => ({
-          kind: collision.folder ? "folder" : "candidates",
+          kind: collision.projectedSkill ? "projected-skill" : collision.folder ? "folder" : "candidates",
           target: collision.target,
+          folderItems: collision.folderItems,
           candidates: collision.candidates.map((id) => {
             const candidate = candidates.get(id)!;
             return { id, source: candidate.source, path: displayPath(candidate.path) };
@@ -257,7 +264,6 @@ export const planSourceFolder = (input: SourceFolderInput) =>
         ...imports.decisions,
       ],
       imports: imports.review,
-      stage: { stage: "harnesses", digest: sha256Hex(canonicalJson(asJson({ harnesses, detected, profile: profile ?? null, imports: imports.chosen.map((item) => item.digest) }))) },
     } satisfies SourceFolderPlan;
   });
 
@@ -345,7 +351,7 @@ const pathExists = (path: string) =>
 const configTemplate = (harnesses: ReadonlyArray<TargetId>, profile: ScaffoldProfile | undefined) =>
   [
     "// Canonfig projects this folder into every harness listed here. Edit the list,",
-    "// then run `canonfig sync --plan` to review. Schema: docs/adr/0003-global-canonfig-folder.md.",
+    "// then run `canonfig sync --plan` to review. Schema: https://canonfig.micr.dev/docs/reference/canonfig-folder/.",
     JSON.stringify(profile === undefined ? { version: 1, harnesses } : { version: 1, profile, harnesses }, undefined, 2),
     "",
   ].join("\n");
@@ -400,7 +406,7 @@ const assertFree = (folder: string, candidate: CandidateRecord) =>
       : yield* pathExists(path);
     if (occupied) {
       return yield* applyFailure(
-        `${path} appeared after the plan was approved; the import of ${candidate.id} would replace it`,
+        `${path} appeared after planning; the import of ${candidate.id} would replace it`,
         "prerequisite",
         "Run setup plan again and review the import collisions.",
       );
@@ -431,7 +437,7 @@ const writeMcp = (folder: string, servers: ReadonlyArray<readonly [string, Confi
     const taken = servers.filter(([name]) => getConfigPath(document, `mcp.${name}`) !== undefined).map(([name]) => name);
     if (taken.length > 0) {
       return yield* applyFailure(
-        `MCP server ${taken.join(", ")} appeared in ${configPath} after the plan was approved`,
+        `MCP server ${taken.join(", ")} appeared in ${configPath} after planning`,
         "prerequisite",
         "Run setup plan again and review the import collisions.",
       );
@@ -460,14 +466,14 @@ export const executeHarnessImport = (item: SetupPlanItem, environment: Environme
             return applyFailure(
               `the selected imports exceed the ${maxImportContentBytes / (1024 * 1024)} MiB content limit`,
               "prerequisite",
-              "Select fewer items to import, then run setup plan again, review the import, and approve the new plan.",
+              "Select fewer items to import, then run setup plan again and review the new plan.",
             );
           }
           if (error instanceof ImportChangedError) {
             return applyFailure(
-              `${candidate.id} changed since the plan was approved (${error.message})`,
+              `${candidate.id} changed since planning (${error.message})`,
               "prerequisite",
-              "Run setup plan again, review the import, and approve the new plan.",
+              "Run setup plan again and review the new plan.",
             );
           }
           return applyFailure(`${candidate.id} could not be read: ${String(error)}`);
@@ -476,6 +482,20 @@ export const executeHarnessImport = (item: SetupPlanItem, environment: Environme
       remainingBytes -= importContentBytes(content);
       yield* assertFree(detail.folder, candidate);
       contents.push([candidate, content]);
+    }
+    const folderSkills = yield* Effect.tryPromise({
+      try: () => readFolderSkillNames(detail.folder),
+      catch: (cause) => applyFailure(`the Canonical Folder skill names could not be checked: ${String(cause)}`),
+    });
+    const conflicts = projectedImportCollisions(folderSkills, detail.items);
+    if (conflicts.length > 0) {
+      const names = conflicts.map(({ target, candidates, folderItems }) =>
+        `${[...candidates, ...folderItems ?? []].join(" and ")} project to ${target}`);
+      return yield* applyFailure(
+        names.join("\n"),
+        "prerequisite",
+        "Run setup plan again and resolve the skill name conflicts before importing.",
+      );
     }
     const servers: Array<readonly [string, ConfigValue]> = [];
     for (const [candidate, content] of contents) {
@@ -490,35 +510,4 @@ export const executeHarnessImport = (item: SetupPlanItem, environment: Environme
     };
   }).pipe(Effect.mapError((cause) => cause instanceof SetupError ? cause : applyFailure(`the harness import failed: ${cause.message}`)));
 
-/** Interrupted work is complete only when its approved postcondition is present. */
-export const verifyFolderSetupItem = (item: SetupPlanItem) =>
-  Effect.gen(function*() {
-    if (item.kind === "harness-import") {
-      const detail = yield* decodeDetail(ImportDetail, item);
-      const current = yield* Effect.tryPromise({
-        try: () => existingFolderItems(detail.folder),
-        catch: (cause) => applyFailure(`imported items could not be inspected: ${String(cause)}`),
-      });
-      const uncertain = detail.items.filter((candidate) => current.get(candidate.target) !== candidate.digest);
-      if (uncertain.length > 0) {
-        return yield* applyFailure(`import postconditions do not match for ${uncertain.map((candidate) => candidate.id).join(", ")}`);
-      }
-      return { evidence: `verified ${detail.items.length} imported item(s) in ${detail.folder}` };
-    }
-    const detail = yield* decodeDetail(FolderDetail, item);
-    const config = yield* Effect.tryPromise({
-      try: () => readFolderConfig(detail.folder),
-      catch: (cause) => applyFailure(`the scaffold could not be inspected: ${String(cause)}`),
-    });
-    if (config === undefined || JSON.stringify(config.harnesses) !== JSON.stringify(detail.harnesses)
-      || (detail.profile !== undefined && config.profile === undefined)) {
-      return yield* applyFailure("the approved Canonical Folder scaffold is not present");
-    }
-    const machine = yield* MachineState;
-    for (const [name, kind] of [["AGENTS.md", "regular"], ["skills", "directory"]] as const) {
-      const path = yield* machine.normalizePath({ path: join(detail.folder, name) });
-      const observed = yield* machine.inspectPath(path);
-      if (observed.kind !== kind) return yield* applyFailure(`the scaffold's ${name} is not a ${kind}`);
-    }
-    return { evidence: `verified Canonical Folder scaffold in ${detail.folder}` };
-  }).pipe(Effect.mapError((cause) => cause instanceof SetupError ? cause : applyFailure(cause.message)));
+

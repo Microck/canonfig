@@ -1,16 +1,14 @@
 import { installedSystemdCommand } from "./installed-scheduler-command.ts";
 import { fileSchedulerIdentity } from "./scheduler-identity.ts";
-import { openAnchoredDirectory, sameIdentity } from "./anchored-directory.ts";
+import { atomicWriteLeaf, mutatePosixLeaf, prepareManagedLeafKind, removeMatchingFile, setPosixLeafMode } from "./atomic-file.ts";
+import { createPrivateCredentialStore } from "./credential-store.ts";
+import { directoryEntries, pathEntryMetadata, regularFileBytes, regularFileDigest, sameIdentity } from "./regular-file.ts";
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   access,
   chmod,
-  link,
   lstat,
   mkdir,
-  open,
-  readdir,
   readFile,
   readlink,
   realpath,
@@ -21,12 +19,10 @@ import {
   unlink,
   utimes,
   writeFile,
-  type FileHandle,
 } from "node:fs/promises";
-import { constants as filesystemConstants, existsSync, readFileSync, statSync } from "node:fs";
-import { homedir, userInfo } from "node:os";
+import { constants as filesystemConstants } from "node:fs";
+import { homedir } from "node:os";
 import {
-  basename,
   dirname,
   isAbsolute,
   join,
@@ -37,15 +33,10 @@ import {
   sep,
 } from "node:path";
 
-import { Effect, Layer, Redacted, Schema } from "effect";
+import { Effect, Layer, Schema } from "effect";
 
+import { ContentDigest } from "../domain/brand.ts";
 import {
-  ContentDigest,
-  CredentialReference,
-  type CredentialReference as CredentialReferenceType,
-} from "../domain/brand.ts";
-import {
-  CredentialStorageError,
   ExecutableNotFoundError,
   FileSizeLimitError,
   HumanActionRequiredError,
@@ -59,16 +50,14 @@ import {
   ProcessTimeoutError,
 } from "./machine-state.errors.ts";
 import { MachineState } from "./machine-state.service.ts";
-import { relocateFileContent, writeFileContent } from "./file-content.ts";
 import { installDestinationDirectories } from "./install-destinations.ts";
+import { linuxSystemExecutable } from "./system-executable.ts";
 import {
-  guardEntryName,
   removeTemporaryEntriesAt,
   temporaryEntryName,
 } from "./temporary-entries.ts";
 import type {
   AtomicWriteInput,
-  CredentialStorageCapability,
   DigestFileInput,
   DiscoveredExecutable,
   EnsureDirectoryInput,
@@ -78,7 +67,6 @@ import type {
   FileIdentity,
   FilePermissions,
   LinuxMachineStateOptions,
-  LoadCredentialInput,
   MachinePath,
   MachineDirectoryEntry,
   MachineObject,
@@ -97,32 +85,10 @@ import type {
   SchedulerJob,
   SchedulerSnapshot,
   SetPermissionsInput,
-  StoreCredentialInput,
   SymlinkInput,
   UserDirectories,
   ValidatePathWithinRootInput,
 } from "./machine-state.types.ts";
-
-/**
- * The one install command for this distribution's Secret Service client and keyring, in backticks so the GUI
- * offers it to copy. An unknown distribution gets the package names instead of a guessed command.
- */
-const secretToolInstallAdvice = (): string => {
-  let release = "";
-  try { release = readFileSync("/etc/os-release", "utf8"); } catch { /* not a standard Linux layout */ }
-  const ids = (/^ID_LIKE=(.*)$/mu.exec(release)?.[1] ?? "") + " " + (/^ID=(.*)$/mu.exec(release)?.[1] ?? "");
-  // Image-based Fedora (Silverblue, Kinoite, CoreOS) boots from ostree and layers host packages with rpm-ostree;
-  // dnf there only changes a toolbox, not the host.
-  const ostree = existsSync("/run/ostree-booted");
-  const command = /\b(?:debian|ubuntu)\b/u.test(ids) ? "sudo apt install libsecret-tools gnome-keyring"
-    : ostree && /\b(?:fedora|rhel)\b/u.test(ids) ? "sudo rpm-ostree install --allow-inactive --idempotent libsecret gnome-keyring"
-    : /\b(?:fedora|rhel)\b/u.test(ids) ? "sudo dnf install libsecret gnome-keyring"
-    : /\barch\b/u.test(ids) ? "sudo pacman -S libsecret gnome-keyring"
-    : undefined;
-  return command === undefined
-    ? "Install the Secret Service client (Debian and Ubuntu: libsecret-tools; Fedora and RHEL: libsecret; Arch: libsecret) and a keyring such as gnome-keyring, or use the local-file credential policy."
-    : `Install it with \`${command}\`${command.startsWith("sudo rpm-ostree") ? " and reboot" : ""}, or use the local-file credential policy.`;
-};
 
 const decode = Schema.decodeUnknownSync;
 const defaultDirectoryMode = 0o700;
@@ -132,13 +98,9 @@ const maximumProcessInputBytes = 64 * 1024;
 class ProcessTimeoutSignal extends Error {}
 class ProcessOutputLimitSignal extends Error {}
 class ProcessStartSignal extends Error {}
-class CredentialCommandSignal extends Error {
-  constructor(readonly reason: "timeout" | "output" | "start") {
-    super(reason);
-  }
-}
 
-const terminateProcessTree = (child: ChildProcess): void => {
+/** Stops a child and its descendants: its process group on POSIX, `taskkill /T` on Windows. */
+export const terminateProcessTree = (child: ChildProcess): void => {
   if (child.pid === undefined) {
     child.kill("SIGKILL");
     return;
@@ -180,7 +142,13 @@ const filesystemError = (
   operation: string,
   path: string,
 ) => (cause: unknown): MachineFilesystemError =>
-  new MachineFilesystemError({ operation, path, message: messageOf(cause) });
+  new MachineFilesystemError({
+    operation,
+    path,
+    message: cause instanceof HumanActionRequiredError
+      ? `${cause.action}: ${cause.recovery}`
+      : messageOf(cause),
+  });
 
 const promiseEffect = <Value>(
   operation: string,
@@ -191,115 +159,6 @@ const promiseEffect = <Value>(
     try: run,
     catch: filesystemError(operation, path),
   });
-
-const objectKind = (
-  metadata: Awaited<ReturnType<typeof lstat>>,
-): MachineObject["kind"] => {
-  if (metadata.isSymbolicLink()) return "symlink";
-  if (metadata.isFile()) return "regular";
-  if (metadata.isDirectory()) return "directory";
-  return "special";
-};
-
-const sameFileIdentity = (
-  left: { readonly dev: number | bigint; readonly ino: number | bigint },
-  right: { readonly dev: number | bigint; readonly ino: number | bigint },
-): boolean => left.dev === right.dev && left.ino === right.ino;
-
-const assertStableRegularHandle = async (
-  path: string,
-  handle: FileHandle,
-  opened: Awaited<ReturnType<FileHandle["stat"]>>,
-): Promise<void> => {
-  if (!opened.isFile()) {
-    throw new Error(`path is not a regular file: ${path}`);
-  }
-  const visible = await lstat(path);
-  if (!visible.isFile() || !sameFileIdentity(opened, visible)) {
-    throw new Error(`regular file target changed during read: ${path}`);
-  }
-};
-
-const regularFileBytes = async (
-  path: string,
-  maximumBytes: number,
-  prefixBytes?: number,
-): Promise<Buffer> => {
-  const handle = await open(
-    path,
-    filesystemConstants.O_RDONLY
-      | filesystemConstants.O_NOFOLLOW
-      | filesystemConstants.O_NONBLOCK,
-  );
-  try {
-    const metadata = await handle.stat();
-    await assertStableRegularHandle(path, handle, metadata);
-    if (metadata.size > maximumBytes) {
-      throw new FileSizeLimitError({ path, maximumBytes });
-    }
-    if (prefixBytes !== undefined) {
-      const bytes = Buffer.allocUnsafe(Math.min(metadata.size, prefixBytes));
-      let total = 0;
-      while (total < bytes.byteLength) {
-        const result = await handle.read(bytes, total, bytes.byteLength - total, null);
-        if (result.bytesRead === 0) break;
-        total += result.bytesRead;
-      }
-      await assertStableRegularHandle(path, handle, metadata);
-      return bytes.subarray(0, total);
-    }
-    const chunks: Array<Buffer> = [];
-    let total = 0;
-    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, maximumBytes)));
-    while (true) {
-      const result = await handle.read(chunk, 0, chunk.byteLength, null);
-      if (result.bytesRead === 0) break;
-      const bytes = Buffer.from(chunk.subarray(0, result.bytesRead));
-      total += bytes.byteLength;
-      if (total > maximumBytes) {
-        throw new FileSizeLimitError({ path, maximumBytes });
-      }
-      chunks.push(bytes);
-    }
-    await assertStableRegularHandle(path, handle, metadata);
-    return Buffer.concat(chunks, total);
-  } finally {
-    await handle.close();
-  }
-};
-
-const regularFileDigest = async (
-  path: string,
-  maximumBytes: number,
-): Promise<string> => {
-  const handle = await open(
-    path,
-    filesystemConstants.O_RDONLY
-      | filesystemConstants.O_NOFOLLOW
-      | filesystemConstants.O_NONBLOCK,
-  );
-  try {
-    const metadata = await handle.stat();
-    await assertStableRegularHandle(path, handle, metadata);
-    const hash = createHash("sha256");
-    const chunk = Buffer.allocUnsafe(64 * 1024);
-    let total = 0;
-    while (true) {
-      const result = await handle.read(chunk, 0, chunk.byteLength, null);
-      if (result.bytesRead === 0) break;
-      const bytes = Buffer.from(chunk.subarray(0, result.bytesRead));
-      total += bytes.byteLength;
-      if (total > maximumBytes) {
-        throw new FileSizeLimitError({ path, maximumBytes });
-      }
-      hash.update(bytes);
-    }
-    await assertStableRegularHandle(path, handle, metadata);
-    return hash.digest("hex");
-  } finally {
-    await handle.close();
-  }
-};
 
 const checkLinuxPath = (
   path: MachinePath,
@@ -323,11 +182,6 @@ const linuxPath = (absolute: string): MachinePath => ({
   platform: "linux",
   absolute: normalize(absolute),
 });
-
-const sameFilesystemIdentity = (
-  before: Awaited<ReturnType<typeof lstat>>,
-  after: Awaited<ReturnType<typeof lstat>>,
-): boolean => before.dev === after.dev && before.ino === after.ino;
 
 const isWithin = (root: string, candidate: string): boolean => {
   const remainder = relative(root, candidate);
@@ -363,362 +217,27 @@ const environmentObject = (
   return output;
 };
 
-interface CredentialCommandResult {
-  readonly exitCode: number | null;
-  readonly standardOutput: Buffer;
-  /**
-   * First non-empty stderr line, bounded. secret-tool reports only fixed
-   * diagnostics there ("Cannot autolaunch D-Bus…", "password is too long"),
-   * never secret bytes, so it can reach an operator-facing error.
-   */
-  readonly diagnostic: string;
-}
-
-const credentialCommandTimeoutMilliseconds = 5_000;
-
-const firstDiagnosticLine = (bytes: Buffer): string =>
-  bytes.toString("utf8")
-    .split("\n")
-    .map((line) => line.replace(/\p{Cc}/gu, " ").trim())
-    .find((line) => line.length > 0)
-    ?.slice(0, 300) ?? "";
-
-const runCredentialCommand = (
-  executable: string,
-  arguments_: ReadonlyArray<string>,
-  environment: ReadonlyArray<ProcessEnvironmentEntry>,
-  additions: ReadonlyArray<ProcessEnvironmentEntry>,
-  secret?: Uint8Array | undefined,
-): Effect.Effect<CredentialCommandResult, HumanActionRequiredError> =>
-  Effect.tryPromise({
-    try: (signal) => new Promise<CredentialCommandResult>((resolveCommand, rejectCommand) => {
-      const child = spawn(executable, [...arguments_], {
-        env: environmentObject(environment, additions),
-        shell: false,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      const output: Array<Buffer> = [];
-      const errors: Array<Buffer> = [];
-      let outputBytes = 0;
-      let errorBytes = 0;
-      let failure: CredentialCommandSignal["reason"] | undefined;
-      const fail = (reason: CredentialCommandSignal["reason"]): void => {
-        if (failure !== undefined) return;
-        failure = reason;
-        child.kill("SIGKILL");
-      };
-      child.stdout.on("data", (chunk: Buffer) => {
-        outputBytes += chunk.byteLength;
-        if (outputBytes > 1024 * 1024) {
-          fail("output");
-          return;
-        }
-        output.push(chunk);
-      });
-      child.stderr.on("data", (chunk: Buffer) => {
-        outputBytes += chunk.byteLength;
-        if (outputBytes > 1024 * 1024) {
-          fail("output");
-          return;
-        }
-        if (errorBytes < 4096) {
-          errors.push(chunk);
-          errorBytes += chunk.byteLength;
-        }
-      });
-      child.once("error", () => fail("start"));
-      // A tool that exits before reading its input must not crash the CLI
-      // with an unhandled EPIPE: its exit status reports the failure.
-      child.stdin.on("error", () => undefined);
-      const timer = setTimeout(() => fail("timeout"), credentialCommandTimeoutMilliseconds);
-      const abort = (): void => {
-        child.kill("SIGKILL");
-      };
-      signal.addEventListener("abort", abort, { once: true });
-      child.once("close", (exitCode) => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", abort);
-        if (failure !== undefined) {
-          rejectCommand(new CredentialCommandSignal(failure));
-          return;
-        }
-        resolveCommand({
-          exitCode,
-          standardOutput: Buffer.concat(output),
-          diagnostic: firstDiagnosticLine(Buffer.concat(errors)),
-        });
-      });
-      if (secret === undefined) {
-        child.stdin.end();
-      } else {
-        child.stdin.end(secret);
-      }
-    }),
-    catch: (cause) => {
-      const reason = cause instanceof CredentialCommandSignal ? cause.reason : "start";
-      return new HumanActionRequiredError({
-        action: "reach Linux credential storage",
-        recovery: reason === "timeout"
-          ? `${executable} did not answer within ${credentialCommandTimeoutMilliseconds} ms. The Secret Service provider is probably waiting on an unlock prompt this session cannot show: unlock the login keyring for this user (log in with your password, or unlock it in the desktop session), then retry.`
-          : reason === "output"
-          ? `${executable} produced more than 1 MiB of output; the Secret Service provider did not answer as expected.`
-          : `${executable} could not be started. Install the Secret Service client (Debian and Ubuntu: libsecret-tools; Fedora and RHEL: libsecret; Arch: libsecret), then retry.`,
-      });
-    },
-  });
-
 const makeTemporarySibling = (path: string): string =>
   join(dirname(path), temporaryEntryName());
-
-const removeManagedLeaf = async (path: string): Promise<void> => {
-  try {
-    const metadata = await lstat(path);
-    if (metadata.isDirectory() && !metadata.isSymbolicLink()) {
-      await rmdir(path);
-    } else {
-      await unlink(path);
-    }
-  } catch (cause) {
-    if (errorCode(cause) !== "ENOENT") throw cause;
-  }
-};
-
-const prepareManagedLeafKind = async (
-  path: string,
-  kind: "directory" | "non-directory",
-): Promise<void> => {
-  try {
-    const metadata = await lstat(path);
-    const directory = metadata.isDirectory() && !metadata.isSymbolicLink();
-    if (kind === "directory" ? !directory : directory) {
-      await removeManagedLeaf(path);
-    }
-  } catch (cause) {
-    if (errorCode(cause) !== "ENOENT") throw cause;
-  }
-};
-
-const syncHandle = (
-  handle: Awaited<ReturnType<typeof open>>,
-): Promise<void> =>
-  handle.sync().then(
-    () => undefined,
-    // Windows raises EPERM for fsync on some filesystems and directory
-    // handles; durability there relies on the rename, not the flush.
-    (cause: NodeJS.ErrnoException) => {
-      if (
-        process.platform === "win32"
-        && (cause.code === "EPERM" || cause.code === "EINVAL")
-      ) {
-        return undefined;
-      }
-      throw cause;
-    },
-  );
-
-/** Where an atomic write may publish: below `anchor` only, and without replacing when `noReplace`. */
-interface WritePlacement {
-  readonly anchor?: string | undefined;
-  readonly noReplace?: boolean | undefined;
-}
 
 const atomicWriteFile = (
   path: string,
   content: FileContent,
   mode: number,
-  placement: WritePlacement = {},
+  noReplace?: boolean | undefined,
 ): Effect.Effect<FileIdentity, MachineFilesystemError | UnconfirmedPublicationError> =>
   Effect.tryPromise({
     try: async () => {
-      // An anchored write publishes into the existing directory it opened; it
-      // never creates parents, which would follow whatever the path names now.
-      const anchored = placement.anchor === undefined
-        ? undefined
-        : await openAnchoredDirectory(placement.anchor, dirname(path));
-      if (anchored === undefined) await mkdir(dirname(path), { recursive: true, mode: defaultDirectoryMode });
-      const parent = anchored?.base ?? dirname(path);
-      const target = join(parent, basename(path));
-      const temporary = join(parent, temporaryEntryName());
-      let handle: Awaited<ReturnType<typeof open>> | undefined;
-      try {
-        handle = await open(temporary, "wx", mode);
-        await writeFileContent(handle, content);
-        await syncHandle(handle);
-        await handle.chmod(mode);
-        const written = await handle.stat({ bigint: true });
-        await handle.close();
-        handle = undefined;
-        if (placement.noReplace === true) {
-          // A hard link fails with EEXIST when the name exists, even when
-          // another process created it after any earlier check.
-          await link(temporary, target);
-        } else {
-          await prepareManagedLeafKind(target, "non-directory");
-          await rename(temporary, target);
-        }
-        // From here the file is visible at `path`, so a failure must say
-        // what the name holds now instead of reading as nothing written.
-        const published: FileIdentity = { dev: written.dev, ino: written.ino };
-        const unconfirmed = (state: "in-place" | "replaced", cause: unknown) =>
-          new UnconfirmedPublicationError({ path, state, published, message: messageOf(cause) });
-        if (anchored !== undefined) {
-          try {
-            await anchored.verify();
-            if (!sameIdentity(await lstat(target, { bigint: true }), written)) {
-              throw new Error(`${path} no longer names the file Canonfig published`);
-            }
-          } catch (cause) {
-            throw unconfirmed("replaced", cause);
-          }
-        }
-        try {
-          const directory = await open(parent, "r");
-          try {
-            await syncHandle(directory);
-          } finally {
-            await directory.close();
-          }
-        } catch (cause) {
-          throw unconfirmed("in-place", `the directory entry could not be flushed to disk: ${messageOf(cause)}`);
-        }
-        return published;
-      } finally {
-        if (handle !== undefined) await handle.close().catch(() => undefined);
-        await rm(temporary, { force: true }).catch(() => undefined);
-        await anchored?.close();
-      }
+      await mkdir(dirname(path), { recursive: true, mode: defaultDirectoryMode });
+      return await atomicWriteLeaf(dirname(path), path, content, mode, { noReplace });
     },
     catch: (cause) =>
       cause instanceof UnconfirmedPublicationError ? cause : filesystemError("atomically write file", path)(cause),
   }).pipe(Effect.uninterruptible);
 
-const descriptorPath = (handle: FileHandle): string =>
-  `/proc/self/fd/${handle.fd}`;
-
-const portableSafeRootMutation = async (
-  root: string,
-  path: string,
-  input: SafeRootMutationInput,
-  symlinkTarget: string | undefined,
-  beforeMutation: (() => Promise<void>) | undefined,
-): Promise<void> => {
-  const rootHandle = await open(
-    root,
-    filesystemConstants.O_RDONLY
-      | filesystemConstants.O_DIRECTORY
-      | filesystemConstants.O_NOFOLLOW,
-  );
-  const rootIdentity = await rootHandle.stat();
-  const guard = join(dirname(root), guardEntryName());
-  const heldRoot = join(guard, basename(root));
-  let held = false;
-  try {
-    await beforeMutation?.();
-    const visibleRoot = await lstat(root);
-    if (
-      visibleRoot.isSymbolicLink()
-      || !sameFilesystemIdentity(rootIdentity, visibleRoot)
-    ) {
-      throw new Error("managed root identity changed before mutation");
-    }
-
-    await mkdir(guard, { mode: defaultDirectoryMode });
-    await rename(root, heldRoot);
-    held = true;
-    const isolatedRoot = await lstat(heldRoot);
-    if (
-      isolatedRoot.isSymbolicLink()
-      || !sameFilesystemIdentity(rootIdentity, isolatedRoot)
-    ) {
-      throw new Error("managed root identity changed while isolating mutation");
-    }
-
-    const parts = relative(root, path).split(sep);
-    let parent = heldRoot;
-    for (const part of parts.slice(0, -1)) {
-      const candidate = join(parent, part);
-      try {
-        const ancestor = await lstat(candidate);
-        if (ancestor.isSymbolicLink() || !ancestor.isDirectory()) {
-          throw new Error(`managed ancestor is not a directory: ${candidate}`);
-        }
-      } catch (cause) {
-        if (errorCode(cause) !== "ENOENT" || input.mutation.kind === "remove") {
-          if (errorCode(cause) === "ENOENT" && input.mutation.kind === "remove") {
-            return;
-          }
-          throw cause;
-        }
-        await mkdir(candidate, { mode: defaultDirectoryMode });
-      }
-      parent = candidate;
-    }
-
-    const name = parts.at(-1)!;
-    const target = join(parent, name);
-    if (input.mutation.kind === "remove") {
-      await removeManagedLeaf(target);
-      return;
-    }
-
-    if (input.mutation.kind === "directory") {
-      await prepareManagedLeafKind(target, "directory");
-      const mode = input.mutation.permissions === undefined ? input.mutation.mode : input.mutation.permissions.mode;
-      await mkdir(target, { recursive: true, mode });
-      await chmod(target, mode);
-      return;
-    }
-
-    const temporary = join(parent, temporaryEntryName());
-    try {
-      if (input.mutation.kind === "symlink") {
-        await symlink(symlinkTarget!, temporary);
-      } else {
-        const mode = input.mutation.permissions?.mode ?? input.mutation.mode ?? defaultFileMode;
-        const temporaryHandle = await open(temporary, "wx", mode);
-        try {
-          await writeFileContent(temporaryHandle, relocateFileContent(input.mutation.content, root, heldRoot));
-          await syncHandle(temporaryHandle);
-          await temporaryHandle.chmod(mode);
-        } finally {
-          await temporaryHandle.close();
-        }
-      }
-      await prepareManagedLeafKind(target, "non-directory");
-      await rename(temporary, target);
-      const parentHandle = await open(
-        parent,
-        filesystemConstants.O_RDONLY
-          | filesystemConstants.O_DIRECTORY
-          | filesystemConstants.O_NOFOLLOW,
-      );
-      try {
-        await syncHandle(parentHandle);
-      } finally {
-        await parentHandle.close();
-      }
-    } finally {
-      await unlink(temporary).catch(() => undefined);
-    }
-  } finally {
-    await rootHandle.close().catch(() => undefined);
-    if (held) {
-      await rename(heldRoot, root);
-      held = false;
-    }
-    if (!held) {
-      await rm(guard, { recursive: true, force: true }).catch(() => undefined);
-    }
-  }
-};
-
 const safeRootMutation = (
   input: SafeRootMutationInput,
-  beforeMutation?: (() => Promise<void>) | undefined,
-  strategy: "descriptor" | "portable" = process.platform === "darwin"
-    ? "portable"
-    : "descriptor",
-): Effect.Effect<void, MachineStateError> =>
+): Effect.Effect<FileIdentity | void, MachineStateError> =>
   Effect.gen(function*() {
     const root = yield* checkLinuxPath(input.root);
     const path = yield* checkLinuxPath(input.path);
@@ -738,111 +257,34 @@ const safeRootMutation = (
         message: "symlink target must not be empty or contain NUL bytes",
       });
     }
-    const remainder = relative(root, path);
-    const parts = remainder.split(sep);
-    yield* promiseEffect("mutate managed path", path, async () => {
-      if (strategy === "portable") {
-        await portableSafeRootMutation(
-          root,
-          path,
-          input,
-          symlinkTarget,
-          beforeMutation,
-        );
-        return;
-      }
-      const handles: Array<FileHandle> = [];
-      try {
-        const rootHandle = await open(
-          root,
-          filesystemConstants.O_RDONLY
-            | filesystemConstants.O_DIRECTORY
-            | filesystemConstants.O_NOFOLLOW,
-        );
-        handles.push(rootHandle);
-        const rootIdentity = await rootHandle.stat();
-        await beforeMutation?.();
-        const visibleRoot = await lstat(root);
-        if (
-          visibleRoot.isSymbolicLink()
-          || !sameFilesystemIdentity(rootIdentity, visibleRoot)
-        ) {
-          throw new Error("managed root identity changed before mutation");
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const rootStats = await lstat(root);
+        if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+          throw new Error(`managed root is not a real directory: ${root}`);
         }
-
-        let parent = rootHandle;
+        const parts = relative(root, path).split(sep);
+        let parent = root;
         for (const part of parts.slice(0, -1)) {
-          const candidate = join(descriptorPath(parent), part);
-          let child: FileHandle;
+          const candidate = join(parent, part);
           try {
-            child = await open(
-              candidate,
-              filesystemConstants.O_RDONLY
-                | filesystemConstants.O_DIRECTORY
-                | filesystemConstants.O_NOFOLLOW,
-            );
+            const ancestor = await lstat(candidate);
+            if (ancestor.isSymbolicLink() || !ancestor.isDirectory()) {
+              throw new Error(`managed ancestor is not a directory: ${candidate}`);
+            }
           } catch (cause) {
-            if (errorCode(cause) !== "ENOENT" || input.mutation.kind === "remove") {
-              if (errorCode(cause) === "ENOENT" && input.mutation.kind === "remove") {
-                return;
-              }
-              throw cause;
-            }
+            if (errorCode(cause) !== "ENOENT") throw cause;
+            if (input.mutation.kind === "remove") return;
             await mkdir(candidate, { mode: defaultDirectoryMode });
-            child = await open(
-              candidate,
-              filesystemConstants.O_RDONLY
-                | filesystemConstants.O_DIRECTORY
-                | filesystemConstants.O_NOFOLLOW,
-            );
           }
-          handles.push(child);
-          parent = child;
+          parent = candidate;
         }
-
-        const name = parts.at(-1)!;
-        const target = join(descriptorPath(parent), name);
-        if (input.mutation.kind === "remove") {
-          await removeManagedLeaf(target);
-          await syncHandle(parent);
-          return;
-        }
-
-        if (input.mutation.kind === "directory") {
-          await prepareManagedLeafKind(target, "directory");
-          const mode = input.mutation.permissions === undefined ? input.mutation.mode : input.mutation.permissions.mode;
-          await mkdir(target, { recursive: true, mode });
-          await chmod(target, mode);
-          await syncHandle(parent);
-          return;
-        }
-
-        const temporary = join(descriptorPath(parent), temporaryEntryName());
-        try {
-          if (input.mutation.kind === "symlink") {
-            await symlink(symlinkTarget!, temporary);
-          } else {
-            const mode = input.mutation.permissions?.mode ?? input.mutation.mode ?? defaultFileMode;
-            const temporaryHandle = await open(temporary, "wx", mode);
-            try {
-              await writeFileContent(temporaryHandle, input.mutation.content);
-              await syncHandle(temporaryHandle);
-              await temporaryHandle.chmod(mode);
-            } finally {
-              await temporaryHandle.close();
-            }
-          }
-          await prepareManagedLeafKind(target, "non-directory");
-          await rename(temporary, target);
-          await syncHandle(parent);
-        } finally {
-          await unlink(temporary).catch(() => undefined);
-        }
-      } finally {
-        for (const handle of handles.reverse()) {
-          await handle.close().catch(() => undefined);
-        }
-      }
+        return await mutatePosixLeaf(parent, path, input.mutation, defaultFileMode);
+      },
+      catch: (cause) =>
+        cause instanceof UnconfirmedPublicationError || cause instanceof HumanActionRequiredError
+          ? cause
+          : filesystemError("mutate managed path", path)(cause),
     });
   }).pipe(Effect.uninterruptible);
 
@@ -889,20 +331,8 @@ const readBounded = (
         maximumBytes: input.prefixBytes,
       });
     }
-    const anchor = input.anchor === undefined ? undefined : yield* checkLinuxPath(input.anchor);
     return yield* Effect.tryPromise({
-      try: async () => {
-        if (anchor === undefined) return regularFileBytes(path, input.maximumBytes, input.prefixBytes);
-        const directory = await openAnchoredDirectory(anchor, dirname(path));
-        try {
-          const bytes = await regularFileBytes(join(directory.base, basename(path)), input.maximumBytes, input.prefixBytes);
-          await directory.verify();
-          return bytes;
-        } finally {
-          await directory.close();
-        }
-      },
-      // The size error names the requested path, not the anchored descriptor path.
+      try: () => regularFileBytes(path, input.maximumBytes, input.prefixBytes),
       catch: (cause) =>
         cause instanceof FileSizeLimitError
           ? new FileSizeLimitError({ path, maximumBytes: input.maximumBytes })
@@ -986,6 +416,7 @@ const runBoundedProcess = (
             "pipe",
           ],
           detached: process.platform !== "win32",
+          windowsHide: true,
         });
         const terminate = (reason: Error): void => {
           if (failure !== undefined) return;
@@ -1229,10 +660,11 @@ const systemdBackend = (
   environment: ReadonlyArray<ProcessEnvironmentEntry>,
 ): SchedulerBackend => {
   const unitDirectory = join(home, ".config", "systemd", "user");
+  const searchPath = environmentValue(environment, "PATH");
   const systemctl = environmentValue(environment, "CANONFIG_SYSTEMCTL")
-    ?? "/usr/bin/systemctl";
+    ?? linuxSystemExecutable("systemctl", searchPath);
   const loginctl = environmentValue(environment, "CANONFIG_LOGINCTL")
-    ?? "/usr/bin/loginctl";
+    ?? linuxSystemExecutable("loginctl", searchPath);
   // Persistent=true timers remember their last trigger in this stamp file.
   const timerStampDirectory = join(
     environmentValue(environment, "XDG_DATA_HOME") ?? join(home, ".local", "share"),
@@ -1462,6 +894,11 @@ const systemdBackend = (
           "enable the Canonfig systemd user timer",
         );
       }),
+    start: (definition) =>
+      requireSuccess(
+        ["start", "--no-block", definition.serviceName],
+        "start the Canonfig systemd user service",
+      ),
     remove: (definition) =>
       Effect.gen(function*() {
         const path = paths(definition);
@@ -1535,180 +972,6 @@ const systemdBackend = (
   };
 };
 
-const localCredentialPath = (
-  reference: CredentialReferenceType,
-  root: string,
-): Effect.Effect<string, CredentialStorageError> => {
-  const prefix = "local-file:";
-  const value = String(reference);
-  if (!value.startsWith(prefix)) {
-    return Effect.fail(new CredentialStorageError({
-      operation: "resolve credential reference",
-      reference: value,
-      message: "credential reference is not owned by the local-file provider",
-    }));
-  }
-  const path = resolve(value.slice(prefix.length));
-  if (dirname(path) !== root) {
-    return Effect.fail(new CredentialStorageError({
-      operation: "resolve credential reference",
-      reference: value,
-      message: "credential reference is outside the configured credential directory",
-    }));
-  }
-  return Effect.succeed(path);
-};
-
-const discoverSecretTool = (
-  environment: ReadonlyArray<ProcessEnvironmentEntry>,
-): Effect.Effect<string | undefined> =>
-  Effect.promise(async () => {
-    const directories = (environmentValue(environment, "PATH") ?? "")
-      .split(":")
-      .filter((entry) => entry.length > 0);
-    for (const directory of directories) {
-      const candidate = join(directory, "secret-tool");
-      try {
-        await access(candidate, filesystemConstants.X_OK);
-        return candidate;
-      } catch {
-        // Continue through the declared executable search path.
-      }
-    }
-    return undefined;
-  });
-
-/**
- * One Canonfig credential in the Secret Service. `secret-tool store` reads at
- * most 8192 bytes from a pipe, prints "password is too long" and still exits
- * 0 after storing the truncated prefix, so a credential is kept as one or
- * more items of at most `secretServicePartBytes` each. Part 0 carries
- * `canonfig-key=<key>` (the only form earlier releases wrote); part N carries
- * `canonfig-key=<key>.N`. The reference records the part count:
- * `secret-service:<key>` for one part, `secret-service:<key>:<parts>` for more.
- */
-interface SecretServiceItem {
-  readonly key: string;
-  readonly parts: number;
-}
-
-const secretServicePartBytes = 8000;
-
-const secretServicePartKey = (key: string, part: number): string =>
-  part === 0 ? key : `${key}.${part}`;
-
-const secretServiceItem = (
-  reference: CredentialReferenceType,
-): Effect.Effect<SecretServiceItem, CredentialStorageError> => {
-  const prefix = "secret-service:";
-  const value = String(reference);
-  const body = value.startsWith(prefix) ? value.slice(prefix.length) : "";
-  const multipart = /^([^:]+):([2-9]|[1-9][0-9]+)$/u.exec(body);
-  if (body.length === 0 || (multipart === null && body.includes(":"))) {
-    return Effect.fail(new CredentialStorageError({
-      operation: "resolve credential reference",
-      reference: value,
-      message: "credential reference is not owned by the Secret Service provider",
-    }));
-  }
-  return Effect.succeed(multipart === null
-    ? { key: body, parts: 1 }
-    : { key: multipart[1]!, parts: Number(multipart[2]) });
-};
-
-/**
- * Split credential bytes into Secret Service parts without breaking a UTF-8
- * sequence: `secret-tool lookup` refuses to print a part that is not valid
- * text when the provider drops the stored content type.
- */
-const secretServiceParts = (bytes: Uint8Array): ReadonlyArray<Uint8Array> => {
-  if (bytes.byteLength <= secretServicePartBytes) return [bytes];
-  const parts: Array<Uint8Array> = [];
-  let start = 0;
-  while (start < bytes.byteLength) {
-    let end = Math.min(start + secretServicePartBytes, bytes.byteLength);
-    while (end < bytes.byteLength && end > start + 1 && (bytes[end]! & 0xc0) === 0x80) {
-      end -= 1;
-    }
-    parts.push(bytes.subarray(start, end));
-    start = end;
-  }
-  return parts;
-};
-
-/** The user D-Bus session bus that secret-tool talks to. */
-export type LinuxSessionBus =
-  | { readonly kind: "environment"; readonly address: string }
-  | { readonly kind: "runtime-directory"; readonly address: string }
-  | { readonly kind: "missing"; readonly runtimeDirectory: string | undefined };
-
-const dbusAddressValue = (path: string): string =>
-  [...Buffer.from(path, "utf8")]
-    .map((byte) => {
-      const character = String.fromCharCode(byte);
-      return /[-0-9A-Za-z_/.\\*]/u.test(character)
-        ? character
-        : `%${byte.toString(16).padStart(2, "0")}`;
-    })
-    .join("");
-
-/**
- * DBUS_SESSION_BUS_ADDRESS when set; otherwise the systemd user bus socket at
- * $XDG_RUNTIME_DIR/bus, which is what libsecret itself falls back to. A
- * background run (a timer, cron with XDG_RUNTIME_DIR, `ssh host cmd`) often
- * lacks the variable while the user bus is present.
- */
-export const resolveLinuxSessionBus = (
-  environment: ReadonlyArray<ProcessEnvironmentEntry> = processEnvironmentEntries(),
-): LinuxSessionBus => {
-  const address = environmentValue(environment, "DBUS_SESSION_BUS_ADDRESS");
-  if (address !== undefined && address.trim().length > 0) {
-    return { kind: "environment", address };
-  }
-  const runtimeDirectory = environmentValue(environment, "XDG_RUNTIME_DIR");
-  if (runtimeDirectory !== undefined && isAbsolute(runtimeDirectory)) {
-    const socket = join(runtimeDirectory, "bus");
-    try {
-      if (statSync(socket).isSocket()) {
-        return { kind: "runtime-directory", address: `unix:path=${dbusAddressValue(socket)}` };
-      }
-    } catch {
-      // No user bus socket in this runtime directory.
-    }
-  }
-  return { kind: "missing", runtimeDirectory };
-};
-
-const currentUserName = (): string => {
-  try {
-    return userInfo().username;
-  } catch {
-    return "$USER";
-  }
-};
-
-/**
- * What to run when no user session bus is reachable. dbus-run-session is not
- * a remedy: its private bus activates a second, empty keyring that asks a
- * graphical prompter for a new password and never reaches the login keyring.
- */
-export const linuxSessionBusRecovery = (
-  bus: Extract<LinuxSessionBus, { readonly kind: "missing" }>,
-): string => {
-  const uid = process.getuid?.() ?? 0;
-  const expected = `/run/user/${uid}/bus`;
-  const cause = bus.runtimeDirectory === undefined
-    ? "DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR are both unset, so no user D-Bus session bus is reachable"
-    : `DBUS_SESSION_BUS_ADDRESS is unset and ${join(bus.runtimeDirectory, "bus")} is not a D-Bus socket`;
-  return [
-    `${cause}.`,
-    `Point canonfig at your user session bus with \`export XDG_RUNTIME_DIR=/run/user/${uid}\` (canonfig then uses ${expected}), then retry.`,
-    `If ${expected} does not exist, the systemd user manager is not running: keep it running without a login session with \`sudo loginctl enable-linger ${currentUserName()}\`, and make sure the login keyring is unlocked (it unlocks when you log in with your password).`,
-    "Do not use dbus-run-session: its private bus cannot reach the login keyring.",
-    "Alternatively, explicitly select the local-file credential policy.",
-  ].join(" ");
-};
-
 export const linuxMachineStateLayer = (
   options: LinuxMachineStateOptions = {},
 ): Layer.Layer<MachineState> =>
@@ -1717,23 +980,19 @@ export const linuxMachineStateLayer = (
     () => {
       const environment = options.environment ?? processEnvironmentEntries();
       const home = environmentValue(environment, "HOME") ?? homedir();
-      const credentialPolicy = options.credentialPolicy ?? { kind: "secure-store" };
+      const xdgData = environmentValue(environment, "XDG_DATA_HOME");
+      const dataDirectory = xdgData !== undefined && xdgData.length > 0
+        ? xdgData
+        : join(home, ".local", "share");
+      const credentialDirectory = options.credentialDirectory
+        ?? join(dataDirectory, "canonfig", "credentials");
+      const credentials = createPrivateCredentialStore({
+        platform: "linux",
+        directory: credentialDirectory,
+        available: options.credentialAvailable,
+        unavailableRecovery: `Ensure ${credentialDirectory} is writable by this user, then retry.`,
+      });
       const scheduler = options.schedulerBackend ?? systemdBackend(home, environment);
-      const localCredentialRoot = credentialPolicy.kind === "local-file"
-        ? resolve(credentialPolicy.path)
-        : undefined;
-      const sessionBus: LinuxSessionBus = credentialPolicy.kind === "secure-store"
-        ? resolveLinuxSessionBus(environment)
-        : { kind: "missing", runtimeDirectory: undefined };
-      // secret-tool gets the resolved bus explicitly, so the item it reaches
-      // is the one the capability check examined.
-      const busEnvironment: ReadonlyArray<ProcessEnvironmentEntry> =
-        sessionBus.kind === "runtime-directory"
-          ? [{ name: "DBUS_SESSION_BUS_ADDRESS", value: sessionBus.address }]
-          : [];
-      const busName = sessionBus.kind === "missing" ? "no session bus" : sessionBus.address;
-      // Discovery searches only PATH, so say "on PATH": the tool may be installed somewhere PATH does not reach.
-      const secretToolMissing = `secret-tool was not found on PATH. ${secretToolInstallAdvice()}`;
 
       const normalizePath = Effect.fn("MachineState.normalizePath")(
         function*(input: NormalizePathInput): Effect.fn.Return<MachinePath, MachineStateError> {
@@ -1746,7 +1005,7 @@ export const linuxMachineStateLayer = (
           Effect.succeed({
             home: linuxPath(home),
             config: linuxPath(environmentValue(environment, "XDG_CONFIG_HOME") ?? join(home, ".config")),
-            data: linuxPath(environmentValue(environment, "XDG_DATA_HOME") ?? join(home, ".local", "share")),
+            data: linuxPath(dataDirectory),
             cache: linuxPath(environmentValue(environment, "XDG_CACHE_HOME") ?? join(home, ".cache")),
           }),
       );
@@ -1765,10 +1024,12 @@ export const linuxMachineStateLayer = (
       const atomicWrite = Effect.fn("MachineState.atomicWrite")(
         function*(input: AtomicWriteInput): Effect.fn.Return<FileIdentity, MachineStateError> {
           const path = yield* checkLinuxPath(input.path);
-          return yield* atomicWriteFile(path, input.content, input.permissions?.mode ?? input.mode ?? defaultFileMode, {
-            anchor: input.anchor === undefined ? undefined : yield* checkLinuxPath(input.anchor),
-            noReplace: input.noReplace,
-          });
+          return yield* atomicWriteFile(
+            path,
+            input.content,
+            input.permissions?.mode ?? input.mode ?? defaultFileMode,
+            input.noReplace,
+          );
         },
       );
 
@@ -1798,39 +1059,27 @@ export const linuxMachineStateLayer = (
       const removeFile = Effect.fn("MachineState.removeFile")(
         function*(input: RemoveFileInput): Effect.fn.Return<void, MachineStateError> {
           const path = yield* checkLinuxPath(input.path);
-          const identity = input.identity;
-          yield* promiseEffect("remove file", path, async () => {
-            if (identity !== undefined) {
-              // Narrows, not closes, the window: another process can still
-              // swap the name between this check and the unlink.
-              const current = await lstat(path, { bigint: true }).catch((cause: unknown) => {
-                if (errorCode(cause) === "ENOENT" || errorCode(cause) === "ENOTDIR") return undefined;
-                throw cause;
-              });
-              if (current === undefined || !sameIdentity(current, identity)) return;
-            }
-            await rm(path, { force: true });
-          });
+          yield* promiseEffect("remove file", path, () => removeMatchingFile(path, input.identity)).pipe(
+            Effect.uninterruptible,
+          );
         },
       );
 
       const removeEmptyDirectory = Effect.fn("MachineState.removeEmptyDirectory")(
         function*(input: RemoveEmptyDirectoryInput): Effect.fn.Return<void, MachineStateError> {
           const path = yield* checkLinuxPath(input.path);
-          yield* promiseEffect("remove empty directory", path, () => rmdir(path));
+          yield* promiseEffect("remove empty directory", path, () => rmdir(path)).pipe(
+            Effect.uninterruptible,
+          );
         },
       );
 
       const removeTemporaryEntries = Effect.fn("MachineState.removeTemporaryEntries")(
-        function*(
-          input: RemoveTemporaryEntriesInput,
-        ): Effect.fn.Return<ReadonlyArray<string>, MachineStateError> {
+        function*(input: RemoveTemporaryEntriesInput): Effect.fn.Return<ReadonlyArray<string>, MachineStateError> {
           const directory = yield* checkLinuxPath(input.directory);
-          return yield* promiseEffect(
-            "remove temporary entries",
-            directory,
-            () => removeTemporaryEntriesAt(directory, input.recursive, posix),
-          );
+          return yield* promiseEffect("remove temporary entries", directory, () =>
+            removeTemporaryEntriesAt(directory, input.recursive, posix),
+          ).pipe(Effect.uninterruptible);
         },
       );
 
@@ -1848,13 +1097,7 @@ export const linuxMachineStateLayer = (
             });
           }
           yield* promiseEffect("validate managed path containment", path, async () => {
-            const rootBefore = await lstat(root);
             const actualRoot = await realpath(root);
-            const rootAfter = await lstat(root);
-            if (!sameFilesystemIdentity(rootBefore, rootAfter)) {
-              throw new Error("managed root identity changed during validation");
-            }
-
             const ancestors: Array<string> = [];
             for (let ancestor = dirname(path);; ancestor = dirname(ancestor)) {
               ancestors.push(ancestor);
@@ -1874,7 +1117,7 @@ export const linuxMachineStateLayer = (
               }
               const actualAncestor = await realpath(ancestor);
               const after = await lstat(ancestor);
-              if (!sameFilesystemIdentity(before, after)) {
+              if (!sameIdentity(before, after)) {
                 throw new Error(`ancestor identity changed during validation: ${ancestor}`);
               }
               if (!isWithin(actualRoot, actualAncestor)) {
@@ -1890,12 +1133,8 @@ export const linuxMachineStateLayer = (
       const mutateWithinRoot = Effect.fn("MachineState.mutateWithinRoot")(
         function*(
           input: SafeRootMutationInput,
-        ): Effect.fn.Return<void, MachineStateError> {
-          yield* safeRootMutation(
-            input,
-            options.beforeSafeRootMutation,
-            options.safeRootMutationStrategy,
-          );
+        ): Effect.fn.Return<FileIdentity | void, MachineStateError> {
+          return yield* safeRootMutation(input);
         },
       );
 
@@ -1909,62 +1148,23 @@ export const linuxMachineStateLayer = (
       const inspectPath = Effect.fn("MachineState.inspectPath")(
         function*(machinePath: MachinePath): Effect.fn.Return<MachineObject, MachineStateError> {
           const path = yield* checkLinuxPath(machinePath);
-          const metadata = yield* promiseEffect("inspect path", path, () => lstat(path));
-          return { kind: objectKind(metadata) };
+          const metadata = yield* promiseEffect("inspect path", path, () => pathEntryMetadata(path));
+          return { kind: metadata.objectKind, identity: metadata.identity };
         },
       );
 
-      /**
-       * Every entry beneath a managed directory, relative to it and deepest
-       * last.
-       *
-       * A symlinked subdirectory is reported and never descended into, so a
-       * link cannot walk the listing out of the managed root. An absent root
-       * lists nothing rather than failing, because a caller asking what is
-       * inside a directory that does not exist wants "nothing", not an error.
-       */
       const listDirectory = Effect.fn("MachineState.listDirectory")(
-        function*(
-          machinePath: MachinePath,
-        ): Effect.fn.Return<ReadonlyArray<MachineDirectoryEntry>, MachineStateError> {
+        function*(machinePath: MachinePath):
+          Effect.fn.Return<ReadonlyArray<MachineDirectoryEntry>, MachineStateError> {
           const root = yield* checkLinuxPath(machinePath);
           const entries: Array<MachineDirectoryEntry> = [];
           const walk = Effect.fn("MachineState.listDirectory.walk")(
-            function*(
-              absolute: string,
-              relative: string,
-            ): Effect.fn.Return<void, MachineStateError> {
-              const found = yield* promiseEffect(
-                "list directory",
-                absolute,
-                () => readdir(absolute, { withFileTypes: true }),
-              ).pipe(
-                Effect.catchTag("MachineFilesystemError", (error) =>
-                  error.message.includes("ENOENT")
-                    ? Effect.succeed([])
-                    : Effect.fail(error)
-                ),
-              );
-              const ordered = [...found].sort((left, right) =>
-                left.name.localeCompare(right.name)
-              );
-              for (const entry of ordered) {
-                const childRelative = relative === ""
-                  ? entry.name
-                  : `${relative}/${entry.name}`;
-                const childAbsolute = join(absolute, entry.name);
-                const metadata = yield* promiseEffect(
-                  "inspect path",
-                  childAbsolute,
-                  () => lstat(childAbsolute),
-                );
-                const kind = objectKind(metadata);
-                entries.push({ path: childRelative, kind });
-                // Descending into a symlinked directory would leave the
-                // managed root, so a link is reported and left alone.
-                if (kind === "directory") {
-                  yield* walk(childAbsolute, childRelative);
-                }
+            function*(absolute: string, relativePath: string): Effect.fn.Return<void, MachineStateError> {
+              const found = yield* promiseEffect("list directory", absolute, () => directoryEntries(absolute));
+              for (const entry of found) {
+                const path = relativePath === "" ? entry.path : `${relativePath}/${entry.path}`;
+                entries.push({ path, kind: entry.kind });
+                if (entry.kind === "directory") yield* walk(join(absolute, entry.path), path);
               }
             },
           );
@@ -1977,15 +1177,18 @@ export const linuxMachineStateLayer = (
         function*(input: SetPermissionsInput): Effect.fn.Return<void, MachineStateError> {
           const path = yield* checkLinuxPath(input.path);
           const mode = input.permissions === undefined ? input.mode : input.permissions.mode;
-          yield* promiseEffect("set permissions", path, () => chmod(path, mode));
+          yield* promiseEffect("set permissions", path, () =>
+            input.identity === undefined
+              ? chmod(path, mode)
+              : setPosixLeafMode(path, mode, input.identity),
+          ).pipe(Effect.uninterruptible);
         },
       );
 
       const permissions = Effect.fn("MachineState.permissions")(
         function*(machinePath: MachinePath): Effect.fn.Return<FilePermissions, MachineStateError> {
           const path = yield* checkLinuxPath(machinePath);
-          const metadata = yield* promiseEffect("read permissions", path, () => lstat(path));
-          const mode = metadata.mode & 0o7777;
+          const { mode } = yield* promiseEffect("read permissions", path, () => pathEntryMetadata(path));
           return { mode, executableByOwner: (mode & 0o100) !== 0 };
         },
       );
@@ -2030,184 +1233,8 @@ export const linuxMachineStateLayer = (
         },
       );
 
-      const credentialCapability = Effect.fn("MachineState.credentialCapability")(
-        function*(): Effect.fn.Return<CredentialStorageCapability, MachineStateError> {
-          if (localCredentialRoot !== undefined) {
-            return { kind: "local-file", path: linuxPath(localCredentialRoot) };
-          }
-          if (sessionBus.kind === "missing") {
-            return {
-              kind: "unavailable",
-              recovery: `The Secret Service bus is unavailable: ${linuxSessionBusRecovery(sessionBus)}`,
-            };
-          }
-          const secretTool = yield* discoverSecretTool(environment);
-          return secretTool === undefined
-            ? { kind: "unavailable", recovery: secretToolMissing }
-            : {
-              kind: "secure-noninteractive",
-              provider: "secret-service",
-              verification: "provider-presence",
-            };
-        },
-      );
-
-      const requireSecretTool = Effect.fn("MachineState.requireSecretTool")(
-        function*(): Effect.fn.Return<string, HumanActionRequiredError> {
-          if (sessionBus.kind === "missing") {
-            return yield* new HumanActionRequiredError({
-              action: "reach the Secret Service bus",
-              recovery: linuxSessionBusRecovery(sessionBus),
-            });
-          }
-          const secretTool = yield* discoverSecretTool(environment);
-          if (secretTool !== undefined) return secretTool;
-          return yield* new HumanActionRequiredError({
-            action: "install secret-tool",
-            recovery: secretToolMissing,
-          });
-        },
-      );
-
-      const unlockRecovery =
-        "Make sure the Secret Service provider is running and the login keyring is unlocked for this user (it unlocks when you log in with your password, or from the desktop session), then retry.";
-
-      const clearSecretServiceParts = (
-        secretTool: string,
-        key: string,
-        parts: number,
-      ): Effect.Effect<ReadonlyArray<string>, HumanActionRequiredError> =>
-        Effect.gen(function*() {
-          const failed: Array<string> = [];
-          for (let part = 0; part < parts; part += 1) {
-            const partKey = secretServicePartKey(key, part);
-            const result = yield* runCredentialCommand(
-              secretTool,
-              ["clear", "canonfig-key", partKey],
-              environment,
-              busEnvironment,
-            );
-            if (result.exitCode !== 0) failed.push(partKey);
-          }
-          return failed;
-        });
-
-      const storeCredential = Effect.fn("MachineState.storeCredential")(
-        function*(input: StoreCredentialInput): Effect.fn.Return<CredentialReferenceType, MachineStateError> {
-          if (input.name.trim().length === 0) {
-            return yield* new CredentialStorageError({
-              operation: "store credential",
-              reference: "local-file",
-              message: "credential name must not be empty",
-            });
-          }
-          const name = createHash("sha256").update(input.name).digest("hex");
-          const bytes = new TextEncoder().encode(Redacted.value(input.value));
-          if (localCredentialRoot !== undefined) {
-            const path = join(localCredentialRoot, `${name}.credential`);
-            yield* (input.beforeStore?.(decode(CredentialReference)(`local-file:${path}`)) ?? Effect.void);
-            yield* atomicWriteFile(path, bytes, defaultFileMode);
-            return decode(CredentialReference)(`local-file:${path}`);
-          }
-          const secretTool = yield* requireSecretTool();
-          const parts = secretServiceParts(bytes);
-          yield* (input.beforeStore?.(decode(CredentialReference)(
-            parts.length === 1 ? `secret-service:${name}` : `secret-service:${name}:${parts.length}`,
-          )) ?? Effect.void);
-          for (let part = 0; part < parts.length; part += 1) {
-            const label = parts.length === 1
-              ? "Canonfig credential"
-              : `Canonfig credential (part ${part + 1} of ${parts.length})`;
-            const result = yield* runCredentialCommand(
-              secretTool,
-              ["store", `--label=${label}`, "canonfig-key", secretServicePartKey(name, part)],
-              environment,
-              busEnvironment,
-              parts[part],
-            ).pipe(
-              Effect.tapError(() => clearSecretServiceParts(secretTool, name, part).pipe(Effect.ignore)),
-            );
-            // secret-tool exits 0 after truncating oversized input; its
-            // "too long" diagnostic is a failure even with a zero status.
-            if (result.exitCode !== 0 || /too long/iu.test(result.diagnostic)) {
-              yield* clearSecretServiceParts(secretTool, name, part + 1).pipe(Effect.ignore);
-              return yield* new HumanActionRequiredError({
-                action: "unlock Linux credential storage",
-                recovery: `secret-tool could not store the credential on ${busName}${
-                  result.diagnostic === "" ? ` (exit ${result.exitCode ?? "signal"})` : `: ${result.diagnostic}`
-                }. ${unlockRecovery}`,
-              });
-            }
-          }
-          return decode(CredentialReference)(
-            parts.length === 1 ? `secret-service:${name}` : `secret-service:${name}:${parts.length}`,
-          );
-        },
-      );
-
-      const loadCredential = Effect.fn("MachineState.loadCredential")(
-        function*(input: LoadCredentialInput): Effect.fn.Return<Redacted.Redacted<string>, MachineStateError> {
-          if (localCredentialRoot !== undefined) {
-            const path = yield* localCredentialPath(input.reference, localCredentialRoot);
-            const content = yield* readBounded({
-              path: linuxPath(path),
-              maximumBytes: 1024 * 1024,
-            });
-            return Redacted.make(new TextDecoder("utf-8", { ignoreBOM: true }).decode(content));
-          }
-          const item = yield* secretServiceItem(input.reference);
-          const secretTool = yield* requireSecretTool();
-          const parts: Array<Buffer> = [];
-          for (let part = 0; part < item.parts; part += 1) {
-            const partKey = secretServicePartKey(item.key, part);
-            const result = yield* runCredentialCommand(
-              secretTool,
-              ["lookup", "canonfig-key", partKey],
-              environment,
-              busEnvironment,
-            );
-            if (result.exitCode !== 0) {
-              return yield* new HumanActionRequiredError({
-                action: "provide local credential",
-                recovery: result.diagnostic === ""
-                  ? `the Secret Service on ${busName} returned no item with canonfig-key=${partKey}: the login keyring is locked or the item was removed outside Canonfig. ${unlockRecovery} If the item is gone, store the credential again.`
-                  : `secret-tool could not read canonfig-key=${partKey} on ${busName}: ${result.diagnostic}. ${unlockRecovery}`,
-              });
-            }
-            parts.push(result.standardOutput);
-          }
-          // Byte-exact: secret-tool adds a newline only when stdout is a
-          // terminal, and this pipe never is, so nothing is trimmed.
-          return Redacted.make(new TextDecoder("utf-8", { ignoreBOM: true }).decode(Buffer.concat(parts)));
-        },
-      );
-
-      const removeCredential = Effect.fn("MachineState.removeCredential")(
-        function*(reference: CredentialReferenceType): Effect.fn.Return<void, MachineStateError> {
-          if (localCredentialRoot !== undefined) {
-            const path = yield* localCredentialPath(reference, localCredentialRoot);
-            yield* promiseEffect("remove credential", path, () => unlink(path).catch((cause: unknown) => {
-              if (!(cause instanceof Error && "code" in cause && cause.code === "ENOENT")) throw cause;
-            }));
-            return;
-          }
-          const item = yield* secretServiceItem(reference);
-          const secretTool = yield* requireSecretTool();
-          const failed = yield* clearSecretServiceParts(secretTool, item.key, item.parts);
-          if (failed.length > 0) {
-            return yield* new CredentialStorageError({
-              operation: "remove credential",
-              reference: String(reference),
-              message: `the Secret Service on ${busName} did not remove canonfig-key=${failed.join(", ")}`,
-            });
-          }
-        },
-      );
-
       return MachineState.of({
         normalizePath,
-        // PATH_MAX is far beyond any target; each name's 255-byte limit is
-        // already met by Canonfig's fixed-length temporary names.
         pathLengthLimit: () => Effect.succeed(undefined),
         userDirectories,
         ensureDirectory,
@@ -2233,14 +1260,15 @@ export const linuxMachineStateLayer = (
             runBoundedProcess(invocation, environment),
         ),
         digestFile: Effect.fn("MachineState.digestFile")(digest),
-        credentialCapability,
-        storeCredential,
-        loadCredential,
-        removeCredential,
+        credentialCapability: credentials.capability,
+        storeCredential: credentials.store,
+        loadCredential: credentials.load,
+        removeCredential: credentials.remove,
         renderSchedulerJob: Effect.fn("MachineState.renderSchedulerJob")(renderSystemdJob),
         inspectSchedulerJob: Effect.fn("MachineState.inspectSchedulerJob")(scheduler.inspect),
         snapshotSchedulerJob: Effect.fn("MachineState.snapshotSchedulerJob")(scheduler.snapshot),
         installSchedulerJob: Effect.fn("MachineState.installSchedulerJob")(scheduler.install),
+        startSchedulerJob: Effect.fn("MachineState.startSchedulerJob")(scheduler.start),
         removeSchedulerJob: Effect.fn("MachineState.removeSchedulerJob")(scheduler.remove),
         restoreSchedulerJob: Effect.fn("MachineState.restoreSchedulerJob")(scheduler.restore),
       });

@@ -1,13 +1,13 @@
 import type { Schema } from "effect";
-import type { GuiLocalItems, GuiLocalWrite, GuiLocalConfigRequest, GuiSecretSummary } from "../../../src/gui/contract/synchronization";
-import type { GuiEnrollment } from "../../../src/gui/contract/enrollment";
+import type { GuiLocalItems, GuiLocalWrite, GuiLocalConfigRequest, GuiSecretSummary, GuiScheduleStatus, GuiWatchStatus } from "../../../src/gui/contract/synchronization";
+import type { GuiEnrollment, GuiEnrollmentTunnelInput, GuiInvitationInspection } from "../../../src/gui/contract/enrollment";
 import type { GuiOperation } from "../../../src/gui/contract/operations";
 import type { Schedule } from "./schedule";
 import type { ResourceState } from "./workspace-types";
-import type { LocalCategory } from "../shared/metadata";
+
 import type { GuiRequestError } from "../gui-client";
 
-export type FollowerCommand = "plan" | "apply" | "review" | "restore" | "recover" | "abandon";
+export type FollowerCommand = "plan" | "apply" | "review" | "restore" | "recover" | "abandon" | "tunnel-configure";
 export type FollowerCommandState =
   | { kind: "Idle" }
   | { kind: "Submitting"; command: FollowerCommand; name: string }
@@ -17,7 +17,15 @@ export type FollowerCommandState =
   | { kind: "Failed"; command: FollowerCommand; name: string; operation: Extract<GuiOperation, { state: "failed" }> }
   | { kind: "SubmissionFailed"; command: FollowerCommand; name: string; error: GuiRequestError };
 
-export interface FollowerLive {
+export interface FolderWatch {
+  watch: (Pick<GuiWatchStatus, "state" | "logs" | "lastPass"> & { manager: Pick<GuiWatchStatus["manager"], "installed"> }) | null;
+  watchError: GuiRequestError | null;
+  /** Live status is refreshed because the native service runs outside the GUI. */
+  refreshWatch?: () => void;
+  setWatch: (enabled: boolean) => Promise<boolean>;
+}
+
+export interface FollowerLive extends FolderWatch {
   action: ResourceState;
   operation: GuiOperation | null;
   operationName: string;
@@ -25,18 +33,22 @@ export interface FollowerLive {
   canApply: boolean;
   resumeObservation: () => void;
   local: GuiLocalItems | null;
-  allowed: LocalCategory[];
-  schedule: Record<string, Schema.Json> | null;
+  schedule: GuiScheduleStatus | null;
   tunnel: Record<string, Schema.Json> | null;
   enrollment: GuiEnrollment | null;
   secrets: readonly GuiSecretSummary[];
   check: () => void;
   createReview: () => void;
   saveSchedule: (schedule: Schedule) => Promise<boolean>;
+  removeSchedule: () => Promise<boolean>;
   saveItems: (input: typeof GuiLocalWrite.Type) => Promise<boolean>;
   savePreferences: (input: typeof GuiLocalConfigRequest.Type) => Promise<boolean>;
   refreshSecrets: () => void;
-  toggleTunnel: () => void;
-  exportArchive: () => void;
+  setSecret: (name: string, value: string) => Promise<boolean>;
+  removeSecret: (name: string) => Promise<boolean>;
+  inspectTunnelInvitation: (envelope: string) => Promise<GuiInvitationInspection | null>;
+  configureTunnel: (input: typeof GuiEnrollmentTunnelInput.Type) => void;
+  removeTunnel: () => Promise<boolean>;
+  exportArchive: (includeHarnesses?: boolean) => void;
   archive: { sha256: string; manifestSha256: string; signer: string } | null;
 }

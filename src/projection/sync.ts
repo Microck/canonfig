@@ -1,55 +1,50 @@
 import { randomUUID } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { Effect, Schema } from "effect";
 
-import { RunId } from "../domain/brand.ts";
-import type { FollowerId, RunId as RunIdType } from "../domain/brand.ts";
+import { parseSurfaceResourceId, resourcesOwner, RunId, surfaceResourceId } from "../domain/brand.ts";
+import type { FollowerId, ResourceId, RunId as RunIdType } from "../domain/brand.ts";
 import { checkTextWriteTransition, localProjectionFollower, type SynchronizationOutcome } from "../domain/synchronization.ts";
 import { composeTextFile, parseTextComposition } from "../domain/text-composition.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { sha256BytesHex } from "../profile/profile-codec.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
-import { ActiveRunExistsError } from "../state/state-repository.errors.ts";
-import type { RecoveryState } from "../state/state-repository.types.ts";
 import { editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
 import {
-  cleanupRollbackSnapshots,
+  cleanupAbandonedStagingEntries,
   defaultSynchronizationExecutionLimits,
-  removeRunTemporaryEntries,
 } from "../synchronization/executor.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
-import { assertUpgradeGate } from "../synchronization/upgrade-gate.ts";
-import { Synchronization } from "../synchronization/synchronization.service.ts";
+import { synchronizationReviewDigest } from "../synchronization/planner.ts";
+import { SynchronizationPlanChangedError } from "../synchronization/synchronization.errors.ts";
+import { runSynchronization } from "../synchronization/synchronization.ts";
 import type {
   PlannedSynchronization,
   PlanningLocalRevision,
   SynchronizationArtifact,
   SynchronizationRunInput,
 } from "../synchronization/synchronization.types.ts";
-import { detectHarnesses, emptyModel, harnessReport } from "./detect.ts";
+import { detectHarnesses, harnessReport } from "./detect.ts";
 import { adapterFor } from "./adapters/index.ts";
-import { CanonicalFolderError, holdsEntries, LocalItemCollisionError, loadCanonicalFolder, parseOverlay } from "./folder.ts";
+import { CanonicalFolderError, holdsEntries, loadCanonicalFolder } from "./folder.ts";
 import type { TargetId } from "./model.ts";
 import { ingestShield } from "./shield-ingest.ts";
 import {
-  keyClaimIssue,
-  parseSurfaceResourceId,
   planFolder,
   planRestore,
   ProjectionHumanActionError,
-  resourcesOwner,
   rootContext,
   sharedSkillsOwner,
-  surfaceResourceId,
   takeoverSummary,
   type FolderPlan,
+  type LocalRevisionPlan,
 } from "./plan.ts";
-import { ArchiveConflictError, ArchiveRequestError, FOLDER_FILES, journalError, machineIdentity, planImport } from "./archive.ts";
+import { ArchiveConflictError, ArchiveRequestError, ArchiveSecondaryError, FOLDER_FILES, journalError, machineIdentity, onArchiveError, planImport } from "./archive.ts";
 import {
   canonicalFolderOwner,
-  deleteSnapshot,
+  discardSnapshotStaging,
   dropSnapshotEntries,
   pruneSnapshots,
   readSnapshot,
@@ -58,11 +53,11 @@ import {
 } from "./takeover.ts";
 
 /**
- * Projection runs: `canonfig sync`, `recover`, `abandon`, `restore` and
- * `import`. On the Source or an unenrolled machine they project the local
- * folder and belong to the local projection follower; a follower's sync runs
- * the same way under its own identity. Every run goes through the shared
- * Synchronization run, journal, rollback and recovery.
+ * Projection runs: `canonfig sync`, `restore` and `import`. On the Source or
+ * an unenrolled machine they project the local folder and belong to the local
+ * projection follower; a follower's sync runs the same way under its own
+ * identity. Every file write is atomic and Takeover Snapshots preserve
+ * original user files before first takeover.
  */
 
 export interface LocalSyncOptions {
@@ -70,6 +65,7 @@ export interface LocalSyncOptions {
   readonly noBackup: boolean;
   /** With `--plan`: write private adoption reviews for append-local first adoptions. */
   readonly reviewLocal?: boolean | undefined;
+  readonly expectedPlanDigest?: string | undefined;
   /** Environment variables harness roots are resolved from. */
   readonly environment: (name: string) => string | undefined;
 }
@@ -80,54 +76,9 @@ const backupsOf = (statePath: string): string => join(folderOf(statePath), ".bac
 
 const newRunId = (): RunIdType => Schema.decodeUnknownSync(RunId)(`run-${randomUUID()}`);
 
-/** Where a run's projected content waits until the run finishes; recovery reads it back. */
-const artifactDirectory = (run: RunIdType) =>
-  Effect.gen(function*() {
-    const machine = yield* MachineState;
-    const cache = (yield* machine.userDirectories()).cache;
-    return yield* machine.normalizePath({ path: `canonfig/projection/${run}`, base: cache });
-  });
-
-const storeArtifacts = (run: RunIdType, artifacts: ReadonlyArray<SynchronizationArtifact>) =>
-  Effect.gen(function*() {
-    const machine = yield* MachineState;
-    const directory = yield* artifactDirectory(run);
-    yield* machine.ensureDirectory({ path: directory, mode: 0o700 });
-    for (const artifact of artifacts) {
-      const path = yield* machine.normalizePath({ path: artifact.digest, base: directory });
-      yield* machine.atomicWrite({ path, content: artifact.content, mode: 0o600 });
-    }
-  });
-
-/** The stored content of a run, for every digest its revision names. */
-export const loadRunArtifacts = (run: RunIdType, revision: PlanningLocalRevision) =>
-  Effect.gen(function*() {
-    const directory = (yield* artifactDirectory(run)).absolute;
-    const digests = new Set(revision.desired.flatMap((entry) => {
-      const desired = entry.desired;
-      if (desired.kind === "file" || desired.kind === "config") return [desired.digest];
-      if (desired.kind === "directory" || desired.kind === "skill") return desired.files.map((file) => file.digest);
-      return [];
-    }));
-    const artifacts: Array<SynchronizationArtifact> = [];
-    for (const digest of digests) {
-      const content = yield* Effect.promise(() => readFile(join(directory, digest)).catch(() => undefined));
-      if (content !== undefined) artifacts.push({ digest, content });
-    }
-    return artifacts;
-  });
-
-export const discardRunArtifacts = (run: RunIdType) =>
-  artifactDirectory(run).pipe(
-    Effect.flatMap((directory) => Effect.promise(() => rm(directory.absolute, { recursive: true, force: true }))),
-  );
-
 /**
- * Finish a run the shared engine completed or recovered. A failed run forgets
- * its takeovers only after rollback completed. Incomplete rollback keeps every
- * takeover and its original snapshot, including restored surfaces recovery can
- * replay. A run stopped early keeps takeovers only for surfaces it applied.
- * An interrupted run keeps everything for `canonfig recover`.
+ * Finish a completed projection run. A run that stopped early keeps takeovers
+ * and snapshot entries only for surfaces it actually applied.
  */
 export const finishProjectionRun = (
   statePath: string,
@@ -135,47 +86,33 @@ export const finishProjectionRun = (
   run: RunIdType,
   outcome: SynchronizationOutcome,
   revision: PlanningLocalRevision,
+  attemptedMutations: ReadonlySet<ResourceId> = new Set(),
 ) =>
   Effect.gen(function*() {
-    if (outcome.outcome === "Interrupted" || outcome.outcome === "Failed" && outcome.rollbackIncomplete === true) {
-      return { snapshotDeleted: false, pruned: [] };
-    }
-    const repository = yield* StateRepository;
     const backups = backupsOf(statePath);
-    if (outcome.outcome === "Failed") {
-      yield* repository.removeRunTakeovers(run);
-      const snapshot = yield* snapshotOfRun(backups, run);
-      if (snapshot !== undefined) yield* deleteSnapshot(backups, snapshot);
-      yield* discardRunArtifacts(run);
-      yield* repository.finalizeRun(run, new Date().toISOString());
-      return { snapshotDeleted: snapshot !== undefined, pruned: [] };
-    }
     const snapshotDeleted = outcome.outcome === "Converged"
       ? false
-      : yield* releaseUnappliedTakeovers(statePath, follower, run);
-    if (revision.origin === "snapshot" && outcome.outcome === "Converged") yield* finishRestore(statePath, revision);
+      : yield* releaseUnappliedTakeovers(statePath, follower, run, attemptedMutations);
+    if (revision.origin === "snapshot" && outcome.outcome === "Converged") {
+      yield* finishRestore(statePath, revision);
+    }
     const pruned = yield* pruneSnapshots(backups);
-    yield* discardRunArtifacts(run);
-    yield* repository.finalizeRun(run, new Date().toISOString());
     return { snapshotDeleted, pruned };
   });
 
 /**
- * After a run that stopped early (Human Action Required or Follower Drift) or
- * was interrupted and then abandoned: the run never finished some surfaces it
- * took over. Their takeover rows are released; otherwise the next run would
- * treat them as owned with no Applied Resource Record and report drift on
- * content Canonfig may never have written. A surface counts as applied when it
- * has a record, and a config key when that record owns it.
- *
- * Snapshot entries are dropped only for surfaces whose action never started,
- * deleting the snapshot if it empties. A started action may have written its
- * target before the process died without journaling success; the next
- * takeover would then snapshot Canonfig's content, so this snapshot keeps the
- * only copy of what was there before. Returns whether the run's snapshot was
- * deleted.
+ * Release takeover rows and drop Takeover Snapshot entries ONLY for surfaces
+ * that this run reserved and never started mutating (for example skipped after
+ * an earlier failure, drift, or preparation error). Surfaces whose mutation
+ * started or verified keep their reservation and original pre-Canonfig Takeover
+ * Snapshot so retry or `canonfig restore` never loses the original copy.
  */
-export const releaseUnappliedTakeovers = (statePath: string, follower: FollowerId, run: RunIdType) =>
+export const releaseUnappliedTakeovers = (
+  statePath: string,
+  follower: FollowerId,
+  run: RunIdType,
+  attemptedMutations: ReadonlySet<ResourceId> = new Set(),
+) =>
   Effect.gen(function*() {
     const repository = yield* StateRepository;
     const applied = new Map((yield* repository.loadAppliedResources(follower)).map((record) => [record.resource, record]));
@@ -183,25 +120,23 @@ export const releaseUnappliedTakeovers = (statePath: string, follower: FollowerI
       if (takeover.run !== run) return [];
       const hash = takeover.surface.indexOf("#");
       const resource = surfaceResourceId(takeover.harness, hash < 0 ? takeover.surface : takeover.surface.slice(0, hash));
+      if (attemptedMutations.has(resource)) return [];
       const record = applied.get(resource);
       const owned = record !== undefined && (hash < 0 || (record.ownership === "ConfigKeys" && record.ownedKeys.includes(takeover.surface.slice(hash + 1))));
-      return owned ? [] : [{ harness: takeover.harness, surface: takeover.surface, resource }];
+      return owned ? [] : [{ harness: takeover.harness, surface: takeover.surface }];
     });
     if (unapplied.length === 0) return false;
     yield* repository.releaseTakeovers(unapplied);
-    const started = new Set<string>(yield* repository.loadStartedResources(run));
-    const neverStarted = unapplied.filter((takeover) => !started.has(takeover.resource));
     const backups = backupsOf(statePath);
-    const snapshot = neverStarted.length === 0 ? undefined : yield* snapshotOfRun(backups, run);
-    return snapshot === undefined ? false : yield* dropSnapshotEntries(backups, snapshot, neverStarted);
+    const snapshot = yield* snapshotOfRun(backups, run);
+    return snapshot === undefined ? false : yield* dropSnapshotEntries(backups, snapshot, unapplied);
   });
 
 /**
  * After a converged restore: release the restored surfaces, and the single
  * config keys a partly restored file gave back, then exclude their harnesses
  * (and authored resources) in `local/local.jsonc` so the next sync does not
- * take them over again. The run itself already deleted or narrowed their
- * Applied Resource Records.
+ * take them over again.
  */
 const finishRestore = (statePath: string, revision: PlanningLocalRevision) =>
   Effect.gen(function*() {
@@ -233,9 +168,9 @@ const finishRestore = (statePath: string, revision: PlanningLocalRevision) =>
         if (adapterFor(harness).layout(context, loaded.model).sharedSkills) harnesses.add(harness);
       }
     }
-    if (resources.size > 0) yield* editLocalList(folderOf(statePath), "excludeResources", (previous) => [...previous, ...resources]);
+    if (resources.size > 0) yield* editLocalList(folderOf(statePath), "exclusions.resources", (previous) => [...previous, ...resources]);
     const excluded = [...harnesses].filter((harness) => harness !== sharedSkillsOwner).sort();
-    if (excluded.length > 0) yield* editLocalList(folderOf(statePath), "excludeHarnesses", (previous) => [...previous, ...excluded]);
+    if (excluded.length > 0) yield* editLocalList(folderOf(statePath), "exclusions.harnesses", (previous) => [...previous, ...excluded]);
     const takeovers = yield* repository.loadHarnessTakeovers();
     yield* repository.releaseTakeovers(takeovers
       .filter((takeover) =>
@@ -247,21 +182,13 @@ const finishRestore = (statePath: string, revision: PlanningLocalRevision) =>
   });
 
 /**
- * Rewrite one list in `local/local.jsonc` (sorted, unique), keeping the
- * file's comments and other keys: `excludeHarnesses` (restore and
- * `canonfig harnesses include|exclude`), `excludeResources` (restore) and
- * `overlays` (`canonfig overlay set|remove`). The loader checks the result
- * on the next read, as it checks a hand edit.
- *
- * The read-modify-write is not atomic on its own, so every caller holds the
- * run lock: `restore` already does, and the `harnesses` and `overlay`
- * commands take it around their edit. Two edits, or an edit and a restore,
- * then cannot both read the old list and lose one change; the second one
- * fails with `RunLockHeldError` and the person retries.
+ * Rewrite one exclusion list in `local/local.jsonc` (sorted, unique), keeping
+ * the file's comments and other keys. Callers hold the run lock around this
+ * read-modify-write.
  */
 export const editLocalList = (
   folder: string,
-  key: "excludeHarnesses" | "excludeResources" | "excludePlugins" | "overlays",
+  key: "exclusions.harnesses" | "exclusions.resources",
   update: (current: ReadonlyArray<string>) => ReadonlyArray<string>,
 ) =>
   Effect.gen(function*() {
@@ -294,24 +221,14 @@ const loadFolder = (statePath: string) =>
   Effect.tryPromise({
     try: () => loadCanonicalFolder(folderOf(statePath)),
     catch: (error) =>
-      error instanceof CanonicalFolderError || error instanceof LocalItemCollisionError
+      error instanceof CanonicalFolderError
         ? error
         : new CanonicalFolderError({ path: folderOf(statePath), message: String(error) }),
   });
 
-/** Whether the engine recorded the run, open or completed. */
-const runRecorded = (follower: FollowerId, run: RunIdType) =>
-  Effect.gen(function*() {
-    const repository = yield* StateRepository;
-    if ((yield* repository.loadDeploymentReceipt(run)) !== undefined) return true;
-    return (yield* repository.loadOpenRunIdentity(follower))?.run === run;
-  });
-
 /**
  * Snapshot the Canonical Folder entries a run is about to replace, under the
- * run's id, so `canonfig restore <id>` writes them back. Canonfig never
- * replaces authored folder content without one. Like a takeover snapshot, it
- * is deleted when the run rolls back and pruned like the rest after.
+ * run's id, so `canonfig restore <id>` writes them back.
  */
 const snapshotFolderEntries = (statePath: string, run: RunIdType, entries: ReadonlyArray<string>) =>
   Effect.gen(function*() {
@@ -332,19 +249,47 @@ const snapshotFolderEntries = (statePath: string, run: RunIdType, entries: Reado
     );
   });
 
-/**
- * Clean up after a restore or import that failed before or while the engine
- * ran: its stored content, and its folder snapshot when the engine never
- * recorded the run, so nothing the snapshot holds was replaced. A recorded
- * run keeps the snapshot for `finishProjectionRun`, `recover` or `abandon`.
- * Best effort: the run's own failure is what gets reported.
- */
-const discardFailedRun = (statePath: string, follower: FollowerId, run: RunIdType, snapshot: string | undefined) =>
-  Effect.gen(function*() {
-    yield* discardRunArtifacts(run).pipe(Effect.ignore);
-    if (snapshot === undefined || (yield* runRecorded(follower, run))) return;
-    yield* deleteSnapshot(backupsOf(statePath), snapshot);
-  }).pipe(Effect.ignore);
+const archiveCleanupDiagnostic = (run: RunIdType) =>
+  `Canonfig could not finish cleaning up staging files for run ${run}. Re-run synchronization to reconcile.`;
+
+/** Execute an import or restore projection run with a folder snapshot when entries are replaced. */
+const runArchiveProjection = (
+  statePath: string,
+  follower: FollowerId,
+  planned: LocalRevisionPlan,
+  backupEntries: ReadonlyArray<string>,
+) => Effect.gen(function*() {
+  const repository = yield* StateRepository;
+  const run = newRunId();
+  const backups = backupsOf(statePath);
+  yield* repository.recordLocalRevision(planned.revision, new Date().toISOString());
+  const { backup, outcome, pending } = yield* Effect.gen(function*() {
+    const backup = yield* snapshotFolderEntries(statePath, run, backupEntries);
+    const result = yield* runSynchronization({
+      id: run,
+      plan: planned.plan,
+      revision: planned.revision,
+      appliedResources: planned.appliedResources,
+      artifacts: planned.artifacts,
+    }).pipe(
+      Effect.map((outcome) => ({ outcome, pending: undefined })),
+      Effect.catchTag("RunOutcomeFollowUpError", (error) => Effect.succeed({
+        outcome: error.executionOutcome,
+        pending: `Canonfig could not record the outcome of run ${run}. Re-run the command to verify final state`,
+      })),
+    );
+    return { backup, ...result };
+  }).pipe(onArchiveError(discardSnapshotStaging(backups, run), archiveCleanupDiagnostic(run)));
+  if (pending !== undefined) return { run, outcome, backup, diagnostics: [pending] };
+  const diagnostics: Array<string> = [];
+  const finished = yield* finishProjectionRun(statePath, follower, run, outcome, planned.revision).pipe(Effect.result);
+  if (finished._tag === "Failure") {
+    if (outcome.outcome === "Converged") return yield* Effect.fail(finished.failure);
+    diagnostics.push(archiveCleanupDiagnostic(run));
+  }
+  const snapshotDeleted = finished._tag === "Success" && finished.success.snapshotDeleted;
+  return { run, outcome, backup: snapshotDeleted ? undefined : backup, diagnostics };
+});
 
 export interface ProjectionRunInput {
   readonly statePath: string;
@@ -361,49 +306,52 @@ export interface ProjectionRunInput {
 
 /**
  * Apply a planned projection run: write the takeover snapshot (unless
- * backups are off), record the takeovers and the revision, store the run's
- * content for recovery, then run the plan. A run that rolls back takes its
- * takeovers and snapshot back.
+ * backups are off), record the takeovers and revision, then execute the plan.
  */
 export const runProjection = (input: ProjectionRunInput) =>
   Effect.gen(function*() {
     const repository = yield* StateRepository;
-    const synchronization = yield* Synchronization;
     const planned = input.planned;
-    const run = newRunId();
-    const now = new Date().toISOString();
     const backups = backupsOf(input.statePath);
-    yield* repository.recordLocalRevision(planned.revision, now);
-    yield* repository.startRun({
-      id: run, follower: input.follower, revision: planned.revision.id,
-      plan: planned.plan, startedAt: now, preparing: true,
-    });
-    const reservations = planned.takeovers.map((unit) => ({
-      _tag: "Reserved" as const, harness: unit.harness, surface: unit.surface,
-      root: unit.root, run, takenOverAt: now,
-      backup: input.backup ? { _tag: "Pending" as const } : { _tag: "Disabled" as const },
-    }));
-    yield* repository.recordHarnessTakeovers(reservations);
+    const run = newRunId();
+    const startedAt = new Date().toISOString();
+    yield* repository.recordLocalRevision(planned.revision, startedAt);
     const snapshot = planned.takeovers.length > 0 && input.backup
-      ? yield* writeTakeoverSnapshot(backups, input.home, run, planned.takeovers)
+      ? yield* writeTakeoverSnapshot(backups, input.home, run, planned.takeovers).pipe(
+        Effect.tapError(() => discardSnapshotStaging(backups, run).pipe(Effect.ignore)),
+      )
       : undefined;
-    const outcome = yield* Effect.gen(function*() {
-      yield* repository.recordHarnessTakeovers(reservations.map((reservation) => ({
-        ...reservation, backup: snapshot === undefined ? { _tag: "Disabled" as const } : { _tag: "Snapshot" as const, id: snapshot },
-      })));
-      yield* storeArtifacts(run, planned.artifacts);
-      return yield* synchronization.run({
-        id: run,
-        plan: planned.plan,
-        revision: planned.revision,
-        appliedResources: planned.appliedResources,
-        artifacts: planned.artifacts,
-        agent: input.agent,
-        agentResolution: input.agentResolution,
-        limits: input.limits,
-      });
+    yield* repository.recordHarnessTakeovers(planned.takeovers.map((unit) => ({
+      _tag: "Reserved" as const,
+      harness: unit.harness,
+      surface: unit.surface,
+      root: unit.root,
+      run,
+      takenOverAt: startedAt,
+      backup: snapshot === undefined ? { _tag: "Disabled" as const } : { _tag: "Snapshot" as const, id: snapshot },
+    })));
+    const attemptedMutations = new Set<ResourceId>();
+    const outcome = yield* runSynchronization({
+      id: run,
+      plan: planned.plan,
+      revision: planned.revision,
+      appliedResources: planned.appliedResources,
+      artifacts: planned.artifacts,
+      agent: input.agent,
+      agentResolution: input.agentResolution,
+      limits: input.limits,
+      onMutationStarted: (resource) => {
+        attemptedMutations.add(resource);
+      },
     });
-    const finished = yield* finishProjectionRun(input.statePath, input.follower, run, outcome, planned.revision);
+    const finished = yield* finishProjectionRun(
+      input.statePath,
+      input.follower,
+      run,
+      outcome,
+      planned.revision,
+      attemptedMutations,
+    );
     return { outcome, snapshot: finished.snapshotDeleted ? undefined : snapshot };
   });
 
@@ -412,11 +360,6 @@ export const runProjection = (input: ProjectionRunInput) =>
  * plan holds, write the exact Source text, the existing text kept as this
  * machine's own, and the file apply would write to a private JSON file under
  * `~/.canonfig/.reviews/adoption-review-<id>/` (directory 0700, files 0600).
- * The text never enters the plan, the journal or the command output: it can
- * hold local secrets. Each target is read again and must still be the
- * unmarked file the plan saw, or the review stops. Every adoption is checked
- * before the directory is created, and a failed write removes the directory:
- * a stopped review leaves no partial copy of local text behind.
  */
 export const writeAdoptionReviews = (
   statePath: string,
@@ -477,8 +420,6 @@ export const writeAdoptionReviews = (
         yield* machine.atomicWrite({ path, mode: 0o600, content: encoder.encode(`${JSON.stringify(entry.review, undefined, 2)}\n`) });
         return { resource: entry.resource, target: entry.target, path: path.absolute };
       })).pipe(
-        // The directory is this call's own (a fresh UUID), so removing it whole
-        // takes only the reviews written so far.
         Effect.onError(() => Effect.promise(() => rm(root.absolute, { recursive: true, force: true }))),
       );
   });
@@ -494,14 +435,16 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
   options: LocalSyncOptions,
 ) {
   const repository = yield* StateRepository;
-  if (mode === "apply") yield* assertUpgradeGate(localProjectionFollower);
-  if (mode === "apply" && (yield* repository.loadRecovery(localProjectionFollower)) !== undefined) {
-    return yield* new ActiveRunExistsError({ follower: localProjectionFollower });
-  }
   let loaded = yield* loadFolder(statePath);
   const context = yield* rootContext(options.environment);
   const takeovers = yield* repository.loadHarnessTakeovers();
   const applied = yield* repository.loadAppliedResources(localProjectionFollower);
+  if (mode === "apply") {
+    yield* cleanupAbandonedStagingEntries(applied, [
+      loaded.model.folder,
+      ...takeovers.map((entry) => entry.root),
+    ]);
+  }
   const shield = mode === "apply" ? yield* ingestShield({
     target: { folder: loaded.model.folder, scope: "canonical", statePath }, context, loaded, applied,
   }) : undefined;
@@ -512,10 +455,16 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
   const notInstalled = loaded.model.harnesses.filter((harness) => !installed.has(harness));
   const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled);
   const backup = !options.noBackup && loaded.local.backups;
+  const planDigest = synchronizationReviewDigest(planned.plan, backup);
+  if (mode === "apply" && options.expectedPlanDigest !== undefined && options.expectedPlanDigest !== planDigest) {
+    return yield* new SynchronizationPlanChangedError({});
+  }
   const base = {
     mode,
     shield,
     origin: { folder: loaded.model.folder, digest: loaded.digest },
+    planDigest,
+    noBackup: options.noBackup === true ? true : undefined,
     harnesses: planned.harnesses.map((entry) => ({ harness: entry.harness, root: entry.layout.root })),
     notInstalled: notInstalled.length === 0 ? undefined : notInstalled,
     takeovers: takeoverSummary(planned.takeovers, backup),
@@ -538,14 +487,10 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
 }, (effect, statePath, mode) => mode === "plan" ? effect : withRunLock(statePath, "sync --apply", effect));
 
 /**
- * `canonfig restore [<snapshot>]`: write a takeover snapshot back as a
- * journaled run, refusing drifted surfaces, then exclude its harnesses and
- * authored resources. The run belongs to whoever projected the surfaces:
- * this machine's local projection, or its follower identity once enrolled.
- * A snapshot of Canonical Folder entries (an `import --replace` backup)
- * replaces those entries, after a snapshot of what they hold now, so a
- * restore is undone by restoring that one; an enrolled follower's folder is
- * the Source's mirror, so it refuses one.
+ * `canonfig restore [<snapshot>]`: write a takeover snapshot back atomically,
+ * refusing drifted surfaces, then exclude its harnesses and authored
+ * resources. A snapshot of Canonical Folder entries replaces those entries
+ * after taking a fresh backup of what they hold now.
  */
 export const restoreLocal = Effect.fn("LocalProjection.restore")(function*(
   statePath: string,
@@ -553,46 +498,33 @@ export const restoreLocal = Effect.fn("LocalProjection.restore")(function*(
   follower: FollowerId,
 ) {
   const repository = yield* StateRepository;
-  const synchronization = yield* Synchronization;
-  yield* assertUpgradeGate(follower);
-  // A retained partial-rollback snapshot is not ready for restore planning.
-  if ((yield* repository.loadOpenRunIdentity(follower)) !== undefined) {
-    return yield* new ActiveRunExistsError({ follower });
-  }
   const snapshot = yield* readSnapshot(backupsOf(statePath), requested);
   const applied = yield* repository.loadAppliedResources(follower);
+  const takeovers = yield* repository.loadHarnessTakeovers();
+  yield* cleanupAbandonedStagingEntries(applied, [
+    folderOf(statePath),
+    ...takeovers.map((entry) => entry.root),
+  ]);
   const planned = yield* planRestore(snapshot, applied, follower);
   if (planned.folderEntries.length > 0 && follower !== localProjectionFollower) {
     return yield* new ProjectionHumanActionError({
       message: `snapshot ${snapshot.id} holds Canonical Folder entries, and this enrolled Follower Machine's folder is the Source's mirror, so restore cannot write them; nothing was changed`,
     });
   }
-  const run = newRunId();
   const folder = folderOf(statePath);
   const present = yield* Effect.filter(planned.folderEntries, (entry) =>
     Effect.tryPromise({
       try: () => holdsEntries(join(folder, entry)),
       catch: (error) => new CanonicalFolderError({ path: join(folder, entry), message: String(error) }),
     }));
-  const backup = yield* snapshotFolderEntries(statePath, run, present);
-  const outcome = yield* Effect.gen(function*() {
-    yield* repository.recordLocalRevision(planned.revision, new Date().toISOString());
-    yield* storeArtifacts(run, planned.artifacts);
-    return yield* synchronization.run({
-      id: run,
-      plan: planned.plan,
-      revision: planned.revision,
-      appliedResources: planned.appliedResources,
-      artifacts: planned.artifacts,
-    });
-  }).pipe(Effect.tapError(() => discardFailedRun(statePath, follower, run, backup)));
-  const finished = yield* finishProjectionRun(statePath, follower, run, outcome, planned.revision);
+  const { outcome, backup, diagnostics } = yield* runArchiveProjection(statePath, follower, planned, present);
   const converged = outcome.outcome === "Converged";
   return {
     restored: snapshot.id,
+    archiveDiagnostics: diagnostics.length ? diagnostics : undefined,
     excludedHarnesses: converged ? planned.harnesses : [],
     excludedResources: converged ? planned.resources : [],
-    backup: finished.snapshotDeleted ? undefined : backup,
+    backup,
     plan: planned.plan,
     outcome,
   };
@@ -601,13 +533,8 @@ export const restoreLocal = Effect.fn("LocalProjection.restore")(function*(
 /**
  * `canonfig import <archive> [--dry-run] [--replace] [--expect-key <key>]`:
  * verify an export (and its signature) and write its folder entries into
- * `~/.canonfig/` as one journaled run, so a failure rolls back and an
- * interruption is recoverable like a sync. The entries `--replace` replaces
- * are snapshotted first. An enrolled follower is refused before the archive
- * is read: its folder is the Source's mirror, and a sync would overwrite
- * whatever an import wrote. Harness files in the archive are verified and
- * reported, never written. Every import but `--dry-run`, which writes
- * nothing, is journaled in `archive_events`.
+ * `~/.canonfig/` atomically. Entries `--replace` overwrites are snapshotted
+ * first so `canonfig restore` can undo them.
  */
 export const importLocal = Effect.fn("LocalProjection.import")(function*(
   statePath: string,
@@ -617,7 +544,6 @@ export const importLocal = Effect.fn("LocalProjection.import")(function*(
   expectKey: string | undefined,
 ) {
   const repository = yield* StateRepository;
-  const synchronization = yield* Synchronization;
   const identity = yield* machineIdentity;
   if (identity.role === "follower") {
     return yield* new ArchiveRequestError({
@@ -625,13 +551,16 @@ export const importLocal = Effect.fn("LocalProjection.import")(function*(
       message: "is an enrolled Follower Machine's mirror of the Source, so an import cannot write it. Import on the Source or on a machine that is not enrolled, or run 'canonfig follower unenroll' first",
     });
   }
-  if (mode === "apply") yield* assertUpgradeGate(localProjectionFollower);
+  const applied = yield* repository.loadAppliedResources(localProjectionFollower);
+  if (mode === "apply") {
+    yield* cleanupAbandonedStagingEntries(applied, [folderOf(statePath)]);
+  }
   const planned = yield* planImport({
     folder: folderOf(statePath),
     archive,
     replace,
     expectKey,
-    appliedResources: yield* repository.loadAppliedResources(localProjectionFollower),
+    appliedResources: applied,
   });
   const harnesses = [...new Set(planned.archive.harnessFiles.map((file) => file.harness!))].sort();
   const signer = planned.archive.signer ?? "unsigned";
@@ -654,39 +583,28 @@ export const importLocal = Effect.fn("LocalProjection.import")(function*(
   if (mode === "plan") {
     return { ...base, next: "nothing was written; run the same command without --dry-run to import", outcome: undefined };
   }
-  const run = newRunId();
-  const backup = yield* snapshotFolderEntries(statePath, run, planned.replaced);
-  const outcome = yield* Effect.gen(function*() {
-    yield* repository.recordLocalRevision(planned.revision, new Date().toISOString());
-    yield* storeArtifacts(run, planned.artifacts);
-    return yield* synchronization.run({
-      id: run,
-      plan: planned.plan,
-      revision: planned.revision,
-      appliedResources: planned.appliedResources,
-      artifacts: planned.artifacts,
-    });
-  }).pipe(Effect.tapError(() => discardFailedRun(statePath, localProjectionFollower, run, backup)));
-  const finished = yield* finishProjectionRun(statePath, localProjectionFollower, run, outcome, planned.revision);
-  // A file appeared at a target after the folder was checked, and the run
-  // rolled back rather than overwrite it: the same conflict the check
-  // reports, found later. With rollback incomplete the outcome says more.
-  // `journalError` journals it like any other error.
-  if (outcome.outcome === "Failed" && outcome.occupiedTarget !== undefined && outcome.rollbackIncomplete !== true) {
-    return yield* new ArchiveConflictError({
+  const { outcome, backup, diagnostics } = yield* runArchiveProjection(statePath, localProjectionFollower, planned, planned.replaced);
+  if (outcome.outcome === "Failed" && outcome.occupiedTarget !== undefined) {
+    const primary = new ArchiveConflictError({
       path: outcome.occupiedTarget,
-      message: `appeared while the import ran, and an import never overwrites a file unasked, so run ${run} rolled back. Move the file out of the way, or pass --replace to replace it, then import again`,
+      message: "appeared while the import ran, and an import never overwrites a file unasked. Move the file out of the way, or pass --replace to replace it, then import again",
     });
+    const secondary = diagnostics[0];
+    return yield* (secondary === undefined ? primary : new ArchiveSecondaryError({ primary, secondary }));
   }
-  yield* repository.recordArchiveEvent({
+  const journaled = yield* repository.recordArchiveEvent({
     occurredAt: new Date().toISOString(),
     command: "import",
     outcome: outcome.outcome,
     archive,
     sha256: planned.archive.archiveSha256,
     signer,
-  });
-  return { ...base, backup: finished.snapshotDeleted ? undefined : backup, outcome };
+  }).pipe(Effect.result);
+  if (journaled._tag === "Failure") {
+    if (outcome.outcome === "Converged") return yield* Effect.fail(journaled.failure);
+    diagnostics.push("Canonfig could not record this failure in the archive history");
+  }
+  return { ...base, backup, outcome, archiveDiagnostics: diagnostics.length ? diagnostics : undefined };
 }, (effect, statePath, archive, mode) =>
   mode === "plan" ? effect : withRunLock(statePath, "import", effect).pipe(journalError("import", archive)));
 
@@ -698,8 +616,7 @@ export interface HarnessExclusionChange {
 /**
  * `canonfig harnesses [include|exclude <id>]`: optionally change this
  * machine's exclusions, then report detection, the folder's list, exclusions,
- * pinned roots and snapshots. Including removes a local exclusion only; the
- * harness list itself lives in `canonfig.jsonc`.
+ * pinned roots and snapshots.
  */
 export const harnessesLocal = Effect.fn("LocalProjection.harnesses")(function*(
   statePath: string,
@@ -709,7 +626,7 @@ export const harnessesLocal = Effect.fn("LocalProjection.harnesses")(function*(
   const repository = yield* StateRepository;
   const folder = folderOf(statePath);
   if (change !== undefined) {
-    yield* withRunLock(statePath, `harnesses ${change.action}`, editLocalList(folder, "excludeHarnesses", (current) =>
+    yield* withRunLock(statePath, `harnesses ${change.action}`, editLocalList(folder, "exclusions.harnesses", (current) =>
       change.action === "exclude" ? [...current, change.harness] : current.filter((harness) => harness !== change.harness)));
   }
   const report = yield* harnessReport({
@@ -727,96 +644,4 @@ export const harnessesLocal = Effect.fn("LocalProjection.harnesses")(function*(
   };
 });
 
-export interface OverlayChange {
-  readonly action: "set" | "remove";
-  /** `<category>/<name>` or `settings/<harness>#<key>`, already checked by `parseOverlay`. */
-  readonly item: string;
-}
 
-/**
- * `canonfig overlay set|remove <item>` edits this machine's Local Overlays and
- * key claims in `local/local.jsonc` and reports the list; it works before the
- * first sync. Setting a key claim first checks that the harness has a
- * settings file Canonfig writes and that the key is not one the harness keeps
- * for itself, so a claim that could never apply is refused with the file
- * unchanged. `canonfig overlay list` loads the folder (the mirror on a
- * follower) and reports what each item overlay finds: an admitted `local/`
- * item, a published item, or both. Overlays are machine-local: never
- * published, never mirrored.
- */
-export const overlaysLocal = Effect.fn("LocalProjection.overlays")(function*(
-  statePath: string,
-  environment: (name: string) => string | undefined,
-  change: OverlayChange | undefined,
-) {
-  const folder = folderOf(statePath);
-  if (change !== undefined) {
-    const parsed = parseOverlay(change.item);
-    if (change.action === "set" && parsed.kind === "claim") {
-      const issue = keyClaimIssue(parsed, yield* rootContext(environment), emptyModel(folder));
-      if (issue !== undefined) return yield* new CanonicalFolderError({ path: join(folder, "local", "local.jsonc"), message: issue });
-    }
-    const overlays = yield* withRunLock(statePath, `overlay ${change.action}`, editLocalList(folder, "overlays", (current) =>
-      change.action === "set" ? [...current, change.item] : current.filter((item) => item !== change.item)));
-    return { change, overlays };
-  }
-  const loaded = yield* loadFolder(statePath);
-  return { overlays: loaded.overlays };
-});
-
-/** Whether this machine has an unfinished local run. */
-export const hasOpenLocalRun = Effect.gen(function*() {
-  const repository = yield* StateRepository;
-  return (yield* repository.loadRecovery(localProjectionFollower)) !== undefined;
-});
-
-/** Abandonment has its own durable intent, so retry never replays run actions. */
-export const finishAbandonedProjection = (statePath: string, recovery: RecoveryState) =>
-  Effect.gen(function*() {
-    const repository = yield* StateRepository;
-    yield* repository.abandonRun(recovery.run.id);
-    yield* removeRunTemporaryEntries(recovery.run.plan.actions, recovery.run.id);
-    yield* cleanupRollbackSnapshots(recovery.run.id, recovery.run.plan.actions.map((action) => action.id), [],
-      recovery.actions.flatMap((action) => action.rollbackReference === undefined ? [] : [action.rollbackReference]));
-    yield* releaseUnappliedTakeovers(statePath, recovery.run.follower, recovery.run.id);
-    yield* discardRunArtifacts(recovery.run.id);
-    yield* repository.finalizeRun(recovery.run.id, new Date().toISOString());
-  });
-
-/** `canonfig recover` for an interrupted local run. */
-export const recoverLocal = Effect.fn("LocalProjection.recover")(function*(statePath: string) {
-  const repository = yield* StateRepository;
-  const synchronization = yield* Synchronization;
-  const recovery = yield* repository.loadRecovery(localProjectionFollower);
-  if (recovery === undefined) {
-    return yield* new CanonicalFolderError({ path: statePath, message: "no interrupted local run is waiting for recovery" });
-  }
-  yield* assertUpgradeGate(localProjectionFollower);
-  if (recovery.run.lifecycle._tag === "Abandoning") {
-    yield* finishAbandonedProjection(statePath, recovery);
-    return { run: recovery.run.id, origin: "abandonment", outcome: recovery.run.lifecycle.outcome };
-  }
-  const revision = yield* repository.getLocalRevision(recovery.run.revision);
-  const artifacts = recovery.run.lifecycle._tag === "Preparing"
-      || recovery.run.lifecycle._tag === "Finalizing" && !(recovery.run.lifecycle.outcome.outcome === "Failed" && recovery.run.lifecycle.outcome.rollbackIncomplete === true)
-    ? [] : yield* loadRunArtifacts(recovery.run.id, revision);
-  const outcome = yield* synchronization.recover({ follower: localProjectionFollower, revision, artifacts });
-  yield* finishProjectionRun(statePath, localProjectionFollower, recovery.run.id, outcome, revision);
-  return { run: recovery.run.id, origin: revision.origin, outcome };
-}, (effect, statePath) => withRunLock(statePath, "recover", effect));
-
-/**
- * `canonfig abandon` for an interrupted local run: close it without rollback.
- * What it applied stays applied, with its takeovers and snapshot; takeovers
- * of surfaces it never applied are released, as after an early stop.
- */
-export const abandonLocal = Effect.fn("LocalProjection.abandon")(function*(statePath: string) {
-  const repository = yield* StateRepository;
-  const recovery = yield* repository.loadRecovery(localProjectionFollower);
-  if (recovery === undefined) {
-    return yield* new CanonicalFolderError({ path: statePath, message: "no interrupted local run is open" });
-  }
-  yield* assertUpgradeGate(localProjectionFollower);
-  yield* finishAbandonedProjection(statePath, recovery);
-  return { run: recovery.run.id, revision: recovery.run.revision, abandoned: true as const };
-}, (effect, statePath) => withRunLock(statePath, "abandon", effect));

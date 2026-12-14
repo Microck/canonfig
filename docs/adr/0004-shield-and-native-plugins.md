@@ -2,7 +2,7 @@
 
 Status: accepted.
 
-Shield routes Source installations into the Canonical Folder as unpublished changes, and Follower installations into the Local folder. It respects the Source's `local.allow` and requires an explicit Local Overlay for a name collision. It does not edit a Follower's mirror, publish a revision, or add a resident daemon.
+Shield routes Source installations into the Canonical Folder as unpublished changes, and Follower installations into the Local folder. Local items shadow published items with the same name. It does not edit a Follower's mirror, publish a revision, or add a resident daemon.
 
 ## Native plugins
 
@@ -10,7 +10,7 @@ Shield routes Source installations into the Canonical Folder as unpublished chan
 
 Publication uses the existing signed Profile Revision and per-file digest verification. Plugin trees are regular files only, with executable intent included. The reviewed digest covers the variant declaration and every payload file and mode; changing any of them invalidates review. Unreviewed items remain inspectable but do not activate or publish. Dependencies must be included in the reviewed package or declared as existing tool resources with platform-specific recipes, not fetched by an unsigned bootstrap step during projection.
 
-`local.allow` can admit `plugins`; Local Overlays work by plugin id. `excludePlugins` is machine-local and can decline a published plugin. Exclusion never changes the mirrored revision. Plugin registration and payload removal use the same projection, takeover, drift and retirement machinery as other harness surfaces.
+`exclusions.plugins` is machine-local and can decline a published plugin. Exclusion never changes the mirrored revision. Plugin registration and payload removal use the same projection, takeover, drift and retirement machinery as other harness surfaces.
 
 ## Defense boundaries
 

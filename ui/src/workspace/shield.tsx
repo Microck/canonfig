@@ -14,7 +14,7 @@ import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
-import { HARNESS_NAMES, SURFACE_SUPPORT, type HarnessId } from "@/shared/metadata";
+import { HARNESS_NAMES, type HarnessId } from "@/shared/metadata";
 import { CliText, Mono, StatusMark } from "@/shared/shared";
 import { usePrefersReducedMotion } from "@/lib/dither";
 import { cn, SNAP } from "@/lib/utils";
@@ -130,12 +130,12 @@ function ReviewDialog({ plugin, busy, error, onClose, onDecide }: { plugin: GuiS
           <DialogDescription>A {plugin.harnesses.map(harnessName).join(" and ")} plugin. It runs code on this machine.</DialogDescription>
         </DialogHeader>
         {error && <ErrorNotice error={error} />}
-        {(plugin.entries.length > 0 || plugin.requires.length > 0) && (
+        <Mono className="text-sm [overflow-wrap:anywhere]">plugins/{plugin.id}/</Mono>
           <dl className="grid grid-cols-[72px_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm">
-            {plugin.entries.length > 0 && <><dt className="text-faint">Runs</dt><dd className="grid gap-1">{plugin.entries.map((entry) => <Mono key={entry} className="[overflow-wrap:anywhere]">{entry}</Mono>)}</dd></>}
+            <dt className="text-faint">SHA-256</dt><dd><Mono className="[overflow-wrap:anywhere]">{plugin.digest}</Mono></dd>
+            {plugin.entries.length > 0 && <><dt className="text-faint">Entry</dt><dd className="grid gap-1">{plugin.entries.map((entry) => <Mono key={entry} className="[overflow-wrap:anywhere]">{entry}</Mono>)}</dd></>}
             {plugin.requires.length > 0 && <><dt className="text-faint">Needs</dt><dd className="grid gap-1">{plugin.requires.map((tool) => <Mono key={tool}>{tool}</Mono>)}</dd></>}
           </dl>
-        )}
         <p className="text-sm text-muted-foreground">If these files change, Shield asks again.</p>
         <DialogFooter>
           <Button variant="ghost" disabled={busy} onClick={() => onDecide(false)}>Keep it off</Button>
@@ -162,12 +162,15 @@ export function ShieldView() {
   const groups = new Map<string, Row[]>();
   for (const row of rows) {
     const day = row.at === undefined ? "" : dayLabel(row.at);
-    groups.set(day, [...(groups.get(day) ?? []), row]);
+    const group = groups.get(day);
+    if (group) group.push(row);
+    else groups.set(day, [row]);
   }
   const listed = ws.harnesses.filter((harness) => harness.listed && !harness.excluded);
-  const hooked = (id: HarnessId) => SURFACE_SUPPORT[id].includes("hooks");
+  const hooked = (id: HarnessId) => shield.hookHarnesses.includes(id);
   /** ok: hooked and its applied output carries Shield. warn: hooked, waiting for a sync. off: Shield off, or no hook support. */
   const protection = (id: HarnessId) => !status.enabled || !hooked(id) ? "off" : status.projected.includes(id) ? "ok" : "warn";
+  const approved = shield.plugins.filter((plugin) => plugin.reviewed);
   const covered = listed.filter((harness) => protection(harness.id) === "ok").length;
   const syncPending = status.enabled ? listed.some((harness) => protection(harness.id) === "warn") : status.projected.length > 0;
   const decide = async (plugin: GuiShieldPlugin, approve: boolean) => {
@@ -233,6 +236,20 @@ export function ShieldView() {
           </div>
 
           <aside className="grid content-start gap-6">
+            {(approved.length > 0 || status.excludedPlugins.length > 0) && (
+              <section aria-label="Plugin settings" className="grid gap-2">
+                <h2 className="text-sm font-semibold">Plugin settings</h2>
+                {[...approved.map(({ id }) => id), ...status.excludedPlugins].map((id) => {
+                  const excluded = status.excludedPlugins.includes(id);
+                  const label = excluded ? "Include" : "Exclude";
+                  return <div key={id} className="flex items-center justify-between gap-2 text-sm">
+                    <Mono className="[overflow-wrap:anywhere]">{id}</Mono>
+                    <Button size="xs" variant="outline" aria-label={`${label} ${id}`} disabled={busy || !status.enabled}
+                      onClick={() => void ws.shield.run({ action: excluded ? "include" : "exclude", id })}>{label}</Button>
+                  </div>;
+                })}
+              </section>
+            )}
             <section aria-labelledby="shield-harnesses" className="grid gap-2" data-tour="shield-harnesses">
               <div className="flex items-baseline justify-between"><h2 id="shield-harnesses" className="text-sm font-semibold">Harnesses</h2><span className="text-sm text-muted-foreground tabular-nums">{covered} of {listed.length}</span></div>
               <ul className="grid">

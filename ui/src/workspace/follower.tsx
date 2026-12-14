@@ -1,14 +1,17 @@
+import type { FollowerLive, FolderWatch } from "./follower-types";
+import { ArchiveExportButton } from "./archive-transfer";
+import { effectiveRules, overlaps, shadowingOf } from "./local-collisions";
 // Shared Follower screens read machine data and operations from the workspace provider.
-import { useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { toast } from "sonner";
-import { ArrowRight, CaretRight, Check, DotsThree, HourglassMedium, Key, Plus, WarningCircle, X } from "@/components/icons";
+import { ArrowRight, CaretRight, Check, DotsThree, HourglassMedium, Plus, X } from "@/components/icons";
 import { cn, removeKeepingFocus } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
@@ -23,16 +26,15 @@ import {
   SECRETS_GROUP,
   SOURCE_TEXT_END,
   SOURCE_TEXT_START,
-  SETTINGS_FILES,
   type HarnessId,
   type KeptSurface,
   type LocalCategory,
   type LocalItem,
   type Resource,
 } from "@/shared/metadata";
-import { useSharedReader, useSharedState, useWorkspace, type PlanAction, type PlanItem, type Workspace } from "./store";
+import { sharedKey, useSharedState, useWorkspace, type PlanAction, type PlanItem } from "./store";
 import { GetStarted } from "./guide";
-import { WorkspaceEvidence } from "./source";
+import { SecretsView, WorkspaceEvidence } from "./source";
 import { HarnessTable } from "./harnesses";
 import {
   AnimatedRow,
@@ -56,53 +58,44 @@ import {
   copy,
 } from "./kit";
 import { Column, ConfirmDialog } from "./settings";
-import { ScheduleFields, nextCheck, scheduleError, scheduleSummary, type Schedule } from "./schedule";
+import { EnrollmentOnboarding } from "@/onboarding/enrollment-controller";
+import { followerScheduleKey, preservationKey, secretsRefreshKey } from "./shared-keys";
+import { ScheduleFields, nextCheck, scheduleError, type Schedule } from "./schedule";
 import { FollowerOperationEvidence, TunnelEvidence } from "./follower-evidence";
 import { LocalAuthoringEditor } from "./follower-authoring";
 import { record, text } from "./live/follower";
-import { LocalPreservationControls, type PreservationPreferences } from "./local-preservation";
+import { LocalPreservationControls } from "./local-preservation";
 export { FollowerOperationEvidence } from "./follower-evidence";
+import { TunnelConfigure, useTunnelConfigureDraft } from "./tunnel-configure";
 
 const ACTION: Record<PlanAction, { label: string; cls: string; hint: string }> = {
-  write: { label: "Write", cls: "bg-ok/12 text-ok", hint: "Replace the harness file or folder with the revision's copy." },
+  write: { label: "Write", cls: "bg-ok/12 text-ok", hint: "Replace the harness file or folder with the Canonfig-managed copy." },
   append: { label: "Add section", cls: "bg-ok/12 text-ok", hint: "Write Canonfig's marked section at the top of the file.\nEverything below it stays as this machine's text." },
   merge: { label: "Set keys", cls: "bg-ok/12 text-ok", hint: "Set only the keys Canonfig owns; every other key in the file stays as it is." },
+  remove: { label: "Remove", cls: "bg-warn/12 text-warn", hint: "Remove the files or keys Canonfig manages." },
   install: { label: "Install", cls: "bg-[oklch(0.72_0.12_240)]/14 text-[oklch(0.78_0.1_240)]", hint: "Run the tool's install recipe for this system, then check it runs." },
-  "skip-drift": { label: "Held", cls: "bg-warn/12 text-warn", hint: "You edited this item's file here.\nCanonfig keeps your edit and holds what it writes from it." },
+  "skip-drift": { label: "Held", cls: "bg-warn/12 text-warn", hint: "You edited this item's file here.\nCanonfig keeps your edit and skips this item. Open the row to review your options." },
 };
 
 const DEFAULT_TIME = "09:00";
 
-/**
- * Shared-state keys this file owns (see FIXLIST shared contracts). Every reader passes the same
- * initial. `null` schedule means none is set: onboarding seeds it when the schedule was turned off.
- */
-const SCHEDULE_KEY = "follower-schedule";
-const TUNNEL_KEY = "tunnel-up";
-const TUNNEL_STARTED_KEY = "tunnel-started-here";
+
 /**
  * Operations in flight and their results. Shared rather than page-local so leaving and returning
  * to a page within the role keeps a running operation busy and its finished result; the timers
  * that settle them are `ws.later`, which the workspace cancels when the role changes.
  */
-const CHECKING_KEY = "sync-checking";
-const TUNNEL_BUSY_KEY = "tunnel-busy";
-const SECRETS_KEY = "secrets-refresh";
+const checkingKey = sharedKey(false);
 
 /**
  * Why this machine can't sync right now, or null. `stopped`: Stop syncing ended it, which blocks
- * every sync action (apply, checking, recovery, schedule, secrets). `blocked`: anything that must
- * reach the Source (apply, checking, secret refresh) also waits while the SSH tunnel is stopped.
- * `unreachable` reads the connection when called, for an operation already waiting when it stops.
+ * every sync action (apply, checking, recovery, schedule, secrets).
  */
 function useSyncBlocks() {
   const ws = useWorkspace();
-  const [tunnelUp] = useSharedState(TUNNEL_KEY, ws.tunnelUp);
-  const readTunnelUp = useSharedReader(TUNNEL_KEY, ws.tunnelUp);
   const stopped = ws.unenrolled ? `Syncing is stopped on this machine. Joining again needs a new invitation from ${ws.sourceMachine.hostname}.` : null;
-  const tunnelDown = ws.tunnelConfigured && !(ws.followerLive ? ws.tunnelUp : tunnelUp) ? `The SSH tunnel is stopped, so this machine can't reach ${ws.sourceMachine.hostname}. Start it in Settings, SSH tunnel.` : null;
-  const unreachable = () => ws.isStopped() || (ws.tunnelConfigured && !(ws.followerLive ? ws.tunnelUp : readTunnelUp()));
-  return { stopped, blocked: stopped ?? tunnelDown, unreachable };
+  const unreachable = () => ws.isStopped();
+  return { stopped, blocked: stopped, unreachable };
 }
 
 /** A drifted item: its mirror file keeps your edit, and every run leaves it and its projections as they are. */
@@ -131,62 +124,6 @@ export function Attention({ tone, title, children, actions }: { tone: "warn" | "
       </div>
       {actions && <div className="col-start-2 flex flex-wrap items-center gap-1.5 @min-[640px]:col-start-3">{actions}</div>}
     </div>
-  );
-}
-
-/**
- * Both actions change this machine for good (Recover writes files, Abandon gives up the last 2 steps), so each is confirmed first.
- * A stopped follower is no longer managed, so neither is offered; the journal is left as it was.
- */
-function InterruptedNotice() {
-  const ws = useWorkspace();
-  const { stopped } = useSyncBlocks();
-  const [confirming, setConfirming] = useState<"recover" | "abandon" | null>(null);
-  return (
-    <>
-      <RowPresence>
-        {ws.interrupted && (
-          <AnimatedRow key="interrupted">
-            <Attention
-              tone="bad"
-              title={
-                <>
-                  <Term term="Synchronization Run">Update</Term> {ws.followerLive ? "" : "#41 "}was interrupted
-                </>
-              }
-              actions={
-                <>
-                  <Button variant="destructive" size="xs" disabled={stopped !== null} onClick={() => setConfirming("abandon")}>
-                    Abandon…
-                  </Button>
-                  <Button variant="outline" size="xs" disabled={stopped !== null} onClick={() => setConfirming("recover")}>
-                    Recover…
-                  </Button>
-                </>
-              }
-            >
-              {ws.followerLive ? "Recover resumes the recorded writes. Abandon closes the run and leaves applied changes in place; nothing is rolled back." : "It stopped yesterday at 21:14 after 3 of 5 steps, when this machine went to sleep. Recover finishes the other 2. Abandon closes it and leaves the 3 finished steps in place; nothing is rolled back."}{stopped && ` ${stopped}`}
-            </Attention>
-          </AnimatedRow>
-        )}
-      </RowPresence>
-      <ConfirmDialog
-        open={confirming === "recover"}
-        onOpenChange={(o) => !o && setConfirming(null)}
-        title={ws.followerLive ? "Recover interrupted update?" : "Recover update #41?"}
-        body={ws.followerLive ? "Canonfig resumes this run's recorded writes. Finished steps stay in place." : "Canonfig runs the 2 remaining steps from the run's journal and writes them to this machine. The 3 finished steps stay as they are."}
-        confirm="Recover"
-        onConfirm={ws.recover}
-      />
-      <ConfirmDialog
-        open={confirming === "abandon"}
-        onOpenChange={(o) => !o && setConfirming(null)}
-        title={ws.followerLive ? "Abandon interrupted update?" : "Abandon update #41?"}
-        body={ws.followerLive ? "Finished steps stay; nothing is rolled back. The remaining steps do not run." : "3 finished steps stay; nothing is rolled back. The remaining 2 don't run."}
-        confirm="Abandon"
-        onConfirm={ws.abandon}
-      />
-    </>
   );
 }
 
@@ -244,8 +181,7 @@ function LiveFollowerHeader() {
 export function FollowerOverview() {
   const ws = useWorkspace();
   const rev = ws.targetRevision;
-  const [schedule] = useSharedState<Schedule | null>(SCHEDULE_KEY, ws.followerSchedule);
-  const [tunnelUp] = useSharedState(TUNNEL_KEY, ws.tunnelUp);
+  const { followerSchedule: schedule } = ws;
   const drifted = ws.plan.find(isHeld);
   const held = ws.plan.filter(isHeld).length;
   const changes = ws.plan.length - held;
@@ -255,7 +191,7 @@ export function FollowerOverview() {
   const needs = held + (ws.humanAction ? 1 : 0);
   const tone = ws.unenrolled ? "muted" : running ? "ok" : ready ? "warn" : needs > 0 ? "act" : "ok";
   const managed = ws.harnesses.filter((h) => h.listed && h.installed && !h.excluded).length;
-  const heldText = held > 0 ? ` and holds ${held === 1 ? "one item" : `${held} items`} you edited here` : "";
+  const heldText = held > 0 ? ` and skips ${held === 1 ? "one item" : `${held} items`} you edited here` : "";
   return (
     <>
       <PageHeader
@@ -278,7 +214,7 @@ export function FollowerOverview() {
               : running
                 ? `Applying revision ${rev}…`
                 : ready
-                  ? `Revision ${rev} is ready to apply`
+                  ? `Revision ${rev} is ready to review`
                   : needs === 0
                     ? `Up to date on revision ${rev}`
                     : needs === 1
@@ -308,8 +244,7 @@ export function FollowerOverview() {
               </>
             ) : (
               <>
-                Revision {rev} is applied, except {held === 1 ? "one item" : `${held} items`} you edited here. Canonfig keeps {held === 1 ? "that edit" : "those edits"} and
-                holds what it writes from {held === 1 ? "it" : "them"}.
+                Revision {rev} is applied, except {held === 1 ? "one item" : `${held} items`} you edited here. Your edits stay in the Canonfig folder.
               </>
             )
           }
@@ -322,7 +257,6 @@ export function FollowerOverview() {
             {ws.capabilities.simulatedTelemetry && <section data-tour="follower-needs">
               <SectionLabel>Needs you</SectionLabel>
               <div className="border-t border-border">
-                <InterruptedNotice />
                 <RowPresence>
                   {drifted && (
                     <AnimatedRow key="drift">
@@ -339,14 +273,14 @@ export function FollowerOverview() {
                           </Button>
                         }
                       >
-                        You changed <Mono>{drifted.target}</Mono>. Canonfig keeps your edit, reports it and holds what it writes from it. Move the change to your local folder,
+                        You changed <Mono>{drifted.target}</Mono>. Canonfig keeps your edit and skips this item. Move the change to your local folder,
                         or ask {ws.sourceMachine.hostname} to publish it.
                       </Attention>
                     </AnimatedRow>
                   )}
                 </RowPresence>
                 <HumanActionItem />
-                {!ws.interrupted && !drifted && !ws.humanAction && (
+                {!drifted && !ws.humanAction && (
                   <div className="flex h-9 items-center gap-2 px-1 text-base text-muted-foreground">
                     <Check className="size-3.5 text-ok" /> Nothing needs you.
                   </div>
@@ -365,7 +299,7 @@ export function FollowerOverview() {
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end" className="w-60">
-                      <DropdownMenuItem onSelect={() => ws.setView("sync")}>Check for updates</DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => ws.setView("sync")}>Open Sync</DropdownMenuItem>
                       <DropdownMenuItem onSelect={() => ws.setView("schedule")}>Change when it checks…</DropdownMenuItem>
                       <DropdownMenuItem onSelect={() => ws.go("local", "new")}>Add a local item…</DropdownMenuItem>
                       <DropdownMenuSeparator />
@@ -412,9 +346,9 @@ export function FollowerOverview() {
                   onClick={() => ws.setView("backups")}
                 />
                 <StatusRow
-                  status={!ws.tunnelConfigured ? "off" : tunnelUp ? "ok" : "offline"}
+                  status={!ws.tunnelConfigured ? "off" : "ok"}
                   label="Tunnel"
-                  value={!ws.tunnelConfigured ? "Not used" : tunnelUp ? "Connected" : "Stopped"}
+                  value={!ws.tunnelConfigured ? "Not used" : "On-demand"}
                   onClick={() => ws.setView("tunnel")}
                 />
                 {ws.unenrolled && <StatusRow status="off" label="Syncing" value="Stopped" onClick={() => ws.setView("machine")} />}
@@ -482,15 +416,100 @@ export function SyncView() {
 }
 
 
+/** How often an open Local sync page reads the watcher's status again. */
+const WATCH_REFRESH_MILLISECONDS = 15_000;
+
+/** 24-hour local time, with the date when it isn't today. */
+function passTime(at: string) {
+  const when = new Date(at);
+  const time = when.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return when.toDateString() === new Date().toDateString() ? `today at ${time}` : `${when.toLocaleDateString("en-GB")} at ${time}`;
+}
+
+/**
+ * The folder watcher (`canonfig watch`): a native service on this Source that
+ * applies the Canonfig folder about a second after each change.
+ */
+function WatchSetting({ control }: { control: FolderWatch }) {
+  const [saving, setSaving] = useState(false);
+  const { refreshWatch, watch, watchError, setWatch } = control;
+  // The watcher runs in the background, so a later run's result (or a stopped
+  // service) reaches this page only by reading its status again.
+  useEffect(() => {
+    if (!refreshWatch) return;
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") refreshWatch(); }, WATCH_REFRESH_MILLISECONDS);
+    return () => window.clearInterval(timer);
+  }, [refreshWatch]);
+  if (!watch) {
+    // A failed status read keeps the section and says why, instead of the switch silently vanishing.
+    return watchError && <div className="space-y-2 border-b border-border px-[18px] py-4">
+      <SectionLabel>Apply changes automatically</SectionLabel>
+      <p role="alert" className="text-sm text-bad">Canonfig couldn't check the watcher: {watchError.failure.message}</p>
+    </div>;
+  }
+  const on = watch.manager.installed;
+  const healthy = watch.state === "running";
+  const last = watch.lastPass;
+  const change = async (enabled: boolean) => {
+    setSaving(true);
+    try { await setWatch(enabled); } finally { setSaving(false); }
+  };
+  return (
+    <div className="space-y-2 border-b border-border px-[18px] py-4">
+      <SectionLabel>
+        Apply changes automatically{" "}
+        <Hint label="applying changes automatically">
+          Canonfig applies this machine's Canonfig folder to its harnesses about a second after each change, including skills you add. Other machines still get changes only when you publish.
+        </Hint>
+      </SectionLabel>
+      <div className="flex min-h-10 flex-wrap items-center gap-3 pointer-coarse:min-h-11">
+        <Switch aria-label="Apply changes automatically" checked={on} disabled={saving} onCheckedChange={(enabled) => { void change(enabled); }} />
+        {on && <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
+          <StatusMark kind={healthy ? "ok" : "bad"} />
+          {healthy ? "Watching the Canonfig folder" : watch.state === "drifted" ? "Set up by another Canonfig installation" : "Not running"}
+        </span>}
+        {on && !healthy && <Button variant="outline" size="sm" disabled={saving} onClick={() => { void change(true); }}>{saving ? "Starting…" : "Start watching"}</Button>}
+      </div>
+      {on && !healthy && <p className="text-sm text-muted-foreground">Logs: <Mono>{watch.logs}</Mono></p>}
+      {last && <p className="text-sm text-muted-foreground">
+        {last.outcome === "applied" ? `Last applied ${passTime(last.at)}.` : `A change ${passTime(last.at)} wasn't applied: ${last.message}`}
+      </p>}
+    </div>
+  );
+}
+
+/**
+ * A watcher installed while this machine was a Source or unenrolled. It can't
+ * run on a Follower (it refuses and its service manager keeps restarting it),
+ * so the Follower's Sync page offers to remove it.
+ */
+function LeftoverWatcher({ live }: { live: FollowerLive }) {
+  const [removing, setRemoving] = useState(false);
+  if (!live.watch?.manager.installed) return null;
+  return (
+    <div className="space-y-2 border-t border-border px-[18px] py-5">
+      <SectionLabel>Folder watcher</SectionLabel>
+      <p className="text-sm text-muted-foreground">A watcher from before this machine joined is still installed. It can't run on a follower, which gets changes when it syncs, so remove it.</p>
+      <Button variant="outline" size="sm" disabled={removing} onClick={() => {
+        setRemoving(true);
+        void live.setWatch(false).finally(() => { setRemoving(false); });
+      }}>{removing ? "Removing…" : "Remove watcher"}</Button>
+    </div>
+  );
+}
+
 function SyncForm() {
   const ws = useWorkspace();
   const live = ws.followerLive;
-  const sent = ws.resources.filter((r) => r.groups.length === 0 || r.groups.some((group) => ws.selfFollower?.groups.includes(group))).length;
-  const notSent = ws.resources.length - sent;
+  const localProjection = ws.role !== "follower";
+  const folderWatch = live ?? ws.demoWatch;
+  const simulatedFollower = !live && !localProjection;
+  const notSent = simulatedFollower
+    ? ws.resources.filter((resource) => resource.groups.length > 0 && !resource.groups.some((group) => ws.selfFollower?.groups.includes(group))).length
+    : 0;
   const rev = ws.targetRevision;
   const steps = ws.plan;
   const held = steps.filter(isHeld).length;
-  const collisions = unsettledCollisions(ws.local, ws.overlays, ws);
   // First adoptions only exist before the run that writes them; afterwards the file holds Canonfig's section.
   const adoption = ws.phase === "plan" ? steps.find((p) => p.adoption) : undefined;
   const sideBySide = useSyncExternalStore(
@@ -502,21 +521,27 @@ function SyncForm() {
   // An empty focus means the user closed the panel, so it must not select the default.
   const selected = ws.focus ?? (sideBySide ? (steps.find(isHeld)?.resource ?? adoption?.resource ?? null) : null);
   const setSelected = (id: string | null) => ws.go("sync", id ?? "");
-  const [checking, setChecking] = useSharedState(CHECKING_KEY, false);
+  const [checking, setChecking] = useSharedState(checkingKey);
   const blocks = useSyncBlocks();
   const cols = "18px 92px minmax(150px,240px) minmax(200px,360px) minmax(220px,1fr)";
   // Column minimums + 4 gaps + row inset padding; narrower screens scroll the list sideways instead of clipping it.
   const colsMin = 18 + 92 + 150 + 200 + 220 + 4 * 12 + 20;
   const current = steps.find((p) => p.resource === selected);
-  const unchanged = Math.max(0, sent - steps.length);
+  const unchanged = Math.max(0, ws.resources.length - notSent - steps.length);
   const running = ws.phase === "running";
+  const command = live?.command;
+  const activeCommand = running && command && "command" in command ? command.command : undefined;
+  const planning = checking || activeCommand === "plan";
+  const applying = live ? activeCommand === "apply" : running;
+  const planLabel = localProjection ? "Plan local changes" : "Check for updates";
+  const planningLabel = localProjection ? "Planning…" : "Checking…";
   const step = ws.progress === undefined ? undefined : Math.min(steps.length, Math.floor((ws.progress / 100) * steps.length) + 1);
 
   return (
     <>
       <PageHeader
         // Title is the page name like every other top-level page; the revision detail is the band heading below.
-        crumbs={["Sync"]}
+        crumbs={[localProjection ? "Local sync" : "Sync"]}
         actions={
           <>
             <Button
@@ -531,21 +556,25 @@ function SyncForm() {
                   setChecking(false);
                   // Syncing or the tunnel stopped during the check: the Source can't have answered.
                   if (blocks.unreachable()) return;
+                  if (localProjection) {
+                    toast(ws.phase === "done" || steps.length === 0 ? "No local changes" : "Local changes planned");
+                    return;
+                  }
                   toast(ws.phase === "done" ? "No newer revision" : `Revision ${rev} is still the latest`);
                 }, 900);
               }}
             >
-              {checking && <HourglassMedium />} {checking ? "Checking…" : "Check for updates"}
+              {planning && <HourglassMedium />} {planning ? planningLabel : planLabel}
             </Button>
-            {ws.phase !== "done" && (
+            {ws.phase !== "done" && (live || !localProjection || steps.length > 0) && (
               <Button
                 size="sm"
                 variant="primary"
-                disabled={running || ws.interrupted || blocks.blocked !== null || collisions.length > 0 || (live !== undefined && !live.canApply)}
+                disabled={running || blocks.blocked !== null || (live !== undefined && !live.canApply)}
                 onClick={ws.applyPlan}
                 data-tour="sync-apply"
               >
-                {running ? "Applying…" : "Apply changes"}
+                {applying ? "Applying…" : "Apply changes"}
               </Button>
             )}
           </>
@@ -562,23 +591,26 @@ function SyncForm() {
           ) : undefined
         }
       >
+        {localProjection && <p className="border-b border-border px-[18px] py-3 text-sm text-muted-foreground">Applies this machine's Canonical Folder to its installed, selected harnesses.</p>}
+        {/* First on the page: with it on, planning and applying by hand become the fallback. */}
+        {localProjection && folderWatch && <WatchSetting control={folderWatch} />}
         {live ? <>
-          <InterruptedNotice />
-          {!live.operation && <EmptyState title="Check for a revision" body="Nothing changes until you apply." />}
+          {!live.operation && <EmptyState title="No plan yet" body={localProjection ? "Plan local changes to see the affected files." : "Check for updates to see the affected files."} />}
           <FollowerOperationEvidence />
           <div className="space-y-3 border-t border-border px-[18px] py-5">
             {/* The buttons say what to do; why sits behind the (?) so the page stays short. */}
-            <SectionLabel>Your own changes <Hint label="your own changes">Items you add on this machine, and edits Canonfig is holding back, are in Local settings.</Hint></SectionLabel>
-            <Button variant="outline" size="sm" onClick={() => ws.go("local")}>Open Local settings</Button>
+            {!localProjection && <><SectionLabel>Your own changes <Hint label="your own changes">Items you add on this machine, and edits Canonfig is holding back, are in Local settings.</Hint></SectionLabel>
+            <Button variant="outline" size="sm" onClick={() => ws.go("local")}>Open Local settings</Button></>}
             {/* The CLI's `sync --plan --review-local`: one private file per existing instructions file Canonfig will start managing. */}
             <SectionLabel className="pt-4">
               Preview instructions files{" "}
               <Hint label="instructions file previews">
-                Before the first sync into an instructions file you already have, write a private preview of what Canonfig will add and what stays yours. It is saved in <Mono>~/.canonfig/.reviews</Mono>; the browser can't open it.
+                Writes private JSON files on the machine running Canonfig that may contain secrets from existing instructions.
               </Hint>
             </SectionLabel>
             <Button variant="outline" size="sm" disabled={running || blocks.blocked !== null} onClick={live.createReview}>Write preview</Button>
           </div>
+          {!localProjection && <LeftoverWatcher live={live} />}
         </> : <>
         <section data-tour="sync-summary" className="relative isolate overflow-hidden border-b border-border" aria-live="polite">
           <StateBand tone={ws.phase === "plan" || held > 0 ? "warn" : "ok"} mode={running ? "running" : "idle"} className="-z-10 opacity-70" />
@@ -589,6 +621,8 @@ function SyncForm() {
                   <>
                     {step !== undefined ? <>Applying step <AnimatedNumber value={step} /> of {steps.length}</> : "Applying changes"}
                   </>
+                ) : localProjection ? (
+                  ws.phase === "done" ? "Local changes applied" : "Local changes"
                 ) : ws.phase === "done" ? (
                   held > 0 ? (
                     `Update #${ws.runs[0].n} finished: revision ${rev} applied, ${held} ${held === 1 ? "item" : "items"} held`
@@ -605,11 +639,7 @@ function SyncForm() {
                 {!running && blocks.blocked
                   ? blocks.blocked
                   : ws.phase === "plan"
-                    ? ws.interrupted
-                      ? "Recover or abandon the interrupted update first."
-                      : collisions.length > 0
-                        ? "Settle the name collision first."
-                        : "Nothing changes until you apply."
+                    ? "Nothing changes until you apply."
                     : ws.phase === "done" && held > 0
                       ? "What you edited here stays as you left it."
                       : null}
@@ -618,15 +648,13 @@ function SyncForm() {
                 {running ? ws.progress === undefined ? "Applying" : `${ws.progress}%` : `${steps.length} ${steps.length === 1 ? "change" : "changes"}`}
               </span>
             </div>
-            {ws.progress !== undefined && <DitherProgress value={ws.progress} running={running} label={`Applying revision ${rev}`} className={cn("mt-3", !running && "invisible")} />}
+            {ws.progress !== undefined && <DitherProgress value={ws.progress} running={running} label={localProjection ? "Applying local changes" : `Applying revision ${rev}`} className={cn("mt-3", !running && "invisible")} />}
           </div>
         </section>
-        {(ws.interrupted || ws.humanAction || collisions.length > 0 || adoption) && (
+        {(ws.humanAction || adoption) && (
           // 14px plus Attention's own 4px row inset puts the notice text on the list's 18px line.
-          <div data-tour="sync-recover" className="px-[14px]">
-            <InterruptedNotice />
+          <div className="px-[14px]">
             <HumanActionItem />
-            <CollisionNotice collisions={collisions} />
             {adoption && (
               <Attention
                 tone="warn"
@@ -643,13 +671,14 @@ function SyncForm() {
             )}
           </div>
         )}
-        <ListHead cols={cols} minWidth={colsMin} data-tour="sync-plan">
+        {localProjection && steps.length === 0 && <EmptyState title="No local changes" body="There are no pending harness changes in this demo plan." />}
+        {(!localProjection || steps.length > 0) && <ListHead cols={cols} minWidth={colsMin} data-tour="sync-plan">
           <span />
           <span>Change</span>
           <span>Item</span>
           <span>Where</span>
           <span>Why</span>
-        </ListHead>
+        </ListHead>}
         {steps.map((p) => {
           const Icon = CATEGORY_ICON[p.category];
           return (
@@ -669,7 +698,7 @@ function SyncForm() {
             </ListRow>
           );
         })}
-        {(unchanged > 0 || notSent > 0) && (
+        {simulatedFollower && (unchanged > 0 || notSent > 0) && (
           <div className="mx-[8px] flex h-[36px] items-center gap-2 px-[10px] text-sm text-faint">
             <Check className="size-3.5" />
             {[
@@ -707,8 +736,7 @@ function DriftPanel({ item, onClose }: { item: PlanItem; onClose: () => void }) 
       }
     >
       <p className="px-4 py-3 text-base text-pretty text-muted-foreground">
-        You changed <Mono className="text-foreground">{item.target}</Mono>, this machine's copy of what {ws.sourceMachine.hostname} published, after Canonfig applied revision {applied}. Canonfig
-        never overwrites it: it keeps your edit, reports it, and holds what it writes from {item.resource} in your harnesses at revision {applied}.
+        You changed <Mono className="text-foreground">{item.target}</Mono>. Canonfig keeps your edit in the Canonfig folder. In this demo, the copy of {item.resource} in your apps stays at revision {applied}.
       </p>
       <div className="px-4">
         <div className="flex items-center gap-4 pb-1.5 font-mono text-xs text-faint">
@@ -733,8 +761,7 @@ function DriftPanel({ item, onClose }: { item: PlanItem; onClose: () => void }) 
         <ul className="grid list-disc gap-2 pl-4 text-sm text-pretty text-muted-foreground">
           <li>
             <span className="text-foreground">Keep it on this machine.</span> Add your version to <Mono>~/.canonfig/local/{item.category}</Mono>, then put this file back as
-            revision {applied} had it. Under its own name it sits next to the published one; under this name the update stops until you rename it or let yours replace the
-            published one on this machine.
+            revision {applied} had it. Under its own name it sits next to the published one; under the same name it overrides the published one on this machine.
           </li>
           <li>
             <span className="text-foreground">Share it with every machine.</span> Ask {ws.sourceMachine.hostname} to publish the change. Once a revision holds the same content, the file
@@ -750,7 +777,7 @@ function DriftPanel({ item, onClose }: { item: PlanItem; onClose: () => void }) 
 }
 
 /** Shared-state key for the private adoption review: what `sync --plan --review-local` writes, as it was written. */
-const REVIEW_KEY = "adoption-review";
+const adoptionReviewKey = sharedKey<AdoptionReview>(null);
 type AdoptionReview = { id: string; files: { target: string; sourceAddition: string; retainedLocal: string }[] } | null;
 /** The demo's review directory id; Canonfig names each one with a fresh UUID, which the real backend will report. */
 const DEMO_REVIEW_ID = "6b1d0e52-94c3-4f7a-8e21-0c5f3a9d7b14";
@@ -759,19 +786,19 @@ const DEMO_REVIEW_ID = "6b1d0e52-94c3-4f7a-8e21-0c5f3a9d7b14";
 const proposedText = (sourceAddition: string, retainedLocal: string) => `${SOURCE_TEXT_START}\n${sourceAddition}\n${SOURCE_TEXT_END}\n\n${retainedLocal}`;
 
 /**
- * The text Canonfig owns in an instructions file: the published AGENTS.md, then this machine's local/AGENTS.md when
- * local.allow admits it (withLocalInstructions in src/projection/folder.ts), then links to the rules for harnesses
+ * The text Canonfig owns in an instructions file: the published AGENTS.md, then this machine's local/AGENTS.md
+ * (withLocalInstructions in src/projection/folder.ts), then links to the rules for harnesses
  * that read rules from their instructions file, as Amp and Codex do (instructionsText in shared-documents.ts).
  */
-function sourceSection(published: Resource[], local: LocalItem[], home: string, localAllow: LocalCategory[]): string {
+function sourceSection(published: Resource[], local: LocalItem[], home: string): string {
   const shared = published.find((r) => r.id === "instructions" && r.change !== "removed")?.detail.Body;
-  const mine = localAllow.includes("instructions") ? local.find((l) => l.id === "instructions")?.detail?.Body : undefined;
+  const mine = local.find((l) => l.id === "instructions")?.detail?.Body;
   const text = shared !== undefined && mine !== undefined ? `${shared}${shared.endsWith("\n") ? "\n" : "\n\n"}${mine}` : (shared ?? mine);
   const sections = text?.trim() ? [text.trim()] : [];
-  const rules = [
-    ...published.filter((r) => r.category === "rules" && r.change !== "removed").map((r) => ({ path: `${home}/.canonfig/${r.path}`, detail: r.detail })),
-    ...(localAllow.includes("rules") ? local.filter((l) => l.category === "rules").map((l) => ({ path: `${home}/.canonfig/local/${l.path}`, detail: l.detail ?? {} })) : []),
-  ];
+  const rules = effectiveRules(published, local).map((rule) => ({
+    path: rule.origin === "local" ? `${home}/.canonfig/local/${rule.path}` : `${home}/.canonfig/${rule.path}`,
+    detail: rule.detail,
+  }));
   if (rules.length > 0) {
     const scope = (d: Record<string, string>) => {
       const paths = (d.Paths ?? "").split(",").map((p) => p.trim()).filter(Boolean);
@@ -800,13 +827,13 @@ function sourceSection(published: Resource[], local: LocalItem[], home: string, 
  */
 function AdoptionPanel({ item, onClose }: { item: PlanItem; onClose: () => void }) {
   const ws = useWorkspace();
-  const [review, setReview] = useSharedState<AdoptionReview>(REVIEW_KEY, null);
+  const [review, setReview] = useSharedState(adoptionReviewKey);
   const file = review?.files.find((f) => f.target === item.target);
   const reviewDirOf = (id: string) => `~/.canonfig/.reviews/adoption-review-${id}/`;
   const reviewDir = review && reviewDirOf(review.id);
   const planned = ws.phase === "plan";
   const write = () => {
-    const sourceAddition = sourceSection(ws.resources, ws.local, ws.followerSelf.home, ws.profile.localAllow);
+    const sourceAddition = sourceSection(ws.resources, ws.local, ws.followerSelf.home);
     const files = ws.plan.flatMap((p) => (p.adoption ? [{ target: p.target, sourceAddition, retainedLocal: p.adoption.retained }] : []));
     setReview({ id: DEMO_REVIEW_ID, files });
     toast(`Wrote ${files.length} private ${files.length === 1 ? "review" : "reviews"}`, {
@@ -903,17 +930,33 @@ export function ScheduleView() {
 
 function ScheduleForm() {
   const ws = useWorkspace();
-  const [simulatedSaved, setSaved] = useSharedState<Schedule | null>(SCHEDULE_KEY, ws.followerSchedule);
-  const saved = ws.followerLive ? ws.followerSchedule : simulatedSaved;
+  const [, setSaved] = useSharedState(followerScheduleKey);
+  const saved = ws.followerSchedule;
   // This is an unsaved form draft, not evidence of an installed schedule.
   const initial: Schedule = saved ?? { cadence: "default", days: [], time: ws.profileSchedule?.time ?? "" };
   const [draft, setDraft] = useState<Schedule>(initial);
+  const [removeOpen, setRemoveOpen] = useState(false);
+  const [pending, setPending] = useState<"save" | "remove" | null>(null);
+  const busy = pending !== null || !!ws.followerLive?.action.loading;
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   // With nothing saved, the untouched form is only the Source's default on offer, not an edit to lose.
   const { dialog: leaveDialog } = useLeaveGuard(JSON.stringify(draft) !== JSON.stringify(initial), "the schedule");
   const error = scheduleError(draft);
   const defaultLabel = ws.followerLive ? "published default" : "every day at 09:00";
   const { stopped } = useSyncBlocks();
+  const save = async () => {
+    if (error || stopped || busy) return;
+    if (ws.followerLive) {
+      setPending("save");
+      try {
+        if (await ws.followerLive.saveSchedule(draft)) toast.success("Schedule saved");
+      } finally { setPending(null); }
+      return;
+    }
+    setSaved(draft);
+    ws.reach("schedule");
+    toast.success("Schedule saved");
+  };
   return (
     <>
       <PageHeader
@@ -923,28 +966,26 @@ function ScheduleForm() {
             data-tour="schedule-save"
             size="sm"
             variant="primary"
-            disabled={(!dirty && !ws.followerLive) || error !== null || stopped !== null || ws.followerLive?.action.loading}
-            onClick={async () => {
-              if (ws.followerLive) {
-                if (await ws.followerLive.saveSchedule(draft)) toast.success("Schedule saved");
-                return;
-              }
-              setSaved(draft);
-              ws.reach("schedule");
-              toast.success("Schedule saved", { description: `${scheduleSummary(draft, `Same as the Source: ${defaultLabel}`)}.${DEMO ? "\nSaved in this demo workspace." : ""}` });
-            }}
+            form="schedule-form"
+            type="submit"
+            disabled={(!dirty && !ws.followerLive) || error !== null || stopped !== null || busy}
           >
-            Save schedule
+            {pending === "save" ? "Saving…" : "Save schedule"}
           </Button>
         }
       />
       <Body>
         <Column>
           {(stopped || saved === null) && <p role="status" className="mb-6 text-sm text-muted-foreground">{stopped ? `${stopped} Its schedule was removed.` : "No schedule is set, so this machine only updates when you apply from Sync."}</p>}
-          <ScheduleFields idPrefix="sch" value={draft} onChange={setDraft} defaultLabel={defaultLabel} allowCustom={!!ws.followerLive} />
+          <form id="schedule-form" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+            <fieldset disabled={busy} className="min-w-0">
+              <ScheduleFields idPrefix="sch" value={draft} onChange={setDraft} defaultLabel={defaultLabel} allowCustom={!!ws.followerLive} machineTimezone={ws.followerLive?.schedule?.machineTimezone} />
+            </fieldset>
+          </form>
           {ws.followerLive ? <div className={cn("mt-8", settingsGroup)}>
             {/* "Not selected" tells you to run a CLI command; Save schedule above does that. */}
             <SettingRow title="Native schedule" description={text(ws.followerLive.schedule?.state) === "not-selected" || !text(ws.followerLive.schedule?.detail) ? undefined : <CliText>{text(ws.followerLive.schedule?.detail)!}</CliText>}>{text(ws.followerLive.schedule?.state)?.replaceAll("-", " ") ?? "Not reported"}</SettingRow>
+            <SettingRow title="Machine time zone">{ws.followerLive.schedule?.machineTimezone ?? "Not reported"}</SettingRow>
             {text(ws.followerLive.schedule?.nextRun) && <SettingRow title="Next check">{text(ws.followerLive.schedule?.nextRun)}</SettingRow>}
             {text(ws.followerLive.schedule?.platform) && <SettingRow title="Platform">{text(ws.followerLive.schedule?.platform)}</SettingRow>}
             {text(ws.followerLive.schedule?.unattendedRuns) && <SettingRow title="Recorded runs">{text(ws.followerLive.schedule?.unattendedRuns)}</SettingRow>}
@@ -956,15 +997,38 @@ function ScheduleForm() {
             </SettingRow>
             <SettingRow title="If asleep">Runs when it wakes up</SettingRow>
           </div>}
+          {(ws.followerLive?.schedule || saved) && <Button size="sm" variant="ghost" className="mt-6 h-10 border-0 px-0 text-destructive not-disabled:hover:text-destructive" disabled={busy || stopped !== null} onClick={() => setRemoveOpen(true)}>
+            {pending === "remove" ? "Removing…" : "Remove schedule"}
+          </Button>}
         </Column>
       </Body>
+      <ConfirmDialog
+        open={removeOpen}
+        onOpenChange={setRemoveOpen}
+        title="Remove schedule?"
+        body="Scheduled sync stays off across future applies, even if the Source suggests a schedule."
+        confirm="Remove schedule"
+        onConfirm={async () => {
+          if (busy) return;
+          if (ws.followerLive) {
+            setPending("remove");
+            try {
+              if (await ws.followerLive.removeSchedule()) {
+                setDraft({ cadence: "default", days: [], time: ws.profileSchedule?.time ?? "" });
+                toast.success("Schedule removed");
+              }
+            } finally { setPending(null); }
+            return;
+          }
+          setSaved(null);
+          setDraft({ cadence: "default", days: [], time: ws.profileSchedule?.time ?? "" });
+          toast.success("Schedule removed");
+        }}
+      />
       {leaveDialog}
     </>
   );
 }
-
-/** Singular names as Canonfig's collision message uses them (src/projection/folder.ts addLocal). */
-const LOCAL_ONE: Record<LocalCategory, string> = { instructions: "instructions", rules: "rule", skills: "skill", plugins: "plugin", agents: "agent", commands: "command", mcp: "MCP server", settings: "setting" };
 
 /** Where a local item lives, relative to ~/.canonfig/local/. */
 function localPath(category: LocalCategory, name: string) {
@@ -974,111 +1038,12 @@ function localPath(category: LocalCategory, name: string) {
 }
 
 
-/** Whether two settings key paths name the same key or one sits inside the other. */
-const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
-
-/**
- * A local item's name collision with a published item, as Canonfig's message words it (addLocal and
- * mergeLocalSettings in src/projection/folder.ts), or null. Items outside local.allow aren't loaded, so they never
- * collide, and local/AGENTS.md is appended rather than compared. The message leaves out the command it suggests:
- * here that choice is a button.
- */
-function collisionOf(l: LocalItem, ws: Pick<Workspace, "profile" | "resources">): string | null {
-  if (l.category === "instructions" || !ws.profile.localAllow.includes(l.category)) return null;
-  const name = l.id.slice(l.category.length + 1);
-  if (l.category === "settings") {
-    const published = Object.keys(ws.resources.find((r) => r.id === l.id)?.keys ?? {});
-    for (const key of Object.keys(l.keys ?? {})) {
-      const clash = published.find((p) => overlaps(key, p));
-      if (clash) return `local setting ${name} ${key} overlaps published setting ${clash}; remove one of them`;
-    }
-    return null;
-  }
-  return ws.resources.some((r) => r.change !== "added" && r.id === l.id) ? `local ${LOCAL_ONE[l.category]} ${name} has the same name as a published one; rename or remove one of them` : null;
-}
-
-/** Local items whose collision no overlay settles. Any one stops the whole update before it changes anything. */
-function unsettledCollisions(local: LocalItem[], overlays: string[], ws: Pick<Workspace, "profile" | "resources">) {
-  return local.filter((l) => !overlays.includes(l.id) && collisionOf(l, ws) !== null);
-}
-
-/** A key claim, `settings/<harness>#<key>` in local.jsonc `overlays`, or null for an item overlay. */
-function claimOf(entry: string): { harness: HarnessId; key: string } | null {
-  const match = /^settings\/([^#]+)#(.+)$/.exec(entry);
-  return match ? { harness: match[1] as HarnessId, key: match[2]! } : null;
-}
-
-/** Whether `key` is the claimed key or sits inside it, which is what a claim covers. */
-const covers = (claimed: string, key: string) => key === claimed || key.startsWith(`${claimed}.`);
-
-/**
- * The keys Canonfig writes in a harness's settings file here: the ones its adapter always owns and the ones
- * SOURCE publishes in settings.<harness>.
- */
-function writtenKeys(harness: HarnessId, resources: Resource[]) {
-  return [...(SETTINGS_FILES[harness]?.owned ?? []), ...Object.keys(resources.find((r) => r.id === `settings/${harness}`)?.keys ?? {})];
-}
-
-/**
- * Why Canonfig would refuse claiming `key` in `harness`'s settings file, in its own words where it has them
- * (keyClaimIssue and buildProjection in src/projection/plan.ts, the loader in folder.ts), or null. The CLI refuses
- * a claim inside a value only at the next update; here the claim is refused up front, as the local editor refuses
- * a name collision.
- */
-function claimError(harness: HarnessId | "", key: string, overlays: string[], local: LocalItem[], resources: Resource[]): string | null {
-  if (!harness) return "Choose a harness.";
-  if (!key) return "Enter a key, such as model.";
-  if (!/^(?:[^.\\]|\\[.\\])+(?:\.(?:[^.\\]|\\[.\\])+)*$/.test(key)) return "Use a settings path such as model or tui.theme; write \\. for a dot inside a key name.";
-  const item = `settings/${harness}#${key}`;
-  if (overlays.includes(item)) return `${key} is already yours in ${HARNESS_NAMES[harness]}'s settings.`;
-  const segments = key.split(".");
-  const reserved = SETTINGS_FILES[harness]?.reserved.find((pattern) => pattern.split(".").every((part, i) => i >= segments.length || part === "*" || part === segments[i]));
-  if (reserved) return `${HARNESS_NAMES[harness]} keeps ${reserved} for itself, so Canonfig never writes it and there is nothing to claim.`;
-  const whole = writtenKeys(harness, resources).find((written) => key.startsWith(`${written}.`));
-  if (whole) return `Canonfig writes ${whole} as one value, so the update would stop: “overlay ${item} claims part of ${whole}, which Canonfig writes as one value; claim ${whole} instead”. Claim ${whole} instead.`;
-  const localKey = Object.keys(local.find((l) => l.id === `settings/${harness}`)?.keys ?? {}).find((k) => overlaps(k, key));
-  if (localKey) return `Your local settings also set ${localKey} for ${harness}, so the update would stop: “local setting ${harness} ${localKey} overlaps the key claim ${item}; remove one of them”. Remove that key first.`;
-  return null;
-}
-
-/** The Sync notice for unsettled collisions: Canonfig won't choose between the two items, so the run can't start. */
-function CollisionNotice({ collisions }: { collisions: LocalItem[] }) {
-  const ws = useWorkspace();
-  return (
-    <RowPresence>
-      {collisions.length > 0 && (
-        <AnimatedRow key="collision">
-          <Attention
-            tone="act"
-            title={
-              <>
-                <Term term="Human Action Required">Needs you</Term>:{" "}
-                {collisions.length === 1 ? `${collisions[0].id} clashes with what ${ws.sourceMachine.hostname} publishes` : `${collisions.length} local items clash with what ${ws.sourceMachine.hostname} publishes`}
-              </>
-            }
-            actions={
-              <Button variant="outline" size="xs" onClick={() => ws.go("local")}>
-                Open {PLAIN.localNav}
-              </Button>
-            }
-          >
-            The update stops before it changes anything: {collisions.map((l) => `“${collisionOf(l, ws)}”`).join(" ")}. Rename or remove yours, or let it replace the published one
-            on this machine.
-          </Attention>
-        </AnimatedRow>
-      )}
-    </RowPresence>
-  );
-}
-
 export function LocalView() {
   return <LocalForm />;
 }
 
 function LocalForm() {
   const ws = useWorkspace();
-  const allowed = ws.followerLive?.allowed ?? ws.profile.localAllow;
-  const shownCategories = LOCAL_CATEGORIES.filter((c) => allowed.includes(c) || ws.local.some((l) => l.category === c));
   const selected = ws.focus;
   const adding = selected === "new";
   const current = ws.local.find((l) => l.id === selected);
@@ -1092,30 +1057,18 @@ function LocalForm() {
       description: `Saved to ~/.canonfig/local/local.jsonc.\n${on ? "The next update writes the folder into it again." : "The next update leaves it alone."}${DEMO ? "\nSaved in this demo workspace." : ""}`,
     });
   };
-  const [removingOverlay, setRemovingOverlay] = useState<string | null>(null);
   const [disableBackups, setDisableBackups] = useState(false);
-  const [overlayDraft, setOverlayDraft] = useState("");
-  const [preservation, setPreservation] = useSharedState<PreservationPreferences>("local-preservation", { excludeSkills: [], preserveMcp: false });
-  // local.jsonc keeps item overlays and key claims in one list; this section shows the items, KeyClaims the claims.
-  const itemOverlays = ws.overlays.filter((o) => claimOf(o) === null);
-  const collisions = unsettledCollisions(ws.local, ws.overlays, ws);
-  // An item's state as `sync --plan` sees it: ignored outside local.allow, stopping on an unsettled name collision,
-  // or projected (replacing the published item when an overlay names it).
+  const [preservation, setPreservation] = useSharedState(preservationKey);
   const statusOf = (l: LocalItem): [StatusKind, string, string | undefined] => {
-    if (ws.followerLive) return [allowed.includes(l.category) ? "ok" : "warn", allowed.includes(l.category) ? "Local item; checked on the next sync" : "Not admitted by the Source", undefined];
-    if (!allowed.includes(l.category)) {
-      // The warning `canonfig sync --plan` prints for a category local.allow leaves out (src/projection/plan.ts).
-      const where = l.category === "instructions" ? "local/AGENTS.md" : l.category === "mcp" || l.category === "settings" ? `local/local.jsonc ${l.category}` : `local/${l.category}/`;
-      return ["warn", `Not used: ${ws.sourceMachine.hostname} doesn't allow local ${l.category}`, `${where} is not admitted by canonfig.jsonc local.allow and was not projected`];
+    if (ws.followerLive) return ["ok", "Local item; checked on the next sync", undefined];
+    const shadow = shadowingOf(l, ws);
+    if (shadow) {
+      return ["ok", l.category === "settings" ? `Overrides overlapping ${ws.sourceMachine.hostname} keys here` : `Overrides ${ws.sourceMachine.hostname}'s ${l.id} here`, shadow];
     }
-    const collision = collisionOf(l, ws);
-    const settings = l.category === "settings";
-    if (collision && !ws.overlays.includes(l.id)) return ["act", `${settings ? "Overlaps published keys" : "Same name as a published one"}: the update stops`, collision];
-    if (collision) return ["ok", settings ? `Replaces the ${ws.sourceMachine.hostname} keys it overlaps` : `Replaces ${ws.sourceMachine.hostname}'s ${l.id} here`, undefined];
     return ["ok", l.category === "instructions" ? "Added after the published instructions" : "Added to your harnesses", undefined];
   };
   // Harness files whose own content append-local keeps: what earlier updates kept, plus first adoptions the plan holds.
-  const lineCount = (text: string) => text.replace(/\n$/, "").split("\n").length;
+  const lineCount = (value: string) => value.replace(/\n$/, "").split("\n").length;
   const kept: (KeptSurface & { adopting?: string })[] = [
     ...ws.kept.filter((k) => ws.profile.appendLocal.includes(k.category)),
     ...ws.plan.flatMap((p) => (p.adoption ? [{ category: "instructions" as const, target: p.target, text: p.adoption.retained, adopting: ws.phase !== "done" ? p.resource : undefined }] : [])),
@@ -1129,11 +1082,9 @@ function LocalForm() {
           <>
             {ws.followerLive && <Button size="sm" variant="outline" disabled={ws.followerLive.action.loading} onClick={() => { if ((!adding && !current) || window.confirm("Reload local settings and discard unsaved edits?")) ws.reload(); }}>Reload</Button>}
             {/* `canonfig export` takes this machine's mirror together with its local folder. */}
-            <Button size="sm" variant="outline" disabled={ws.followerLive?.action.loading} onClick={ws.followerLive?.exportArchive ?? ws.exportArchive} title="Download ~/.canonfig/ and its local folder as a .tar.gz with a checksum manifest">
-              Export
-            </Button>
+            <ArchiveExportButton disabled={ws.followerLive?.action.loading} onExport={ws.followerLive?.exportArchive ?? ws.exportArchive} />
             {/* One gold action per view: while the editor is open its Save is the commit, so this steps down, like Profile's Add item. */}
-            <Button size="sm" variant={adding || current ? "outline" : "primary"} disabled={allowed.length === 0} onClick={startAdding} data-tour="local-add">
+            <Button size="sm" variant={adding || current ? "outline" : "primary"} onClick={startAdding} data-tour="local-add">
               <Plus /> Add a local item
             </Button>
           </>
@@ -1143,28 +1094,26 @@ function LocalForm() {
         ? <LocalAuthoringEditor live={ws.followerLive} key={`${adding ? "new" : selected}:${ws.followerLive.local?.items.find((entry) => entry.path === (adding || current?.category === "mcp" || current?.category === "settings" ? "local.jsonc" : current?.path))?.digest ?? ""}`} item={adding ? null : current!} onClose={() => ws.go("local")} />
         : <LocalEditor key={adding ? "new" : selected} item={adding ? null : current!} onClose={() => ws.go("local")} />)}>
         <p className="border-b border-border px-[18px] py-3 text-sm text-pretty text-muted-foreground">
-          Items in <Mono className="text-foreground">~/.canonfig/local</Mono> add to what the Source publishes and stay on this machine.
+          Items in <Mono className="text-foreground">~/.canonfig/local</Mono> stay on this machine and automatically override published items of the same name.
         </p>
-        {/* A kind the Source does not allow, with nothing in it, is a row with nothing to do; list only usable or occupied kinds. */}
-        {shownCategories.length === 0 && <EmptyState title="No local items allowed" body="The Source chooses which kinds a machine may add, in its Profile defaults." />}
-        {shownCategories.length > 0 && <ListHead cols={cols} minWidth={colsMin} data-tour="local-list">
+        <div>
+        <ListHead cols={cols} minWidth={colsMin} data-tour="local-list">
           <span>Name</span>
           <span>In ~/.canonfig/local</span>
           <span>Status</span>
-        </ListHead>}
-        {shownCategories.map((c) => {
+        </ListHead>
+        {LOCAL_CATEGORIES.map((c) => {
           const items = ws.local.filter((l) => l.category === c);
-          const ok = allowed.includes(c);
           return (
             <div key={c} data-tour="local-list">
               <GroupRow
                 icon={CATEGORY_ICON[c]}
                 label={CATEGORY_LABEL[c].label}
                 count={items.length}
-                hint={ok ? `${ws.sourceMachine.hostname} allows local ${CATEGORY_LABEL[c].label.toLowerCase()}.` : `${ws.sourceMachine.hostname}'s canonfig.jsonc local.allow leaves out ${c}, so Canonfig reports these and doesn't use them.`}
+                hint={`Local ${CATEGORY_LABEL[c].label.toLowerCase()} in ~/.canonfig/local override published items of the same name on this machine.`}
                 minWidth={colsMin}
               />
-              {items.length === 0 && <p className="mx-[8px] flex h-9 items-center px-[10px] text-sm text-faint">{ok ? "None yet." : `Not allowed by ${ws.sourceMachine.hostname}.`}</p>}
+              {items.length === 0 && <p className="mx-[8px] flex h-9 items-center px-[10px] text-sm text-faint">None yet.</p>}
               <RowPresence>
                 {items.map((l) => {
                   const [kind, label, title] = statusOf(l);
@@ -1185,82 +1134,21 @@ function LocalForm() {
             </div>
           );
         })}
+        </div>
 
         <div className="px-4 pt-8 sm:px-[18px]">
-          <SectionLabel>
-            <Term label term="Local Overlay">Replacing published items</Term>
-          </SectionLabel>
-          <p className="pb-2 text-sm text-pretty text-muted-foreground">
-            A local item named like a published one stops updates until you rename or remove it, or let it replace the published one here.
-          </p>
-          <div data-tour="local-overlays" className={cn("mt-1 max-w-[880px]", settingsGroup)}>
-            {ws.followerLive && <form className="flex flex-wrap gap-2 px-4 py-3" onSubmit={(event) => { event.preventDefault(); if (overlayDraft.trim()) ws.setOverlays((current) => [...current, overlayDraft.trim()]); }}>
-              <Input aria-label="Local item overlay" placeholder="rules/my-rule" className="min-w-40 flex-1" value={overlayDraft} onChange={(event) => setOverlayDraft(event.target.value)} />
-              <Button type="submit" variant="outline" size="sm" disabled={ws.followerLive.action.loading || !overlayDraft.trim()}>Set overlay</Button>
-            </form>}
-            {itemOverlays.length === 0 && collisions.length === 0 && <p className="px-[16px] py-3 text-sm text-faint">{ws.followerLive ? "No item overlays recorded." : "No local item shares a published item's name."}</p>}
-            {collisions.map((l) => (
-              <SettingRow
-                key={`collision:${l.id}`}
-                title={
-                  <span className="flex items-center gap-2" title={collisionOf(l, ws) ?? undefined}>
-                    <StatusMark kind="act" />
-                    <span className="font-mono text-sm">{l.id}</span>
-                  </span>
-                }
-                description={`${l.category === "settings" ? `Sets keys ${ws.sourceMachine.hostname} also sets` : `Same name as ${ws.sourceMachine.hostname}'s`}, so the next update stops and needs you.`}
-              >
-                <Button
-                  variant="outline"
-                  size="xs"
-                  onClick={() => {
-                    ws.setOverlays((prev) => [...prev, l.id]);
-                    if (ws.followerLive) return;
-                    toast.success(`Yours replaces ${ws.sourceMachine.hostname}'s ${l.id}`, {
-                      description: `Saved as an overlay in ~/.canonfig/local/local.jsonc.\nThe next update uses your ${l.id} on this machine.${DEMO ? "\nSaved in this demo workspace." : ""}`,
-                    });
-                  }}
-                >
-                  Let mine replace it
-                </Button>
-              </SettingRow>
-            ))}
-            {itemOverlays.map((o) => {
-              const mine = ws.local.some((l) => l.id === o && allowed.includes(l.category));
-              const theirs = ws.followerLive ? undefined : ws.resources.some((r) => r.change !== "added" && r.id === o);
-              // The plan's OVERLAY_UNUSED warning (src/projection/plan.ts), without the command it suggests.
-              const unused = `overlay ${o} finds no admitted local/ item of that name, so ${theirs ? "the published item is projected" : "it changes nothing"}`;
-              return (
-                <SettingRow
-                  key={`overlay:${o}`}
-                  title={
-                    <span className="flex items-center gap-2" title={mine ? undefined : unused}>
-                      <StatusMark kind={mine ? (theirs ? "ok" : "off") : "warn"} />
-                      <span className="font-mono text-sm">{o}</span>
-                    </span>
-                  }
-                  description={
-                    ws.followerLive ? "The local item replaces the published item on this machine. Sync checks that both items exist." :
-                    mine
-                      ? theirs
-                        ? o.startsWith("settings/")
-                          ? `Your keys replace the ${ws.sourceMachine.hostname} keys they overlap in ${o} on this machine; the others stay.`
-                          : `Your ${o} replaces ${ws.sourceMachine.hostname}'s on this machine.`
-                        : `${ws.sourceMachine.hostname} doesn't publish ${o}, so yours is simply added.`
-                      : `No local ${o} here, so ${theirs ? `${ws.sourceMachine.hostname}'s is used` : "this changes nothing"}. Add the local item, or remove this.`
-                  }
-                >
-                  <Button variant="outline" size="xs" onClick={() => setRemovingOverlay(o)}>
-                    Remove…
-                  </Button>
-                </SettingRow>
-              );
-            })}
+          <SectionLabel>Kept on this machine</SectionLabel>
+          <div data-tour="local-exclusions" className={settingsGroup}>
+            <LocalPreservationControls live={ws.followerLive} sharedSkills={ws.profile.appendLocal.includes("skills")} preferences={preservation} saveDemo={setPreservation} />
           </div>
         </div>
 
-        <LocalPreservationControls live={ws.followerLive} sharedSkills={ws.profile.appendLocal.includes("skills")} preferences={preservation} saveDemo={setPreservation} />
-        <KeyClaims />
+        <div className="px-[18px] pt-8">
+          <SectionLabel>Harnesses on this machine</SectionLabel>
+        </div>
+        <div data-tour="local-harnesses">
+          <HarnessTable edit="managed" onToggle={toggleHarness} />
+        </div>
         {ws.followerLive?.archive && <div className="px-[18px] pt-8"><SectionLabel>Verified export</SectionLabel><div className={settingsGroup}>
           <SettingRow title="Archive checksum"><Mono className="break-all">{ws.followerLive.archive.sha256}</Mono></SettingRow>
           <SettingRow title="Manifest checksum"><Mono className="break-all">{ws.followerLive.archive.manifestSha256}</Mono></SettingRow>
@@ -1303,15 +1191,6 @@ function LocalForm() {
         </div>
         </>}
 
-        <div className="px-[18px] pt-8">
-          <SectionLabel>Harnesses on this machine</SectionLabel>
-          <p className="pb-2 text-sm text-pretty text-muted-foreground">
-            Canonfig writes the folder into each harness {ws.sourceMachine.hostname} lists that is installed here. Untick one to exclude it on this machine only; {ws.sourceMachine.hostname}'s list stays as it is.
-          </p>
-        </div>
-        <div data-tour="local-harnesses">
-          <HarnessTable edit="managed" onToggle={toggleHarness} />
-        </div>
         <div className="px-4 pt-8 pb-20 sm:px-[18px]">
           <SectionLabel>Backups</SectionLabel>
           <div data-tour="local-backups" className={cn("mt-1", settingsGroup)}>
@@ -1336,165 +1215,7 @@ function LocalForm() {
         </div>
       </Body>
       <ConfirmDialog open={disableBackups} onOpenChange={setDisableBackups} title="Turn off takeover backups?" body="When Canonfig first syncs into a harness, it will no longer back up what was there. Existing snapshots remain." confirm="Turn off backups" onConfirm={() => ws.setBackups(false)} />
-      <ConfirmDialog
-        open={removingOverlay !== null}
-        onOpenChange={(o) => !o && setRemovingOverlay(null)}
-        title={`Stop replacing ${removingOverlay}?`}
-        body={
-          ws.local.some((l) => l.id === removingOverlay && collisionOf(l, ws) !== null)
-            ? `Canonfig removes the overlay from ~/.canonfig/local/local.jsonc. Your ${removingOverlay} stays, so the next update stops with the name collision until you rename or remove it.`
-            : `Canonfig removes the overlay from ~/.canonfig/local/local.jsonc. No local item of that name clashes with what ${ws.sourceMachine.hostname} publishes, so nothing else changes.`
-        }
-        confirm="Remove"
-        onConfirm={() => {
-          const item = removingOverlay;
-          ws.setOverlays((prev) => prev.filter((o) => o !== item));
-          if (ws.followerLive) return;
-          toast(`Removed the overlay for ${item}`, { description: `Saved to ~/.canonfig/local/local.jsonc.${DEMO ? "\nSaved in this demo workspace." : ""}` });
-        }}
-      />
     </>
-  );
-}
-
-/** Harnesses whose settings file Canonfig writes; a key claim can name only these. */
-const CLAIM_HARNESSES = (Object.keys(HARNESS_NAMES) as HarnessId[]).filter((h) => SETTINGS_FILES[h] !== undefined);
-
-/**
- * Key claims (ADR 0003 section 11): `settings/<harness>#<key>` entries in local.jsonc `overlays`. A claimed key is
- * this machine's own in that harness's settings file: Canonfig never writes, removes or checks it there, and the other
- * keys it writes in the file keep following SOURCE. Removing a claim lets the next update write SOURCE's value again.
- */
-function KeyClaims() {
-  const ws = useWorkspace();
-  const [harness, setHarness] = useState<HarnessId | "">("");
-  const [key, setKey] = useState("");
-  const [tried, setTried] = useState(false);
-  const [removing, setRemoving] = useState<string | null>(null);
-  const claims = ws.overlays.flatMap((item) => {
-    const claim = claimOf(item);
-    return claim ? [{ item, ...claim }] : [];
-  });
-  const trimmed = key.trim();
-  const error = claimError(harness, trimmed, ws.overlays, ws.local, ws.resources);
-  const add = () => {
-    setTried(true);
-    if (error || !harness) {
-      document.getElementById(harness ? "claim-key" : "claim-harness")?.focus();
-      return;
-    }
-    ws.setOverlays((prev) => [...prev, `settings/${harness}#${trimmed}`]);
-    if (ws.followerLive) return;
-    toast.success(`${trimmed} is yours in ${HARNESS_NAMES[harness]}'s settings`, {
-      description: `Saved as a key claim in ~/.canonfig/local/local.jsonc.\nThe next update stops writing it; set it in ${HARNESS_NAMES[harness]}'s own settings file.${DEMO ? "\nSaved in this demo workspace." : ""}`,
-    });
-    setKey("");
-    setTried(false);
-  };
-  const removed = removing === null ? null : claimOf(removing);
-  const removedValue = removed && ws.resources.find((r) => r.id === `settings/${removed.harness}`)?.keys?.[removed.key];
-
-  return (
-    <div className="px-4 pt-8 sm:px-[18px]">
-      <SectionLabel>
-        <Term label term="Key Claim">Settings keys you set yourself</Term>
-      </SectionLabel>
-      <p className="pb-2 text-sm text-pretty text-muted-foreground">
-        Claim one key of a harness's settings file to set it in that file yourself. Canonfig stops writing, removing or checking that key on this machine, and the
-        other keys it writes there keep following {ws.sourceMachine.hostname}. Claims live in local.jsonc and never go to {ws.sourceMachine.hostname}.
-      </p>
-      <div data-tour="local-claims" className={cn("mt-1 max-w-[880px]", settingsGroup)}>
-        {claims.length === 0 && <p className="px-[16px] py-3 text-sm text-faint">No key is claimed, so Canonfig writes every key it owns.</p>}
-        {claims.map((c) => {
-          const name = HARNESS_NAMES[c.harness];
-          const written = writtenKeys(c.harness, ws.resources);
-          const whole = written.find((k) => c.key.startsWith(`${k}.`));
-          const covered = written.filter((k) => covers(c.key, k));
-          // The refusal buildProjection gives, and the plan's CLAIM_UNUSED warning (src/projection/plan.ts).
-          const [kind, description, title]: [StatusKind, string, string | undefined] = ws.followerLive
-            ? ["ok", `This key belongs to this machine. The next sync checks the claim against published settings.`, undefined] : whole
-            ? ["act", `Canonfig writes ${whole} as one value, so the next update stops. Claim ${whole} instead.`, `overlay ${c.item} claims part of ${whole}, which Canonfig writes as one value; claim ${whole} instead`]
-            : covered.length === 0
-              ? ["warn", `Canonfig writes no ${c.key} in ${name}'s settings file, so this changes nothing.`, `overlay ${c.item} covers no key Canonfig writes in ${c.harness}'s settings file, so it changes nothing`]
-              : ["ok", `${ws.sourceMachine.hostname} sets ${covered.join(", ")}. Here you set it in ${name}'s settings file, and Canonfig leaves it alone.`, undefined];
-          return (
-            <SettingRow
-              key={`claim:${c.item}`}
-              title={
-                <span className="flex items-center gap-2" title={title}>
-                  <StatusMark kind={kind} />
-                  <span className="font-mono text-sm">{c.item}</span>
-                </span>
-              }
-              description={description}
-            >
-              <Button variant="outline" size="xs" onClick={() => setRemoving(c.item)}>
-                Remove…
-              </Button>
-            </SettingRow>
-          );
-        })}
-        <form
-          className="flex flex-wrap items-center gap-2 px-[16px] py-3"
-          onSubmit={(e) => {
-            e.preventDefault();
-            add();
-          }}
-        >
-          <Select value={harness} onValueChange={(h: HarnessId) => setHarness(h)}>
-            <SelectTrigger id="claim-harness" aria-label="Harness" className="w-[200px]" aria-invalid={tried && !harness}>
-              <SelectValue placeholder="Choose a harness">{harness && HARNESS_NAMES[harness]}</SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              {CLAIM_HARNESSES.map((h) => (
-                <SelectItem key={h} value={h}>
-                  {HARNESS_NAMES[h]}
-                  <span className="font-mono text-xs text-faint">{h}</span>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Input
-            id="claim-key"
-            aria-label="Settings key"
-            className="min-w-[160px] flex-1 font-mono"
-            value={key}
-            onChange={(e) => setKey(e.target.value)}
-            placeholder="model"
-            spellCheck={false}
-            aria-invalid={tried && !!error}
-            aria-describedby={tried && error ? "claim-key-note" : undefined}
-          />
-          <Button type="submit" variant="outline" size="sm">
-            <Plus /> Claim key
-          </Button>
-          {tried && error && (
-            <p id="claim-key-note" role="alert" className="flex w-full items-center gap-1.5 text-sm text-pretty text-bad">
-              <WarningCircle className="size-3.5 shrink-0" />
-              {error}
-            </p>
-          )}
-        </form>
-      </div>
-      <ConfirmDialog
-        open={removing !== null}
-        onOpenChange={(o) => !o && setRemoving(null)}
-        title={`Give ${removed?.key} back to ${ws.sourceMachine.hostname}?`}
-        body={
-          ws.followerLive ? "Canonfig removes the claim. The next sync may write the published value to this key again." :
-          removed && writtenKeys(removed.harness, ws.resources).some((k) => covers(removed.key, k))
-            ? `Canonfig removes the claim from ~/.canonfig/local/local.jsonc. The next update writes ${ws.sourceMachine.hostname}'s ${removed.key}${removedValue ? ` (${removedValue})` : ""} over yours in ${HARNESS_NAMES[removed.harness]}'s settings file, and an edit after that counts as a local change.`
-            : `Canonfig removes the claim from ~/.canonfig/local/local.jsonc. It writes no ${removed?.key} there, so nothing else changes.`
-        }
-        confirm="Remove"
-        onConfirm={() => {
-          const item = removing;
-          ws.setOverlays((prev) => prev.filter((o) => o !== item));
-          if (ws.followerLive) return;
-          toast(`Removed the claim on ${removed?.key}`, { description: `Saved to ~/.canonfig/local/local.jsonc.${DEMO ? "\nSaved in this demo workspace." : ""}` });
-        }}
-      />
-    </div>
   );
 }
 
@@ -1506,23 +1227,19 @@ interface KeyRow {
 
 /**
  * Add or edit one item in ~/.canonfig/local/. AGENTS.md, rules, skills, agents and commands are files; MCP servers and
- * settings are keys of local.jsonc. A name that collides with a published item, or a settings key that overlaps a
- * published one, would stop every update with Human Action Required, so saving one needs the overlay that settles it:
- * "Let mine replace" records `<category>/<name>` in local.jsonc `overlays`.
+ * settings are keys of local.jsonc. A local item or setting key that shares a name with a published one automatically
+ * overrides it on this machine with a shadowing notice during sync.
  */
 function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () => void }) {
   const ws = useWorkspace();
   const isNew = item === null;
-  const allowed = ws.profile.localAllow;
   // local/AGENTS.md is one file, so a folder that has it offers no second one.
-  const kinds = allowed.filter((c) => c !== "instructions" || !ws.local.some((l) => l.id === "instructions" && l !== item));
+  const kinds = LOCAL_CATEGORIES.filter((c) => c !== "instructions" || !ws.local.some((l) => l.id === "instructions" && l !== item));
   const initial: LocalItem = item ?? { id: "", category: kinds[0], path: "", summary: "", detail: {} };
   const [category, setCategory] = useState<LocalCategory>(initial.category);
   const [name, setName] = useState(item && item.category !== "instructions" ? item.id.slice(item.category.length + 1) : "");
   const [detail, setDetail] = useState<Record<string, string>>(initial.detail ?? {});
   const [rows, setRows] = useState<KeyRow[]>(() => Object.entries(initial.keys ?? {}).map(([key, value], id) => ({ id, key, value })));
-  const initialReplace = item !== null && ws.overlays.includes(item.id);
-  const [replace, setReplace] = useState(initialReplace);
   const [tried, setTried] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const set = (k: string, v: string) => setDetail((d) => ({ ...d, [k]: v }));
@@ -1534,9 +1251,8 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
   const published = ws.resources.find((r) => r.change !== "added" && r.id === id);
   const publishedKeys = category === "settings" ? Object.keys(ws.resources.find((r) => r.id === id)?.keys ?? {}) : [];
   const keyClash = (key: string) => publishedKeys.find((p) => overlaps(key, p));
-  // What projection would compare: only admitted categories load, and local/AGENTS.md is appended, never compared.
-  const collides =
-    allowed.includes(category) && !isInstructions && (category === "settings" ? rows.some((r) => r.key.trim() && keyClash(r.key.trim())) : published !== undefined);
+  const shadows =
+    !isInstructions && (category === "settings" ? rows.some((r) => r.key.trim() && keyClash(r.key.trim())) : published !== undefined);
 
   const nameError = isInstructions
     ? null
@@ -1548,9 +1264,7 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
         ? "Use letters, digits, - and _, starting with a letter or digit."
         : ws.local.some((l) => l.id === id && l !== item)
           ? `${id} is already in your local folder.`
-          : collides && category !== "settings" && !replace
-            ? `${ws.sourceMachine.hostname} publishes ${id} too, so the update would stop and need you: “local ${LOCAL_ONE[category]} ${trimmed} has the same name as a published one; rename or remove one of them”. Rename yours, or let it replace the published one.`
-            : null;
+          : null;
   const requiredError = isFile
     ? category !== "rules" && !detail.Description?.trim()
       ? "Enter a description."
@@ -1569,14 +1283,7 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
       : null;
   const rowError = (r: KeyRow) => {
     const key = r.key.trim();
-    if (!key) return "Name this key, or remove the row.";
-    // The loader refuses a local setting for a key this machine claims (loadCanonicalFolder in src/projection/folder.ts).
-    const claimed = ws.overlays.map(claimOf).find((c) => c?.harness === trimmed && overlaps(c.key, key));
-    if (claimed) return `You claimed ${claimed.key} for ${trimmed}, so the update would stop: “local setting ${trimmed} ${key} overlaps the key claim settings/${trimmed}#${claimed.key}; remove one of them”. Remove the key, or remove the claim under Settings keys you set yourself.`;
-    const clash = keyClash(key);
-    return clash && !replace
-      ? `${ws.sourceMachine.hostname} sets ${clash} for ${trimmed}, so the update would stop and need you: “local setting ${trimmed} ${key} overlaps published setting ${clash}; remove one of them”. Remove the key, or let yours replace the published one.`
-      : null;
+    return !key ? "Name this key, or remove the row." : null;
   };
   const badRow = category === "settings" ? rows.find((r) => rowError(r) !== null) : undefined;
 
@@ -1598,12 +1305,10 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
     detail,
     ...(category === "settings" ? { keys } : {}),
   };
-  // Compared field by field with what the panel opened on; an unnamed key row is already an edit.
   const dirty =
     trimmed !== (item && item.category !== "instructions" ? item.id.slice(item.category.length + 1) : "") ||
     JSON.stringify(detail) !== JSON.stringify(initial.detail ?? {}) ||
-    JSON.stringify(rows.map((r) => [r.key, r.value])) !== JSON.stringify(Object.entries(initial.keys ?? {})) ||
-    replace !== initialReplace;
+    JSON.stringify(rows.map((r) => [r.key, r.value])) !== JSON.stringify(Object.entries(initial.keys ?? {}));
   const { dialog: leaveDialog, leaveWithoutAsking } = useLeaveGuard(dirty, isNew ? "the new local item" : item.id);
 
   const save = () => {
@@ -1613,13 +1318,14 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
       return;
     }
     ws.setLocal((prev) => (isNew ? [...prev, next] : prev.map((l) => (l === item ? next : l))));
-    // The overlay settles a collision this item has; one it no longer needs stays, as `canonfig overlay` leaves it.
-    const overlaid = collides && replace && !ws.overlays.includes(id);
-    if (overlaid) ws.setOverlays((prev) => [...prev, id]);
     toast.success(`Saved ${id}`, {
       description: `Written to ~/.canonfig/local/${next.path}.\n${
-        isInstructions ? "The next update adds it after the published instructions in every harness." : "The next update adds it to your harnesses."
-      }${overlaid ? `\n${category === "settings" ? `Your keys replace the ${ws.sourceMachine.hostname} keys they overlap in ${id}` : `Yours replaces ${ws.sourceMachine.hostname}'s ${id} here`}: saved as an overlay in local.jsonc.` : ""}${DEMO ? "\nSaved in this demo workspace." : ""}`,
+        isInstructions
+          ? "The next update adds it after the published instructions in every harness."
+          : shadows
+            ? `Overrides ${ws.sourceMachine.hostname}'s ${id} on this machine.`
+            : "The next update adds it to your harnesses."
+      }${DEMO ? "\nSaved in this demo workspace." : ""}`,
     });
     leaveWithoutAsking(() => ws.go("local", id, { replace: isNew }));
   };
@@ -1646,7 +1352,6 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
                   : () => (
                       setDetail(initial.detail ?? {}),
                       setRows(Object.entries(initial.keys ?? {}).map(([key, value], id) => ({ id, key, value }))),
-                      setReplace(initialReplace),
                       setTried(false)
                     )
               }
@@ -1661,12 +1366,7 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
       }
     >
       <div className="grid gap-4 px-4 py-4">
-        {!allowed.includes(category) && (
-          <p className="text-sm text-pretty text-warn">
-            {ws.sourceMachine.hostname}'s canonfig.jsonc local.allow leaves out {category}, so Canonfig reports this item and doesn't use it. Ask {ws.sourceMachine.hostname} to allow local {category}, or remove it.
-          </p>
-        )}
-        <Field label="Kind" htmlFor="local-category" description={isNew ? `${ws.sourceMachine.hostname} allows ${allowed.map((c) => CATEGORY_LABEL[c].label.toLowerCase()).join(", ")}.` : undefined}>
+        <Field label="Kind" htmlFor="local-category">
           <Select
             value={category}
             disabled={!isNew}
@@ -1846,22 +1546,15 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
             })}
             {publishedKeys.length > 0 && (
               <p className="text-xs text-pretty text-faint">
-                {ws.sourceMachine.hostname} already sets {publishedKeys.join(", ")} for this harness. A local key that overlaps one of those stops the update unless yours replaces it.
+                {ws.sourceMachine.hostname} also sets {publishedKeys.join(", ")} for this harness. Overlapping local keys override published keys on this machine.
               </p>
             )}
           </div>
         )}
-        {collides && (
-          <div className="grid grid-cols-[16px_minmax(0,1fr)] items-start gap-x-2 gap-y-0.5">
-            <Checkbox id="local-replace" checked={replace} onCheckedChange={(on) => setReplace(on === true)} className="mt-0.5" />
-            <Label htmlFor="local-replace" className="cursor-pointer text-base font-normal text-pretty">
-              Let mine replace {ws.sourceMachine.hostname}'s on this machine
-            </Label>
-            <p className="col-start-2 text-sm text-pretty text-faint">
-              {category === "settings" ? `Your keys replace the published keys they overlap in ${id}; ${ws.sourceMachine.hostname}'s other keys stay.` : `Your ${id} is used here instead of ${ws.sourceMachine.hostname}'s.`}{" "}
-              Kept in local.jsonc as a <Term term="Local Overlay">local replacement</Term> and never sent to {ws.sourceMachine.hostname}.
-            </p>
-          </div>
+        {shadows && (
+          <p className="text-sm text-pretty text-muted-foreground">
+            {category === "settings" ? `Your overlapping keys override ${ws.sourceMachine.hostname}'s keys in ${id} on this machine.` : `Your ${id} automatically overrides ${ws.sourceMachine.hostname}'s on this machine.`}
+          </p>
         )}
       </div>
       {!isNew && (
@@ -1875,9 +1568,7 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
             leaveWithoutAsking(() => {
               ws.setLocal((prev) => prev.filter((l) => l !== item));
               ws.go("local");
-              toast(`Removed ${item.id}`, {
-                description: ws.overlays.includes(item.id) ? `Its overlay stays in local.jsonc and now finds no local item.\nRemove it under Replacing published items.` : undefined,
-              });
+              toast(`Removed ${item.id}`);
             })
           }
         />
@@ -1889,20 +1580,16 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
 
 export function FollowerSecretsView() {
   const ws = useWorkspace();
-  const [refresh, setRefresh] = useSharedState(SECRETS_KEY, ws.secretsRefresh);
+  const [, setRefresh] = useSharedState(secretsRefreshKey);
+  const refresh = ws.secretsRefresh;
   const { blocked, unreachable } = useSyncBlocks();
-  const cols = "minmax(180px,240px) minmax(140px,1fr)";
-  const secretRows = ws.followerLive ? ws.followerLive.secrets : ws.secrets;
-  const colsMin = 180 + 140 + 12 + 20;
   return (
-    <>
-      <PageHeader
-        crumbs={["Secrets"]}
-        actions={
+    <SecretsView
+      actions={
           <Button
             data-tour="secrets-update"
             size="sm"
-            variant="primary"
+            variant="outline"
             disabled={ws.followerLive ? ws.followerLive.action.loading || blocked !== null : !ws.capabilities.followerWrite || refresh.busy || blocked !== null}
             onClick={() => {
               if (ws.followerLive) { ws.followerLive.refreshSecrets(); return; }
@@ -1921,28 +1608,12 @@ export function FollowerSecretsView() {
           >
             {(ws.followerLive ? ws.secretsRefresh.busy : refresh.busy) ? "Updating…" : "Update secrets"}
           </Button>
-        }
-      />
-      <Body reloading={refresh.busy}>
-        {(ws.capabilities.simulatedTelemetry || (ws.followerLive && ws.secretsRefresh.updated)) && <p data-tour="secrets-about" className="border-b border-border px-[18px] py-3 text-sm text-pretty text-muted-foreground">
-          {ws.capabilities.simulatedTelemetry ? <>This machine <Term term="Follower Group"><span className="lowercase">{PLAIN.secretsGroup}</span></Term> (group <Mono className="text-foreground">{SECRETS_GROUP}</Mono>), so it gets shared secrets from {ws.sourceMachine.hostname} into the macOS Keychain. Last updated {refresh.updated}.{blocked && ` ${blocked}`}</> : null}
-          {ws.followerLive && ws.secretsRefresh.updated && <span role="status"> {ws.secretsRefresh.updated}</span>}
-        </p>}
-        {secretRows.length === 0 ? <EmptyState title="No shared secrets" body="Update secrets fetches any the Source shares with this machine." /> : <ListHead cols={cols} minWidth={colsMin} data-tour="secrets-list">
-          <span>Name</span>
-          <span>{ws.followerLive ? "Origin" : "Updated at Source"}</span>
-        </ListHead>}
-        {secretRows.map((s) => (
-          <ListRow key={s.name} cols={cols} minWidth={colsMin} data-tour="secrets-list">
-            <span className="flex min-w-0 items-center gap-2">
-              <Key className="size-3.5 shrink-0 text-faint" />
-              <span className="truncate font-mono text-sm">{s.name}</span>
-            </span>
-            <span className="text-sm text-muted-foreground tabular-nums">{"origin" in s ? s.origin === "source" ? "Shared by the Source" : "This machine" : s.updated}</span>
-          </ListRow>
-        ))}
-      </Body>
-    </>
+      }
+      notice={(ws.capabilities.simulatedTelemetry || (ws.followerLive && ws.secretsRefresh.updated)) && <p className="border-b border-border px-[18px] py-3 text-sm text-pretty text-muted-foreground">
+        {ws.capabilities.simulatedTelemetry ? <>This machine <Term term="Follower Group"><span className="lowercase">{PLAIN.secretsGroup}</span></Term> (group <Mono className="text-foreground">{SECRETS_GROUP}</Mono>), so it gets shared secrets from {ws.sourceMachine.hostname} into private outside-folder credential storage. Last updated {refresh.updated}.{blocked && ` ${blocked}`}</> : null}
+        {ws.followerLive && ws.secretsRefresh.updated && <span role="status"> {ws.secretsRefresh.updated}</span>}
+      </p>}
+    />
   );
 }
 
@@ -1952,65 +1623,53 @@ export function TunnelView() {
 
 function TunnelForm() {
   const ws = useWorkspace();
-  const [simulatedUp, setUp] = useSharedState(TUNNEL_KEY, ws.tunnelUp);
-  const up = ws.followerLive ? ws.tunnelUp : simulatedUp;
-  // Started from this screen (or just now at enrollment), so the seeded uptime would be wrong.
-  const [startedHere, setStartedHere] = useSharedState(TUNNEL_STARTED_KEY, false);
-  const [simulatedBusy, setBusy] = useSharedState(TUNNEL_BUSY_KEY, false);
-  const busy = ws.followerLive ? ws.followerLive.action.loading : simulatedBusy;
-  const toggle = () => {
-    if (ws.followerLive) { ws.followerLive.toggleTunnel(); return; }
-    const next = !up;
-    setBusy(true);
-    ws.later(() => {
-      setUp(next);
-      if (next) setStartedHere(true);
-      setBusy(false);
-      // Like the Source service: a completed start is a success; stopping is neutral, as removals are.
-      if (next) toast.success("Tunnel started", { description: `${DEMO ? "In this demo workspace: forwarding" : "Forwarding"} 127.0.0.1:17342 to ${ws.sourceMachine.hostname}.` });
-      else toast("Tunnel stopped", { description: "Applying changes, checking for updates and updating secrets wait until you start it again." });
-    }, 700);
-  };
-  if (!ws.tunnelConfigured) {
-    return (
-      <>
-        <PageHeader crumbs={["Settings", "SSH tunnel"]} actions={ws.followerLive && <Button size="sm" variant="outline" onClick={ws.reload}>Reload</Button>} />
-        <Body>
-          <EmptyState title="No SSH tunnel" body="This machine connects to the Source directly." />
-        </Body>
-      </>
-    );
-  }
+  const busy = ws.followerLive ? ws.followerLive.action.loading : false;
+  const [configure, setConfigure] = useState(false);
+  const configurationDraft = useTunnelConfigureDraft();
+  const [forget, setForget] = useState(false);
+  if (!ws.followerLive && !ws.tunnelConfigured) return <>
+    <PageHeader crumbs={["Settings", "SSH tunnel"]} />
+    <Body><EmptyState title="No SSH tunnel" body="This machine connects to the Source directly." /></Body>
+  </>;
   return (
     <>
       <PageHeader
         crumbs={["Settings", "SSH tunnel"]}
         actions={
-          <Button size="sm" variant={up ? "outline" : "primary"} disabled={busy} onClick={toggle}>
-            {busy ? (up ? "Stopping…" : "Starting…") : up ? "Stop tunnel" : "Start tunnel"}
-          </Button>
+          <>
+            {ws.followerLive && <Button size="sm" variant="outline" disabled={busy} onClick={ws.reload}>Reload</Button>}
+            {ws.followerLive && !configure && <Button size="sm" variant={ws.tunnelConfigured ? "outline" : "primary"} disabled={busy} onClick={() => setConfigure(true)}>{ws.tunnelConfigured ? "Change tunnel" : "Configure tunnel"}</Button>}
+          </>
         }
       />
       <Body>
+        {ws.followerLive && "command" in ws.followerLive.command && ws.followerLive.command.command.startsWith("tunnel-") && <FollowerOperationEvidence />}
         <Column>
-          <SectionLabel>Status</SectionLabel>
+          <SectionLabel action={ws.followerLive && ws.tunnelConfigured && <DropdownMenu>
+            <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-sm" aria-label="SSH tunnel: more actions" disabled={busy}><DotsThree className="size-4" /></Button></DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-60">
+              <DropdownMenuItem variant="destructive" onSelect={() => setForget(true)}>Remove tunnel…</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>}>Status</SectionLabel>
           {ws.followerLive ? <TunnelEvidence report={ws.followerLive.tunnel ?? {}} /> : <div data-tour="tunnel-status" className={cn("mt-1", settingsGroup)}>
-            <SettingRow title="State">
+            <SettingRow title="State" description="Opens automatically when Canonfig contacts the Source and closes when finished.">
               <span className="inline-flex items-center gap-1.5 text-base">
-                <StatusMark kind={up ? "ok" : "offline"} />
-                {up ? (startedHere || ws.justJoined ? "Connected just now" : "Connected for 3 h 12 min") : "Stopped"}
+                <StatusMark kind="ok" />
+                On-demand
               </span>
             </SettingRow>
             <SettingRow title="Host">maria@atlas.local</SettingRow>
-            <SettingRow title="Forwarding">
-              <Mono className="text-foreground">127.0.0.1:17342 → atlas:17342</Mono>
+            <SettingRow title="Remote endpoint">
+              <Mono className="text-foreground">127.0.0.1:17342</Mono>
             </SettingRow>
-            <SettingRow title="Host key" description="Pinned when this machine joined. The tunnel refuses to connect if atlas presents a different key.">
+            <SettingRow title="Host key" description="Pinned when this machine joined. Connections fail if atlas presents a different key.">
               <Mono className="text-foreground">SHA256:mG3k…Q9a</Mono>
             </SettingRow>
           </div>}
+          {ws.followerLive && configure && <TunnelConfigure live={ws.followerLive} configured={ws.tunnelConfigured} form={configurationDraft} onCancel={() => { setConfigure(false); configurationDraft.reset(); }} />}
         </Column>
       </Body>
+      <ConfirmDialog open={forget} onOpenChange={setForget} title="Remove this tunnel?" body="Future syncs will connect directly unless you configure a tunnel again with an invitation and verified SSH host key." confirm="Remove tunnel" onConfirm={() => { if (!busy) void ws.followerLive?.removeTunnel(); }} />
     </>
   );
 }
@@ -2018,7 +1677,7 @@ function TunnelForm() {
 /** "Stop syncing this machine", reachable from the Overview's machine menu, the sidebar menu and Enrollment; always confirmed. */
 export function UnenrollDialog() {
   const ws = useWorkspace();
-  const [, setSchedule] = useSharedState<Schedule | null>(SCHEDULE_KEY, ws.followerSchedule);
+  const [, setSchedule] = useSharedState(followerScheduleKey);
   return (
     <ConfirmDialog
       open={ws.unenrollOpen}
@@ -2036,6 +1695,11 @@ export function UnenrollDialog() {
 
 export function MachineView() {
   const ws = useWorkspace();
+  const [replacing, setReplacing] = useState(false);
+  if (replacing && ws.enrollmentBackend && ws.session) return <>
+    <PageHeader crumbs={["Settings", "Enrollment"]} />
+    <Body><Column><EnrollmentOnboarding backend={ws.enrollmentBackend} session={ws.session} embedded onCancel={() => setReplacing(false)} /></Column></Body>
+  </>;
   return (
     <>
       <PageHeader crumbs={["Settings", "Enrollment"]} actions={ws.followerLive && <Button size="sm" variant="outline" onClick={ws.reload}>Reload</Button>} />
@@ -2064,6 +1728,7 @@ export function MachineView() {
               {([["Source signing fingerprint", ws.followerLive.enrollment.source.signingFingerprint], ["TLS fingerprint", ws.followerLive.enrollment.source.tlsFingerprint]] as const).map(([label, value]) => <SettingRow key={label} title={label}><span className="flex min-w-0 items-center gap-2"><span className="min-w-0 truncate" title={value}><Mono>{value}</Mono></span><Button variant="outline" size="xs" onClick={() => { void copy(value, "Fingerprint copied"); }}>Copy</Button></span></SettingRow>)}
             </>}
           </div>
+          {ws.enrollmentBackend && !ws.unenrolled && <Button variant="outline" size="sm" className="mt-8" onClick={() => setReplacing(true)}>Replace enrollment with a new invitation</Button>}
 
           <SectionLabel className="mt-10">{PLAIN.unenroll}</SectionLabel>
           <div data-tour="enrollment-stop" className="flex flex-col items-start gap-3 rounded-md border border-bad/30 px-4 py-3 sm:flex-row sm:items-center sm:gap-4">

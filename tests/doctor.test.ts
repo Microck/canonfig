@@ -16,9 +16,8 @@ import { HumanActionRequiredError } from "../src/machine/machine-state.errors.ts
 import { MachineState } from "../src/machine/machine-state.service.ts";
 import { adapterFor } from "../src/projection/adapters/index.ts";
 import { TARGET_IDS } from "../src/projection/model.ts";
-import { doctorProbeNames, runDoctorProbes, schedulerProbe } from "../src/runtime/doctor.ts";
+import { doctorProbeNames, machineHealthOf, runDoctorProbes, schedulerProbe } from "../src/runtime/doctor.ts";
 import { credentialReadiness, describeUnattendedRuns, scheduledDefinitionReadiness } from "../src/runtime/readiness.ts";
-import { scheduleManagerLayer } from "../src/schedule/schedule-manager.layer.ts";
 import type { ScheduleStatus } from "../src/schedule/schedule-manager.types.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
 
@@ -57,6 +56,28 @@ const executeDoctor = (
       timeout: 60_000,
     },
   );
+
+describe("machine health report", () => {
+  it("stays under the Source's request limit by dropping passing lines first, then all lines", () => {
+    const lines = (count: number, status: string) =>
+      Object.fromEntries(Array.from({ length: count }, (_, index) => [`${status}-${index}`, `${status} · codex · ${"x".repeat(480)}`]));
+    const report = (details: Record<string, string>) => machineHealthOf({
+      schema: "canonfig.doctor/v1", status: "unhealthy", noInput: true, timeoutMilliseconds: 5_000,
+      probes: [{ name: "mcp", status: "fail", message: "servers failed", details }],
+    });
+    const bytes = (value: ReturnType<typeof machineHealthOf>) => Buffer.byteLength(JSON.stringify(value));
+
+    const small = report({ ...lines(3, "pass"), ...lines(2, "fail") });
+    expect(Object.keys(small.probes[0]?.details ?? {})).toHaveLength(5);
+
+    const passingDropped = report({ ...lines(150, "pass"), ...lines(5, "fail") });
+    expect(Object.keys(passingDropped.probes[0]?.details ?? {})).toEqual(Object.keys(lines(5, "fail")));
+    expect(bytes(passingDropped)).toBeLessThan(64 * 1024);
+
+    const allDropped = report(lines(200, "fail"));
+    expect(allDropped.probes[0]).toEqual({ name: "mcp", status: "fail", message: "servers failed" });
+  });
+});
 
 describe("doctor probes", () => {
   it("does not let an earlier invocation's late completion hide the latest-started failure", () => {
@@ -126,6 +147,22 @@ describe("doctor probes", () => {
       message: `listed but not installed: ${missing}`,
       details: { listed: `codex,${missing}`, excluded: "", detected: TARGET_IDS.filter((id) => id === "codex" || besideNode.includes(id)).join(","), notInstalled: missing, snapshots: 0 },
     });
+  });
+
+  it.skipIf(process.platform === "win32")("fails the mcp probe when an installed harness declares a server that cannot start", () => {
+    const home = mkdtempSync(resolve(tmpdir(), "canonfig-doctor-mcp-"));
+    mkdirSync(join(home, "bin"));
+    writeFileSync(join(home, "bin", "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    mkdirSync(join(home, ".codex"));
+    writeFileSync(join(home, ".codex", "config.toml"), "[mcp_servers.stale]\ncommand = \"/nonexistent/canonfig-mcp-run.mjs\"\n");
+    const result = executeDoctor(home, ["--json", "--no-input", "--timeout-ms", "5000"], { PATH: join(home, "bin"), CODEX_HOME: join(home, ".codex") });
+    const envelope = JSON.parse(result.stdout || result.stderr);
+    expect(envelope.data.probes).toContainEqual(expect.objectContaining({
+      name: "mcp",
+      status: "fail",
+      category: "verification-or-apply-failure",
+      details: expect.objectContaining({ stale: expect.stringContaining("command not found: /nonexistent/canonfig-mcp-run.mjs") }),
+    }));
   });
 
   it("isolates a local credential-store failure and reports remaining probes", () => {
@@ -254,11 +291,7 @@ describe("doctor source probe response lifecycle", () => {
         credentialReference: "fixture:credential",
       },
     }).pipe(
-      Effect.provide(Layer.mergeAll(
-        machine,
-        state,
-        scheduleManagerLayer.pipe(Layer.provide(machine)),
-      )),
+      Effect.provide(Layer.merge(machine, state)),
     ));
     const elapsed = Date.now() - started;
 
@@ -300,11 +333,7 @@ describe("doctor local credential evidence", () => {
       environment: () => undefined,
       source: unreachableSource,
     }).pipe(
-      Effect.provide(Layer.mergeAll(
-        machine,
-        stateRepositoryLayer(statePath),
-        scheduleManagerLayer.pipe(Layer.provide(machine)),
-      )),
+      Effect.provide(Layer.merge(machine, stateRepositoryLayer(statePath))),
     ));
   };
   const probe = (
@@ -342,18 +371,16 @@ describe("doctor local credential evidence", () => {
     });
   });
 
-  it("proves a present provider with a disposable write that it then removes", async () => {
-    const presence = {
-      kind: "secure-noninteractive",
-      provider: "secret-service",
-      verification: "provider-presence",
+  it("proves private credential storage with a disposable write that it then removes", async () => {
+    const local = {
+      kind: "local-file",
+      path: { platform: "linux", absolute: "/tmp/canonfig-doctor-creds" },
     } as const;
-    // An in-memory credential store standing in for the Secret Service.
     const stored = new Map<string, string>();
     const working = await run({
-      credentialCapability: () => Effect.succeed(presence),
+      credentialCapability: () => Effect.succeed(local),
       storeCredential: (input) => Effect.sync(() => {
-        const reference = Schema.decodeUnknownSync(CredentialReference)(`secret-service:${input.name}`);
+        const reference = Schema.decodeUnknownSync(CredentialReference)(`local-file:/tmp/canonfig-doctor-creds/${input.name}`);
         stored.set(reference, Redacted.value(input.value));
         return reference;
       }),
@@ -366,36 +393,34 @@ describe("doctor local credential evidence", () => {
     });
     expect(stored.size).toBe(0);
 
-    const locked = await run({
-      credentialCapability: () => Effect.succeed(presence),
+    const unwritable = await run({
+      credentialCapability: () => Effect.succeed(local),
       storeCredential: () => Effect.fail(new HumanActionRequiredError({
-        action: "unlock the Secret Service collection",
+        action: "write private credential",
         recovery: "fixture",
       })),
     });
-    expect(probe(locked, "credentials")).toMatchObject({
+    expect(probe(unwritable, "credentials")).toMatchObject({
       status: "warning",
-      message: expect.stringContaining("could not save a test value in this machine's credential store"),
+      message: expect.stringContaining("could not save a test value in this machine's private credential directory"),
       details: { verification: "session-probe-failed", reason: expect.stringContaining("store:") },
     });
   });
 });
 
 describe("readiness evidence", () => {
-  it.each(["secret-service", "keychain", "credential-manager"] as const)(
-    "reports %s as verified when a session probe proved the write",
-    (provider) => {
-      const result = credentialReadiness({
-        kind: "secure-noninteractive", provider, verification: "session-probe",
-      });
-      expect(result.status).toBe("pass");
-      expect(result.details).toMatchObject({
-        verification: "session-probe",
-        writeAccessVerified: true,
-        unattendedAccessVerified: true,
-      });
-    },
-  );
+  it("reports private credential storage as verified when a session probe succeeds", () => {
+    const result = credentialReadiness({
+      kind: "local-file",
+      path: { platform: "linux", absolute: "/private/fixture" },
+    });
+    expect(result.status).toBe("pass");
+    expect(result.details).toMatchObject({
+      verification: "session-probe",
+      writeAccessVerified: true,
+      unattendedAccessVerified: true,
+    });
+  });
 
   it("passes the capability recovery through without exposing local credential paths", () => {
     const result = credentialReadiness({

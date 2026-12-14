@@ -70,7 +70,6 @@ const sourceHome = (): string => {
     harnesses: ["codex"],
     mcp: { docs: { transport: "streamable-http", url: "https://example.invalid/mcp", headers: { Authorization: { fromEnv: "DOCS_TOKEN" } } } },
     hooks: [{ id: "format", event: "after_tool", run: ["hooks/format.sh"], timeoutMs: 5000 }],
-    local: { allow: ["rules"] },
   }, undefined, 2)}\n`);
   write(join(folder, "AGENTS.md"), "# Global instructions\n");
   write(join(folder, "rules", "style.md"), "---\ndescription: Style\n---\nUse two spaces.\n");
@@ -162,7 +161,7 @@ describe("canonfig export and import", () => {
     expect(entries[0]!.path).toBe("manifest.json");
     const manifest = JSON.parse(entries[0]!.content.toString("utf8"));
     expect(exported.envelope.data.manifestSha256).toBe(sha256(entries[0]!.content));
-    expect(manifest).toMatchObject({ format: "canonfig-export", version: 1, canonfigVersion: "7.2.0", role: "standalone" });
+    expect(manifest).toMatchObject({ format: "canonfig-export", version: 1, canonfigVersion: "8.1.0", role: "standalone" });
     const expected = authoredFiles(join(source, ".canonfig")).map((path) => `folder/${path}`);
     expect(entries.slice(1).map((entry) => entry.path)).toEqual(expected);
     expect(manifest.files.map((file: { path: string }) => file.path)).toEqual(expected);
@@ -232,6 +231,48 @@ describe("canonfig export and import", () => {
     expect(existsSync(join(source, "setup.tar.gz"))).toBe(false);
   }, 60_000);
 
+  it("reports a failed archive journal without changing the export conflict", () => {
+    const home = sourceHome();
+    const first = invoke(home, ["export", "--output", "setup.tar.gz"]);
+    expect(first.status, first.stdout + first.stderr).toBe(0);
+    const archive = join(home, "setup.tar.gz");
+    const original = readFileSync(archive);
+    const database = new DatabaseSync(join(home, ".canonfig", "state.sqlite"));
+    try {
+      database.exec(`CREATE TRIGGER reject_archive_error BEFORE INSERT ON archive_events
+        WHEN NEW.outcome = 'Error' BEGIN SELECT RAISE(ABORT, 'private journal fault'); END;`);
+    } finally {
+      database.close();
+    }
+    const refused = invoke(home, ["export", "--output", "setup.tar.gz"]);
+    expect(refused.status, refused.stdout + refused.stderr).toBe(4);
+    expect(refused.envelope.message).toContain("already exists");
+    expect(refused.envelope.message).toContain("could not record this failure in the archive history");
+    expect(refused.envelope.message).not.toContain("private journal fault");
+    expect(readFileSync(archive)).toEqual(original);
+  }, 60_000);
+
+  it("refuses replacement import cleanly when taking the backup snapshot is blocked and succeeds once unblocked", () => {
+    const home = newHome();
+    const folder = join(home, ".canonfig");
+    const backupRoot = join(folder, ".backups");
+    const config = join(folder, "canonfig.jsonc");
+    write(config, '{ "version": 1, "harnesses": [] }\n');
+    write(join(folder, "AGENTS.md"), "before export\n");
+    expect(invoke(home, ["export", "--output", "setup.tar.gz"]).status).toBe(0);
+    write(join(folder, "AGENTS.md"), "keep current contents\n");
+    write(backupRoot, "blocks snapshot and staging cleanup");
+    const failed = invoke(home, ["import", "setup.tar.gz", "--replace"]);
+    expect(failed.status, failed.stdout + failed.stderr).toBe(7);
+    expect(failed.envelope.message).toContain("cannot take a takeover snapshot");
+    expect(readFileSync(join(folder, "AGENTS.md"), "utf8")).toBe("keep current contents\n");
+
+    rmSync(backupRoot);
+    const retried = invoke(home, ["import", "setup.tar.gz", "--replace"]);
+    expect(retried.status, retried.stdout + retried.stderr).toBe(0);
+    expect(readFileSync(join(folder, "AGENTS.md"), "utf8")).toBe("before export\n");
+  }, 60_000);
+
   it("refuses an existing output without --force and an output outside home", () => {
     const source = sourceHome();
     write(join(source, "setup.tar.gz"), "keep me");
@@ -297,7 +338,7 @@ describe("canonfig export and import", () => {
 
   it("signs a Source's export, verifies the signature on import and journals both", () => {
     const source = sourceHome();
-    const credentials = { CANONFIG_LOCAL_CREDENTIAL_ROOT: join(source, "credential-store") };
+    const credentials = { XDG_DATA_HOME: join(source, "credential-store") };
     const initialized = invoke(source, ["source", "init"], credentials);
     expect(initialized.status, initialized.stdout + initialized.stderr).toBe(0);
     const fingerprint: string = invoke(source, ["status"], credentials).envelope.data.machineRole.sourceFingerprint;
@@ -420,13 +461,12 @@ describe("canonfig export and import", () => {
     expect(existsSync(join(target, ".agents"))).toBe(false);
   }, 180_000);
 
-  it("carries authored resources, files/, Local Overlays and key claims, and resource projections an import accepts", () => {
+  it("carries authored resources, files/, local overrides and exclusions, and resource projections an import accepts", () => {
     const source = newHome();
     const folder = join(source, ".canonfig");
     write(join(folder, "canonfig.jsonc"), `${JSON.stringify({
       version: 1,
       harnesses: [],
-      local: { allow: ["rules"] },
       resources: {
         gitconfig: { kind: "file", target: "~/.gitconfig", source: "files/gitconfig" },
         team: { kind: "file", target: "~/notes/TEAM.md", source: "files/TEAM.md", policy: "append-local" },
@@ -439,7 +479,7 @@ describe("canonfig export and import", () => {
     write(join(folder, "files", "scripts", "build.sh"), "#!/bin/sh\nexit 0\n", 0o755);
     write(join(folder, "rules", "style.md"), "---\ndescription: Style\n---\nUse two spaces.\n");
     write(join(folder, "local", "rules", "style.md"), "---\ndescription: Style\n---\nUse tabs here.\n");
-    write(join(folder, "local", "local.jsonc"), `${JSON.stringify({ overlays: ["rules/style", "settings/codex#model"] })}\n`);
+    write(join(folder, "local", "local.jsonc"), `${JSON.stringify({ settings: { codex: { model: "local-model" } }, exclusions: { mcp: ["codex"] } })}\n`);
     write(join(source, "notes", "TEAM.md"), "My own notes.\n");
     write(join(source, ".config", "tool", "settings.json"), JSON.stringify({ theme: "dark" }));
     const applied = invoke(source, ["sync", "--apply"]);
@@ -473,13 +513,10 @@ describe("canonfig export and import", () => {
       expect(readFileSync(join(target, ".canonfig", ...path.split("/"))).equals(readFileSync(join(folder, ...path.split("/")))), path).toBe(true);
     }
     expect(existsSync(join(target, ".gitconfig"))).toBe(false);
-    // The overlay and the key claim arrive as this machine's own decisions.
-    const overlays = invoke(target, ["overlay", "list"]);
-    expect(overlays.status, overlays.stdout + overlays.stderr).toBe(0);
-    expect(overlays.envelope.data.overlays).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "item", item: "rules/style", local: true, published: true }),
-      expect.objectContaining({ kind: "claim", item: "settings/codex#model" }),
-    ]));
+    // Local overrides and exclusions arrive as this machine's own decisions.
+    const mcpStatus = invoke(target, ["local", "mcp", "status"]);
+    expect(mcpStatus.status, mcpStatus.stdout + mcpStatus.stderr).toBe(0);
+    expect(mcpStatus.envelope.data).toMatchObject({ preservedMcpHarnesses: ["codex"] });
     // The next sync projects the imported resources.
     const synced = invoke(target, ["sync", "--apply"]);
     expect(synced.status, synced.stdout + synced.stderr).toBe(0);

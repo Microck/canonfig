@@ -36,6 +36,7 @@ export const quotedCredentialKey = new RegExp(
   `("(?:${embeddedName})")(\\s*:\\s*)("(?:\\\\.|[^"\\\\])*"|true|false|null|-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)`,
   "giu",
 );
+export const commandFlag = /^--([A-Za-z][A-Za-z0-9_-]*)(?:=(.*))?$/su;
 export const spacedCredentialFlag = new RegExp(
   `(--(?:${embeddedName}))(\\s+)(${quotedValue}|${embeddedEnvironmentReference}|\\S+)`,
   "giu",
@@ -70,6 +71,92 @@ const unquote = (value: string): string => {
 export const isEncodedEnvironmentReference = (value: string): boolean =>
   isEnvironmentReference(unquote(value));
 
+const readQuotedString = (text: string, start: number) => {
+  let end = start + 1;
+  while (end < text.length) {
+    const ch = text[end];
+    if (ch === "\\" && end + 1 < text.length && text[end + 1] !== "\n" && text[end + 1] !== "\r") {
+      end += 2;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") return { end, closed: false };
+    if (ch === "\"") return { end: end + 1, closed: true };
+    end += 1;
+  }
+  return { end, closed: false };
+};
+
+const matchJsonCredentialValue = (text: string, token: string, endIndex: number): string | undefined => {
+  const assignment = /\s*:\s*("(?:\\[\s\S]|[^"\\])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/uy;
+  assignment.lastIndex = endIndex;
+  const match = assignment.exec(text);
+  if (match === null) return undefined;
+  try {
+    const key: unknown = JSON.parse(token);
+    if (isString(key) && isSecretField(key)) return match[1]!;
+  } catch { /* Invalid JSON retains the ordinary text safeguards. */ }
+  return undefined;
+};
+
+function* scanJsonStrings(text: string): Generator<string> {
+  // Advance linearly past complete and unterminated quoted strings so malformed
+  // inputs with repeated escaped quotes never trigger quadratic retries.
+  let index = 0;
+  while (index < text.length) {
+    const start = text.indexOf("\"", index);
+    if (start === -1) break;
+    const { end, closed } = readQuotedString(text, start);
+    if (!closed) {
+      index = end;
+      continue;
+    }
+    const value = matchJsonCredentialValue(text, text.slice(start, end), end);
+    if (value !== undefined) {
+      yield value;
+      index = end;
+      continue;
+    }
+    // In free-text comments a stray quote can pair with a following key's opening
+    // quote; resume from the closing quote so each character is scanned at most twice.
+    index = end - 1;
+  }
+}
+
+function* jsonCredentialValues(text: string): Generator<string> {
+  // Single-pass advancing lexer over JSONC comments and single-line JSON strings:
+  // guarantees linear time even on unterminated strings with many escaped quotes,
+  // isolates unmatched quotes in comments or earlier lines from later JSON keys,
+  // and still inspects comment interiors for escaped credential assignments.
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === "/" && text[index + 1] === "/") {
+      let end = index + 2;
+      while (end < text.length && text[end] !== "\n" && text[end] !== "\r") end += 1;
+      yield* scanJsonStrings(text.slice(index + 2, end));
+      index = end;
+      continue;
+    }
+    if (ch === "/" && text[index + 1] === "*") {
+      const blockEnd = text.indexOf("*/", index + 2);
+      const end = blockEnd === -1 ? text.length : blockEnd + 2;
+      yield* scanJsonStrings(text.slice(index + 2, blockEnd === -1 ? text.length : blockEnd));
+      index = end;
+      continue;
+    }
+    if (ch === "\"") {
+      const { end, closed } = readQuotedString(text, index);
+      const start = index;
+      index = end;
+      if (!closed) continue;
+      const value = matchJsonCredentialValue(text, text.slice(start, end), end);
+      if (value !== undefined) yield value;
+      continue;
+    }
+    index += 1;
+  }
+}
+
 /** Collect only credential-shaped literals already present in this output. */
 export const collectLiteralCredentialValues = (text: string): Array<string> => {
   const values = new Set<string>();
@@ -93,14 +180,8 @@ export const collectLiteralCredentialValues = (text: string): Array<string> => {
       collect(encoded);
     }
   }
-  // JSON allows escapes in property names too. Decode key/value pairs before
-  // collecting; raw credential-name patterns cannot recognize those spellings.
-  // Match complete quoted tokens so colons inside strings are not assignments.
-  for (const match of text.matchAll(/("(?:\\.|[^"\\])*")\s*:\s*("(?:\\.|[^"\\])*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gu)) {
-    try {
-      const key: unknown = JSON.parse(match[1]!);
-      if (isString(key) && isSecretField(key) && match[2]!.startsWith('"')) collect(match[2]!);
-    } catch { /* Invalid JSON retains the ordinary text safeguards. */ }
+  for (const encoded of jsonCredentialValues(text)) {
+    if (encoded.startsWith('"')) collect(encoded);
   }
   for (const match of text.matchAll(privateKeyBlock)) collect(match[0]);
   // A recognizable userinfo prefix need not have a valid host. Parse just
@@ -157,6 +238,10 @@ export const containsLiteralCredential = (text: string): boolean => {
       const value = unquote(match[valueGroup]!);
       if (value.length > 0 && !isEnvironmentReference(value)) return true;
     }
+  }
+  for (const encoded of jsonCredentialValues(text)) {
+    const value = unquote(encoded);
+    if (value.length > 0 && !isEnvironmentReference(value)) return true;
   }
   for (const match of text.matchAll(embeddedUrl)) {
     try {

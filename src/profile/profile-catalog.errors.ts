@@ -2,7 +2,7 @@ import { Schema } from "effect";
 import { TaggedError } from "../domain/tagged-error.ts";
 
 import type { ProfileValidationError } from "../domain/profile.ts";
-import type { SourceCredentialMismatchError } from "../enrollment/enrollment.errors.ts";
+import type { SourceCredentialMismatchError } from "../domain/identity.ts";
 import type { CredentialStorageError } from "../machine/machine-state.errors.ts";
 import type { StateRepositoryError } from "../state/state-repository.errors.ts";
 
@@ -35,13 +35,6 @@ export type ProfileCatalogScanError =
   | DiscoveryFilesystemError
   | DiscoveryParseError
   | InvalidDiscoveryInputError;
-
-export class PublicationNotConfiguredError extends TaggedError<PublicationNotConfiguredError>()(
-  "PublicationNotConfiguredError",
-  {
-    operation: Schema.Literals(["publish", "getRevision"]),
-  },
-) {}
 
 export class InvalidPublicationResourcesError extends Error {
   readonly errors: ReadonlyArray<ProfileValidationError>;
@@ -86,7 +79,6 @@ export class PublicationSourceError extends TaggedError<PublicationSourceError>(
 ) {}
 
 export type ProfileCatalogPublishError =
-  | PublicationNotConfiguredError
   | PublicationSourceError
   | InvalidPublicationResourcesError
   | InvalidPublicationInputError
@@ -99,5 +91,4 @@ export type ProfileCatalogPublishError =
   | SourceCredentialMismatchError;
 
 export type ProfileCatalogRevisionError =
-  | PublicationNotConfiguredError
   | StateRepositoryError;

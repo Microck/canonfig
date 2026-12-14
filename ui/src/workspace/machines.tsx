@@ -1,3 +1,4 @@
+import { nextSteps } from "../../../src/cli/next-steps";
 // Machines: the map or list, the machine detail panel,
 // adding a machine (invite), changing a machine's groups (new invitation + `enroll --replace`), and revoke.
 import { lazy, Suspense, useEffect, useReducer, useRef, useState, type ComponentProps, type ReactNode } from "react";
@@ -12,12 +13,14 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { AnimatedNumber, Hint, Mono, StateLabel, Term } from "@/shared/shared";
-import { DEMO, PLAIN, SECRETS_GROUP, type Follower } from "@/shared/metadata";
-import { SOURCE_ID } from "@/shared/machine-map/model";
+import { AnimatedNumber, Hint, Mono, StateLabel, StatusMark, Term } from "@/shared/shared";
+import { DEMO, PLAIN, SECRETS_GROUP, type Follower, type MachineHealthView } from "@/shared/metadata";
+import { CHECK_LABEL, probeResult } from "./administration-types";
+import { fromPublishedLook, resolveLook, SOURCE_ID, useMapStore } from "@/shared/machine-map/model";
 import { shq } from "@/shared/shell";
-import { useSharedState, useWorkspace, type Invitation } from "./store";
+import { useWorkspace, type Invitation } from "./store";
 import { ErrorNotice } from "../live/session";
+import { FollowerOperationEvidence } from "./follower-evidence";
 import { requestError } from "./live/resource";
 import type { GuiRequestError } from "../gui-client";
 import type { GuiInvitationDownload } from "../../../src/gui/contract/enrollment";
@@ -69,6 +72,11 @@ const COLS_NARROW_MIN = 112 + 90 + 120 + 72 + 180 + 100 + 5 * 12 + 32;
  */
 const PINNED = cn("sticky left-0 z-[1] -ml-[10px] self-stretch flex items-center bg-panel pl-[10px]", ROW_FILL, "before:rounded-r-none");
 
+const demoSynchronizationStep = (outcome: "FollowerDrift" | "Failed"): string => {
+  const [step] = nextSteps("status", { lastRun: { outcome: { outcome } } }) ?? [];
+  return step?.actor === "agent" ? step.command : "";
+};
+
 /** What someone has to do for a follower that needs attention, and where. The Source can only explain it. */
 export function nextStep(f: Follower): { title: string; body: ReactNode; command: string } | null {
   switch (f.state) {
@@ -81,7 +89,7 @@ export function nextStep(f: Follower): { title: string; body: ReactNode; command
             to share it, or move it into {f.name}'s local folder to keep it there only. Run this on {f.name} to see what it holds.
           </>
         ),
-        command: "canonfig sync --plan",
+        command: demoSynchronizationStep("FollowerDrift"),
       };
     case "human-action":
       return {
@@ -91,15 +99,15 @@ export function nextStep(f: Follower): { title: string; body: ReactNode; command
       };
     case "offline":
       return {
-        title: `Restart the tunnel on ${f.name}`,
-        body: <>{f.name} reaches this machine through an SSH tunnel that's down. Run this on {f.name}.</>,
-        command: "canonfig tunnel start",
+        title: `Check the tunnel on ${f.name}`,
+        body: <>{f.name} reaches this machine through an on-demand SSH tunnel that could not connect. Run this on {f.name}.</>,
+        command: "canonfig tunnel status",
       };
     case "failed":
       return {
         title: `Look at the failed update on ${f.name}`,
-        body: <>Canonfig put back what it changed. Run this on {f.name} to see what it would do next.</>,
-        command: "canonfig sync --plan",
+        body: <>The sync stopped at the failing item. Run this on {f.name} to see what it would do next.</>,
+        command: demoSynchronizationStep("Failed"),
       };
     default:
       return null;
@@ -134,7 +142,22 @@ function SourceMachinesView() {
   const colsMin = current ? COLS_NARROW_MIN : COLS_MIN;
   const upToDate = ws.followers.filter((f) => f.state === "converged" && f.revision === ws.latest).length;
   const map = ws.machinesMode === "map";
+  const mapStoreState = useMapStore();
   const [customizeId, setCustomizeId] = useState<string | null>(null);
+  const [activeMachineId, setActiveMachineId] = useState<string | null>(null);
+  const effectiveActiveId = map ? activeMachineId : null;
+  const activeMachineName =
+    effectiveActiveId === null
+      ? null
+      : effectiveActiveId === SOURCE_ID
+        ? resolveLook(SOURCE_ID, ws.sourceMachine.hostname, ws.sourceMachine.platform, {
+            ...fromPublishedLook(ws.sourceMachine.look),
+            ...mapStoreState.looks[SOURCE_ID],
+          }).name
+        : (() => {
+            const f = ws.followers.find((x) => x.id === effectiveActiveId);
+            return f ? resolveLook(f.id, f.name, f.platform, mapStoreState.looks[f.id]).name : null;
+          })();
   const close = () => setSelected(null);
   // "Customize look" lives on the map, so the list switches to it first.
   const customize = (id: string) => {
@@ -152,7 +175,21 @@ function SourceMachinesView() {
   return (
     <>
       <PageHeader
-        crumbs={["Machines"]}
+        crumbs={
+          activeMachineName
+            ? [
+                <button
+                  key="machines-root"
+                  type="button"
+                  onClick={() => setActiveMachineId(null)}
+                  className="-my-2 inline-flex min-h-10 cursor-pointer items-center px-1 underline-offset-4 pointer-coarse:min-h-11 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                >
+                  Machines
+                </button>,
+                activeMachineName,
+              ]
+            : ["Machines"]
+        }
         actions={
           <Button size="sm" variant="primary" onClick={() => ws.setInviteOpen(true)} data-tour="machines-add">
             Add machine
@@ -178,6 +215,16 @@ function SourceMachinesView() {
       <Body page={ws.machinesMode} detail={detail}>
         {map ? (
           <div data-tour="machine-map" className="flex h-full flex-col">
+            {ws.profileLive?.error && (
+              <div className="shrink-0 border-b border-border px-[18px] py-3">
+                <ErrorNotice error={ws.profileLive.error} />
+              </div>
+            )}
+            {(ws.followerLive?.operationName === "Restore backup" || ws.followerLive?.command.kind === "ObservationLost") && (
+              <div className="shrink-0 border-b border-border">
+                <FollowerOperationEvidence />
+              </div>
+            )}
             <MachineMap
               role="source"
               followers={ws.followers}
@@ -188,6 +235,8 @@ function SourceMachinesView() {
               onInvite={() => ws.setInviteOpen(true)}
               customizeId={customizeId}
               onCustomizeChange={setCustomizeId}
+              activeMachineId={effectiveActiveId}
+              onActiveMachineChange={setActiveMachineId}
               className="min-h-0 flex-1"
             />
             <Invitations />
@@ -311,16 +360,47 @@ function Invitations() {
 function FollowerMachinesView() {
   const ws = useWorkspace();
   const map = ws.machinesMode === "map";
+  const mapStoreState = useMapStore();
   const [joining, setJoining] = useState(false);
   const [customizeId, setCustomizeId] = useState<string | null>(null);
+  const [activeMachineId, setActiveMachineId] = useState<string | null>(null);
   const open = (id: string) => ws.enrollment
     ? ws.navigate(workspaceHref("follower", "machines", { machinesMode: ws.machinesMode, focus: id }))
     : ws.setView(id === SOURCE_ID ? "tunnel" : "machine");
   if (joining && ws.enrollmentBackend && ws.session) return <EnrollmentOnboarding backend={ws.enrollmentBackend} session={ws.session} onCancel={() => setJoining(false)} />;
   const self = ws.selfFollower;
+  const effectiveActiveId = map ? activeMachineId : null;
+  const activeMachineName =
+    effectiveActiveId === null
+      ? null
+      : effectiveActiveId === SOURCE_ID
+        ? resolveLook(SOURCE_ID, ws.sourceMachine.hostname, ws.sourceMachine.platform, {
+            ...fromPublishedLook(ws.sourceMachine.look),
+            ...mapStoreState.looks[SOURCE_ID],
+          }).name
+        : self && effectiveActiveId === self.id
+          ? resolveLook(self.id, self.name, self.platform, mapStoreState.looks[self.id]).name
+          : null;
   return (
     <>
-      <PageHeader crumbs={["Machines"]} actions={ws.enrollment && <Button size="sm" variant="outline" onClick={() => setJoining(true)}>Replace enrollment</Button>} />
+      <PageHeader
+        crumbs={
+          activeMachineName
+            ? [
+                <button
+                  key="machines-root"
+                  type="button"
+                  onClick={() => setActiveMachineId(null)}
+                  className="-my-2 inline-flex min-h-10 cursor-pointer items-center px-1 underline-offset-4 pointer-coarse:min-h-11 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                >
+                  Machines
+                </button>,
+                activeMachineName,
+              ]
+            : ["Machines"]
+        }
+        actions={ws.enrollment && <Button size="sm" variant="outline" onClick={() => setJoining(true)}>Replace enrollment</Button>}
+      />
       <Toolbar>
         <ToolbarTab active={map} href={workspaceHref("follower", "machines")}>
           <TreeStructure bold={map} className="size-3.5" /> Map
@@ -334,6 +414,11 @@ function FollowerMachinesView() {
         ws.navigate(workspaceHref("follower", "machines", { focus: ws.focus }));
       }} /> : undefined}>
         {!self ? <EmptyState title="Enrollment unavailable" body="Reload to read this machine's enrollment." /> : map ? <div data-tour="machine-map" className="flex h-full flex-col">
+          {(ws.followerLive?.operationName === "Restore backup" || ws.followerLive?.command.kind === "ObservationLost") && (
+            <div className="shrink-0 border-b border-border">
+              <FollowerOperationEvidence />
+            </div>
+          )}
           <MachineMap
             role="follower"
             followers={[self]}
@@ -343,6 +428,8 @@ function FollowerMachinesView() {
             onOpenMachine={open}
             customizeId={customizeId}
             onCustomizeChange={setCustomizeId}
+            activeMachineId={effectiveActiveId}
+            onActiveMachineChange={setActiveMachineId}
             className="min-h-0 flex-1"
           />
         </div> : (
@@ -391,8 +478,7 @@ function EnrollmentDetail({ source, onClose, onCustomize }: { source: boolean; o
 
 function SourceDetail({ onClose, onCustomize }: { onClose: () => void; onCustomize: () => void }) {
   const ws = useWorkspace();
-  // Same key and initial as the Source service page that owns it, so a removal shows here too.
-  const [serviceInstalled] = useSharedState("service-installed", ws.serviceInstalled);
+  const { serviceInstalled } = ws;
   return (
     <DetailPanel
       title={ws.machineName}
@@ -425,7 +511,46 @@ function SourceDetail({ onClose, onCustomize }: { onClose: () => void; onCustomi
         </Prop>
         {ws.capabilities.simulatedTelemetry && <Prop label="Service">{serviceInstalled ? "Running" : "Not installed"}</Prop>}
       </div>
+      <HealthSection health={ws.sourceMachine.health} missing="Not checked yet. Run the health check on this machine to see its results here." />
     </DetailPanel>
+  );
+}
+
+const HEALTH = {
+  healthy: { label: "Healthy", mark: "ok" },
+  degraded: { label: "Needs attention", mark: "warn" },
+  unhealthy: { label: "Failing", mark: "bad" },
+} as const;
+
+/**
+ * A machine's latest health check, as it reported it to the Source: when it
+ * ran, and each check that warned or failed with the items that failed.
+ */
+function HealthSection({ health, missing }: { health: MachineHealthView | undefined; missing: string }) {
+  return (
+    <section className="grid gap-2 border-t border-border px-4 py-3" aria-label="Health">
+      <SectionLabel>Health</SectionLabel>
+      {!health ? <p className="text-sm text-pretty text-muted-foreground">{missing}</p> : <>
+        <p className="flex items-center gap-2 text-base">
+          <StatusMark kind={HEALTH[health.status].mark} />
+          {HEALTH[health.status].label}
+          <span className="text-sm text-muted-foreground">checked {new Date(health.recordedAt).toLocaleString()} on version {health.version}</span>
+        </p>
+        {health.problems.map((problem) => (
+          <div key={problem.check} className="grid gap-1">
+            <p className="flex items-center gap-2 text-sm">
+              <StatusMark kind={probeResult(problem.status)} />
+              {/* Probe names come from other machines, so only the table's own keys are labels. */}
+              <span>{Object.hasOwn(CHECK_LABEL, problem.check) ? CHECK_LABEL[problem.check] : problem.check}</span>
+            </p>
+            <p className="ml-5 text-sm text-pretty break-words text-muted-foreground">{problem.message}</p>
+            {problem.items.length > 0 && <ul className="ml-5 grid gap-0.5">
+              {problem.items.map((item) => <li key={item}><Mono className="text-xs break-all">{item}</Mono></li>)}
+            </ul>}
+          </div>
+        ))}
+      </>}
+    </section>
   );
 }
 
@@ -471,6 +596,7 @@ function revokeTransition(state: RevokeState, event: RevokeEvent): RevokeState {
 
 function FollowerDetail({ follower: f, onClose, onCustomize }: { follower: Follower; onClose: () => void; onCustomize: () => void }) {
   const ws = useWorkspace();
+  const enrollment = ws.enrollmentFollowers?.find((entry) => entry.id === f.id);
   const [revoke, dispatchRevoke] = useReducer(revokeTransition, { phase: "viewing" });
   const returnFocus = useRef<HTMLElement | null>(null);
   const step = nextStep(f);
@@ -531,7 +657,16 @@ function FollowerDetail({ follower: f, onClose, onCustomize }: { follower: Follo
         >
           <Mono className="break-all text-foreground">{f.id}</Mono>
         </Prop>
+        {enrollment && <>
+          <Prop label="Enrolled at">{enrollment.enrolledAt}</Prop>
+          {enrollment.revoked && <Prop label="Revoked">Yes</Prop>}
+          {enrollment.pending && <Prop label="Enrollment pending">Yes</Prop>}
+          {!enrollment.credentialPresent && <Prop label="Credential">Missing</Prop>}
+          <Prop label="Credential lifecycle">{enrollment.credentialLifecycle._tag}</Prop>
+          {ws.status?.machineRole.sourceFingerprint && <Prop label="Source fingerprint"><Mono className="break-all">{ws.status.machineRole.sourceFingerprint}</Mono></Prop>}
+        </>}
       </div>
+      <HealthSection health={f.health} missing="Not reported yet. A health check on that machine sends its results here." />
       {f.resources && <div className="border-t border-border px-4 pt-3">
         <SectionLabel>What it has</SectionLabel>
       </div>}
@@ -636,7 +771,7 @@ const LOOPBACK = ["127.0.0.1", "localhost", "[::1]"];
 /** Why a loopback endpoint works for another machine; the port is the one in that endpoint. */
 function tunnelNote(url: URL) {
   // URL drops a port equal to the scheme's default, so an https address without one uses 443.
-  return `${url.hostname} works because the other machine connects through Canonfig's SSH tunnel, which forwards its own port ${url.port || "443"} to this machine.`;
+  return `${url.hostname} works because the other machine connects through Canonfig's on-demand SSH tunnel, which forwards a local port to port ${url.port || "443"} on this machine during sync.`;
 }
 
 /** An invitation exactly as submitted. The ready screen reads only this, never the still-editable form fields. */
@@ -792,6 +927,9 @@ function InviteForm() {
   }));
   const creating = useRef<number | undefined>(undefined);
   const returnFocus = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (state.phase === "closed") window.clearTimeout(creating.current);
+  }, [state.phase]);
   useEffect(() => () => window.clearTimeout(creating.current), []);
   const { name, endpoint, expiry, groups, outDir, inviteId, tried } = state.draft;
   const edit = (patch: Partial<InviteDraft>) => dispatch({ type: "edit", patch });
@@ -807,7 +945,6 @@ function InviteForm() {
   // a live server request cannot, so every live close control stays locked until it settles.
   if (ws.inviteOpen && state.phase === "closed") { reset(); return null; }
   if (!ws.inviteOpen && state.phase !== "closed") {
-    window.clearTimeout(creating.current);
     dispatch({ type: "close" });
     return null;
   }
@@ -971,8 +1108,8 @@ function InviteForm() {
                     note={<>The tunnel checks this key every time it connects, so it only ever talks to the real {ws.machineName}.</>}
                   />
                   <Step
-                    title={<>Still on {host}, start the SSH tunnel to {ws.machineName}:</>}
-                    command={`canonfig tunnel start --invitation ${shq(`~/${resultFileName}`)} --ssh-host ${shq(sshHost)} --ssh-user ${ws.createInvitation ? "<ssh-user>" : "maria"} --ssh-host-key-file ./source-host-key.pub`}
+                    title={<>Still on {host}, configure the SSH tunnel to {ws.machineName}:</>}
+                    command={`canonfig tunnel configure --invitation ${shq(`~/${resultFileName}`)} --ssh-host ${shq(sshHost)} --ssh-user ${ws.createInvitation ? "<ssh-user>" : "maria"} --ssh-host-key-file ./source-host-key.pub`}
                     note={tunnelNote(result.url)}
                   />
                 </>

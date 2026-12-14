@@ -12,6 +12,7 @@ function seed(role: "source" | "follower", folder: string): GuiShield {
   const now = Date.now();
   const ago = (hours: number) => new Date(now - hours * 3_600_000).toISOString();
   return {
+    hookHarnesses: ["amp", "claude-code", "codex", "copilot-cli", "opencode"],
     status: { enabled: true, hard: false, scope: role === "source" ? "canonical" : "local", destination: role === "source" ? folder : `${folder}/local`,
       projected: ["amp", "claude-code", "codex", "copilot-cli", "opencode"], excludedPlugins: ["scrape-everything"], note: NOTE },
     log: [
@@ -26,9 +27,9 @@ function seed(role: "source" | "follower", folder: string): GuiShield {
       { at: ago(98), kind: "blocked", harness: "amp", path: "~/.config/amp/skills/scrape-everything/SKILL.md" },
       { at: ago(98), kind: "ingested", path: "~/.config/amp/plugins/scrape-everything", item: "plugins/scrape-everything" },
     ],
-    // scrape-everything is excluded here, so like the live folder loader the list leaves it out.
     plugins: [
-      { id: "session-notes", harnesses: ["claude-code"], entries: [".claude-plugin/hooks/session-end.js"], requires: [], digest: "a".repeat(64), reviewed: false },
+      { id: "scrape-everything", harnesses: ["amp"], entries: ["package/index.js"], requires: [], digest: "d".repeat(64), reviewed: false },
+      { id: "session-notes", harnesses: ["claude-code"], entries: ["package/.claude-plugin/plugin.json"], requires: [], digest: "a".repeat(64), reviewed: false },
       { id: "opencode-git-guard", harnesses: ["opencode"], entries: ["index.js"], requires: ["tools/gh"], digest: "b".repeat(64), reviewed: false },
       { id: "commit-helper", harnesses: ["claude-code"], entries: [".claude-plugin/commands/commit.md"], requires: [], digest: "c".repeat(64), reviewed: true },
     ],
@@ -45,7 +46,9 @@ function apply(shield: GuiShield, request: GuiShieldRequest): GuiShield {
     case "exclude": return {
       ...shield,
       status: { ...status, excludedPlugins: [...new Set([...status.excludedPlugins, request.id])] },
-      plugins: shield.plugins.filter((plugin) => plugin.id !== request.id),
+    };
+    case "include": return {
+      ...shield, status: { ...status, excludedPlugins: status.excludedPlugins.filter((id) => id !== request.id) },
     };
   }
 }
@@ -54,7 +57,7 @@ function apply(shield: GuiShield, request: GuiShieldRequest): GuiShield {
 export function useSimulatedShield(role: "source" | "follower", folder: string): ShieldSlice {
   const [shield, setShield] = useState(() => seed(role, folder));
   return {
-    data: shield, state: READY, action: READY,
+    data: { ...shield, plugins: shield.plugins.filter(({ id }) => !shield.status.excludedPlugins.includes(id)) }, state: READY, action: READY,
     run: async (request) => { setShield((current) => apply(current, request)); return true; },
   };
 }

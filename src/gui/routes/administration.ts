@@ -1,46 +1,27 @@
 import { FleetStart } from "../../domain/fleet-update.ts";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Effect, Schema } from "effect";
-import { isNestedCommandLauncher } from "../../agent/agent-resolution.service.ts";
-import { FollowerCommands } from "../../cli/follower-commands.ts";
-import { CliCommandFailure, SourceCommands, type CliPayload } from "../../cli/source-commands.ts";
+import { isNestedCommandLauncher } from "../../agent/agent-resolution.ts";
+import { agentHarnessOriginProblem } from "../../domain/agent-harness-bounds.ts";
+import { CliCommandFailure, type CliPayload } from "../../cli/source-commands.ts";
 import { sanitizeCliData } from "../../cli/render.ts";
-import { HumanActionRequiredError, type MachineStateError } from "../../machine/machine-state.errors.ts";
-import { MachineState } from "../../machine/machine-state.service.ts";
 import { asJson as toJson } from "../../profile/profile-codec.ts";
-import { installerMethods } from "../../domain/installer-binding.ts";
-import { disable, enable, update, type UpdateProgress } from "../../runtime/self-update/core.ts";
-import { updateDirectory, type ManagedCommandLease } from "../../runtime/self-update/coordination.ts";
-import { readSettings } from "../../runtime/self-update/settings.ts";
+import { buildIdentity } from "../../runtime/build-identity.ts";
+import { update, updateStatus, type UpdateProgress } from "../../runtime/update/core.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
 import type { FollowerSynchronizationConfiguration } from "../../synchronization/follower-sync-config.ts";
 import {
-  checkInstallerBinding, detectInstaller, listInstallerBindings, loadInstallerState,
-  removeInstallerBinding, saveInstallerBinding, unboundInstallerRecovery,
-} from "../../synchronization/installer-bindings.ts";
-import {
   GuiAgentHarness, GuiAgentPolicy, type GuiAgentHarnessRead,
-  GuiInstallerSetInput, GuiSelfUpdateEnable, GuiSourceServiceInput,
+  GuiDoctorInput, GuiSourceServiceInput,
 } from "../contract/administration.ts";
-import { GuiQueries } from "../queries.ts";
-import { EmptyBody, commandFailure, failureBody, mutationRoute, queryRoute, type GuiRoute } from "../routing.ts";
-import { GuiOperations } from "../operations.ts";
+import { EmptyBody, commandFailure, failureBody, mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
 const report = (operation: Effect.Effect<CliPayload, CliCommandFailure>) => operation.pipe(
   Effect.map((value) => ({ report: toJson(value), error: null })),
   Effect.catch((error) => error.details === undefined
     ? Effect.fail(error)
-    : Effect.succeed({ report: toJson(error.details), error: failureBody(error.category, error.message) })),
+    : Effect.succeed({ report: toJson(error.details), error: failureBody(error.category, error.message, error.code) })),
 );
-
-/** Installer CLI deliberately classifies every non-human failure as configuration. */
-const installerFailure = (error: MachineStateError) => new CliCommandFailure({
-  category: error instanceof HumanActionRequiredError ? "human-action-required" : "usage-or-configuration",
-  message: error instanceof HumanActionRequiredError
-    ? error.recovery : "Installer binding operation failed; inspect local executable and Canonfig directory access.",
-});
 
 /** Keep credential-bearing collections write-only, rather than editable redaction markers. */
 const harnessResponse = (value: CliPayload) => {
@@ -52,13 +33,13 @@ const harnessResponse = (value: CliPayload) => {
   };
 };
 
-export const administrationRoutes = (lease: ManagedCommandLease, onUpdated: () => void, onSettled: () => void) => Effect.gen(function*() {
-  const source = yield* SourceCommands;
-  const follower = yield* FollowerCommands;
-  const queries = yield* GuiQueries;
-  const machine = yield* MachineState;
+export const administrationRoutes = (
+  { source, follower, queries, operations }: GuiRouteDependencies,
+  onActivated: () => void,
+  onDelivered: () => void,
+  onSettled: () => void,
+) => Effect.gen(function*() {
   const repository = yield* StateRepository;
-  const operations = yield* GuiOperations;
   const sourceOnly = <A>(operation: Effect.Effect<A, CliCommandFailure>) => Effect.gen(function*() {
     if ((yield* queries.session()).role !== "source") return yield* new CliCommandFailure({
       category: "usage-or-configuration", message: "Source service settings require a Source Machine.",
@@ -80,14 +61,10 @@ export const administrationRoutes = (lease: ManagedCommandLease, onUpdated: () =
   const updateFailure = (cause: unknown) => new CliCommandFailure({
     category: "human-action-required", message: cause instanceof Error ? cause.message : String(cause),
   });
-  const status = () => {
-    const directory = updateDirectory(root);
-    const enabled = existsSync(join(directory, "settings.json"));
-    return toJson({
-      platform: process.platform, enabled, pending: existsSync(join(directory, "pending.json")),
-      settings: enabled ? readSettings(directory) : null,
-    });
-  };
+  const status = () => toJson({
+    platform: process.platform,
+    ...updateStatus(root, buildIdentity.packageVersion),
+  });
   const routes: GuiRoute[] = [
     queryRoute("/api/fleet-update", () => sourceOnly(source.fleetStatus()).pipe(Effect.map(toJson))),
     mutationRoute("POST", "/api/fleet-update", FleetStart, (input) => sourceOnly(source.startFleetUpdate(input)).pipe(Effect.map(toJson))),
@@ -112,13 +89,11 @@ export const administrationRoutes = (lease: ManagedCommandLease, onUpdated: () =
         message = "--model applies to codex and claude; pass a custom harness's model with --argument";
       } else if (input.kind !== "custom" && input.arguments !== undefined) {
         message = "--argument applies only to the custom harness; codex and claude get Canonfig's read-only flags";
-      } else if (input.model !== undefined && !/^[^\s-][^\s]*$/u.test(input.model)) {
-        message = "Invalid agent harness configuration";
       }
       for (const origin of input.allowedOrigins) {
-        const url = URL.canParse(origin) ? new URL(origin) : undefined;
-        if (url === undefined || url.protocol !== "https:" || url.origin !== origin) {
-          message = `Agent harness origin must be an exact HTTPS origin: ${origin}`;
+        const problem = agentHarnessOriginProblem(origin);
+        if (problem !== undefined) {
+          message = problem;
           break;
         }
       }
@@ -137,76 +112,35 @@ export const administrationRoutes = (lease: ManagedCommandLease, onUpdated: () =
       return toJson(harnessResponse(yield* follower.setAgentHarness(configuration)));
     }))),
     // A failed probe is part of the report, not a failed request: the report's status and probes say what is wrong.
-    mutationRoute("POST", "/api/doctor", EmptyBody, () => follower.doctor({ noInput: true, timeoutMilliseconds: 10_000 }).pipe(
+    mutationRoute("POST", "/api/doctor", GuiDoctorInput, (input) => follower.doctor({ noInput: true, timeoutMilliseconds: input.timeoutMilliseconds ?? 5_000 }).pipe(
       Effect.map(toJson),
       Effect.catch((error) => error.details === undefined ? Effect.fail(error) : Effect.succeed(toJson(error.details))),
     )),
-    queryRoute("/api/installers", () => Effect.gen(function*() {
-      const bindings = yield* listInstallerBindings();
-      // Every unbound method PATH can satisfy, already shaped as a valid binding (Windows shims included).
-      const detected = (yield* Effect.forEach(
-        installerMethods.filter((method) => !bindings.some((binding) => binding.method === method)),
-        detectInstaller,
-      )).filter((candidate) => candidate !== undefined);
-      return toJson({ bindings, detected });
-    }).pipe(Effect.provideService(MachineState, machine), Effect.mapError(installerFailure))),
-    // The same operation as `canonfig installer set`: it resolves links, runs the --version check, then writes.
-    mutationRoute("POST", "/api/installers", GuiInstallerSetInput, (input) =>
-      saveInstallerBinding(input.method, input.executable, input.arguments).pipe(
-        Effect.map((binding) => toJson({ binding })),
-        Effect.provideService(MachineState, machine), Effect.mapError(installerFailure))),
-    queryRoute("/api/self-update", () => Effect.try({ try: status, catch: updateFailure })),
-    mutationRoute("POST", "/api/self-update/check", EmptyBody,
+    queryRoute("/api/update", () => Effect.try({ try: status, catch: updateFailure })),
+    mutationRoute("POST", "/api/update/check", EmptyBody,
       () => Effect.tryPromise({
-        try: (signal) => update(root, false, "manual", undefined, signal),
+        try: (signal) => update(root, false, "manual", { signal }),
         catch: updateFailure,
       }).pipe(Effect.map(toJson))),
-    mutationRoute("POST", "/api/self-update/enable", GuiSelfUpdateEnable,
-      (input) => Effect.tryPromise({
-        try: (signal) => lease.selfUpdate(
-          () => enable(root, input.npmCli, input.confirmIdle, undefined, undefined, signal),
-          () => true,
-        ).finally(onSettled),
-        catch: updateFailure,
-      }).pipe(Effect.flatMap(() => Effect.try({ try: status, catch: updateFailure })))),
-    mutationRoute("POST", "/api/self-update/disable", EmptyBody,
-      () => Effect.tryPromise({
-        try: () => lease.selfUpdate(async () => disable(root), () => true).finally(onSettled),
-        catch: updateFailure,
-      }).pipe(Effect.flatMap(() => Effect.try({ try: status, catch: updateFailure })))),
-    mutationRoute("POST", "/api/self-update/apply", EmptyBody, () => {
+    mutationRoute("POST", "/api/update/apply", EmptyBody, () => {
       let journal: UpdateProgress | null = null;
       let installed = false;
       return operations.start(Effect.tryPromise({
-        try: (signal) => lease.selfUpdate(
-          () => update(root, true, "manual", undefined, signal, undefined, (progress) => { journal = progress; }),
-          (result) => {
-            installed = result.status === "updated";
-            return !installed;
-          },
-        ).finally(onSettled),
+        try: (signal) =>
+          update(root, true, "manual", { signal, onProgress: (progress) => { journal = progress; } })
+            .then((result) => {
+              if (result.status === "updated") {
+                installed = true;
+                onActivated();
+              }
+              return result;
+            })
+            .finally(onSettled),
         catch: updateFailure,
       }).pipe(Effect.map(toJson)),
       () => Effect.succeed(toJson(journal)),
-      () => { if (installed) onUpdated(); });
+      () => { if (installed) onDelivered(); });
     }, 202),
   ];
-  for (const method of installerMethods) {
-    routes.push(mutationRoute("POST", `/api/installers/${method}/check`, EmptyBody,
-      () => Effect.gen(function*() {
-        const state = yield* loadInstallerState(method);
-        if (state.status !== "bound") return yield* new HumanActionRequiredError({
-          action: "configure an installer binding",
-          recovery: state.status === "removed"
-            ? "The installer binding was explicitly removed; run installer set with the existing executable and optional JavaScript entrypoint, then retry."
-            : yield* unboundInstallerRecovery(method),
-        });
-        return toJson(yield* checkInstallerBinding(state.binding));
-      }).pipe(Effect.provideService(MachineState, machine), Effect.mapError(installerFailure))));
-    routes.push(mutationRoute("DELETE", `/api/installers/${method}`, EmptyBody,
-      () => removeInstallerBinding(method).pipe(
-        Effect.map((removed) => toJson({ removed })),
-        Effect.provideService(MachineState, machine), Effect.mapError(installerFailure))));
-  }
   return routes;
 });

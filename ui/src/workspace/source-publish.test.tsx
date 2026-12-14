@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import type { Workspace } from "./workspace-types";
 
 GlobalRegistrator.register({ url: "http://localhost/source/overview", settings: { device: { prefersReducedMotion: "reduce" } } });
@@ -18,9 +18,10 @@ after(async () => { await GlobalRegistrator.unregister(); });
 
 let ws: Workspace;
 function Controls({ reviewerDefault }: { reviewerDefault: string }) {
-  ws = useWorkspace();
-  return <WorkspaceContext value={{ ...ws, publicationReviewer: reviewerDefault }}>
-    <button onClick={() => ws.setPublishOpen(true)}>Open Publish</button>
+  const current = useWorkspace();
+  useLayoutEffect(() => { ws = current; }, [current]);
+  return <WorkspaceContext value={{ ...current, publicationReviewer: reviewerDefault }}>
+    <button onClick={() => current.setPublishOpen(true)}>Open Publish</button>
     <PublishDialog />
   </WorkspaceContext>;
 }

@@ -2,27 +2,33 @@ import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 
 import { parse as parseJsonc, type ParseError, printParseErrorCode } from "jsonc-parser";
-import { Schema } from "effect";
+import { Predicate, Schema } from "effect";
 
 import { type ContentDigest, ProfileId } from "../domain/brand.ts";
 import { configPathIssue, configPathsOverlap } from "../domain/config-path.ts";
 import { AuthoredVerificationInputSchema } from "../domain/profile.ts";
-import { AgentInstallBounds, ConfigValue, LoginRequirement, ToolRecipeRef } from "../domain/resource.ts";
+import { AgentInstallBounds, ConfigValue, EnvironmentName, LoginRequirement, Platform, StoredSecretBinding, ToolEnvironment, ToolRecipeRef } from "../domain/resource.ts";
+import { isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
 import { canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
+import { isConfigScalar } from "../synchronization/config-value.ts";
 import { parseMarkdownDocument } from "./frontmatter.ts";
 import { NativePluginManifest, nativePluginDigest, nativePluginIssue, type NativePlugin } from "./native-plugin.ts";
 import { ShieldPolicy } from "./shield.ts";
+import { isMcpProxyUpstream, usesSharedSecret } from "./mcp-launcher.ts";
+import type { McpDiagnosticInput } from "./mcp-diagnostics.ts";
 import {
   APPEND_LOCAL_CATEGORIES,
   CAPABILITIES,
   HOOK_EVENTS,
   SURFACE_CATEGORIES,
   TARGET_IDS,
+  preservedMcpHarnesses,
   type AgentDocument,
   type CanonicalModel,
   type CommandDocument,
   type FolderResource,
+  type FolderResourceTarget,
   type HarnessSettings,
   type Hook,
   type McpServer,
@@ -53,22 +59,16 @@ export class CanonicalFolderError extends TaggedError<CanonicalFolderError>()(
   { path: Schema.String, message: Schema.String },
 ) {}
 
-/** A `local/` item collides with a published one; the operator must choose. */
-export class LocalItemCollisionError extends TaggedError<LocalItemCollisionError>()(
-  "LocalItemCollisionError",
-  { path: Schema.String, message: Schema.String },
-) {}
+
 
 const namePattern = /^[A-Za-z0-9][A-Za-z0-9_-]*$/u;
 const identifier = Schema.String.check(
   Schema.isPattern(namePattern, { expected: "letters, digits, '-' or '_'" }),
 );
-const environmentName = Schema.String.check(
-  Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/u, { expected: "an environment variable name" }),
-);
 const SecretValueInput = Schema.Union([
   Schema.String,
-  Schema.Struct({ fromEnv: environmentName, default: Schema.optional(Schema.String) }),
+  Schema.Struct({ fromEnv: EnvironmentName, default: Schema.optional(Schema.String) }),
+  StoredSecretBinding,
 ]);
 const SecretMap = Schema.Record(Schema.String, SecretValueInput);
 const ToolList = Schema.Array(Schema.NonEmptyString);
@@ -88,6 +88,7 @@ const toolReference = Schema.String.check(
 
 const McpCommon = {
   enabled: Schema.optional(Schema.Boolean),
+  harnesses: Schema.optional(Schema.NonEmptyArray(Schema.Literals(TARGET_IDS))),
   timeoutMs: Schema.optional(positiveInteger),
   enabledTools: Schema.optional(ToolList),
   disabledTools: Schema.optional(ToolList),
@@ -108,8 +109,17 @@ const McpServerInput = Schema.Union([
     transport: Schema.Literals(["streamable-http", "sse"]),
     url: Schema.NonEmptyString,
     headers: Schema.optional(SecretMap),
+    proxy: Schema.optional(Schema.Literal(true)),
     ...McpCommon,
-  }),
+  }).check(Schema.makeFilter((server) => {
+    if (!server.proxy) return undefined;
+    if (server.transport !== "streamable-http" || !usesSharedSecret({ ...server, headers: server.headers ?? {} })) {
+      return { path: ["proxy"], issue: "requires Streamable HTTP with a fromSecret header" };
+    }
+    return !isMcpProxyUpstream(server.url)
+      ? { path: ["url"], issue: "the proxy requires an HTTPS URL or a loopback HTTP URL without userinfo or a fragment" }
+      : undefined;
+  })),
 ]);
 const McpMap = Schema.Record(identifier, McpServerInput);
 
@@ -137,6 +147,7 @@ const SettingsMap = Schema.Record(Schema.String, Schema.Record(Schema.String, Co
 const ToolInput = Schema.Struct({
   executable: Schema.NonEmptyString,
   recipes: Schema.Array(ToolRecipeRef),
+  env: Schema.optional(ToolEnvironment),
   login: Schema.optional(LoginRequirement),
   agentInstall: Schema.optional(AgentInstallBounds),
   verify: Schema.optional(AuthoredVerificationInputSchema),
@@ -148,66 +159,26 @@ const ScheduleInput = Schema.String.check(Schema.isPattern(
   { expected: "daily@HH:mm or weekly:Mon,Thu@HH:mm" },
 ));
 
-/** Categories `local/` may add to, named by `local.allow`. */
+/** Categories `local/` may hold; local items always apply and shadow published items of the same name. */
 export const LOCAL_CATEGORIES = ["instructions", "rules", "skills", "plugins", "agents", "commands", "mcp", "settings"] as const;
 type LocalCategory = (typeof LOCAL_CATEGORIES)[number];
 
-const LocalAllow = Schema.Struct({
-  allow: Schema.optional(Schema.Array(Schema.Literals(LOCAL_CATEGORIES))),
+const LocalConfig = Schema.Struct({
   /** Harness outputs whose machine-owned content survives every sync; see model `appendLocal`. */
   appendLocal: Schema.optional(Schema.Array(Schema.Literals(APPEND_LOCAL_CATEGORIES))),
 });
 
-/** Categories a Local Overlay can name: an item `local/` holds under a published item's name. */
-export const OVERLAY_CATEGORIES = ["rules", "skills", "plugins", "agents", "commands", "mcp", "settings"] as const;
-
-/**
- * One `overlays` entry in `local/local.jsonc`:
- *
- * - an item, `<category>/<name>` (for `settings` the name is a harness id):
- *   this machine's `local/` item of that name replaces the published one;
- * - a key claim, `settings/<harness>#<key path>`: Canonfig never writes,
- *   removes or checks that key in the harness's settings file on this
- *   machine, and keeps every other key it owns there. The `#` form is the
- *   one takeover already uses for a single key (`config#model`), and the
- *   settings file is the one surface the folder authors keys into.
- */
-export type OverlayEntry =
-  | { readonly kind: "item"; readonly item: string }
-  | { readonly kind: "claim"; readonly item: string; readonly harness: TargetId; readonly key: string };
-
-const overlayItemPattern = new RegExp(`^(?:${OVERLAY_CATEGORIES.join("|")})/([A-Za-z0-9][A-Za-z0-9_-]*)$`, "u");
-const keyClaimPattern = /^settings\/([A-Za-z0-9][A-Za-z0-9_-]*)#(.+)$/su;
-
-/** One `overlays` entry, or why it is invalid. */
-export type ParsedOverlay = OverlayEntry | { readonly kind: "invalid"; readonly reason: string };
-
-/** Parse one `overlays` entry; the CLI and the loader both read entries through it. */
-export const parseOverlay = (entry: string): ParsedOverlay => {
-  const invalid = (reason: string) => ({ kind: "invalid", reason }) as const;
-  const claim = keyClaimPattern.exec(entry);
-  if (claim !== null) {
-    const harness = TARGET_IDS.find((candidate) => candidate === claim[1]);
-    if (harness === undefined) return invalid(`overlay ${entry} names unknown harness ${claim[1]!}`);
-    const issue = configPathIssue(claim[2]!);
-    return issue === undefined ? { kind: "claim", item: entry, harness, key: claim[2]! } : invalid(`overlay ${entry}: ${issue}`);
-  }
-  const item = overlayItemPattern.exec(entry);
-  if (item === null) {
-    return invalid(`invalid overlay ${entry}: expected rules|skills|plugins|agents|commands|mcp/<name>, settings/<harness>, or settings/<harness>#<key>`);
-  }
-  if (entry.startsWith("settings/") && !TARGET_IDS.some((candidate) => candidate === item[1])) {
-    return invalid(`overlay ${entry} names unknown harness ${item[1]!}`);
-  }
-  return { kind: "item", item: entry };
-};
-
 /** A home-relative path segment list: no empty, `.` or `..` segment, no backslash or NUL. */
 const relativeSegments = /^(?:[^/\\\0]+\/)*[^/\\\0]+$/u;
-const ResourceTarget = Schema.String.check(Schema.isPattern(
+const ResourcePath = Schema.String.check(Schema.isPattern(
   new RegExp(`^~/${relativeSegments.source.slice(1)}`, "u"),
   { expected: "a path under the home directory, written ~/..." },
 ));
+const ResourceTarget = Schema.Union([
+  ResourcePath,
+  Schema.Struct({ linux: Schema.optional(ResourcePath), macos: Schema.optional(ResourcePath), windows: Schema.optional(ResourcePath) })
+    .check(Schema.makeFilter((targets) => Object.keys(targets).length > 0 || "Expected at least one platform target")),
+]);
 const ResourceSource = Schema.String.check(Schema.isPattern(
   new RegExp(`^files/${relativeSegments.source.slice(1)}`, "u"),
   { expected: "a path under files/, for example files/gitconfig" },
@@ -241,7 +212,7 @@ const CanonfigJsonc = Schema.Struct({
   credentials: Schema.optional(Schema.Record(identifier, Schema.Struct({ reference: Schema.NonEmptyString }))),
   groups: Schema.optional(Schema.Record(identifier, Schema.Array(itemReference))),
   scheduleDefault: Schema.optional(ScheduleInput),
-  local: Schema.optional(LocalAllow),
+  local: Schema.optional(LocalConfig),
   resources: Schema.optional(Schema.Record(identifier, ResourceInput)),
 });
 
@@ -252,20 +223,22 @@ export type FolderHook = Schema.Schema.Type<typeof HookInput>;
 export type FolderTool = Schema.Schema.Type<typeof ToolInput>;
 
 export const keptLocalSkillName = /^[a-z0-9][a-z0-9-]*$/u;
+const LocalExclusions = Schema.Struct({
+  /** Harnesses this machine never projects, even when listed. */
+  harnesses: Schema.optional(Schema.Array(Schema.Literals(TARGET_IDS))),
+  /** Authored resources this machine never projects; `restore` adds the ones it gives back. */
+  resources: Schema.optional(Schema.Array(identifier)),
+  /** Native Plugins this machine declines, without editing the Source's mirror. */
+  plugins: Schema.optional(Schema.Array(identifier)),
+  /** Skill names this machine leaves local in every projected skill directory. */
+  skills: Schema.optional(Schema.Array(Schema.String.check(Schema.isPattern(keptLocalSkillName)))),
+  /** Leave selected harnesses' native MCP configuration outside projection. */
+  mcp: Schema.optional(Schema.Union([Schema.Boolean, Schema.NonEmptyArray(Schema.Literals(TARGET_IDS))])),
+});
 const LocalJsonc = Schema.Struct({
   mcp: Schema.optional(McpMap),
   settings: Schema.optional(SettingsMap),
-  excludeHarnesses: Schema.optional(Schema.Array(Schema.Literals(TARGET_IDS))),
-  /** Authored resources this machine never projects; `restore` adds the ones it gives back. */
-  excludeResources: Schema.optional(Schema.Array(identifier)),
-  /** Native Plugins this machine declines, without editing the Source's mirror. */
-  excludePlugins: Schema.optional(Schema.Array(identifier)),
-  /** Skill names this machine leaves local in every projected skill directory. */
-  excludeSkills: Schema.optional(Schema.Array(Schema.String.check(Schema.isPattern(keptLocalSkillName)))),
-  /** Leave this machine's native MCP configuration outside projection. */
-  preserveMcp: Schema.optional(Schema.Boolean),
-  /** Local Overlays and key claims; `parseOverlay` reads each entry. */
-  overlays: Schema.optional(Schema.Array(Schema.String)),
+  exclusions: Schema.optional(LocalExclusions),
   backups: Schema.optional(Schema.Boolean),
   shield: Schema.optional(ShieldPolicy),
 });
@@ -290,10 +263,11 @@ const SkillFrontmatter = Schema.Struct({
   description: Schema.NonEmptyString,
 });
 
-/** A key claim: this machine owns `key` in `harness`'s settings file. */
-export interface KeyClaim {
-  readonly harness: TargetId;
-  readonly key: string;
+/** One published item or setting shadowed by this machine's `local/` folder. */
+export interface ShadowedLocalItem {
+  readonly category: Exclude<LocalCategory, "instructions">;
+  readonly item: string;
+  readonly detail: string;
 }
 
 /** Machine-local policy from `local/local.jsonc`. */
@@ -305,29 +279,11 @@ export interface LocalPolicy {
   /** Skill names this machine never projects, checks, or removes. */
   readonly excludeSkills: ReadonlyArray<string>;
   /** Native MCP settings remain machine-owned, including unrepresentable options. */
-  readonly preserveMcp: boolean;
-  /** Settings keys this machine owns; projection neither writes nor checks them. */
-  readonly claims: ReadonlyArray<KeyClaim>;
+  readonly preserveMcp: ReadonlySet<TargetId>;
   /** False turns takeover snapshots off on this machine. */
   readonly backups: boolean;
   readonly shield?: ShieldPolicy | undefined;
 }
-
-/**
- * One `overlays` entry as `canonfig overlay list` reports it: an item overlay
- * with what it finds (a `local/` item, a published item, or both), or a key
- * claim. Whether a claim covers a key Canonfig writes shows in the plan.
- */
-export type OverlayStatus =
-  | {
-    readonly kind: "item";
-    readonly item: string;
-    /** `local/` holds an admitted item of that name. */
-    readonly local: boolean;
-    /** The folder (or the mirror) publishes an item of that name. */
-    readonly published: boolean;
-  }
-  | { readonly kind: "claim"; readonly item: string; readonly harness: TargetId; readonly key: string };
 
 export interface LoadedFolder {
   readonly model: CanonicalModel;
@@ -336,9 +292,10 @@ export interface LoadedFolder {
   readonly local: LocalPolicy;
   /** Digest of the model, the identity a local run records as its origin. */
   readonly digest: ContentDigest;
-  /** Local items `local.allow` does not admit; reported, never projected. */
-  readonly ignoredLocal: ReadonlyArray<string>;
-  readonly overlays: ReadonlyArray<OverlayStatus>;
+  /** Published items or setting keys shadowed by this machine's `local/` items. */
+  readonly shadowed: ReadonlyArray<ShadowedLocalItem>;
+  /** Raw published/local MCP and tool declarations for non-blocking MCP diagnostics. */
+  readonly mcpDiagnostics: McpDiagnosticInput;
 }
 
 /** An authored file: its bytes and whether its owner may execute it. */
@@ -368,7 +325,10 @@ interface FolderSource {
    */
   readonly executable: (path: string) => Promise<boolean | undefined>;
   /** A directory's entries sorted by name, or none when it is absent. */
-  readonly entries: (directory: string) => Promise<ReadonlyArray<{ readonly name: string; readonly directory: boolean }>>;
+  readonly entries: (directory: string) => Promise<ReadonlyArray<{
+    readonly name: string;
+    readonly kind: "directory" | "regular" | "special";
+  }>>;
 }
 
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message });
@@ -440,11 +400,11 @@ const diskSource = (folder: string): FolderSource => {
       if (!found.isDirectory()) throw failure(directory, "is not a directory");
       await insideFolder(directory);
       const entries = await readdir(directory, { withFileTypes: true });
-      return entries.map((entry) => ({ name: entry.name, directory: entry.isDirectory(), link: entry.isSymbolicLink() }))
-        .map((entry) => {
-          if (entry.link) throw failure(join(directory, entry.name), "is a link; links are not authoring input");
-          return { name: entry.name, directory: entry.directory };
-        })
+      return entries.map((entry) => {
+        if (entry.isSymbolicLink()) throw failure(join(directory, entry.name), "is a link; links are not authoring input");
+        const kind = entry.isDirectory() ? "directory" : entry.isFile() ? "regular" : "special";
+        return { name: entry.name, kind } as const;
+      })
         .sort(byName);
     },
   };
@@ -476,7 +436,9 @@ const mirrorSource = (folder: string, files: ReadonlyMap<string, FolderFile>, in
         const [name, ...rest] = path.slice(prefix.length + 1).split("/");
         children.set(name!, (children.get(name!) ?? false) || rest.length > 0);
       }
-      return Promise.resolve([...children].map(([name, directory]) => ({ name, directory })).sort(byName));
+      return Promise.resolve([...children].map(([name, directory]) => ({
+        name, kind: directory ? "directory" as const : "regular" as const,
+      })).sort(byName));
     },
   };
 };
@@ -532,11 +494,13 @@ const loadDocuments = async <S extends Schema.Decoder<unknown>>(
   source: FolderSource,
   directory: string,
   schema: S,
+  ignoreArtifacts = false,
 ) => {
   const documents: Array<{ readonly id: string; readonly path: string; readonly data: S["Type"]; readonly content: string }> = [];
   for (const entry of await source.entries(directory)) {
+    if (ignoreArtifacts && isRuntimeArtifact(entry.name, entry.kind)) continue;
     const path = join(directory, entry.name);
-    if (entry.directory || !entry.name.endsWith(".md")) throw failure(path, "only <id>.md documents belong here");
+    if (entry.kind === "directory" || !entry.name.endsWith(".md")) throw failure(path, "only <id>.md documents belong here");
     const id = documentId(path, entry.name);
     const text = (await readText(source, path))!;
     let parsed;
@@ -561,7 +525,7 @@ const loadRules = async (source: FolderSource, directory: string): Promise<Reado
   }));
 
 const loadAgents = async (source: FolderSource, directory: string): Promise<ReadonlyArray<AgentDocument>> =>
-  (await loadDocuments(source, directory, AgentFrontmatter)).map((document) => ({
+  (await loadDocuments(source, directory, AgentFrontmatter, true)).map((document) => ({
     id: document.id,
     description: document.data.description,
     model: document.data.model ?? "inherit",
@@ -579,13 +543,14 @@ const loadCommands = async (source: FolderSource, directory: string): Promise<Re
   }));
 
 /** Regular files beneath a directory, relative with forward slashes, unread. */
-const listFiles = async (source: FolderSource, directory: string, prefix = ""): Promise<Array<ListedFile>> => {
+const listFiles = async (source: FolderSource, directory: string, ignoreArtifacts: boolean, prefix = ""): Promise<Array<ListedFile>> => {
   const files: Array<ListedFile> = [];
   for (const entry of await source.entries(directory)) {
+    if (ignoreArtifacts && isRuntimeArtifact(entry.name, entry.kind)) continue;
     const path = join(directory, entry.name);
     const relativePath = `${prefix}${entry.name}`;
-    if (entry.directory) {
-      files.push(...await listFiles(source, path, `${relativePath}/`));
+    if (entry.kind === "directory") {
+      files.push(...await listFiles(source, path, ignoreArtifacts, `${relativePath}/`));
       continue;
     }
     const executable = await source.executable(path);
@@ -597,7 +562,7 @@ const listFiles = async (source: FolderSource, directory: string, prefix = ""): 
 /** Regular files beneath a directory with their bytes, for projection. */
 const loadFiles = async (source: FolderSource, directory: string): Promise<Array<SkillFile>> => {
   const files: Array<SkillFile> = [];
-  for (const listed of await listFiles(source, directory)) {
+  for (const listed of await listFiles(source, directory, true)) {
     const file = await source.file(join(directory, ...listed.path.split("/")));
     if (file !== undefined) files.push({ path: listed.path, content: file.content, executable: file.executable });
   }
@@ -614,8 +579,9 @@ const loadSkills = async <File>(
 ): Promise<ReadonlyArray<LoadedSkill<File>>> => {
   const skills: Array<LoadedSkill<File>> = [];
   for (const entry of await source.entries(directory)) {
+    if (isRuntimeArtifact(entry.name, entry.kind)) continue;
     const path = join(directory, entry.name);
-    if (!entry.directory) throw failure(path, "every entry of skills/ is a skill directory");
+    if (entry.kind !== "directory") throw failure(path, "every entry of skills/ is a skill directory");
     if (!/^[a-z0-9][a-z0-9-]*$/u.test(entry.name)) {
       throw failure(path, "skill directory names are lowercase letters, digits and '-'");
     }
@@ -651,7 +617,7 @@ const loadPlugins = async (source: FolderSource, directory: string): Promise<Rea
   const plugins: Array<NativePlugin> = [];
   for (const entry of await source.entries(directory)) {
     const path = join(directory, entry.name);
-    if (!entry.directory || !/^[a-z0-9][a-z0-9-]*$/u.test(entry.name)) {
+    if (entry.kind !== "directory" || !/^[a-z0-9][a-z0-9-]*$/u.test(entry.name)) {
       throw failure(path, "every plugin must be a directory named with lowercase letters, digits and '-'");
     }
     const manifestPath = join(path, "plugin.jsonc");
@@ -671,26 +637,31 @@ const loadPlugins = async (source: FolderSource, directory: string): Promise<Rea
   return plugins;
 };
 
-const mcpServer = (input: FolderMcpServer): McpServer =>
-  input.transport === "stdio"
+const mcpServer = (input: FolderMcpServer): McpServer => {
+  const common = {
+    harnesses: input.harnesses && [...new Set(input.harnesses)].sort(),
+    requires: input.requires,
+    timeoutMs: input.timeoutMs,
+    enabledTools: input.enabledTools,
+    disabledTools: input.disabledTools,
+  };
+  return input.transport === "stdio"
     ? {
+      ...common,
       transport: "stdio",
       command: input.command,
       args: input.args ?? [],
       cwd: input.cwd,
       env: input.env ?? {},
-      timeoutMs: input.timeoutMs,
-      enabledTools: input.enabledTools,
-      disabledTools: input.disabledTools,
     }
     : {
+      ...common,
       transport: input.transport,
       url: input.url,
       headers: input.headers ?? {},
-      timeoutMs: input.timeoutMs,
-      enabledTools: input.enabledTools,
-      disabledTools: input.disabledTools,
+      proxy: input.proxy,
     };
+};
 
 /**
  * The script a hook runs from the folder's `hooks/` directory, relative to
@@ -780,6 +751,46 @@ const checkedKeys = (
   return entries.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
 };
 
+const isConfigArray = (value: ConfigValue): value is ReadonlyArray<ConfigValue> => Array.isArray(value);
+const isStoredSecret = Schema.is(StoredSecretBinding);
+
+/**
+ * A config resource value may hold `{ "fromSecret": "<name>" }` anywhere a
+ * string fits; projection replaces it with this machine's stored secret. An
+ * object that names `fromSecret` beside other fields, or a name the secret
+ * store cannot hold, would otherwise be written into the file as it is.
+ */
+const checkSecretReferences = (value: ConfigValue, label: string, path: string): void => {
+  if (isConfigScalar(value)) return;
+  if (!isConfigArray(value) && "fromSecret" in value) {
+    if (Object.keys(value).length === 1 && isStoredSecret(value)) return;
+    throw failure(path, `${label}: write a shared secret as { "fromSecret": "<name>" } with nothing beside it; a name starts with a letter or digit and holds letters, digits, '.', '_', ':' or '-'`);
+  }
+  for (const entry of isConfigArray(value) ? value : Object.values(value)) checkSecretReferences(entry, label, path);
+};
+
+/** The secret names a config resource value references, in document order. */
+export const storedSecretNames = (value: ConfigValue): ReadonlyArray<string> =>
+  isConfigScalar(value)
+    ? []
+    : isStoredSecret(value)
+    ? [value.fromSecret]
+    : (isConfigArray(value) ? value : Object.values(value)).flatMap(storedSecretNames);
+
+/**
+ * A config resource value with each `{ "fromSecret": name }` replaced by
+ * `replace(name)`. The loader has refused every other object naming
+ * `fromSecret`, so a match is always a whole reference.
+ */
+export const mapStoredSecrets = (value: ConfigValue, replace: (name: string) => ConfigValue): ConfigValue =>
+  isConfigScalar(value)
+    ? value
+    : isStoredSecret(value)
+    ? replace(value.fromSecret)
+    : isConfigArray(value)
+    ? value.map((entry) => mapStoredSecrets(entry, replace))
+    : Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, mapStoredSecrets(entry, replace)]));
+
 const settingsFor = (
   input: Readonly<Record<string, Readonly<Record<string, ConfigValue>>>> | undefined,
   path: string,
@@ -793,60 +804,57 @@ const settingsFor = (
   return settings;
 };
 
-type OverlayCategory = (typeof OVERLAY_CATEGORIES)[number];
+type ShadowCategory = Exclude<LocalCategory, "instructions">;
 
 /**
- * Adds local items by name. A name already published is Human Action
- * Required unless a Local Overlay names it: then this machine's item
- * replaces the published one.
+ * Adds local items by name. When a local item shares a published item's name,
+ * the local item automatically wins on this machine and records a shadowing
+ * notice so plans make the override visible.
  */
 const addLocal = <Item>(
   published: ReadonlyArray<Item>,
   local: ReadonlyArray<Item>,
   name: (item: Item) => string,
-  category: OverlayCategory,
+  category: ShadowCategory,
   label: string,
-  path: string,
-  overlays: ReadonlySet<string>,
+  shadowed: Array<ShadowedLocalItem>,
 ): ReadonlyArray<Item> => {
   const localNames = new Set(local.map(name));
   const replaced = new Set<string>();
   for (const item of published) {
-    if (!localNames.has(name(item))) continue;
-    if (!overlays.has(`${category}/${name(item)}`)) {
-      throw new LocalItemCollisionError({
-        path,
-        message: `local ${label} ${name(item)} has the same name as a published one; rename or remove one of them, or let yours replace it on this machine with 'canonfig overlay set ${category}/${name(item)}'`,
-      });
-    }
-    replaced.add(name(item));
+    const itemName = name(item);
+    if (!localNames.has(itemName)) continue;
+    replaced.add(itemName);
+    shadowed.push({
+      category,
+      item: `${category}/${itemName}`,
+      detail: `local ${label} ${itemName} overrides published ${label} ${itemName} on this machine`,
+    });
   }
   return [...published.filter((item) => !replaced.has(name(item))), ...local];
 };
 
 /**
- * Adds local settings keys. A key that overlaps a published one is Human
- * Action Required unless `settings/<harness>` is a Local Overlay: then the
- * local key replaces every published key it overlaps, and the other
- * published keys stay.
+ * Adds local settings keys. Any local key overlapping a published key replaces
+ * the overlapped published key(s) on this machine and records a shadowing
+ * notice, leaving unrelated published keys intact.
  */
 const mergeLocalSettings = (
   published: HarnessSettings,
   local: HarnessSettings,
-  path: string,
-  overlays: ReadonlySet<string>,
+  shadowed: Array<ShadowedLocalItem>,
 ): HarnessSettings =>
   Object.fromEntries(TARGET_IDS.flatMap((harness) => {
     const localKeys = local[harness] ?? [];
-    const overlaid = overlays.has(`settings/${harness}`);
     const kept = (published[harness] ?? []).filter((entry) => {
       const collision = localKeys.find((other) => configPathsOverlap(entry.path, other.path));
       if (collision === undefined) return true;
-      if (overlaid) return false;
-      throw new LocalItemCollisionError({
-        path,
-        message: `local setting ${harness} ${collision.path} overlaps published setting ${entry.path}; remove one of them, or let yours replace it on this machine with 'canonfig overlay set settings/${harness}'`,
+      shadowed.push({
+        category: "settings",
+        item: `settings/${harness}`,
+        detail: `local setting ${harness} ${collision.path} overrides published setting ${entry.path} on this machine`,
       });
+      return false;
     });
     const entries = [...kept, ...localKeys]
       .sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
@@ -871,7 +879,7 @@ const modelDigest = (model: CanonicalModel, local: LocalPolicy): ContentDigest =
       ? { ...resource, files: resource.files.map(fileIdentity) }
       : resource
   );
-  const value = JSON.parse(JSON.stringify({ ...model, skills, plugins, resources, local }));
+  const value = JSON.parse(JSON.stringify({ ...model, skills, plugins, resources, local: { ...local, preserveMcp: [...local.preserveMcp] } }));
   return sha256Hex(canonicalJson(value));
 };
 
@@ -893,7 +901,40 @@ export const readHarnessSelection = async (folder: string): Promise<HarnessSelec
   const local = await readJsonc(source, join(folder, "local", "local.jsonc"), LocalJsonc);
   return {
     listed: config === undefined ? undefined : [...new Set(config.harnesses)],
-    excluded: local?.excludeHarnesses ?? [],
+    excluded: local?.exclusions?.harnesses ?? [],
+  };
+};
+
+/**
+ * Read only `canonfig.jsonc` and `local/local.jsonc` for MCP diagnostics
+ * (`canonfig doctor`), without loading rules, skills, agents, commands,
+ * hooks, or files. Returns undefined when neither file exists yet.
+ */
+export const readMcpDiagnosticInput = async (folder: string): Promise<McpDiagnosticInput | undefined> => {
+  const source = diskSource(folder);
+  const config = await readJsonc(source, join(folder, "canonfig.jsonc"), CanonfigJsonc);
+  const local = await readJsonc(source, join(folder, "local", "local.jsonc"), LocalJsonc);
+  if (config === undefined && local === undefined) return undefined;
+
+  const publishedMcp = config?.mcp ?? {};
+  const localMcp = local?.mcp ?? {};
+
+  const merged = new Map<string, FolderMcpServer>(Object.entries(publishedMcp));
+  for (const [name, server] of Object.entries(localMcp)) merged.set(name, server);
+  const effectiveMcp = [...merged.entries()]
+    .filter(([, server]) => server.enabled !== false)
+    .map(([name, server]) => [name, mcpServer(server)] as const)
+    .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+
+  const excluded = new Set(local?.exclusions?.harnesses ?? []);
+  const harnesses = [...new Set(config?.harnesses ?? [])].filter((harness) => !excluded.has(harness));
+  return {
+    harnesses,
+    preserveMcp: preservedMcpHarnesses(local?.exclusions?.mcp),
+    publishedMcp,
+    localMcp,
+    effectiveMcp,
+    tools: config?.tools ?? {},
   };
 };
 
@@ -908,8 +949,8 @@ export const decodeFolderConfig = (path: string, text: string): FolderConfig => 
 export const decodeLocalConfig = (path: string, text: string): typeof LocalJsonc.Type => decodeJsonc(path, text, LocalJsonc);
 
 /** Every regular file under one of the folder's directories, relative to it, `/`-separated, unread. */
-export const listFolderFiles = (folder: string, directory: string): Promise<ReadonlyArray<ListedFile>> =>
-  listFiles(diskSource(folder), join(folder, directory));
+export const listFolderFiles = (folder: string, directory: string, files?: ReadonlyMap<string, FolderFile>, ignoreArtifacts = false): Promise<ReadonlyArray<ListedFile>> =>
+  listFiles(files === undefined ? diskSource(folder) : mirrorSource(folder, files, true), join(folder, directory), ignoreArtifacts);
 
 /** The authoring allowlist: the only top-level entries of `~/.canonfig/` that are published or mirrored. */
 export const AUTHORING_ENTRIES = ["canonfig.jsonc", "AGENTS.md", "rules", "skills", "plugins", "agents", "commands", "hooks", "files"] as const;
@@ -973,7 +1014,7 @@ interface FileReader<File> {
 }
 
 const listing: FileReader<ListedFile> = {
-  tree: listFiles,
+  tree: (source, directory) => listFiles(source, directory, true),
   file: async (source, path) => {
     const executable = await source.executable(path);
     return executable === undefined ? undefined : { path: basename(path), executable };
@@ -1000,6 +1041,25 @@ const targetsOverlap = (left: string, right: string) => {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 };
 
+export const resourceTargetFor = (target: FolderResourceTarget, platform: Platform): string | undefined =>
+  Predicate.isString(target) ? target : target[platform];
+
+const validateResourceTargets = (
+  id: string, authoredTarget: FolderResourceTarget, resources: ReadonlyArray<Pick<FolderResource, "id" | "target">>, path: string,
+): void => {
+  for (const platform of Platform.literals) {
+    const target = resourceTargetFor(authoredTarget, platform);
+    if (target === undefined) continue;
+    if (target.slice(2).split("/").some(dotSegment)) throw failure(path, `resources.${id}.target ${target} has a . or .. segment`);
+    for (const other of resources) {
+      const existing = resourceTargetFor(other.target, platform);
+      if (existing !== undefined && targetsOverlap(existing, target)) {
+        throw failure(path, `resources.${id}.target ${target} overlaps resources.${other.id}.target ${existing} on ${platform}`);
+      }
+    }
+  }
+};
+
 /**
  * `resources.<id>`: each target is a home-relative path with no `.` or `..`
  * segment, no two targets overlap, and every file source exists under
@@ -1014,11 +1074,11 @@ const loadResources = async <File extends { readonly executable: boolean }>(
   const resources: Array<FolderResource<File>> = [];
   for (const [id, input] of Object.entries(inputs ?? {}).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)) {
     const label = `resources.${id}`;
-    if (input.target.slice(2).split("/").some(dotSegment)) throw failure(path, `${label}.target ${input.target} has a . or .. segment`);
-    const overlap = resources.find((other) => targetsOverlap(other.target, input.target));
-    if (overlap !== undefined) throw failure(path, `${label}.target ${input.target} overlaps resources.${overlap.id}.target ${overlap.target}`);
+    validateResourceTargets(id, input.target, resources, path);
     if (input.kind === "config") {
-      resources.push({ id, kind: "config", target: input.target, format: input.format, keys: checkedKeys(input.keys, label, path) });
+      const keys = checkedKeys(input.keys, label, path);
+      for (const key of keys) checkSecretReferences(key.value, `${label} key ${key.path}`, path);
+      resources.push({ id, kind: "config", target: input.target, format: input.format, keys });
       continue;
     }
     if (input.source.split("/").some(dotSegment)) throw failure(path, `${label}.source ${input.source} has a . or .. segment`);
@@ -1040,16 +1100,22 @@ const loadResources = async <File extends { readonly executable: boolean }>(
   return resources;
 };
 
+const requireFolderConfig = async (source: FolderSource) => {
+  const configPath = join(source.folder, "canonfig.jsonc");
+  const config = await readJsonc(source, configPath, CanonfigJsonc);
+  if (config === undefined) {
+    throw failure(configPath, "does not exist; scaffold the folder with 'canonfig setup plan --role source', or enroll this machine as a follower");
+  }
+  return config;
+};
+
 const loadAuthored = async <File extends { readonly executable: boolean }>(
   source: FolderSource,
   reader: FileReader<File>,
 ): Promise<AuthoredFolder<File>> => {
   const folder = source.folder;
   const configPath = join(folder, "canonfig.jsonc");
-  const config = await readJsonc(source, configPath, CanonfigJsonc);
-  if (config === undefined) {
-    throw failure(configPath, "does not exist; scaffold the folder with 'canonfig setup plan --role source', or enroll this machine as a follower");
-  }
+  const config = await requireFolderConfig(source);
   return {
     config,
     instructions: await readText(source, join(folder, "AGENTS.md")),
@@ -1065,8 +1131,8 @@ const loadAuthored = async <File extends { readonly executable: boolean }>(
 };
 
 /** Load and check the folder's authored items, ignoring `local/`, with skill and resource files listed but unread. */
-export const loadAuthoredFolder = (folder: string): Promise<AuthoredFolder<ListedFile>> =>
-  loadAuthored(diskSource(folder), listing);
+export const loadAuthoredFolder = (folder: string, files?: ReadonlyMap<string, FolderFile>): Promise<AuthoredFolder<ListedFile>> =>
+  loadAuthored(files === undefined ? diskSource(folder) : mirrorSource(folder, files, true), listing);
 
 /** Instructions followed by this machine's own: `local/AGENTS.md` after the published text. */
 const withLocalInstructions = (published: string | undefined, local: string | undefined): string | undefined => {
@@ -1088,112 +1154,135 @@ export const loadCanonicalFolder = async (
 export const loadCanonicalFiles = (folder: string, files: ReadonlyMap<string, FolderFile>): Promise<LoadedFolder> =>
   loadFolderSource(mirrorSource(folder, files, true));
 
+const loadLocalFolder = async (source: FolderSource) => {
+  const folder = source.folder;
+  const localPath = join(folder, "local", "local.jsonc");
+  const localConfig = (await readJsonc(source, localPath, LocalJsonc)) ?? {};
+  const localDirectory = join(folder, "local");
+  const shadowed: Array<ShadowedLocalItem> = [];
+
+  const mergeItems = async <Item>(
+    category: ShadowCategory,
+    label: string,
+    published: ReadonlyArray<Item>,
+    name: (item: Item) => string,
+    load: (directory: string) => Promise<ReadonlyArray<Item>>,
+  ) => {
+    const local = await load(join(localDirectory, category));
+    return { local, effective: addLocal(published, local, name, category, label, shadowed) };
+  };
+  return { localPath, localDirectory, localConfig, shadowed, mergeItems };
+};
+
+const effectiveMcp = (
+  config: FolderConfig,
+  { localConfig, shadowed }: Awaited<ReturnType<typeof loadLocalFolder>>,
+) => {
+  const published = Object.entries(config.mcp ?? {});
+  const local = Object.entries(localConfig.mcp ?? {});
+  const servers = addLocal(published, local, ([name]) => name, "mcp", "MCP server", shadowed);
+  return { published, local, servers };
+};
+
+/** A proxy request uses the same local override rules as projection, without loading unrelated files. */
+export const loadMcpServer = async (folder: string, name: string): Promise<McpServer | undefined> => {
+  const source = diskSource(folder);
+  const configPath = join(folder, "canonfig.jsonc");
+  const localPath = join(folder, "local", "local.jsonc");
+  const stamp = async (path: string) => {
+    try {
+      const file = await lstat(path, { bigint: true });
+      return `${file.dev}:${file.ino}:${file.ctimeNs}:${file.mtimeNs}:${file.size}`;
+    } catch (error) {
+      if (error instanceof Error && isMissing(error)) return "";
+      throw error;
+    }
+  };
+  const stamps = () => Promise.all([stamp(configPath), stamp(localPath)]).then((files) => files.join("|"));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = await stamps();
+    try {
+      const config = await requireFolderConfig(source);
+      const localFolder = await loadLocalFolder(source);
+      const { servers } = effectiveMcp(config, localFolder);
+      const server = servers.find(([candidate]) => candidate === name)?.[1];
+      if (before === await stamps()) return server === undefined || server.enabled === false ? undefined : mcpServer(server);
+    } catch (error) {
+      if (before === await stamps()) throw error;
+    }
+  }
+  throw failure(configPath, "MCP configuration changed while it was read. Retry the request.");
+};
+
+export interface FolderSkillNames {
+  readonly items: ReadonlyArray<{
+    readonly category: "skills" | "commands";
+    readonly name: string;
+    readonly path: string;
+  }>;
+  readonly excluded: ReadonlySet<string>;
+}
+
+/** Read the effective skill namespace for import, including before a folder is scaffolded. */
+export const readFolderSkillNames = async (folder: string): Promise<FolderSkillNames> => {
+  const source = diskSource(folder);
+  const { mergeItems, localConfig } = await loadLocalFolder(source);
+  const skills = (directory: string) => loadSkills(source, directory, async () => []);
+  const commands = (directory: string) => loadCommands(source, directory);
+  const { effective: effectiveSkills, local: localSkills } =
+    await mergeItems("skills", "skill", await skills(join(folder, "skills")), (skill) => skill.name, skills);
+  const { effective: effectiveCommands, local: localCommands } =
+    await mergeItems("commands", "command", await commands(join(folder, "commands")), (command) => command.id, commands);
+  const localSkillItems = new Set(localSkills);
+  const localCommandItems = new Set(localCommands);
+  return {
+    items: [
+      ...effectiveSkills.map((skill) => ({
+        category: "skills" as const, name: skill.name,
+        path: `${localSkillItems.has(skill) ? "local/" : ""}skills/${skill.name}`,
+      })),
+      ...effectiveCommands.map((command) => ({
+        category: "commands" as const, name: command.id,
+        path: `${localCommandItems.has(command) ? "local/" : ""}commands/${command.id}.md`,
+      })),
+    ],
+    excluded: new Set(localConfig.exclusions?.skills),
+  };
+};
+
 const loadFolderSource = async (source: FolderSource): Promise<LoadedFolder> => {
   const folder = source.folder;
   const authored = await loadAuthored(source, loading);
   const config = authored.config;
-  const localPath = join(folder, "local", "local.jsonc");
-  const localConfig = (await readJsonc(source, localPath, LocalJsonc)) ?? {};
-  const allow = config.local?.allow ?? [];
-  const ignoredLocal: Array<string> = [];
-  const localDirectory = join(folder, "local");
+  const localFolder = await loadLocalFolder(source);
+  const { localPath, localDirectory, localConfig, shadowed, mergeItems } = localFolder;
 
-  // A category not in `local.allow` is never decoded: it only earns the
-  // ignored-local warning, so content that would not load (a skill without
-  // SKILL.md, a link) cannot stop the sync. Presence follows the same source
-  // as content, including in-memory authoring candidates.
-  const localItems = async <Item>(category: LocalCategory, load: (directory: string) => Promise<ReadonlyArray<Item>>) => {
-    const directory = join(localDirectory, category);
-    if (allow.includes(category)) return load(directory);
-    if (await source.holdsEntries(directory)) ignoredLocal.push(`local/${category}/`);
-    return [];
-  };
+  const { effective: rules } =
+    await mergeItems("rules", "rule", authored.rules, (rule) => rule.id, (directory) => loadRules(source, directory));
+  const { effective: skills } =
+    await mergeItems("skills", "skill", authored.skills, (skill) => skill.name, (directory) => loadSkills(source, directory, loadFiles));
+  const { effective: agents } =
+    await mergeItems("agents", "agent", authored.agents, (agent) => agent.id, (directory) => loadAgents(source, directory));
+  const { effective: commands } =
+    await mergeItems("commands", "command", authored.commands, (command) => command.id, (directory) => loadCommands(source, directory));
 
-  const overlayEntries = [...new Set(localConfig.overlays ?? [])].sort().map((entry): OverlayEntry => {
-    const parsed = parseOverlay(entry);
-    if (parsed.kind === "invalid") throw failure(localPath, parsed.reason);
-    return parsed;
-  });
-  const overlays = new Set(overlayEntries.flatMap((entry) => entry.kind === "item" ? [entry.item] : []));
-  const claims = overlayEntries.flatMap((entry): ReadonlyArray<KeyClaim> =>
-    entry.kind === "claim" ? [{ harness: entry.harness, key: entry.key }] : []
-  );
+  const localInstructions = await readText(source, join(localDirectory, "AGENTS.md"));
 
-  const localRules = await localItems("rules", (directory) => loadRules(source, directory));
-  const localSkills = await localItems("skills", (directory) => loadSkills(source, directory, loadFiles));
-  const localPlugins = await localItems("plugins", (directory) => loadPlugins(source, directory));
-  const localAgents = await localItems("agents", (directory) => loadAgents(source, directory));
-  const localCommands = await localItems("commands", (directory) => loadCommands(source, directory));
-  const rules = addLocal(authored.rules, localRules, (rule) => rule.id, "rules", "rule", localDirectory, overlays);
-  const skills = addLocal(authored.skills, localSkills, (skill) => skill.name, "skills", "skill", localDirectory, overlays);
-  const plugins = addLocal(authored.plugins, localPlugins, (plugin) => plugin.id, "plugins", "Native Plugin", localDirectory, overlays)
-    .filter((plugin) => !localConfig.excludePlugins?.includes(plugin.id));
-  const agents = addLocal(authored.agents, localAgents, (agent) => agent.id, "agents", "agent", localDirectory, overlays);
-  const commands = addLocal(authored.commands, localCommands, (command) => command.id, "commands", "command", localDirectory, overlays);
-
-  const localInstructionsPath = join(localDirectory, "AGENTS.md");
-  let localInstructions: string | undefined;
-  if (allow.includes("instructions")) localInstructions = await readText(source, localInstructionsPath);
-  else if (await source.holdsEntries(localInstructionsPath)) ignoredLocal.push("local/AGENTS.md");
-
-  const publishedMcp = Object.entries(config.mcp ?? {});
-  let localMcp = Object.entries(localConfig.mcp ?? {});
-  if (localMcp.length > 0 && !allow.includes("mcp")) {
-    ignoredLocal.push("local/local.jsonc mcp");
-    localMcp = [];
-  }
-  const mcp = addLocal(publishedMcp, localMcp, ([name]) => name, "mcp", "MCP server", localPath, overlays)
+  const { local: localMcp, servers } = effectiveMcp(config, localFolder);
+  const { effective: mergedPlugins } = await mergeItems("plugins", "plugin", authored.plugins, (plugin) => plugin.id, (directory) => loadPlugins(source, directory));
+  const plugins = mergedPlugins.filter((plugin) => !localConfig.exclusions?.plugins?.includes(plugin.id));
+  const mcp = servers
     .filter(([, server]) => server.enabled !== false)
     .map(([name, server]) => [name, mcpServer(server)] as const)
     .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
 
-  let localSettings = settingsFor(localConfig.settings, localPath);
-  if (Object.keys(localSettings).length > 0 && !allow.includes("settings")) {
-    ignoredLocal.push("local/local.jsonc settings");
-    localSettings = {};
-  }
-  // A claimed key is the machine's to edit in the harness file itself; a
-  // local setting for it would ask Canonfig to write the key it gave up.
-  for (const claim of claims) {
-    const declared = (localSettings[claim.harness] ?? []).find((entry) => configPathsOverlap(entry.path, claim.key));
-    if (declared !== undefined) {
-      throw failure(localPath, `local setting ${claim.harness} ${declared.path} overlaps the key claim settings/${claim.harness}#${claim.key}; remove one of them`);
-    }
-  }
-  const settings = mergeLocalSettings(authored.settings, localSettings, localPath, overlays);
+  const localSettings = settingsFor(localConfig.settings, localPath);
+  const settings = mergeLocalSettings(authored.settings, localSettings, shadowed);
 
-  // What each overlay finds, for `canonfig overlay list` and the plan's warnings.
-  const itemsOf = (items: Readonly<Record<OverlayCategory, ReadonlyArray<string>>>) =>
-    new Set(OVERLAY_CATEGORIES.flatMap((category) => items[category].map((name) => `${category}/${name}`)));
-  const publishedItems = itemsOf({
-    rules: authored.rules.map((rule) => rule.id),
-    skills: authored.skills.map((skill) => skill.name),
-    plugins: authored.plugins.map((plugin) => plugin.id),
-    agents: authored.agents.map((agent) => agent.id),
-    commands: authored.commands.map((command) => command.id),
-    mcp: publishedMcp.map(([name]) => name),
-    settings: Object.keys(authored.settings),
-  });
-  const localItemNames = itemsOf({
-    rules: localRules.map((rule) => rule.id),
-    skills: localSkills.map((skill) => skill.name),
-    plugins: localPlugins.map((plugin) => plugin.id),
-    agents: localAgents.map((agent) => agent.id),
-    commands: localCommands.map((command) => command.id),
-    mcp: localMcp.map(([name]) => name),
-    settings: Object.keys(localSettings),
-  });
-  const overlayStatus = overlayEntries.map((entry): OverlayStatus =>
-    entry.kind === "claim"
-      ? entry
-      : { kind: "item", item: entry.item, local: localItemNames.has(entry.item), published: publishedItems.has(entry.item) }
-  );
-
-  const excluded = new Set(localConfig.excludeHarnesses ?? []);
-  const excludedResources = new Set(localConfig.excludeResources ?? []);
+  const exclusions = localConfig.exclusions;
+  const excluded = new Set(exclusions?.harnesses ?? []);
+  const excludedResources = new Set(exclusions?.resources ?? []);
   const listed = [...new Set(config.harnesses)];
-  // A selection for a harness the folder does not list would silently do
-  // nothing, which is almost certainly a typo: refuse it.
   for (const harness of Object.keys(config.surfaces ?? {})) {
     if (!listed.some((candidate) => candidate === harness)) {
       throw failure(join(folder, "canonfig.jsonc"), `surfaces names ${harness}, which harnesses does not list`);
@@ -1217,14 +1306,21 @@ const loadFolderSource = async (source: FolderSource): Promise<LoadedFolder> => 
     appendLocal: [...new Set(config.local?.appendLocal ?? [])].sort(),
     resources: authored.resources.filter((resource) => !excludedResources.has(resource.id)),
   };
-  const basePolicy: LocalPolicy = {
-    excludeHarnesses: localConfig.excludeHarnesses ?? [],
+  const local: LocalPolicy = {
+    shield: localConfig.shield,
+    excludeHarnesses: exclusions?.harnesses ?? [],
     excludeResources: [...excludedResources].sort(),
-    excludeSkills: [...new Set(localConfig.excludeSkills ?? [])].sort(),
-    preserveMcp: localConfig.preserveMcp ?? false,
-    claims,
+    excludeSkills: [...new Set(exclusions?.skills ?? [])].sort(),
+    preserveMcp: preservedMcpHarnesses(exclusions?.mcp),
     backups: localConfig.backups ?? true,
   };
-  const local = localConfig.shield === undefined ? basePolicy : { ...basePolicy, shield: localConfig.shield };
-  return { model, authoredResources: authored.resources, local, digest: modelDigest(model, local), ignoredLocal, overlays: overlayStatus };
+  const mcpDiagnostics: McpDiagnosticInput = {
+    harnesses: model.harnesses,
+    preserveMcp: local.preserveMcp,
+    publishedMcp: config.mcp ?? {},
+    localMcp: Object.fromEntries(localMcp),
+    effectiveMcp: model.mcp,
+    tools: config.tools ?? {},
+  };
+  return { model, authoredResources: authored.resources, local, digest: modelDigest(model, local), shadowed, mcpDiagnostics };
 };

@@ -6,6 +6,8 @@ import {
   verify,
   X509Certificate,
 } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -43,21 +45,16 @@ import { SourceVersionMismatchError } from "../../src/enrollment/enrollment.erro
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import { buildIdentity } from "../../src/runtime/build-identity.ts";
 import { peerVersionCompatible } from "../../src/enrollment/version-handshake.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import {
   enrollFollower,
   atomicCacheWrite,
   fetchRevision,
+  getRevisionBundle,
   getRevisionMetadata,
   listRevisions,
-  retrieveBlob,
   probeSourceDescriptor,
 } from "../../src/enrollment/follower-client.ts";
-import {
-  BlobTransferProgress,
-  type BlobTransferEvent,
-} from "../../src/enrollment/blob-transfer-progress.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
 import type {
   FollowerEnrollment,
@@ -94,7 +91,7 @@ interface SourceRuntime {
     effect: Effect.Effect<
       Value,
       Failure,
-      Enrollment | MachineState | StateRepository
+      MachineState | StateRepository
     >,
   ) => Promise<Value>;
   readonly dispose: () => Promise<void>;
@@ -114,20 +111,14 @@ const machineLayer = (root: string) =>
       { name: "HOME", value: join(root, "home") },
       { name: "PATH", value: join(root, "bin") },
     ],
-    credentialPolicy: {
-      kind: "local-file",
-      path: join(root, "credentials"),
-    },
+    credentialDirectory: join(root, "credentials"),
   });
 
 const sourceLayer = (
   database: string,
   machine: ReturnType<typeof linuxMachineStateLayer>,
 ) =>
-  EnrollmentLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(database)),
-    Layer.provideMerge(machine),
-  );
+  Layer.merge(stateRepositoryLayer(database), machine);
 
 const fixture = (): Fixture => {
   const root = mkdtempSync(join(tmpdir(), "canonfig-transport-"));
@@ -150,13 +141,14 @@ const publishFixtureRevision = (
   includeCrossGroupDependent = false,
   includeShared = true,
   revisionSequence = 1,
+  sharedContents = "shared\n",
 ): Promise<{
   readonly revision: ProfileRevision;
   readonly blobs: ReadonlyArray<typeof BlobId.Type>;
   readonly blobBytes: ReadonlyArray<number>;
 }> =>
   setup.runtime.runPromise(Effect.gen(function*() {
-    const enrollment = yield* Enrollment;
+    const enrollment = yield* makeEnrollment();
     const machine = yield* MachineState;
     const repository = yield* StateRepository;
     const source = yield* enrollment.initializeSource();
@@ -167,7 +159,7 @@ const publishFixtureRevision = (
     const publicKey = createPublicKey(privateKey);
     // Each file item reads its bytes from a source file, as publication does.
     const contents = [
-      "shared\n",
+      sharedContents,
       `alpha-${revisionSequence}\n`,
       `beta-${revisionSequence}\n`,
       `cross-group-${revisionSequence}\n`,
@@ -355,7 +347,7 @@ const enroll = async (
 ): Promise<FollowerEnrollment> => {
   const invitation = await setup.runtime.runPromise(
     Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       return yield* enrollment.createInvitation({
         endpoint: server.endpoint,
         expiresInMilliseconds: 60_000,
@@ -458,17 +450,17 @@ describe("authenticated content-addressed transport", () => {
     ]);
     expect(first.downloadedBlobs).toBe(2);
     expect(first.reusedBlobs).toBe(0);
-    expect(server.blobRequests()).toBe(2);
+    expect(server.revisionRequests()).toBe(1);
 
     writeFileSync(first.blobs[1]!.path, "tampered cache content");
-    const resumed = await runFollower(setup, fetchRevision({
+    const repaired = await runFollower(setup, fetchRevision({
       ...input,
       revisionId: published.revision.id,
       cacheDirectory,
     }));
-    expect(resumed.downloadedBlobs).toBe(1);
-    expect(resumed.reusedBlobs).toBe(1);
-    expect(server.blobRequests()).toBe(3);
+    expect(repaired.downloadedBlobs).toBe(1);
+    expect(repaired.reusedBlobs).toBe(1);
+    expect(server.revisionRequests()).toBe(2);
 
     const converged = await runFollower(setup, fetchRevision({
       ...input,
@@ -477,7 +469,6 @@ describe("authenticated content-addressed transport", () => {
     }));
     expect(converged.downloadedBlobs).toBe(0);
     expect(converged.reusedBlobs).toBe(2);
-    expect(server.blobRequests()).toBe(3);
   });
 
   it("authenticates by pin across address changes and refuses a mismatched pin before HTTP", async () => {
@@ -522,47 +513,20 @@ describe("authenticated content-addressed transport", () => {
     }
   });
 
-  it("reports blob progress and resumes an interrupted fetch from the verified cached blobs", async () => {
+
+
+  it("publishes and reuses an empty verified blob", async () => {
     const setup = fixture();
-    const published = await publishFixtureRevision(setup);
+    const published = await publishFixtureRevision(setup, false, true, 1, "");
     const server = await start(setup);
     const enrolled = await enroll(setup, server);
     const cacheDirectory = join(setup.root, "cache");
-    const request = {
-      ...transportInput(server, enrolled),
-      revisionId: published.revision.id,
-      cacheDirectory,
-    };
-    const events: Array<BlobTransferEvent> = [];
-    const controller = new AbortController();
-    // The connection drops right after the first blob arrives.
-    const interrupted = await Effect.runPromise(Effect.flip(
-      fetchRevision({ ...request, signal: controller.signal }).pipe(
-        Effect.provideService(BlobTransferProgress, (event) => {
-          events.push(event);
-          if (event.blobReceived === event.blobBytes) controller.abort();
-        }),
-        Effect.provide(setup.followerMachine),
-      ),
-    ));
-    expect(interrupted).toBeInstanceOf(TransportInterruptedError);
-    // Smallest blob first, with its own bytes and the fetch's running total.
-    const shared = Buffer.byteLength("shared\n");
-    const alpha = Buffer.byteLength("alpha-1\n");
-    expect(events).toEqual([{
-      blob: sha256BytesHex(Buffer.from("shared\n")),
-      blobIndex: 1,
-      blobCount: 2,
-      blobReceived: shared,
-      blobBytes: shared,
-      received: shared,
-      total: shared + alpha,
-    }]);
-    expect(await readdir(join(cacheDirectory, "blobs"))).toEqual([events[0]!.blob]);
-
-    const resumed = await runFollower(setup, fetchRevision(request));
-    expect(resumed).toMatchObject({ downloadedBlobs: 1, reusedBlobs: 1 });
-    expect(server.blobRequests()).toBe(2);
+    const request = { ...transportInput(server, enrolled), revisionId: published.revision.id, cacheDirectory };
+    const first = await runFollower(setup, fetchRevision(request));
+    expect(readFileSync(join(cacheDirectory, "blobs", published.blobs[0]!))).toHaveLength(0);
+    expect(first.downloadedBlobs).toBe(2);
+    const second = await runFollower(setup, fetchRevision(request));
+    expect(second.reusedBlobs).toBe(2);
   });
 
   it("uses the persisted blob index across historical revisions and invalidates cached validation", async () => {
@@ -574,7 +538,7 @@ describe("authenticated content-addressed transport", () => {
     const latest = history.at(-1)!;
     const database = new DatabaseSync(setup.database);
     const indexedCandidates = database.prepare(
-      "SELECT count(*) AS count FROM profile_revision_blobs WHERE blob_id = ?",
+      "SELECT count(*) AS count FROM revision_blobs WHERE blob_id = ?",
     ).get(latest.blobs[1]!);
     database.close();
     expect(indexedCandidates).toMatchObject({ count: 1 });
@@ -582,40 +546,23 @@ describe("authenticated content-addressed transport", () => {
     const server = await start(setup);
     const enrolled = await enroll(setup, server);
     const input = transportInput(server, enrolled);
-    const first = await runFollower(setup, retrieveBlob({
+    const first = await runFollower(setup, getRevisionBundle({
       ...input,
-      blobId: latest.blobs[1]!,
       revisionId: latest.revision.id,
-      blobBytes: latest.blobBytes[1]!,
     }));
-    const second = await runFollower(setup, retrieveBlob({
+    const second = await runFollower(setup, getRevisionBundle({
       ...input,
-      blobId: latest.blobs[1]!,
       revisionId: latest.revision.id,
-      blobBytes: latest.blobBytes[1]!,
     }));
-    expect(Buffer.from(first)).toEqual(Buffer.from(second));
+    expect(first.blobs[latest.blobs[1]!]).toEqual(second.blobs[latest.blobs[1]!]);
 
     const missing = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
+      getRevisionBundle({
         ...input,
-        blobId: decode(BlobId)("e".repeat(64)),
-        revisionId: latest.revision.id,
-        blobBytes: 1,
+        revisionId: "profile-transport:missing",
       }).pipe(Effect.provide(setup.followerMachine)),
     ));
     expect(missing).toBeInstanceOf(TransportResourceNotFoundError);
-
-    const firstRevision = history[0]!;
-    const crossRevision = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
-        ...input,
-        blobId: firstRevision.blobs[1]!,
-        revisionId: latest.revision.id,
-        blobBytes: firstRevision.blobBytes[1]!,
-      }).pipe(Effect.provide(setup.followerMachine)),
-    ));
-    expect(crossRevision).toBeInstanceOf(TransportResourceNotFoundError);
 
     const tamperedDatabase = new DatabaseSync(setup.database);
     tamperedDatabase.exec("DROP TRIGGER profile_revisions_immutable_update");
@@ -632,11 +579,9 @@ describe("authenticated content-addressed transport", () => {
     tamperedDatabase.close();
 
     const invalidated = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
+      getRevisionBundle({
         ...input,
-        blobId: latest.blobs[1]!,
         revisionId: latest.revision.id,
-        blobBytes: latest.blobBytes[1]!,
       }).pipe(Effect.provide(setup.followerMachine)),
     ));
     expect(invalidated).toBeInstanceOf(TransportIntegrityError);
@@ -648,11 +593,9 @@ describe("authenticated content-addressed transport", () => {
     const server = await start(setup);
     const enrolled = await enroll(setup, server);
     const input = transportInput(server, enrolled);
-    await runFollower(setup, retrieveBlob({
+    await runFollower(setup, getRevisionBundle({
       ...input,
-      blobId: published.blobs[1]!,
       revisionId: published.revision.id,
-      blobBytes: published.blobBytes[1]!,
     }));
 
     await setup.runtime.runPromise(Effect.gen(function*() {
@@ -687,11 +630,9 @@ describe("authenticated content-addressed transport", () => {
     }));
 
     const rotated = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
+      getRevisionBundle({
         ...input,
-        blobId: published.blobs[1]!,
         revisionId: published.revision.id,
-        blobBytes: published.blobBytes[1]!,
       }).pipe(Effect.provide(setup.followerMachine)),
     ));
     expect(rotated).toBeInstanceOf(TransportIntegrityError);
@@ -732,7 +673,7 @@ describe("authenticated content-addressed transport", () => {
     ]);
 
     await setup.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.updateFollowerGroups(enrolled.follower.id, []);
     }));
     const listed = await runFollower(setup, listRevisions(input));
@@ -765,7 +706,7 @@ describe("authenticated content-addressed transport", () => {
     expect(metadata.resources).toHaveLength(2);
 
     await setup.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.updateFollowerGroups(enrolled.follower.id, []);
     }));
     const updated = await runFollower(setup, getRevisionMetadata({
@@ -774,27 +715,14 @@ describe("authenticated content-addressed transport", () => {
     }));
     expect(updated.resources.map((resource) => resource.id)).toEqual(["shared"]);
 
-    const unauthorized = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
-        ...input,
-        blobId: published.blobs[1]!,
-        revisionId: published.revision.id,
-        blobBytes: published.blobBytes[1]!,
-      }).pipe(Effect.provide(setup.followerMachine)),
-    ));
-    const missing = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
-        ...input,
-        blobId: decode(BlobId)("f".repeat(64)),
-        revisionId: published.revision.id,
-        blobBytes: 1,
-      }).pipe(Effect.provide(setup.followerMachine)),
-    ));
-    expect(unauthorized).toBeInstanceOf(TransportResourceNotFoundError);
-    expect(missing).toBeInstanceOf(TransportResourceNotFoundError);
+    const updatedBundle = await runFollower(setup, getRevisionBundle({
+      ...input,
+      revisionId: published.revision.id,
+    }));
+    expect(Object.keys(updatedBundle.blobs)).toEqual([published.blobs[0]]);
 
     await setup.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.revokeFollower(enrolled.follower.id);
     }));
     const revoked = await Effect.runPromise(Effect.flip(
@@ -819,16 +747,14 @@ describe("authenticated content-addressed transport", () => {
     ));
     expect(oversized).toBeInstanceOf(TransportSizeLimitError);
 
-    const oversizedBlob = await Effect.runPromise(Effect.flip(
-      retrieveBlob({
+    const oversizedBundle = await Effect.runPromise(Effect.flip(
+      getRevisionBundle({
         ...input,
-        blobId: published.blobs[0]!,
         revisionId: published.revision.id,
-        blobBytes: published.blobBytes[0]!,
-        maximumBlobBytes: 0,
+        maximumBundleBytes: 32,
       }).pipe(Effect.provide(setup.followerMachine)),
     ));
-    expect(oversizedBlob).toBeInstanceOf(TransportSizeLimitError);
+    expect(oversizedBundle).toBeInstanceOf(TransportSizeLimitError);
 
     const controller = new AbortController();
     controller.abort();
@@ -885,7 +811,6 @@ describe("authenticated content-addressed transport", () => {
     }));
     expect(result.downloadedBlobs).toBe(0);
     expect(result.reusedBlobs).toBe(2);
-    expect(secondServer.blobRequests()).toBe(0);
   });
 });
 
@@ -1004,4 +929,36 @@ it("serves admitted revisions with an explicitly increased Source metadata limit
     ...transportInput(server, enrolled), revisionId: published.revision.id,
   }));
   expect(metadata.id).toBe(published.revision.id);
+});
+
+it("rejects oversized revision bundles before reading blob bytes from storage", async () => {
+  const setup = fixture();
+  const published = await publishFixtureRevision(setup, false, true, 1, "x".repeat(8192));
+  const server = await start(setup);
+  const enrolled = await enroll(setup, server);
+  const credential = await Effect.runPromise(
+    Effect.flatMap(MachineState, (machine) =>
+      machine.loadCredential({ reference: enrolled.credentialReference })
+    ).pipe(Effect.provide(setup.followerMachine)),
+  );
+  let blobReads = 0;
+  const guardedRepo = Layer.effect(StateRepository, Effect.map(StateRepository, (repo) => ({
+    ...repo,
+    readRevisionBlobs: (ids: ReadonlyArray<typeof BlobId.Type>) => {
+      blobReads += 1;
+      return repo.readRevisionBlobs(ids);
+    },
+  }))).pipe(Layer.provide(stateRepositoryLayer(setup.database)));
+  const guardedLayer = Layer.merge(guardedRepo, setup.sourceMachine);
+  const failure = await Effect.runPromise(
+    Effect.flatMap(makeEnrollment(), (enrollment) =>
+      enrollment.getAuthorizedRevision(
+        Redacted.value(credential),
+        published.revision.id,
+        { maximumBundleBytes: 4096 },
+      )
+    ).pipe(Effect.flip, Effect.provide(guardedLayer)),
+  );
+  expect(failure).toBeInstanceOf(TransportSizeLimitError);
+  expect(blobReads).toBe(0);
 });

@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,12 +19,13 @@ import { ConfigValue } from "../../src/domain/resource.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { sha256BytesHex, sha256Hex } from "../../src/profile/profile-codec.ts";
 import {
-  editConfigText, getConfigPath, parseConfigDocument, removeConfigPath, serializeConfigDocument,
+  configFailureDetail, ConfigOwnershipError, editConfigText, getConfigPath, parseConfigDocument, removeConfigPath, serializeConfigDocument,
   setConfigPath, type ConfigDocument,
 } from "../../src/synchronization/config-codec.ts";
 import { defaultSynchronizationExecutionLimits } from "../../src/synchronization/executor.ts";
 import { planResource } from "../../src/synchronization/resource-plans.ts";
-import { prepareResourceAction, type ResourceExecutionContext } from "../../src/synchronization/resource-executors.ts";
+import { observeFollowerResource } from "../../src/synchronization/observation.ts";
+import { prepareResourceAction, verifyResource, type ResourceExecutionContext } from "../../src/synchronization/resource-executors.ts";
 import type { ResourcePlanningContext } from "../../src/synchronization/synchronization.types.ts";
 
 const decode = Schema.decodeUnknownSync;
@@ -56,7 +57,7 @@ const planning = (
 ): ResourcePlanningContext => ({
   resource: { id: resourceId, kind: "config", policy: "merge", target: "~/.example/settings.json", dependsOn: [], blobs: [] },
   desired: { kind: "config", format: "json", digest, keys: desiredKeys },
-  observed: { state: "present", digest, executable: false },
+  observed: { state: "present", objectKind: "regular", digest, executable: false },
   platform: "linux",
   applied: { resource: resourceId, revision: "previous", digest, appliedAt: "2026-01-01T00:00:00Z",
     ownership: "ConfigKeys", kind: "config", policy: "merge", target: "~/.example/settings.json", configFormat: "json", ownedKeys: oldKeys },
@@ -158,6 +159,36 @@ describe("in-place config edits", () => {
   const sets = (entries: Record<string, ConfigValue>) =>
     Object.entries(entries).map(([path, value]) => ({ path, value }));
 
+  it.each(["child = { key = 1 }", "child.key = 1"])("prunes empty TOML tables after removing %s", (entry) => {
+    const edited = editConfigText("toml", '[parent]\n' + entry + '\n[other]\nkeep = true\n', {
+      removes: ["parent.child.key"], sets: [],
+    });
+    expect(parseConfigDocument("toml", edited)).toEqual({ other: { keep: true } });
+  });
+
+  it("removes shadowed JSONC keys when pruning their last visible parent", () => {
+    const edited = editConfigText("json", '{"a":0,"keep":true,"a":{"b":1,"b":2}}', {
+      removes: ["a.b"], sets: [],
+    });
+    expect(parseConfigDocument("json", edited)).toEqual({ keep: true });
+  });
+
+  it("edits and prunes YAML mappings through boolean, numeric and null keys", () => {
+    const edited = editConfigText("yaml", "true:\n  1: old\n  null: remove\nfalse: remove\n", {
+      removes: ["false"], sets: sets({ true: { "1": "new" } }),
+    });
+    expect(edited).toBe("true:\n  1: new\n");
+  });
+
+  it.each(["1", "true"])("edits the visible YAML key and removes shadowed forms of %s", (key) => {
+    const text = `group:\n  ${key}: hidden\n  "${key}": old\nkeep: 1\n`;
+    const path = "group." + key;
+    const updated = editConfigText("yaml", text, { sets: sets({ [path]: "new" }) });
+    expect(parseConfigDocument("yaml", updated)).toEqual({ group: { [key]: "new" }, keep: 1 });
+    expect(parseConfigDocument("yaml", editConfigText("yaml", updated, { removes: [path], sets: [] })))
+      .toEqual({ keep: 1 });
+  });
+
   it("reads a commented JSON file as JSONC and keeps its comments when merging", () => {
     const text = [
       "{",
@@ -255,6 +286,30 @@ describe("in-place config edits", () => {
       .toThrow(/without changing values outside the owned keys/u);
   });
 
+  it("names the authored path when replacing an anchored null would change an unowned alias", () => {
+    const text = "users:\n  operator: &login null\nlocal: *login\n";
+    const attempt = () => editConfigText("yaml", text, { sets: sets({ "users.operator.login": "private-value" }) });
+    expect(attempt).toThrow(ConfigOwnershipError);
+    try {
+      attempt();
+    } catch (error) {
+      if (!(error instanceof ConfigOwnershipError)) throw error;
+      const diagnostic = configFailureDetail(true, error);
+      expect(diagnostic).toContain("users.operator.login");
+      expect(diagnostic).not.toContain("private-value");
+    }
+  });
+
+  it("replaces a null JSON parent while keeping neighboring text", () => {
+    const text = '{ "users": { "operator": null /* login */, "other": true } }';
+    const edit = { sets: sets({ "users.operator.login": "local" }) };
+    const written = editConfigText("json", text, edit);
+    expect(written).toBe('{ "users": { "operator": {"login":"local"} /* login */, "other": true } }');
+    expect(editConfigText("json", written, edit)).toBe(written);
+    expect(() => editConfigText("json", '{"users":{"operator":false}}', edit)).toThrow(/non-object/u);
+    expect(() => editConfigText("yaml", "users:\n  operator: []\n", edit)).toThrow(/non-object/u);
+  });
+
   it("addresses a literal dotted key with an escaped path", () => {
     const document: ConfigDocument = {};
     setConfigPath(document, "amp\\.mcpServers.docs", "x");
@@ -270,7 +325,7 @@ describe.runIf(process.platform === "linux")("native config ownership transition
   it.each([
     { oldKey: "mcp.server.command", newKey: "mcp.server", newValue: mcp },
     { oldKey: "mcp.server", newKey: "mcp.server.command", newValue: "new-command" },
-  ])("prunes $oldKey before writing $newKey and preserves rollback", async ({ oldKey, newKey, newValue }) => {
+  ])("prunes $oldKey before writing $newKey idempotently", async ({ oldKey, newKey, newValue }) => {
     const root = mkdtempSync(join(tmpdir(), "canonfig-config-transition-"));
     roots.push(root);
     const home = join(root, "home");
@@ -292,7 +347,7 @@ describe.runIf(process.platform === "linux")("native config ownership transition
       artifacts: new Map([[artifactDigest, { digest: artifactDigest, content }]]),
       limits: defaultSynchronizationExecutionLimits,
     };
-    const layer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }], credentialPolicy: { kind: "local-file", path: join(root, "credentials") } });
+    const layer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }], credentialDirectory: join(root, "credentials") });
     await Effect.runPromise(Effect.gen(function*() {
       const prepared = yield* prepareResourceAction(context);
       yield* prepared.execute;
@@ -304,11 +359,66 @@ describe.runIf(process.platform === "linux")("native config ownership transition
       const again = yield* prepareResourceAction({ ...context, run: decode(RunId)("config-transition-again"), action: { ...context.action, detail: { kind: "write-config", target, keys: [newKey] } } });
       yield* again.execute;
       expect(readFileSync(target, "utf8")).toBe(once);
-      // The second run has a distinct rollback snapshot. The first run must
-      // still restore the exact original file after that idempotent apply.
-      if (prepared.rollback === undefined) throw new Error("expected captured rollback");
-      yield* prepared.rollback;
     }).pipe(Effect.provide(layer)));
-    expect(readFileSync(target, "utf8")).toBe(original);
+  });
+});
+
+describe("config files that hold resolved secrets", () => {
+  const secret = "synthetic-config-secret-7f3a";
+  const secretPlanning = (mode: number, applied: boolean): ResourcePlanningContext => {
+    const base = planning(["auth.token"], ["auth.token"]);
+    return {
+      ...base,
+      desired: { kind: "config", format: "json", digest, keys: ["auth.token"], holdsSecrets: true },
+      observed: { state: "present", objectKind: "regular", digest, executable: false, mode, appliedKeysDigest: digest },
+      applied: applied ? base.applied : undefined,
+    };
+  };
+
+  it("rewrites a matching file whose mode is no longer owner-only, and adopts one once", () => {
+    expect(planResource(secretPlanning(0o600, true))).toMatchObject([{ kind: "no-op" }]);
+    expect(planResource(secretPlanning(0o644, true))).toMatchObject([{ kind: "write-config", detail: { keys: ["auth.token"] } }]);
+    // Before Canonfig owns the file it writes it once, even when the values already match.
+    expect(planResource(secretPlanning(0o600, false))).toMatchObject([{ kind: "write-config" }]);
+  });
+
+  it.runIf(process.platform === "linux")("writes owner-only, verifies the mode, and withholds parser text that could quote the secret", async () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-config-secret-"));
+    roots.push(root);
+    const home = join(root, "home");
+    mkdirSync(home);
+    const target = join(home, "credentials.yaml");
+    writeFileSync(target, "theme: dark\n", { mode: 0o644 });
+    const content = new TextEncoder().encode(serializeConfigDocument("yaml", { auth: { token: secret } }));
+    const artifactDigest = sha256BytesHex(content);
+    const context: ResourceExecutionContext = {
+      run: decode(RunId)("config-secret"),
+      action: { id: decode(ActionId)("config-secret-write"), resource: resourceId, kind: "write-config", before: [],
+        detail: { kind: "write-config", target, keys: ["auth.token"] } },
+      resource: { id: resourceId, kind: "config", policy: "merge", target, dependsOn: [], blobs: [] },
+      desired: { kind: "config", format: "yaml", digest: artifactDigest, keys: ["auth.token"], holdsSecrets: true },
+      verification: { method: "digest", digest: artifactDigest },
+      artifacts: new Map([[artifactDigest, { digest: artifactDigest, content }]]),
+      limits: defaultSynchronizationExecutionLimits,
+    };
+    const layer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }], credentialDirectory: join(root, "credentials") });
+    await Effect.runPromise(Effect.gen(function*() {
+      const prepared = yield* prepareResourceAction(context);
+      yield* prepared.execute;
+      expect(parseConfigDocument("yaml", readFileSync(target, "utf8"))).toEqual({ theme: "dark", auth: { token: secret } });
+      expect(statSync(target).mode & 0o777).toBe(0o600);
+      expect(yield* verifyResource(context)).toEqual({ passed: true, method: "config-keys+permissions" });
+      chmodSync(target, 0o644);
+      expect(yield* verifyResource(context)).toMatchObject({ passed: false });
+
+      // A broken file that holds the secret: neither observation nor the merge may quote it.
+      writeFileSync(target, `auth: ${secret}\n  token: [\n`);
+      const observed = yield* observeFollowerResource({ resource: { ...context.resource, id: resourceId } }, context.desired, context.verification);
+      expect(observed).toMatchObject({ state: "unverifiable", reason: expect.stringContaining("is not valid YAML") });
+      expect(JSON.stringify(observed)).not.toContain(secret);
+      const merge = yield* Effect.flip(prepareResourceAction({ ...context, run: decode(RunId)("config-secret-broken") }));
+      expect(merge.message).toContain("withheld because the file holds shared secrets");
+      expect(merge.message).not.toContain(secret);
+    }).pipe(Effect.provide(layer)));
   });
 });

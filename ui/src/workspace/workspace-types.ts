@@ -1,13 +1,13 @@
-import type { FollowerLive } from "./follower-types";
+import type { FollowerLive, FolderWatch } from "./follower-types";
 import type { PublishedLook } from "@/shared/machine-map/model";
 import type { Dispatch, SetStateAction } from "react";
-import type { AppendLocalCategory, Follower, FollowerState, Harness, HarnessId, ItemCategory, KeptSurface, LocalCategory, LocalItem, Resource, Revision, SkillSource, Snapshot, SurfaceCategory, UpstreamSkill } from "@/shared/metadata";
+import type { AppendLocalCategory, Follower, FollowerState, Harness, HarnessId, ItemCategory, KeptSurface, LocalItem, MachineHealthView, Resource, Revision, SkillSource, Snapshot, SurfaceCategory, UpstreamSkill } from "@/shared/metadata";
 import type { GuiRequestError, GuiSession, GuiStatus } from "../gui-client";
 import type { MachinesMode, Navigate, NavigateOptions, ProfileTab, WorkspaceRole } from "./routes";
 import type { AdministrationSlice } from "./administration-types";
 import type { Schedule } from "./schedule";
 import type { WorkspaceBackend } from "../gui-client";
-import type { GuiEnrollment, GuiInvitationDownload } from "../../../src/gui/contract/enrollment";
+import type { GuiEnrollment, GuiInvitationDownload, GuiMachines } from "../../../src/gui/contract/enrollment";
 import type { Schema } from "effect";
 import type { GuiProfileSnapshot, GuiProfileValidation, GuiProfileConfigWrite, GuiSkillCheck } from "../../../src/gui/contract/profile";
 import type { GuiArchiveDownload } from "../../../src/gui/contract/synchronization";
@@ -21,16 +21,17 @@ export type SourceView =
   | "profile"
   | "machines"
   | "revisions"
+  | "sync"
+  | "local"
   | "backups"
   | "secrets"
   | "service"
-  | "installers"
   | "setup"
   | "doctor"
   | "version"
   | "shield";
 
-export type FollowerView = "overview" | "machines" | "sync" | "schedule" | "local" | "backups" | "shield" | "secrets" | "tunnel" | "agent" | "installers" | "setup" | "doctor" | "machine" | "version";
+export type FollowerView = "overview" | "machines" | "sync" | "schedule" | "local" | "backups" | "shield" | "secrets" | "tunnel" | "agent" | "setup" | "doctor" | "machine" | "version";
 
 export type View = SourceView | FollowerView | "not-found";
 
@@ -38,7 +39,7 @@ export type View = SourceView | FollowerView | "not-found";
  * What a plan step does to a surface: replace a file or folder, write Canonfig's marked section and keep the machine's
  * own text (append-local), set owned keys, install a tool, or hold a drifted item.
  */
-export type PlanAction = "write" | "append" | "merge" | "install" | "skip-drift";
+export type PlanAction = "write" | "append" | "merge" | "remove" | "install" | "skip-drift";
 
 export interface PlanItem {
   /** The folder item, like `skills/code-review`. */
@@ -105,14 +106,13 @@ export type ProfileEdit = Exclude<PendingChange, { area: "item" }>;
 export type FollowerPhase = "plan" | "running" | "done";
 
 export type Milestone = "health-check" | "schedule";
-export interface Secret { name: string; updated?: string; sharedWith?: number }
+export interface Secret { name: string; origin: "local" | "source"; updated?: string; sharedWith?: number }
 
 export interface ScannedTool { id: string; executable: string; command: string; file: string; where: string }
 export interface WorkspaceProfile {
   id: string;
   name: string;
   groups: { name: string; description: string }[];
-  localAllow: LocalCategory[];
   appendLocal: AppendLocalCategory[];
 }
 export interface SourceMachine {
@@ -123,6 +123,8 @@ export interface SourceMachine {
   service?: string;
   /** How the Source's card is customized on the Source, shown on every map of this setup. */
   look?: PublishedLook | undefined;
+  /** The Source's own latest doctor report, when doctor has run on it. */
+  health?: MachineHealthView | undefined;
 }
 export interface FollowerSelf {
   name: string;
@@ -131,7 +133,6 @@ export interface FollowerSelf {
   revision?: number;
   state?: FollowerState;
   local: LocalItem[];
-  overlays: string[];
   kept: KeptSurface[];
 }
 
@@ -233,7 +234,7 @@ export type PublicationState =
 export type DiscoveryState =
   | { kind: "Idle" }
   | { kind: "Scanning"; id: number }
-  | { kind: "Results"; id: number; tools: ScannedTool[] }
+  | { kind: "Results"; id: number; tools: ScannedTool[]; reviewDigest: string; declared: readonly string[] }
   | { kind: "Failed"; id: number; error: GuiRequestError };
 
 export interface ProfileSlice {
@@ -246,6 +247,9 @@ export interface ProfileSlice {
     archive: GuiArchiveDownload | null;
     skillChecks: Record<string, GuiSkillCheck>;
     skillBusy: string | null;
+    skillResult: { kind: "check" | "update"; names: readonly string[]; checks: readonly GuiSkillCheck[] } | null;
+    skillObservationLost: boolean;
+    resumeSkillObservation: () => void;
     discovery: DiscoveryState;
     revisionDetail: (ResourceState & { id: string; data: Schema.Json | null }) | null;
     reload: () => void;
@@ -255,10 +259,11 @@ export interface ProfileSlice {
     removeSecret: (name: string) => Promise<boolean>;
     validate: () => Promise<boolean>;
     scan: () => Promise<boolean>;
+    acceptScan: () => Promise<boolean>;
     inspectRevision: (id: string) => () => void;
     trackSkill: (name: string, source: string, ref: string, subdir: string) => Promise<boolean>;
-    checkSkill: (name: string) => void;
-    updateSkill: (name: string) => void;
+    checkSkills: (names: readonly string[]) => void;
+    updateSkills: (checks: readonly GuiSkillCheck[]) => void;
   };
   profileState: ResourceState;
   profileStates: Record<"items" | "revisions" | "skills" | "secrets", ResourceState>;
@@ -303,8 +308,8 @@ export interface ProfileSlice {
   /** canonfig.jsonc `surfaces`: categories a listed harness is limited to; a harness not named gets every category. */
   surfaces: Partial<Record<HarnessId, SurfaceCategory[]>>;
   setSurfaces: SetState<Partial<Record<HarnessId, SurfaceCategory[]>>>;
-  /** Simulates `canonfig export`: downloads ~/.canonfig/ and local/ as one .tar.gz with a checksum manifest, signed on the Source. */
-  exportArchive: () => void;
+  /** Downloads the verified Canonical Folder archive, optionally including managed harness files. */
+  exportArchive: (includeHarnesses?: boolean) => void;
 }
 
 export interface MachinesSlice {
@@ -312,6 +317,7 @@ export interface MachinesSlice {
   machineStates: Record<"inventory" | "enrollment" | "setup", ResourceState>;
   enrollmentBackend?: WorkspaceBackend;
   enrollment?: GuiEnrollment;
+  enrollmentFollowers?: GuiMachines["followers"];
   createInvitation?: (input: { endpoint: string; expiresInMilliseconds: number; groups: string[] }) => Promise<GuiInvitationDownload>;
   revokeFollower?: (id: string) => Promise<void>;
   /** Source only: saves the Source card's look so Followers draw the Source the same way. */
@@ -334,15 +340,25 @@ export interface MachinesSlice {
   machinesMode: MachinesMode;
   changeGroups: ChangeGroupsRequest | null;
   setChangeGroups: (req: ChangeGroupsRequest | null) => void;
+  /** Demo-only simulated follower harness inventories (absent in production live mode). */
+  demoFollowerHarnesses?: Readonly<Record<string, readonly import("@/shared/machine-map/harnesses").MachineHarness[]>>;
+  /** Demo-only handler for settling simulated harness drift, sign-in, or failure states from the Machine Map. */
+  resolveDemoHarnessIssue?: (
+    machineId: string,
+    harnessId: HarnessId,
+    mode: import("@/shared/machine-map/harnesses").HarnessIssueResolution,
+  ) => void;
+  /** Demo-only handler for retrying a simulated offline follower connection from the Machine Map. */
+  retryDemoFollowerConnection?: (machineId: string) => void;
 }
 
 export interface FollowerSlice {
   /** Real command evidence and digest-aware authoring; absent in the simulated provider. */
   followerLive?: FollowerLive;
+  demoWatch?: FolderWatch;
   followerState: ResourceState;
-  followerStates: Record<"harnesses" | "local" | "schedule" | "backups" | "overlays" | "tunnel", ResourceState>;
+  followerStates: Record<"harnesses" | "local" | "schedule" | "backups" | "tunnel", ResourceState>;
   followerSchedule: Schedule | null;
-  tunnelUp: boolean;
   secretsRefresh: { busy: boolean; updated: string };
   serviceInstalled: boolean;
   /** Whether this follower reaches the Source through Canonfig's SSH tunnel. False: no tunnel exists. */
@@ -355,9 +371,6 @@ export interface FollowerSlice {
   applyPlan: () => void;
   /** A drifted mirror file holds its item: kept, reported, and left out of every run until the edit moves or the Source publishes it. */
   driftOpen: boolean;
-  interrupted: boolean;
-  recover: () => void;
-  abandon: () => void;
   runs: Run[];
   humanAction: boolean;
   setHumanAction: SetState<boolean>;
@@ -378,9 +391,6 @@ export interface FollowerSlice {
   /** This machine's ~/.canonfig/local/ items. */
   local: LocalItem[];
   setLocal: SetState<LocalItem[]>;
-  /** local.jsonc `overlays`: `<category>/<name>` items whose local version replaces the published one here, and `settings/<harness>#<key>` key claims. */
-  overlays: string[];
-  setOverlays: SetState<string[]>;
   /** What `local.appendLocal` keeps of this machine's own in harness files it already applied. */
   kept: KeptSurface[];
   unenrollOpen: boolean;
@@ -403,6 +413,7 @@ export interface ShieldSlice {
 
 /** The single store contract consumed by all workspace screens. */
 export interface Workspace extends OverviewSlice, ProfileSlice, MachinesSlice, FollowerSlice {
+  demoProjection?: typeof import("./demo-projection").demoProjection;
   admin: AdministrationSlice;
   shield: ShieldSlice;
 }

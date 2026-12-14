@@ -5,25 +5,22 @@ import { Layer } from "effect";
 
 import { linuxMachineStateLayer } from "../machine/linux.layer.ts";
 import { macosMachineStateLayer } from "../machine/macos.layer.ts";
-import { MachineState } from "../machine/machine-state.service.ts";
+import type { MachineState } from "../machine/machine-state.service.ts";
 import { windowsMachineStateLayer } from "../machine/windows.layer.ts";
-import { runtimeCredentialPolicy } from "../runtime/credential-policy.ts";
 import { runtimeStateLayer } from "../runtime/state-layer.ts";
-import { nativeSecretStoreLayer } from "./native-secret-store.ts";
 
 export interface SecretRuntimeLayerOptions {
   readonly statePath?: string | undefined;
 }
 
-const machineLayer = (statePath: string): Layer.Layer<MachineState> => {
-  const credentialPolicy = runtimeCredentialPolicy(statePath);
+const machineLayer = (): Layer.Layer<MachineState> => {
   switch (process.platform) {
     case "darwin":
-      return macosMachineStateLayer({ credentialPolicy });
+      return macosMachineStateLayer();
     case "win32":
-      return windowsMachineStateLayer({ credentialPolicy });
+      return windowsMachineStateLayer();
     default:
-      return linuxMachineStateLayer({ credentialPolicy });
+      return linuxMachineStateLayer();
   }
 };
 
@@ -33,5 +30,5 @@ export const secretRuntimeLayer = (
   const statePath = options.statePath
     ?? join(homedir(), ".canonfig", "state.sqlite");
   const state = runtimeStateLayer(statePath);
-  return Layer.merge(state, nativeSecretStoreLayer(machineLayer(statePath)));
+  return Layer.merge(state, machineLayer());
 };

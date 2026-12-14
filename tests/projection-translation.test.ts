@@ -11,13 +11,15 @@ import {
   adapterFor,
   hookCommand,
 } from "../src/projection/adapters/index.ts";
+import { commandSkill } from "../src/projection/adapters/shared-documents.ts";
+import { parseMarkdownDocument } from "../src/projection/frontmatter.ts";
 import type {
   HarnessProjection,
   ProjectionRuntime,
   RootContext,
   SurfaceContent,
 } from "../src/projection/harness.ts";
-import type { CanonicalModel, Hook, McpServer, TargetId } from "../src/projection/model.ts";
+import { HOOK_EVENTS, type CanonicalModel, type Hook, type HookEvent, type McpServer, type TargetId } from "../src/projection/model.ts";
 import {
   hookRegistryJson,
   hookRunnerSource,
@@ -45,6 +47,15 @@ const guard: Hook = {
   run: ["node", `${FOLDER}/hooks/guard.mjs`],
   timeoutMs: 5_000,
   onFailure: "block",
+};
+
+const promptHook: Hook = {
+  id: "rank-skills",
+  event: "prompt_submit",
+  matcher: { capabilities: [], tools: [] },
+  run: ["node", "-e", "process.stdout.write(JSON.stringify({ additionalContext: 'Use release-notes.' }))"],
+  timeoutMs: 5_000,
+  onFailure: "ignore",
 };
 
 const servers: ReadonlyArray<readonly [string, McpServer]> = [
@@ -81,9 +92,9 @@ function model(overrides: Partial<CanonicalModel> = {}): CanonicalModel {
   };
 }
 
-function project(harness: TargetId, input: CanonicalModel): HarnessProjection {
+function project(harness: TargetId, input: CanonicalModel, projectionRuntime = runtime): HarnessProjection {
   const adapter = adapterFor(harness);
-  return adapter.project(input, adapter.layout(context, input), runtime);
+  return adapter.project({ ...input, mcpPermissionNames: input.mcp.map(([name]) => name) }, adapter.layout(context, input), projectionRuntime);
 }
 
 function content(projection: HarnessProjection, surface: string): SurfaceContent {
@@ -108,7 +119,43 @@ function fileText(projection: HarnessProjection, surface: string): string {
 
 const codes = (projection: HarnessProjection) => projection.diagnostics.map((diagnostic) => diagnostic.code);
 
+it("renders valid skill names and descriptions for long command IDs", () => {
+  const sharedPrefix = "Release__".repeat(8);
+  const description = "Review the release. ".repeat(60);
+  const first = commandSkill({ id: `${sharedPrefix}Linux`, description, content: "Check Linux." });
+  const second = commandSkill({ id: `${sharedPrefix}Windows`, description, content: "Check Windows." });
+  expect(first.name).toMatch(/^command-(?:[a-z0-9]+-)*[a-z0-9]+$/u);
+  expect(first.name).toHaveLength(64);
+  expect(first.name).not.toBe(second.name);
+  expect(parseMarkdownDocument(new TextDecoder().decode(first.files[0]?.content))).toEqual({
+    data: { name: first.name, description: description.slice(0, 1024) },
+    content: "Check Linux.",
+  });
+});
+
 describe("hook mapping", () => {
+  it("maps prompt hooks to every harness with a prompt or pre-model event", () => {
+    const input = model({ hooks: [promptHook, guard] });
+    expect(JSON.parse(fileText(project("antigravity", input), "hooks"))).toMatchObject({
+      "canonfig-rank-skills": { enabled: true, PreInvocation: [{ command: hookCommand(runtime, "antigravity", promptHook) }] },
+    });
+    const opencode = project("opencode", input);
+    expect(fileText(opencode, "plugin")).toContain("tool.execute.before");
+    expect(fileText(opencode, "prompt-plugin")).toContain('session.hook("prompt"');
+    expect(fileText(project("kilo", input), "plugin")).toContain('"chat.message"');
+    expect(fileText(project("amp", input), "plugin")).toContain('amp.on("agent.start", async (event, ctx)');
+    expect(fileText(project("pi", input), "extension")).toContain('pi.on("input", async (event, ctx)');
+    expect(JSON.parse(fileText(project("copilot-cli", input), "hooks")).hooks).toHaveProperty("userPromptTransformed");
+    expect(fileText(project("oh-my-pi", input), "extension")).toContain('pi.on("before_agent_start", async (event)');
+    const hermes = project("hermes", input);
+    expect(configValue(hermes, "config", "hooks")).toMatchObject({
+      pre_llm_call: [{ command: hookCommand(runtime, "hermes", promptHook) }],
+    });
+    for (const harness of ["opencode", "kilo", "amp", "pi", "oh-my-pi", "hermes", "copilot-cli"] as const) {
+      expect(codes(project(harness, input)), harness).not.toContain("HOOK_EVENT_UNSUPPORTED");
+    }
+  });
+
   it("calls the runner by absolute path", () => {
     expect(hookCommand(runtime, "codex", guard)).toBe(
       `node "${RUNNER}" --hook guard-shell --target codex --event before_tool`,
@@ -153,6 +200,58 @@ describe("hook mapping", () => {
     expect(configValue(project("qwen", model({ hooks: [guard] })), "settings", "hooks")).toEqual({
       PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: hookCommand(runtime, "qwen", guard), timeout: 5_000 }] }],
     });
+  });
+
+  it("maps every native lifecycle event across Codex, Qwen, Kimi, Cursor, and Hermes", () => {
+    const hookFor = (event: HookEvent): Hook => ({ ...guard, id: `h-${event}`, event, matcher: { capabilities: [], tools: [] } });
+    const codexHooks = JSON.parse(fileText(project("codex", model({ hooks: [hookFor("before_agent"), hookFor("after_agent")] })), "hooks")).hooks;
+    expect(Object.keys(codexHooks)).toEqual(["PreModelRequest", "PostModelRequest"]);
+
+    expect(configValue(project("qwen", model({ hooks: [hookFor("after_compact")] })), "settings", "hooks")).toEqual({
+      PostCompact: [{ matcher: "*", hooks: [{ type: "command", command: hookCommand(runtime, "qwen", hookFor("after_compact")), timeout: 5_000 }] }],
+    });
+
+    expect(configValue(project("kimi", model({ hooks: [hookFor("before_agent")] })), "config", "hooks")).toEqual([
+      { event: "TurnStarted", command: hookCommand(runtime, "kimi", hookFor("before_agent")), timeout: 5 },
+    ]);
+
+    const cursorHooks = JSON.parse(fileText(project("cursor", model({ hooks: [hookFor("after_agent")] })), "hooks")).hooks;
+    expect(Object.keys(cursorHooks)).toEqual(["afterAgentResponse"]);
+
+    expect(configValue(project("hermes", model({ hooks: [hookFor("stop")] })), "config", "hooks")).toEqual({
+      post_llm_call: [{ command: hookCommand(runtime, "hermes", hookFor("stop")), timeout: 5 }],
+    });
+  });
+
+  it.each([
+    ["codex", []],
+    ["opencode", []],
+    ["kilo", []],
+    ["oh-my-pi", ["subagent_stop"]],
+    ["kimi", ["after_agent"]],
+    ["hermes", ["before_compact"]],
+    ["claude-code", ["before_agent", "after_agent"]],
+    ["grok-build", ["before_agent", "after_agent"]],
+    ["pi", ["subagent_start", "subagent_stop"]],
+    ["cursor", ["before_agent", "after_compact"]],
+    ["qwen", ["before_agent", "after_agent"]],
+    ["copilot-cli", ["before_agent", "after_agent", "after_compact"]],
+    ["factory-droid", ["before_agent", "after_agent", "after_compact", "subagent_start"]],
+    ["devin", ["before_agent", "after_agent", "before_compact", "subagent_start", "subagent_stop"]],
+    ["antigravity", ["session_end", "before_compact", "after_compact", "subagent_start", "subagent_stop"]],
+    ["amp", ["session_end", "before_compact", "after_compact", "subagent_start", "subagent_stop"]],
+  ] satisfies ReadonlyArray<readonly [TargetId, ReadonlyArray<HookEvent>]>)("projects every supported hook event for %s", (harness, expectedUnsupported) => {
+    const allHooks: Array<Hook> = HOOK_EVENTS.map((event) => ({
+      ...guard,
+      id: `all-${event}`,
+      event,
+      matcher: { capabilities: [], tools: [] },
+    }));
+    const projection = project(harness, model({ hooks: allHooks }));
+    const unsupported = projection.diagnostics
+      .filter((diagnostic) => diagnostic.code === "HOOK_EVENT_UNSUPPORTED")
+      .map((diagnostic) => HOOK_EVENTS.find((event) => diagnostic.message.includes(`for ${event},`)));
+    expect(unsupported).toEqual(expectedUnsupported);
   });
 });
 
@@ -288,6 +387,142 @@ describe("generated hook runtime", () => {
     await expect(readFile(path.join(folder, "hook-hit"), "utf8")).rejects.toThrow();
   });
 
+  it.each([
+    ["codex", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
+    ["claude-code", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
+    ["factory-droid", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
+    ["devin", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
+    ["kimi", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
+    ["qwen", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
+    ["antigravity", { lastUserInput: "Draft release notes.", invocationNum: 0 }, { injectSteps: [{ systemMessage: { systemMessage: "Draft release notes." } }] }],
+    ["hermes", { extra: { user_message: "Draft release notes." } }, { context: "Draft release notes." }],
+    ["kilo", { prompt: "Draft release notes." }, { additionalContext: "Draft release notes." }],
+    ["copilot-cli", { prompt: "Draft release notes.", transformedPrompt: "<context/>Draft release notes." }, { modifiedTransformedPrompt: "<context/>Draft release notes.\n\nDraft release notes." }],
+  ])("returns native prompt guidance for %s", async (target, input, expected) => {
+    const { folder, runner } = await folderWithRunner();
+    const hook = {
+      ...promptHook,
+      run: [process.execPath, "-e", 'const input = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(JSON.stringify({ additionalContext: input.prompt }));'],
+    };
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([hook]));
+    const child = spawnSync(process.execPath, [runner, "--hook", hook.id, "--target", target, "--event", hook.event], {
+      input: JSON.stringify(input), encoding: "utf8", timeout: 10_000,
+    });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual(expected);
+  });
+
+  it("leaves failed and non-prompt advice out of model context while preserving message output", async () => {
+    const { folder, runner } = await folderWithRunner();
+    const hooks: Hook[] = [
+      { ...promptHook, run: ["node", "-e", `${promptHook.run[2]}; process.exitCode = 1`] },
+      { ...promptHook, id: "legacy", event: "before_tool", run: ["node", "-e", 'console.log(JSON.stringify({ additionalContext: "ignored", message: "tool note" }))'] },
+      { ...promptHook, id: "deny", run: ["node", "-e", 'console.log(JSON.stringify({ additionalContext: "ignored", decision: "deny", reason: "denied" }))'] },
+    ];
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson(hooks));
+    const outcomes = hooks.map((hook) => {
+      const child = spawnSync(process.execPath, [runner, "--hook", hook.id, "--target", "codex", "--event", hook.event], {
+        input: JSON.stringify({ prompt: "Draft release notes." }), encoding: "utf8", timeout: 10_000,
+      });
+      return { status: child.status, stdout: child.stdout.trim(), stderr: child.stderr.trim() };
+    });
+    expect(outcomes).toEqual([
+      { status: 0, stdout: "", stderr: "" },
+      { status: 0, stdout: "tool note", stderr: "" },
+      { status: 2, stdout: "", stderr: "denied" },
+    ]);
+  });
+
+  it("blocks Antigravity and Hermes prompts with JSON and runs once per Antigravity turn", async () => {
+    const { folder, runner } = await folderWithRunner();
+    const deny = { ...promptHook, run: ["node", "-e", 'console.error("Prompt blocked."); process.exitCode = 2'] };
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([deny]));
+    const run = (target: TargetId, input: { readonly lastUserInput?: string; readonly invocationNum?: number; readonly extra?: { readonly user_message: string } }) => {
+      const child = spawnSync(process.execPath, [runner, "--hook", deny.id, "--target", target, "--event", deny.event], {
+        input: JSON.stringify(input), encoding: "utf8", timeout: 10_000,
+      });
+      return { status: child.status, stdout: child.stdout.trim() ? JSON.parse(child.stdout) : "" };
+    };
+    expect([
+      run("antigravity", { lastUserInput: "Deploy.", invocationNum: 0 }),
+      run("antigravity", { lastUserInput: "Deploy.", invocationNum: 1 }),
+      run("hermes", { extra: { user_message: "Deploy." } }),
+    ]).toEqual([
+      { status: 0, stdout: { injectSteps: [{ errorMessage: { userMessage: "Prompt blocked." } }], terminationBehavior: "terminate" } },
+      { status: 0, stdout: "" },
+      { status: 0, stdout: { decision: "block", reason: "Prompt blocked." } },
+    ]);
+  });
+
+  it("runs Pi, Amp and Kilo prompt hooks once, adds their advice and blocks", async () => {
+    const { root, folder, runner } = await folderWithRunner();
+    const rank = {
+      ...promptHook,
+      run: [process.execPath, "-e", [
+        'const input = JSON.parse(require("node:fs").readFileSync(0, "utf8"));',
+        'if (input.prompt === "Deploy.") { console.error("Prompt blocked."); process.exit(2); }',
+        'console.log(JSON.stringify({ additionalContext: `Advice for ${input.prompt}` }));',
+      ].join("\n")],
+    };
+    const warn = { ...promptHook, id: "warn", onFailure: "warn" as const, run: ["node", "-e", 'console.error("Ranker offline."); process.exitCode = 1'] };
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([rank, warn]));
+    const input = model({ hooks: [rank, warn] });
+    const local = { ...runtime, hookRunner: runner };
+    const plugins = {
+      pi: path.join(root, "pi.ts"),
+      amp: path.join(root, "amp.ts"),
+      kilo: path.join(root, "kilo.ts"),
+    };
+    await writeFile(plugins.pi, fileText(project("pi", input, local), "extension"));
+    await writeFile(plugins.amp, fileText(project("amp", input, local), "plugin"));
+    await writeFile(plugins.kilo, fileText(project("kilo", input, local), "plugin"));
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
+      `const { default: pi } = await import(${JSON.stringify(pathToFileURL(plugins.pi).href)});`,
+      `const { default: amp } = await import(${JSON.stringify(pathToFileURL(plugins.amp).href)});`,
+      `const { CanonfigPlugin } = await import(${JSON.stringify(pathToFileURL(plugins.kilo).href)});`,
+      "const piHandlers = new Map(); pi({ on: (name, handler) => piHandlers.set(name, handler) });",
+      "const ampHandlers = new Map(); amp({ on: (name, handler) => ampHandlers.set(name, handler) });",
+      "const kilo = await CanonfigPlugin();",
+      "const calls = [];",
+      "const ctx = { isIdle: () => true, ui: { notify: async (text) => calls.push(`notify ${text}`) }, thread: { cancel: async () => calls.push(\"cancel\") } };",
+      "const busy = { ...ctx, isIdle: () => false };",
+      "const system = async (sessionID) => { const output = { system: [] }; await kilo[\"experimental.chat.system.transform\"]({ sessionID }, output); return output.system; };",
+      "const text = (value, synthetic = false) => ({ parts: [{ type: \"text\", text: value, synthetic }] });",
+      "await kilo[\"chat.message\"]({ sessionID: \"one\", messageID: \"m1\" }, text(\"Write notes.\"));",
+      "const kiloTurn = [await system(\"one\"), await system(\"one\"), await system(\"two\")];",
+      "await kilo[\"chat.message\"]({ sessionID: \"one\", messageID: \"m2\" }, text(\"injected\", true));",
+      "const kiloBlocked = await kilo[\"chat.message\"]({ sessionID: \"two\", messageID: \"m3\" }, text(\"Deploy.\")).then(() => \"allowed\", (error) => error.message);",
+      "console.log(JSON.stringify({",
+      "  piInput: await piHandlers.get(\"input\")({ text: \"Write notes.\", source: \"interactive\" }, ctx) ?? null,",
+      "  piQueued: await piHandlers.get(\"input\")({ text: \"Queued.\", source: \"rpc\", streamingBehavior: \"followUp\" }, busy) ?? null,",
+      "  piQueuedOld: await piHandlers.get(\"input\")({ text: \"Steered.\", source: \"interactive\" }, busy) ?? null,",
+      "  pi: await piHandlers.get(\"before_agent_start\")({ messageType: \"user\", prompt: \"Write notes.\" }),",
+      "  piNextRun: await piHandlers.get(\"before_agent_start\")({ messageType: \"user\", prompt: \"Other.\" }) ?? null,",
+      "  piBlocked: await piHandlers.get(\"input\")({ text: \"Deploy.\", source: \"interactive\" }, ctx),",
+      "  amp: await ampHandlers.get(\"agent.start\")({ message: \"Write notes.\" }, ctx),",
+      "  ampBlocked: await ampHandlers.get(\"agent.start\")({ message: \"Deploy.\" }, ctx) ?? null,",
+      "  calls, kiloTurn, kiloAfterSynthetic: await system(\"one\"), kiloBlocked,",
+      "}));",
+    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 20_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({
+      piInput: null,
+      piQueued: null,
+      piQueuedOld: null,
+      pi: { message: { customType: "canonfig", content: "Advice for Write notes.", display: false } },
+      piNextRun: null,
+      piBlocked: { action: "handled" },
+      amp: { message: { content: "Advice for Write notes.", display: false } },
+      ampBlocked: null,
+      calls: ["notify Prompt blocked.", "notify Prompt blocked.", "cancel"],
+      kiloTurn: [["Advice for Write notes."], ["Advice for Write notes."], []],
+      kiloAfterSynthetic: [],
+      kiloBlocked: "Prompt blocked.",
+    });
+    expect(child.stderr).toContain("Ranker offline.");
+  });
+
   it("runs the OpenCode plugin through node even when the client embeds its own runtime", async () => {
     const { root, folder, runner, hook } = await folderWithRunner();
     const plugin = path.join(root, "opencode", "plugins", "canonfig.ts");
@@ -304,5 +539,314 @@ describe("generated hook runtime", () => {
 
     expect(child.status, child.stderr).toBe(0);
     expect(JSON.parse(await readFile(path.join(folder, "hook-hit"), "utf8"))).toMatchObject({ cwd: root, target: "opencode" });
+  });
+
+  it("adds OpenCode advice for the submitted message without running the hook again", async () => {
+    const { root, folder, runner } = await folderWithRunner();
+    const worktree = path.join(root, "worktree");
+    const plugin = path.join(root, "canonfig-prompt.mjs");
+    await mkdir(worktree);
+    const rank = {
+      ...promptHook,
+      run: [process.execPath, "-e", [
+        'const fs = require("node:fs");',
+        'const input = JSON.parse(fs.readFileSync(0, "utf8"));',
+        'fs.appendFileSync("prompts", input.prompt + "\\n");',
+        'console.log(JSON.stringify({ additionalContext: "Use release-notes." }));',
+      ].join("\n")],
+    };
+    const projection = project("opencode", model({ hooks: [rank] }), { ...runtime, hookRunner: runner });
+    await writeFile(plugin, fileText(projection, "prompt-plugin"));
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([rank]));
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
+      `import plugin from ${JSON.stringify(pathToFileURL(plugin).href)};`,
+      "const hooks = new Map();",
+      `await plugin.setup({ session: { hook: (name, callback) => hooks.set(name, callback) }, location: { directory: ${JSON.stringify(worktree)} } });`,
+      'const prompt = { text: "Draft release notes." };',
+      'await hooks.get("prompt")({ sessionID: "one", messageID: "turn-one", prompt });',
+      'const context = async (id) => { const system = []; await hooks.get("context")({ messages: [{ role: "user", id }], system }); return system; };',
+      'const first = await context("turn-one");',
+      'first[0].text = "Changed by another plugin.";',
+      'console.log(JSON.stringify({ prompt, turns: [first, await context("turn-one"), await context("other-turn")] }));',
+    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 10_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({
+      prompt: { text: "Draft release notes." },
+      turns: [[{ type: "text", text: "Changed by another plugin." }], [{ type: "text", text: "Use release-notes." }], []],
+    });
+    expect(await readFile(path.join(worktree, "prompts"), "utf8")).toBe("Draft release notes.\n");
+  });
+
+  it.each([
+    ["codex", { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Wake context." } }],
+    ["claude-code", { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Wake context." } }],
+    ["factory-droid", { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Wake context." } }],
+    ["devin", { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Wake context." } }],
+    ["kimi", { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Wake context." } }],
+    ["qwen", { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "Wake context." } }],
+    ["antigravity", { injectSteps: [{ systemMessage: { systemMessage: "Wake context." } }] }],
+    ["copilot-cli", { additionalContext: "Wake context." }],
+    ["opencode", { additionalContext: "Wake context." }],
+    ["kilo", { additionalContext: "Wake context." }],
+  ] as const)("returns native session_start guidance for %s", async (target, expected) => {
+    const { folder, runner } = await folderWithRunner();
+    const hook: Hook = {
+      ...promptHook,
+      id: "wake",
+      event: "session_start",
+      run: [process.execPath, "-e", 'console.log(JSON.stringify({ additionalContext: "Wake context." }));'],
+    };
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([hook]));
+    const child = spawnSync(process.execPath, [runner, "--hook", hook.id, "--target", target, "--event", hook.event], {
+      input: JSON.stringify({ session_id: "s1" }), encoding: "utf8", timeout: 10_000,
+    });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual(expected);
+  });
+
+  it("handles Amp stop continuation, Pi compaction cancel, and Oh My Pi stop/subagent blocks", async () => {
+    const { root, folder, runner } = await folderWithRunner();
+    const deny = (id: string, event: HookEvent, reason: string): Hook => ({
+      ...promptHook,
+      id,
+      event,
+      onFailure: "block",
+      run: [process.execPath, "-e", `console.error(${JSON.stringify(reason)}); process.exit(2);`],
+    });
+    const recordCompact: Hook = {
+      ...promptHook,
+      id: "after-compact",
+      event: "after_compact",
+      run: [process.execPath, "-e", 'require("node:fs").appendFileSync("hits", process.env.CANONFIG_TARGET + ":" + process.env.CANONFIG_EVENT + "\\n");'],
+    };
+    const hooks: Array<Hook> = [
+      deny("stop-check", "stop", "Keep going."),
+      deny("compact-guard", "before_compact", "Skip compact."),
+      deny("spawn-guard", "subagent_start", "No spawn."),
+      recordCompact,
+    ];
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson(hooks));
+    const local = { ...runtime, hookRunner: runner };
+    const files = {
+      amp: path.join(root, "amp-stop.ts"),
+      pi: path.join(root, "pi-hooks.ts"),
+      omp: path.join(root, "omp-hooks.ts"),
+    };
+    await writeFile(files.amp, fileText(project("amp", model({ hooks }), local), "plugin"));
+    await writeFile(files.pi, fileText(project("pi", model({ hooks }), local), "extension"));
+    await writeFile(files.omp, fileText(project("oh-my-pi", model({ hooks }), local), "extension"));
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
+      `const { default: amp } = await import(${JSON.stringify(pathToFileURL(files.amp).href)});`,
+      `const { default: pi } = await import(${JSON.stringify(pathToFileURL(files.pi).href)});`,
+      `const { default: omp } = await import(${JSON.stringify(pathToFileURL(files.omp).href)});`,
+      "const ampH = new Map(); amp({ on: (name, fn) => ampH.set(name, fn) });",
+      "const piH = new Map(); pi({ on: (name, fn) => piH.set(name, fn) });",
+      "const ompH = new Map(); omp({ on: (name, fn) => ompH.set(name, fn) });",
+      "await piH.get(\"session_compact\")({ fromExtension: false });",
+      "await ompH.get(\"session_compact\")({ fromExtension: false });",
+      "console.log(JSON.stringify({",
+      "  ampStop: await ampH.get(\"agent.end\")({ status: \"done\" }),",
+      "  piCompact: await piH.get(\"session_before_compact\")({}),",
+      "  ompStop: await ompH.get(\"session_stop\")({}),",
+      "  ompSpawn: await ompH.get(\"before_subagent_spawn\")({ agent: \"explore\" }),",
+      "}));",
+    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 20_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({
+      ampStop: { action: "continue", userMessage: "Keep going." },
+      piCompact: { cancel: true },
+      ompStop: { decision: "block", reason: "Keep going." },
+      ompSpawn: { block: true, reason: "No spawn." },
+    });
+    expect(await readFile(path.join(root, "hits"), "utf8")).toBe("pi:after_compact\noh-my-pi:after_compact\n");
+  });
+
+  it("runs all 12 lifecycle events in OpenCode v1/Kilo and OpenCode v2 plugins with child session isolation", async () => {
+    const { root, folder, runner } = await folderWithRunner();
+    const worktree = path.join(root, "worktree");
+    await mkdir(worktree);
+    const recorder = path.join(folder, "hooks", "record-all.mjs");
+    await writeFile(recorder, [
+      'import { appendFileSync, readFileSync } from "node:fs";',
+      'const input = JSON.parse(readFileSync(0, "utf8"));',
+      'appendFileSync("events.log", JSON.stringify({ target: input.target, event: input.event, session: input.raw?.session_id ?? input.raw?.sessionID ?? null, tool: input.toolName }) + "\\n");',
+      'if (input.event === "session_start") console.log(JSON.stringify({ additionalContext: "Session wake." }));',
+      'if (input.event === "prompt_submit") console.log(JSON.stringify({ additionalContext: "Prompt tip." }));',
+      "",
+    ].join("\n"));
+    const allHooks: Array<Hook> = HOOK_EVENTS.map((event) => ({
+      ...promptHook,
+      id: `all-${event}`,
+      event,
+      run: [process.execPath, recorder],
+    }));
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson(allHooks));
+    const local = { ...runtime, hookRunner: runner };
+    const ocProjection = project("opencode", model({ hooks: allHooks }), local);
+    const v1Plugin = path.join(root, "canonfig-v1.mjs");
+    const v2Plugin = path.join(root, "canonfig-v2.mjs");
+    await writeFile(v1Plugin, fileText(ocProjection, "plugin"));
+    await writeFile(v2Plugin, fileText(ocProjection, "prompt-plugin"));
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
+      `const { CanonfigPlugin } = await import(${JSON.stringify(pathToFileURL(v1Plugin).href)});`,
+      `const { default: v2 } = await import(${JSON.stringify(pathToFileURL(v2Plugin).href)});`,
+      "const v1 = await CanonfigPlugin();",
+      "await v1.event({ event: { type: \"session.created\", properties: { info: { id: \"root-1\" } } } });",
+      "await v1.event({ event: { type: \"session.created\", properties: { info: { id: \"sub-1\", parentID: \"root-1\" } } } });",
+      "await v1[\"chat.message\"]({ sessionID: \"root-1\", messageID: \"m1\" }, { parts: [{ type: \"text\", text: \"Hi\" }] });",
+      "const v1Sys = { system: [] }; await v1[\"experimental.chat.system.transform\"]({ sessionID: \"root-1\" }, v1Sys);",
+      "await v1[\"chat.params\"]({ sessionID: \"root-1\" }, {});",
+      "await v1[\"tool.execute.before\"]({ tool: \"bash\", sessionID: \"root-1\" }, { args: {} });",
+      "await v1[\"tool.execute.after\"]({ tool: \"bash\", sessionID: \"root-1\" }, { output: \"ok\" });",
+      "await v1[\"experimental.session.compacting\"]({ sessionID: \"root-1\" }, { context: [] });",
+      "await v1.event({ event: { type: \"session.compacted\", properties: { sessionID: \"root-1\" } } });",
+      "await v1.event({ event: { type: \"session.idle\", properties: { sessionID: \"sub-1\" } } });",
+      "await v1.event({ event: { type: \"session.idle\", properties: { sessionID: \"root-1\" } } });",
+      "await v1.event({ event: { type: \"session.deleted\", properties: { info: { id: \"sub-1\", parentID: \"root-1\" } } } });",
+      "await v1.event({ event: { type: \"session.deleted\", properties: { info: { id: \"root-1\" } } } });",
+      "const v1SysAfter = { system: [] }; await v1[\"experimental.chat.system.transform\"]({ sessionID: \"root-1\" }, v1SysAfter);",
+      "",
+      "const toolHooks = new Map(); const sessHooks = new Map();",
+      "let aborted = false;",
+      "const queue = [",
+      "  { type: \"session.created\", sessionID: \"v2-root\" },",
+      "  { type: \"session.created\", sessionID: \"v2-sub\", parentID: \"v2-root\" },",
+      "  { type: \"session.compaction.ended\", sessionID: \"v2-root\" },",
+      "  { type: \"session.execution.succeeded\", sessionID: \"v2-sub\" },",
+      "  { type: \"session.execution.succeeded\", sessionID: \"v2-root\" },",
+      "  { type: \"session.deleted\", sessionID: \"v2-sub\" },",
+      "];",
+      "let doneEvents; const eventsReady = new Promise((resolve) => { doneEvents = resolve; });",
+      "const cleanup = await v2.setup({",
+      "  tool: { hook: (name, fn) => toolHooks.set(name, fn) },",
+      "  session: { hook: (name, fn) => sessHooks.set(name, fn) },",
+      "  event: { subscribe: ({ signal }) => ({ async *[Symbol.asyncIterator]() { signal.addEventListener(\"abort\", () => { aborted = true; }); for (const item of queue) yield item; doneEvents(); } }) },",
+      `  location: { directory: ${JSON.stringify(worktree)} },`,
+      "});",
+      "await eventsReady;",
+      "await sessHooks.get(\"prompt\")({ sessionID: \"v2-root\", messageID: \"m2\", prompt: { text: \"Hi v2\" } });",
+      "const v2Sys = []; await sessHooks.get(\"context\")({ sessionID: \"v2-root\", messages: [{ role: \"user\", id: \"m2\" }], system: v2Sys });",
+      "await toolHooks.get(\"execute.before\")({ tool: \"bash\", sessionID: \"v2-root\", input: {} });",
+      "await toolHooks.get(\"execute.after\")({ tool: \"bash\", sessionID: \"v2-root\", input: {} });",
+      "await sessHooks.get(\"compaction\")({ sessionID: \"v2-root\" });",
+      "cleanup();",
+      "console.log(JSON.stringify({ v1Sys: v1Sys.system, v1SysAfter: v1SysAfter.system, v2Sys, aborted }));",
+    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 25_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({
+      v1Sys: ["Session wake.", "Prompt tip."],
+      v1SysAfter: [],
+      v2Sys: [{ type: "text", text: "Session wake." }, { type: "text", text: "Prompt tip." }],
+      aborted: true,
+    });
+    const v1Events = (await readFile(path.join(root, "events.log"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    expect(v1Events.map((entry: { event: string; session: string | null }) => `${entry.event}@${entry.session}`)).toEqual([
+      "session_start@root-1",
+      "subagent_start@sub-1",
+      "prompt_submit@root-1",
+      "before_agent@root-1",
+      "before_tool@root-1",
+      "after_tool@root-1",
+      "before_compact@root-1",
+      "after_compact@root-1",
+      "subagent_stop@sub-1",
+      "after_agent@root-1",
+      "stop@root-1",
+      "session_end@root-1",
+    ]);
+    const v2Events = (await readFile(path.join(worktree, "events.log"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    const v2Labels = v2Events.map((entry: { event: string; session: string | null }) => `${entry.event}@${entry.session}`);
+    expect([...v2Labels].toSorted()).toEqual([
+      "after_agent@v2-root",
+      "after_compact@v2-root",
+      "after_tool@v2-root",
+      "before_agent@v2-root",
+      "before_compact@v2-root",
+      "before_tool@v2-root",
+      "prompt_submit@v2-root",
+      "session_start@v2-root",
+      "stop@v2-root",
+      "subagent_start@v2-sub",
+      "subagent_stop@v2-sub",
+    ]);
+    expect(v2Labels.indexOf("after_agent@v2-root")).toBeLessThan(v2Labels.indexOf("stop@v2-root"));
+  });
+
+  it("awaits in-flight session_start advice across concurrent sessions and retains lifecycle state past 128 sessions", async () => {
+    const { root, folder, runner } = await folderWithRunner();
+    const slowWake: Hook = {
+      ...promptHook,
+      id: "slow-wake",
+      event: "session_start",
+      run: [process.execPath, "-e", 'const fs = require("node:fs"); const input = JSON.parse(fs.readFileSync(0, "utf8")); const id = input.raw.session_id; const done = () => { fs.appendFileSync("wake-done.log", id + "\\n"); console.log(JSON.stringify({ additionalContext: "Wake " + id })); }; if (id === "v2-b") { done(); } else { const gate = "release-" + id; const deadline = Date.now() + 5000; const wait = () => { if (fs.existsSync(gate) || Date.now() >= deadline) done(); else setTimeout(wait, 15); }; wait(); }'],
+    };
+    const recordEvent = (event: HookEvent): Hook => ({
+      ...promptHook,
+      id: `rec-${event}`,
+      event,
+      run: [process.execPath, "-e", 'const input = JSON.parse(require("node:fs").readFileSync(0, "utf8")); require("node:fs").appendFileSync("lifecycle.log", input.event + "@" + input.raw.session_id + "\\n");'],
+    });
+    const gatedSubStart: Hook = {
+      ...promptHook,
+      id: "gated-sub-start",
+      event: "subagent_start",
+      run: [process.execPath, "-e", 'const fs = require("node:fs"); const input = JSON.parse(fs.readFileSync(0, "utf8")); const id = input.raw.session_id; const done = () => { fs.appendFileSync("lifecycle.log", "subagent_start@" + id + "\\n"); }; if (id !== "v2-sub") { done(); } else { const deadline = Date.now() + 5000; const wait = () => { if (fs.existsSync("release-sub") || Date.now() >= deadline) done(); else setTimeout(wait, 15); }; wait(); }'],
+    };
+    const v1Hooks: Array<Hook> = [slowWake, recordEvent("stop"), recordEvent("subagent_stop"), recordEvent("session_end")];
+    const v2Hooks: Array<Hook> = [...v1Hooks, gatedSubStart];
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson(v2Hooks));
+    const local = { ...runtime, hookRunner: runner };
+    const v1Plugin = path.join(root, "v1-race.mjs");
+    const v2Plugin = path.join(root, "v2-race.mjs");
+    await writeFile(v1Plugin, fileText(project("opencode", model({ hooks: v1Hooks }), local), "plugin"));
+    await writeFile(v2Plugin, fileText(project("opencode", model({ hooks: v2Hooks }), local), "prompt-plugin"));
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
+      `const { CanonfigPlugin } = await import(${JSON.stringify(pathToFileURL(v1Plugin).href)});`,
+      `const { default: v2 } = await import(${JSON.stringify(pathToFileURL(v2Plugin).href)});`,
+      "const v1 = await CanonfigPlugin();",
+      "const fs = await import(\"node:fs\");",
+      // Fire session.created WITHOUT awaiting it, then immediately request system prompt.
+      "const v1Create = v1.event({ event: { type: \"session.created\", properties: { info: { id: \"r0\" } } } });",
+      "const v1Sys = { system: [] }; const v1Wait = v1[\"experimental.chat.system.transform\"]({ sessionID: \"r0\" }, v1Sys);",
+      "fs.writeFileSync(\"release-r0\", \"ok\");",
+      "await v1Wait; await v1Create;",
+      // Create 135 child sessions without deleting them; child c0 must stay routed as a child.
+      "for (let i = 0; i < 135; i++) await v1.event({ event: { type: \"session.created\", properties: { info: { id: `c${i}`, parentID: \"r0\" } } } });",
+      "fs.writeFileSync(\"lifecycle.log\", \"\");",
+      "await v1.event({ event: { type: \"session.idle\", properties: { sessionID: \"c0\" } } });",
+      "await v1.event({ event: { type: \"session.deleted\", properties: { info: { id: \"c0\", parentID: \"r0\" } } } });",
+      // OpenCode v2: yield v2-a (gated), v2-sub start + immediate completion (gated start), and v2-b (immediate).
+      // v2-b must resolve while v2-a is still pending, and v2-sub stop must wait until v2-sub start finishes.
+      "const sessHooks = new Map();",
+      "let yielded; const started = new Promise((resolve) => { yielded = resolve; });",
+      "const cleanup = await v2.setup({",
+      "  session: { hook: (name, fn) => sessHooks.set(name, fn) },",
+      "  event: { subscribe: () => ({ async *[Symbol.asyncIterator]() { yield { type: \"session.created\", sessionID: \"v2-a\" }; yield { type: \"session.created\", sessionID: \"v2-sub\", parentID: \"v2-a\" }; yield { type: \"session.execution.succeeded\", sessionID: \"v2-sub\" }; yield { type: \"session.created\", sessionID: \"v2-b\" }; yielded(); } }) },",
+      `  location: { directory: ${JSON.stringify(root)} },`,
+      "});",
+      "await started;",
+      "const v2SysB = []; await sessHooks.get(\"context\")({ sessionID: \"v2-b\", messages: [], system: v2SysB });",
+      "const aDoneWhenBResolved = fs.existsSync(\"wake-done.log\") && fs.readFileSync(\"wake-done.log\", \"utf8\").includes(\"v2-a\");",
+      "const subStoppedEarly = fs.readFileSync(\"lifecycle.log\", \"utf8\").includes(\"subagent_stop@v2-sub\");",
+      "const v2SysA = []; const v2WaitA = sessHooks.get(\"context\")({ sessionID: \"v2-a\", messages: [], system: v2SysA });",
+      "fs.writeFileSync(\"release-v2-a\", \"ok\");",
+      "fs.writeFileSync(\"release-sub\", \"ok\");",
+      "await v2WaitA;",
+      "cleanup();",
+      "console.log(JSON.stringify({ v1Sys: v1Sys.system, v2SysB, aDoneWhenBResolved, subStoppedEarly, v2SysA }));",
+    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 25_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({
+      v1Sys: ["Wake r0"],
+      v2SysB: [{ type: "text", text: "Wake v2-b" }],
+      aDoneWhenBResolved: false,
+      subStoppedEarly: false,
+      v2SysA: [{ type: "text", text: "Wake v2-a" }],
+    });
+    expect(await readFile(path.join(root, "lifecycle.log"), "utf8")).toBe("subagent_stop@c0\nsubagent_start@v2-sub\nsubagent_stop@v2-sub\n");
   });
 });

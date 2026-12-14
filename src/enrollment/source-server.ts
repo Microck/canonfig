@@ -1,17 +1,17 @@
-import { FleetReport, type SignedFleetDirective } from "../domain/fleet-update.ts";
-import { defaultMaximumMetadataBytes } from "../domain/transport-limits.ts";
+import { FleetReport, MachineHealthReport, type SignedFleetDirective } from "../domain/fleet-update.ts";
+import { defaultMaximumBundleBytes, defaultMaximumMetadataBytes } from "../domain/transport-limits.ts";
 import type { ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import { isIP, Socket, type AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 
-import { Effect, Exit, Redacted, Schema, Scope } from "effect";
+import { Effect, Exit, Redacted, Schema, Scope, Semaphore } from "effect";
 import { detectTailnet, isTailnetAddress, tailnetBinding } from "./tailnet.ts";
 
 import { MachineState } from "../machine/machine-state.service.ts";
 import { CredentialStorageError } from "../machine/machine-state.errors.ts";
-import { BlobId, type CertificateFingerprint } from "../domain/brand.ts";
-import type { SourceIdentity } from "../domain/identity.ts";
+import type { CertificateFingerprint } from "../domain/brand.ts";
+import { SourceCredentialMismatchError, type SourceIdentity } from "../domain/identity.ts";
 import {
   loadSharedSecrets,
   SECRET_SHARE_GROUP,
@@ -28,7 +28,6 @@ import {
   InvalidFollowerCredentialError,
   MalformedEnrollmentRequestError,
   RevokedFollowerCredentialError,
-  SourceCredentialMismatchError,
   SourceNotInitializedError,
   TransportIntegrityError,
   TransportResourceNotFoundError,
@@ -36,13 +35,14 @@ import {
   TransportUnauthorizedError,
   type EnrollmentError,
 } from "./enrollment.errors.ts";
-import { Enrollment } from "./enrollment.service.ts";
+import { makeEnrollment, type EnrollmentService } from "./enrollment.ts";
+import type { StateRepository } from "../state/state-repository.service.ts";
 import {
   type AuthenticatedFollower,
   type EnrollFollowerResponse,
   EnrollFollowerRequestSchema,
+  type RevisionBundle,
   type RevisionList,
-  type RevisionMetadata,
   type SourceServerHandle,
   type StartSourceServerInput,
 } from "./enrollment.types.ts";
@@ -53,11 +53,11 @@ import {
   versionMismatchMessage,
 } from "./version-handshake.ts";
 import { buildIdentity } from "../runtime/build-identity.ts";
-import { readSourceLook, type SourceLook } from "./source-look.ts";
+import type { SourceLook } from "../domain/source-look.ts";
+import { readSourceLook } from "./source-look.ts";
 
 const maximumRequestBytes = 64 * 1024;
 
-const defaultMaximumBlobBytes = 8 * 1024 * 1024;
 const AddressInfoSchema = Schema.Struct({
   address: Schema.String,
   family: Schema.String,
@@ -79,7 +79,7 @@ type SourceServerResponse =
   | EnrollFollowerResponse
   | AuthenticatedFollower
   | RevisionList
-  | RevisionMetadata
+  | RevisionBundle
   | TransferredSecrets
   | { readonly directive: SignedFleetDirective | null }
   | { readonly ok: true }
@@ -214,10 +214,11 @@ export const asEnrollmentError = (error: Error): EnrollmentError => {
 const startSourceServerScoped = (
   input: StartSourceServerInput,
   scope: Scope.Closeable,
+  enrollmentOverride?: EnrollmentService,
 ): Effect.Effect<
   SourceServerHandle,
   EnrollmentConfigurationError | CredentialStorageError | SourceCredentialMismatchError,
-  Enrollment | MachineState | Scope.Scope
+  MachineState | StateRepository | Scope.Scope
 > =>
   Effect.gen(function*() {
     const maximumMetadataBytes = input.maximumMetadataBytes ?? defaultMaximumMetadataBytes;
@@ -229,13 +230,10 @@ const startSourceServerScoped = (
         message: `maximumMetadataBytes must be a safe integer of at least ${defaultMaximumMetadataBytes} bytes, matching publication admission.`,
       });
     }
-    const enrollment = yield* Enrollment;
+    const enrollment = enrollmentOverride ?? (yield* makeEnrollment());
     const machine = yield* MachineState;
-    // The TLS key and certificate are checked against the recorded
-    // fingerprint (and moved under this state directory's credential
-    // namespace when an earlier release stored them account-globally), so the
-    // server never presents another Source's identity. A local store failure
-    // keeps its native recovery text.
+    // Verify the TLS key and certificate against the recorded fingerprint
+    // before serving. Preserve the credential store's recovery text.
     const credentials = yield* enrollment.sourceCredentials().pipe(
       Effect.mapError((error) =>
         error instanceof CredentialStorageError || error instanceof SourceCredentialMismatchError
@@ -275,14 +273,17 @@ const startSourceServerScoped = (
       error instanceof EnrollmentConfigurationError ? error : new EnrollmentConfigurationError({
         operation: "start source session", message: "Pending enrollment recovery failed; the Source server was not started.",
       })));
-    const maximumBlobBytes = input.maximumBlobBytes ?? defaultMaximumBlobBytes;
-    let blobRequests = 0;
+    const maximumBundleBytes = input.maximumBundleBytes ?? defaultMaximumBundleBytes;
+    let revisionRequests = 0;
     const connections = new Set<Duplex>();
     let closing = false;
+    // Queue requests sharing a file lock before they reach the fail-fast CLI lock.
+    const fleet = yield* Semaphore.make(1);
+    const secretsLock = yield* Semaphore.make(1);
     const requestEffects = new Set<Promise<unknown>>();
-    const runRequestEffect = async <Value>(effect: Effect.Effect<Value, EnrollmentError>): Promise<Value> => {
+    const runRequestEffect = async <Value>(effect: Effect.Effect<Value, EnrollmentError>, signal?: AbortSignal): Promise<Value> => {
       if (closing) throw new EnrollmentConfigurationError({ operation: "serve enrollment request", message: "the Source server is shutting down" });
-      const pending = Effect.runPromise(Effect.result(effect));
+      const pending = Effect.runPromise(Effect.result(effect), { signal });
       requestEffects.add(pending);
       try {
         const result = await pending;
@@ -297,6 +298,29 @@ const startSourceServerScoped = (
         minVersion: "TLSv1.2",
       },
       (request, response) => {
+        const runQueued = async <Value>(lock: Semaphore.Semaphore, effect: Effect.Effect<Value, EnrollmentError>) => {
+          const waiting = new AbortController();
+          const cancel = () => waiting.abort();
+          const deadline = setTimeout(cancel, server.requestTimeout);
+          response.once("close", cancel);
+          if (response.destroyed) cancel();
+          const stopWaiting = () => {
+            clearTimeout(deadline);
+            response.off("close", cancel);
+          };
+          try {
+            return await runRequestEffect(lock.withPermit(Effect.suspend(() => {
+              // Once admitted, the operation must finish even if the peer disconnects.
+              stopWaiting();
+              return effect;
+            })), waiting.signal);
+          } catch (cause) {
+            if (waiting.signal.aborted) throw waiting.signal.reason;
+            throw cause;
+          } finally {
+            stopWaiting();
+          }
+        };
         const route = async (): Promise<void> => {
           const requestUrl = new URL(request.url ?? "/", "https://loopback.invalid");
           if (request.method === "GET" && request.url === "/v1/enrollment/source") {
@@ -310,14 +334,27 @@ const startSourceServerScoped = (
           // transport to incompatible builds. It still requires pinned TLS,
           // an active follower credential and a separately signed directive.
           if (request.url === "/v1/fleet-update" && request.method === "GET") {
-            sendJson(response, 200, await runRequestEffect(enrollment.pollFleetUpdate(bearerCredential(request.headers.authorization))));
+            sendJson(response, 200, await runQueued(fleet,
+              enrollment.pollFleetUpdate(bearerCredential(request.headers.authorization)),
+            ));
             return;
           }
           if (request.url === "/v1/fleet-update/report" && request.method === "POST") {
             const report = await readBody(request, FleetReport).catch(() => {
               throw new MalformedEnrollmentRequestError({ message: "the Fleet Update report is malformed" });
             });
-            await runRequestEffect(enrollment.reportFleetUpdate(bearerCredential(request.headers.authorization), report));
+            await runQueued(fleet,
+              enrollment.reportFleetUpdate(bearerCredential(request.headers.authorization), report),
+            );
+            sendJson(response, 200, { ok: true });
+            return;
+          }
+          // Health reports cross release lines too: a skewed follower is the one most worth seeing.
+          if (request.url === "/v1/machine-health/report" && request.method === "POST") {
+            const report = await readBody(request, MachineHealthReport).catch(() => {
+              throw new MalformedEnrollmentRequestError({ message: "the machine health report is malformed" });
+            });
+            await runRequestEffect(enrollment.reportMachineHealth(bearerCredential(request.headers.authorization), report));
             sendJson(response, 200, { ok: true });
             return;
           }
@@ -428,7 +465,7 @@ const startSourceServerScoped = (
               });
               return;
             }
-            const secrets = await runRequestEffect(
+            const secrets = await runQueued(secretsLock,
               loadSharedSecrets().pipe(
                 Effect.provideService(MachineState, machine),
                 Effect.mapError(() =>
@@ -470,84 +507,34 @@ const startSourceServerScoped = (
             requestUrl.pathname,
           );
           if (request.method === "GET" && revisionMatch !== null) {
-            const metadata = await runRequestEffect(
+            const credential = bearerCredential(request.headers.authorization);
+            let revision: string;
+            try {
+              revision = decodeURIComponent(revisionMatch[1]!);
+            } catch {
+              throw new MalformedEnrollmentRequestError({ message: "Invalid revision path encoding" });
+            }
+            revisionRequests += 1;
+            const bundle: RevisionBundle = await runRequestEffect(
               enrollment.getAuthorizedRevision(
-                bearerCredential(request.headers.authorization),
-                decodeURIComponent(revisionMatch[1]!),
+                credential,
+                revision,
+                { maximumMetadataBytes, maximumBundleBytes },
               ),
             );
-            if (Buffer.byteLength(JSON.stringify(metadata)) > maximumMetadataBytes) {
+            if (Buffer.byteLength(JSON.stringify(bundle.metadata)) > maximumMetadataBytes) {
               throw new TransportSizeLimitError({
                 artifact: "revision-metadata",
                 limit: maximumMetadataBytes,
               });
             }
-            sendJson(response, 200, metadata);
-            return;
-          }
-          const blobMatch =
-            /^\/v1\/transport\/revisions\/([^/]+)\/blobs\/([a-f0-9]{64})$/u.exec(
-              requestUrl.pathname,
-            );
-          if (request.method === "GET" && blobMatch !== null) {
-            const rangeHeader = request.headers.range;
-            const rangeMatch = Schema.is(Schema.String)(rangeHeader)
-              ? /^bytes=(\d+)-(\d+)$/u.exec(rangeHeader)
-              : null;
-            const start = Number(rangeMatch?.[1]);
-            const requestedEnd = Number(rangeMatch?.[2]);
-            const requestedBytes = requestedEnd - start + 1;
-            if (
-              rangeMatch === null
-              || !Number.isSafeInteger(start)
-              || !Number.isSafeInteger(requestedEnd)
-              || start < 0
-              || requestedEnd < start
-              || requestedBytes > maximumBlobBytes
-            ) {
-              throw new MalformedEnrollmentRequestError({
-                message: "blob request must contain one bounded byte range",
+            if (Buffer.byteLength(JSON.stringify(bundle)) > maximumBundleBytes) {
+              throw new TransportSizeLimitError({
+                artifact: "revision-bundle",
+                limit: maximumBundleBytes,
               });
             }
-            blobRequests += 1;
-            const blob = await runRequestEffect(
-              enrollment.getAuthorizedBlobRange(
-                bearerCredential(request.headers.authorization),
-                {
-                  revisionId: decodeURIComponent(blobMatch[1]!),
-                  blobId: Schema.decodeUnknownSync(BlobId)(blobMatch[2]!),
-                  offset: start,
-                  maximumBytes: requestedBytes,
-                },
-              ),
-            );
-            if (blob.totalBytes === 0 && start === 0) {
-              response.writeHead(200, {
-                "content-type": "application/octet-stream",
-                "content-length": 0,
-                "accept-ranges": "bytes",
-                "cache-control": "no-store",
-                [canonfigVersionHeader]: buildIdentity.packageVersion,
-              });
-              response.end();
-              return;
-            }
-            if (start >= blob.totalBytes || blob.byteLength === 0) {
-              throw new MalformedEnrollmentRequestError({
-                message: "blob range starts beyond the authorized content",
-              });
-            }
-            const end = start + blob.byteLength - 1;
-            response.writeHead(206, {
-              "content-type": "application/octet-stream",
-              "content-length": blob.byteLength,
-              "content-range": `bytes ${start}-${end}/${blob.totalBytes}`,
-              "accept-ranges": "bytes",
-              "cache-control": "no-store",
-              [canonfigVersionHeader]: buildIdentity.packageVersion,
-            });
-            for (const chunk of blob.chunks) response.write(chunk);
-            response.end();
+            sendJson(response, 200, bundle);
             return;
           }
           sendJson(response, 404, {
@@ -556,6 +543,11 @@ const startSourceServerScoped = (
           });
         };
         route().catch((cause: unknown) => {
+          if (response.destroyed) return;
+          if (cause instanceof DOMException && cause.name === "AbortError") {
+            sendJson(response, 503, { error: "SourceBusy", message: "The Source is busy. Retry the request." });
+            return;
+          }
           const error = cause instanceof Error
             ? cause
             : new EnrollmentConfigurationError({
@@ -563,9 +555,10 @@ const startSourceServerScoped = (
               message: "the enrollment request failed",
             });
           const enrollmentError = asEnrollmentError(error);
-          sendJson(response, errorStatus(enrollmentError), {
+          const status = errorStatus(enrollmentError);
+          sendJson(response, status, {
             error: enrollmentError._tag ?? "EnrollmentConfigurationError",
-            message: "message" in enrollmentError
+            message: status !== 500 && "message" in enrollmentError
               && String(enrollmentError.message).length > 0
               ? String(enrollmentError.message)
               : "the transport request failed",
@@ -621,7 +614,7 @@ const startSourceServerScoped = (
           server.closeIdleConnections();
         });
       } finally {
-        // Socket closure does not cancel detached effects or credential writes.
+        // Socket closure cancels waiters but leaves active credential writes running.
         // Keep the exclusive Source lease until every admitted effect settles.
         await Promise.allSettled(requestEffects);
       }
@@ -632,18 +625,19 @@ const startSourceServerScoped = (
     return {
       endpoint: `https://${host}:${address.port}`,
       fingerprint: source.tlsFingerprint,
-      blobRequests: () => blobRequests,
+      revisionRequests: () => revisionRequests,
       close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
     };
   });
 
 export const startSourceServer = (
   input: StartSourceServerInput = {},
+  enrollmentOverride?: EnrollmentService,
 ): Effect.Effect<SourceServerHandle,
   EnrollmentConfigurationError | CredentialStorageError | SourceCredentialMismatchError,
-  Enrollment | MachineState> => Effect.gen(function*() {
+  MachineState | StateRepository> => Effect.gen(function*() {
   const scope = yield* Scope.make();
-  return yield* startSourceServerScoped(input, scope).pipe(
+  return yield* startSourceServerScoped(input, scope, enrollmentOverride).pipe(
     Scope.provide(scope),
     Effect.onExit((exit) => Exit.isFailure(exit) ? Scope.close(scope, exit) : Effect.void),
   );

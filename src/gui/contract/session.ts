@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 import { GuiShieldStatus } from "./shield.ts";
+import { cliFailureCategories, exitCodeForFailure } from "../../cli/exit-codes.ts";
 
 /** The CLI and its bundled browser use this module directly, without generated copies. */
 export const GuiRole = Schema.Literals(["source", "follower", "unconfigured"]);
@@ -17,7 +18,26 @@ const LifecycleStep = Schema.StructWithRest(
   [Schema.Record(Schema.String, Schema.Json)],
 );
 
-/** Preserve the complete status payload, including role-specific run and recovery evidence. */
+const ReceiptStage = Schema.Struct({
+  status: Schema.Literals(["verified", "not-verified", "not-reached", "not-selected", "pending"]),
+  detail: Schema.String,
+});
+
+export const GuiCompletionReceipt = Schema.Struct({
+  run: Schema.optionalKey(Schema.String),
+  revision: Schema.optionalKey(Schema.String),
+  published: ReceiptStage,
+  applied: ReceiptStage,
+  independentlyVerified: ReceiptStage,
+  clientLoaded: ReceiptStage,
+  scheduled: ReceiptStage,
+  secondRunNoOp: Schema.Boolean,
+  build: Schema.optionalKey(Schema.Struct({
+    packageVersion: Schema.String, identity: Schema.String, stateFormat: Schema.Number,
+  })),
+});
+
+/** Preserve the complete status payload, including role-specific run evidence. */
 export const GuiStatus = Schema.StructWithRest(
   Schema.Struct({
     machineRole: Schema.Struct({
@@ -27,8 +47,15 @@ export const GuiStatus = Schema.StructWithRest(
       tlsFingerprint: Schema.optionalKey(Schema.String),
     }),
     lifecycle: Schema.Record(Schema.String, LifecycleStep),
+    next: Schema.optionalKey(Schema.Array(Schema.Union([
+      Schema.Struct({ actor: Schema.Literal("agent"), command: Schema.String, why: Schema.String, mutates: Schema.Boolean }),
+      Schema.Struct({ actor: Schema.Literal("human"), instructions: Schema.String, why: Schema.String }),
+    ]))),
     tunnel: Schema.Json,
     shield: GuiShieldStatus,
+    completionReceipt: Schema.optionalKey(GuiCompletionReceipt),
+    enrollmentLifecycle: Schema.optionalKey(Schema.String),
+    enrollmentRecovery: Schema.optionalKey(Schema.String),
   }),
   [Schema.Record(Schema.String, Schema.Json)],
 );
@@ -36,11 +63,9 @@ export type GuiStatus = typeof GuiStatus.Type;
 
 /** These are the CLI failure categories and exit codes, not HTTP status codes. */
 export const GuiError = Schema.Struct({
-  category: Schema.Literals([
-    "usage-or-configuration", "human-action-required", "conflict-or-drift",
-    "authentication-or-revocation", "transport", "verification-or-apply-failure", "internal",
-  ]),
-  exitCode: Schema.Literals([1, 2, 3, 4, 5, 6, 7]),
+  category: Schema.Literals(cliFailureCategories),
+  code: Schema.optionalKey(Schema.String),
+  exitCode: Schema.Literals(cliFailureCategories.map(exitCodeForFailure)),
   message: Schema.String,
 });
 export type GuiError = typeof GuiError.Type;
@@ -48,4 +73,5 @@ export type GuiError = typeof GuiError.Type;
 export const guiEndpoints = {
   session: "/api/session",
   status: "/api/status",
+  issueReporting: "/api/issue-reporting",
 } as const;

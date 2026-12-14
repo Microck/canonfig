@@ -13,18 +13,17 @@ import { navItem } from "./nav";
 import { ChangeGroupsDialog, InviteDialog, MachinesView } from "./machines";
 import { ProfileView } from "./profile";
 import { PublishDialog, RevisionsView, SecretsView, SourceOverview } from "./source";
-import { AgentPolicyView, DoctorView, InstallersView, ServiceView, SetupView, VersionView } from "./settings";
+import { AgentPolicyView, DoctorView, ServiceView, SetupView, VersionView } from "./settings";
 import { BackupsView } from "./harnesses";
 import { ShieldView } from "./shield";
-// A session is one role, so the Follower screens load only when a Follower workspace opens. All of them share
-// one chunk: after the first Follower page suspends once, page changes inside the role never suspend.
+// Local settings is shared by both roles. Load this chunk only when one of its screens opens.
 const follower = () => import("./follower");
 const FollowerOverview = lazy(() => follower().then((m) => ({ default: m.FollowerOverview })));
 const FollowerSecretsView = lazy(() => follower().then((m) => ({ default: m.FollowerSecretsView })));
 const MachineView = lazy(() => follower().then((m) => ({ default: m.MachineView })));
 const LocalView = lazy(() => follower().then((m) => ({ default: m.LocalView })));
 const ScheduleView = lazy(() => follower().then((m) => ({ default: m.ScheduleView })));
-const SyncView = lazy(() => follower().then((m) => ({ default: m.SyncView })));
+export const SyncView = lazy(() => follower().then((m) => ({ default: m.SyncView })));
 const TunnelView = lazy(() => follower().then((m) => ({ default: m.TunnelView })));
 const UnenrollDialog = lazy(() => follower().then((m) => ({ default: m.UnenrollDialog })));
 import { useWorkspace, type View } from "./store";
@@ -37,11 +36,12 @@ const SOURCE_SCREENS: Partial<Record<View, React.ComponentType>> = {
   profile: ProfileView,
   machines: MachinesView,
   revisions: RevisionsView,
+  sync: SyncView,
+  local: LocalView,
   backups: BackupsView,
   shield: ShieldView,
   secrets: SecretsView,
   service: ServiceView,
-  installers: InstallersView,
   setup: SetupView,
   doctor: DoctorView,
   version: VersionView,
@@ -59,7 +59,6 @@ const FOLLOWER_SCREENS: Partial<Record<View, React.ComponentType>> = {
   tunnel: TunnelView,
   agent: AgentPolicyView,
   doctor: DoctorView,
-  installers: InstallersView,
   setup: SetupView,
   machine: MachineView,
   version: VersionView,
@@ -90,6 +89,7 @@ export function Frame() {
     <div className="flex h-svh flex-col bg-canvas text-foreground">
       <a
         href="#workspace-content"
+        onClick={(event) => followLink(event, (href) => document.getElementById(href.slice(1))?.focus())}
         className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-md focus:bg-panel focus:px-4 focus:py-3 focus:text-sm focus:font-medium focus:text-foreground focus:outline-2 focus:outline-offset-2 focus:outline-ring"
       >
         Skip to content

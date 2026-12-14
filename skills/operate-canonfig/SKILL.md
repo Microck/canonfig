@@ -1,127 +1,137 @@
 ---
 name: operate-canonfig
-description: Operate Canonfig 7.2.0 Source and Follower Machines safely. Use for ~/.canonfig/ edits and publication, tool discovery, machine-local MCP and skill preservation, the Source service and tunnel, invitations, groups, revocation, unenrollment, harness selection and exclusions, takeover snapshots and restore, local/ items, synchronization planning or apply, no-input runs, agent policy and harness bounds, schedules, status or doctor diagnostics, client trust, Follower Drift, Human Action Required, and interrupted-run recovery.
+description: Operate an existing Canonfig setup. Edit ~/.canonfig/, plan and apply syncs, exclude harnesses or preserve MCPs, restore Takeover Snapshots, resolve Follower Drift or Human Action Required, or manage Source and Follower machines.
 ---
 
 # Operate Canonfig
 
-Use one-way, evidence-first operations. The Source publishes its
-`~/.canonfig/` folder; followers mirror it and never publish upstream.
+Inspect current state first, plan before mutating, verify after applying, and
+preserve local edits, pins, journals, and backups.
 
-## Route the request
+For Source publishing, services, invitations, revocation, Follower schedules,
+tunnels, unenrollment, or Linux/macOS/Windows credential and scheduler
+boundaries, read [references/multi-machine.md](references/multi-machine.md).
+For systematic multi-machine debugging and A-vs-B triage (operator error vs
+Canonfig product bug), switch to
+[debug-canonfig](../debug-canonfig/SKILL.md).
 
-- For editing the folder, tool discovery, publication, the Source service,
-  invitations, groups, and revocation, read
-  [references/source-operations.md](references/source-operations.md).
-- For plan/apply, harnesses, takeover snapshots and restore, `local/` items,
-  client trust, status, diagnostics, drift, Human Action Required, recovery,
-  and unenrollment, read
-  [references/follower-operations.md](references/follower-operations.md).
-- Before changing schedules, the tunnel, credential handling, recipes, or
-  harness roots, read
-  [references/platform-boundaries.md](references/platform-boundaries.md).
-
-## Operating loop
-
-1. Observe with `canonfig status`, `canonfig harnesses`, and bounded
-   `canonfig doctor`.
-2. Identify the role: on a follower, the applied immutable Profile Revision; on
-   the Source or an unenrolled machine, the local folder.
-3. Plan with `canonfig sync --plan`; review every harness surface it takes over
-   and whether it keeps a backup, every mirror item, tool, agent task,
-   conflict, human action, and verification.
-4. Apply only an approved plan with `canonfig sync --apply`.
-5. Verify the final outcome and evidence. `Converged` requires every required
-   verification to pass. It does not prove a client loaded the result:
-   `clientLoaded` stays `not-verified`, and client trust and hook review are
-   the operator's steps.
-6. Preserve and report `HumanActionRequired`, `FollowerDrift`, `Failed`, or
-   `Interrupted` exactly. Never reinterpret partial success as convergence.
-7. Report each follower from its own `canonfig status`. The Source has no fleet
-   view: on the Source, `canonfig status --follower <id>` reports only that
-   follower's enrollment, not its convergence.
-
-## Harnesses and backups
-
-A machine projects the harnesses `canonfig.jsonc` lists that are installed and
-not excluded on that machine:
+## 1. Inspect
 
 ```bash
-canonfig harnesses
-canonfig harnesses exclude cursor
-canonfig harnesses include cursor
+canonfig status --json
+canonfig harnesses --json
+canonfig doctor --no-input --timeout-ms 5000 --json
 ```
 
-`exclude` and `include` edit only this machine's `excludeHarnesses` in
-`~/.canonfig/local/local.jsonc`. Before its first write to a harness, Canonfig
-keeps a takeover snapshot in `~/.canonfig/.backups/`; `canonfig restore` writes
-it back:
+Read the role from `data.machineRole.role` in `status --json`: `source`,
+`follower`, or `unconfigured` (unenrolled local). A command run on the wrong
+role exits 2. `doctor` exits nonzero when any probe fails; read `data.probes`.
+`canonfig --help --json` lists the installed command groups, global options and exit categories. Give it a group name to narrow the response.
+
+## 2. Edit and sync
+
+Make shared changes in `~/.canonfig/` (on a Follower, shared changes belong on
+the Source Machine; put machine-only items in `~/.canonfig/local/`). Always
+plan before applying:
 
 ```bash
-canonfig restore
-canonfig restore <snapshot>
+canonfig sync --plan --json
 ```
 
-Restore runs as a journaled run, releases those surfaces, and excludes their
-harnesses here. It refuses a surface that changed since Canonfig last applied
-it, and changes nothing then. Removing a harness from `harnesses` retires its
-unmodified outputs; it does not restore the snapshot.
-
-## Automation
-
-Native schedules run:
+A plan exits 0 even when it holds blockers. Read
+`data.plan.actions[].detail.kind`: `drift-conflict`, `human-action`, and
+`agent-task` actions stop the apply, so resolve them first (section 4). Show
+the user every affected harness surface, Takeover Snapshot, MCP list change,
+tool install, and blocker. Apply only after approval, using the reviewed `data.planDigest`:
 
 ```bash
-canonfig sync --apply --no-input --scheduled
+canonfig sync --apply --expect-plan <digest>
+canonfig status --json
 ```
 
-For machine-readable output from a manual noninteractive run:
+Check `data.watch.state` in `canonfig status --json` on a Source or unenrolled machine. When
+it is `running`, every saved change to `~/.canonfig/` applies within
+about a second, so describe the change and get approval before you write the
+file. `canonfig watch enable|disable` turns automatic apply on or off. A
+Follower refuses `watch enable`; `watch disable` still removes a watcher
+installed before enrollment.
 
-```bash
-canonfig sync --apply --no-input --json
-```
+Tool-login steps: a tool that logs in needs its login synced too, or it is
+installed but signed out on every other machine.
 
-Scheduled runs never wait for approval. Human Action Required exits with code
-`3`; Follower Drift exits with code `4`. Keep failure output visible. `status`
-and `doctor` report the last unattended run's outcome and reason. A scheduled
-run restarts a managed tunnel that is down once before fetching; a stopped
-tunnel is left stopped.
+1. Store the value on the Source through stdin before planning:
+   `printf '%s' "$VALUE" | canonfig secrets set <name>`.
+2. Add a `config` resource that writes `{ "fromSecret": "<name>" }` into the
+   tool's own config file. When that file's path differs by OS, add one
+   resource per OS and list the others in each machine's `exclusions.resources`.
+3. Each Follower needs the secret: enrollment in `canonfig:secrets`, or
+   `canonfig secrets set <name>` on that machine. Otherwise its sync stops on
+   the missing secret.
+4. Confirm with the tool's auth status command on every machine.
 
-## Agent policy
+Use `--no-input --json` only for noninteractive callers. Keep Takeover
+Snapshots enabled unless `--no-backup` is explicitly approved. `Converged`
+proves files are verified on disk; `clientLoaded` stays `not-verified`, so
+remind the user to approve hooks or project trust in each harness when those
+changed.
 
-Agent policy and harness exist only on a Follower Machine. Inspect them separately:
+## 3. Harnesses, local exceptions, and restore
 
-```bash
-canonfig agent policy
-canonfig agent harness
-```
+- Exclude or re-include a harness on this machine only:
+  `canonfig harnesses exclude <id>` / `canonfig harnesses include <id>`.
+- Keep native MCP lists untouched (globally or per harness):
+  `canonfig local mcp status`, `canonfig local mcp preserve [--harness <id>]`,
+  `canonfig local mcp project [--harness <id>]`. Report preserved MCP maps
+  separately from synced config; preservation does not make them match
+  `~/.canonfig/`. Audit `canonfig local mcp status` and `~/.canonfig/local/local.jsonc`
+  whenever expected MCPs are missing so forgotten `exclusions.mcp` locks, stale
+  `"enabled": false` overrides, or wrong-OS paths do not mask Source updates.
+- Back up `~/.canonfig/local/local.jsonc` before editing it. Keep
+  `{ "fromSecret": "..." }` or `{ "fromEnv": "..." }` references intact in
+  local MCP overrides and never embed plaintext tokens or API keys.
+- Keep specific skills local (requires `local.appendLocal` to include
+  `skills`): `canonfig local skills list|add <name>|remove <name>`. Keep
+  runtime artifacts (`__pycache__`, `*.pyc`, `.DS_Store`) and unmanaged skill
+  folders out of managed skill directories.
+- Hand a harness back to its pre-Canonfig state: `canonfig restore [snapshot]`.
+  Restore writes the Takeover Snapshot back and excludes those harnesses here.
+  It refuses before writing if a surface was edited after Canonfig last applied
+  it.
 
-`deterministic-only` invokes no agent. `agent-propose` records a bounded
-proposal but does not execute it. `agent-apply` executes only the intersection
-of the Agent Task bounds and local harness allowlists, followed by independent
-verification.
+## 4. Handle stops without losing work
 
-Configure the smallest local allowlist:
+Read `category`, `code` when present, and `next` in JSON failures on stderr.
+Read `next` on success too. An empty array says nothing about convergence.
+Show recorded human instructions to the user. Get approval for commands that
+write, and keep the digest from the plan the user approved.
 
-```bash
-canonfig agent harness codex --executable /opt/codex --allow-path /home/operator/.canonfig --allow-leaf-executable npm --allow-origin https://registry.npmjs.org --allow-capability restart --maximum-input-bytes 4096
-```
+- Preserve local edits on Follower Drift. Show the conflict and let the user
+  choose whether to publish the edit on the Source, move it to allowed local
+  configuration, or move it aside and apply the Source version. Never force-overwrite drift.
+- If a previous apply stopped partway or was killed, re-run `canonfig sync --plan`
+  and `canonfig sync --apply` to finish converging, or restore pre-Canonfig files from
+  the Takeover Snapshot with `canonfig restore [snapshot]`.
+- Keep the existing identity pins after an authentication refusal. Obtain a
+  fresh invitation before re-enrolling. For transport failures, check the
+  Source service and any managed tunnel.
+- Preserve evidence of internal defects and follow section 5.
 
-Use exact HTTPS origins and platform-local paths. Elevation, login, restart,
-and reboot remain denied unless both task and harness authorize them. A policy
-change is not a repair for Human Action Required.
+## 5. Report a Canonfig bug
 
-## Safety boundary
+When you hit a reproducible Canonfig defect, search
+[github.com/Microck/canonfig/issues](https://github.com/Microck/canonfig/issues)
+for duplicates first. Use the private security advisory form for security bugs.
 
-- Publication is explicit. Discovery and agent output remain proposals.
-- Invitations are short-lived and single-use; credentials are local references,
-  never copied from the Source Machine.
-- Preserve modified follower skills and other edited mirror files. Canonfig
-  does not merge or overwrite them automatically.
-- Preserve certificate pins, SQLite state, action journals, blobs, takeover
-  snapshots, `~/.canonfig/local/`, and verification evidence during diagnosis.
-- Run declared deterministic recipes before agent work. Keep recipes
-  platform-specific, version-aware, upstream-backed, and independently verified.
-- Refuse requests to hide drift, erase evidence, bypass trust, take over
-  without a backup unprompted, broaden allowlists without task need, or mark
-  actions complete manually.
+1. Run `canonfig report-issue automatic status --json`.
+2. If `data.status` is `ask`, run `canonfig report-issue automatic account --json`
+   and ask the user (naming `@<login>`) whether to **Enable automatic
+   reporting**, **Review this report only**, or **Don't report**. Apply their
+   choice via `canonfig report-issue automatic enable --account <id> --revision <revision> --json`
+   or `disable --json`.
+3. Pipe JSON (`{"title":"...","body":"..."}` with repro steps and zero secrets,
+   credentials, or private paths) into:
+   - `canonfig report-issue --stdin --automatic --json` when automatic is
+     enabled, or
+   - `canonfig report-issue --stdin --json` to preview, then `--stdin --submit --json`
+     after explicit approval.
+4. Return `data.url`.

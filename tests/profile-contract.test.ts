@@ -17,6 +17,13 @@ import {
   type ProfileResourceInput,
 } from "../src/domain/profile.ts";
 
+import { parseNpmPackageSpecification } from "../src/domain/npm-package-spec.ts";
+
+it.each(["@../evil", "@./pkg", "@scope/..", "@scope/.", "@_scope/pkg", "@scope/.hidden", "@scope/_name"])(
+  "rejects invalid scoped registry package %s",
+  (name) => expect(parseNpmPackageSpecification(name).kind).toBe("ambiguous"),
+);
+
 const digestA = "a".repeat(64);
 
 const fileResource = (id: string, over: Partial<ProfileResourceInput> = {}): ProfileResourceInput => ({

@@ -14,7 +14,7 @@ schedulers for its own platform, so you never publish a platform's paths.
 | --- | --- | --- | --- |
 | Follower Machine schedule | systemd user timer | launchd user agent | Task Scheduler task |
 | Source Machine service | systemd user unit `canonfig-source.service` | LaunchAgent `dev.canonfig.source` | Task Scheduler task `Canonfig\canonfig-source`, started at logon |
-| Credential store | Secret Service (for example GNOME Keyring) | login Keychain | Credential Manager |
+| Credential store | `$XDG_DATA_HOME/canonfig/credentials` (`0600`) | `~/Library/Application Support/canonfig/credentials` (`0600`) | `%LOCALAPPDATA%\canonfig\credentials` (owner-only NTFS ACL) |
 | Typical installers | apt, npm, uv, cargo, source | Homebrew, npm, uv, cargo, source | winget, npm, uv, cargo, source |
 | Path syntax | POSIX | POSIX | Windows |
 
@@ -54,7 +54,6 @@ directory, so it belongs to the machine that took it.
 
 Canonfig writes each file to a temporary sibling named `.cf-<12 hex>.tmp`,
 then renames it over the target, so a target is never left half written.
-`canonfig recover` removes leftover temporary files.
 
 ### Windows path length and symbolic links
 
@@ -75,9 +74,9 @@ open another session:
 Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1
 ```
 
-If an apply fails after it created parent directories, rollback and
-`canonfig recover` remove the directories that run created, and only while
-they are empty. Directories that existed before the run stay.
+Parent directories created during apply stay in place if a later action fails;
+re-run `canonfig sync --apply` once the failing action is fixed, or run
+`canonfig restore` to undo a takeover.
 
 Creating a symbolic link on Windows, for example when `canonfig restore`
 writes back a link the snapshot recorded, needs Developer Mode or the "Create
@@ -102,27 +101,10 @@ On Windows these include `%APPDATA%\npm` and
 
 ## Windows package managers
 
-Canonfig starts installers without a shell, and Windows `.cmd` shims such as
-`npm.cmd` and `pnpm.cmd` cannot run that way. When `PATH` resolves npm to
-`npm.cmd`, `canonfig sync --plan` shows a warning and `canonfig sync --apply`
-stops with Human Action Required:
-
-> No installer binding is set for npm, and PATH resolves it to the Windows
-> command shim C:\Program Files\nodejs\npm.cmd, which cannot run without a
-> shell. Bind npm to Node and its own entrypoint instead, then retry:
-
-Run the binding command it prints, which looks like this, then check it:
-
-```powershell
-canonfig installer set npm --executable "C:\Program Files\nodejs\node.exe" --arg "C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js"
-canonfig installer check npm
-```
-
-Both paths must be absolute and exist. They depend on where Node.js is
-installed; nvm-windows and Volta use other directories. For pnpm, use
-`pnpm.cjs` as the `--arg`. `canonfig installer list` shows the same command
-under `suggestions`, and `canonfig installer check` confirms that the binding
-starts. See [Installer bindings](/docs/reference/cli#installer-bindings).
+Canonfig starts installers without a shell. When `PATH` resolves `npm` or
+`pnpm` to a Windows `.cmd` shim such as `npm.cmd`, Canonfig locates the
+sibling `node.exe` and JavaScript entrypoint (`npm-cli.js` or `pnpm.cjs`)
+directly and runs Node without spawning `cmd.exe`.
 
 ## Schedules
 
@@ -168,8 +150,8 @@ The Source Machine's service and scheduled runs work under these conditions:
 
 | Platform | While logged in | While logged out |
 | --- | --- | --- |
-| Linux | yes | only with lingering on (`loginctl enable-linger <user>`) and a reachable, unlocked Secret Service, or the local-file credential policy |
-| macOS | in the logged-in desktop session, with the login Keychain unlocked | no |
+| Linux | yes | yes, with lingering on (`loginctl enable-linger <user>`) |
+| macOS | in the logged-in desktop session | no |
 | Windows | from logon, while you stay logged on | no |
 
 See [Run Canonfig unattended](/docs/how-to/run-unattended).
@@ -183,10 +165,11 @@ Source Machine's TLS certificate, and its signing key, and refuses options
 that skip host-key checks or add forwards.
 
 ```bash
-canonfig tunnel start --invitation ./canonfig-invite --ssh-host source.lan --ssh-user maria --ssh-host-key-file ./source-host-key.pub
-canonfig tunnel start
+canonfig tunnel configure --invitation ./canonfig-invite --ssh-host source.lan --ssh-user maria --ssh-host-key-file ./source-host-key.pub
+canonfig tunnel status
 ```
 
-The first command sets up and records the tunnel. Later starts need no
-invitation, and a scheduled run restarts a tunnel that went down once before
-it fetches. See the [CLI reference](/docs/reference/cli#managed-ssh-tunnel).
+`tunnel configure` verifies the pins through a one-shot ephemeral tunnel and
+records the configuration. Every later sync or enrollment command opens an
+ephemeral SSH tunnel automatically and closes it on completion. See the
+[CLI reference](/docs/reference/cli#on-demand-ssh-tunnel).

@@ -1,33 +1,33 @@
-import { Effect, Layer, Schema } from "effect";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Effect, Schema } from "effect";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   evaluateCli,
-  runCli,
+  runCliWithCommands,
+  type CliCommandHandlers,
   type CliIo,
 } from "../src/cli/cli.ts";
+import { issueReportingPath } from "../src/runtime/issue-reporting-preference.ts";
+import { programVersion } from "../src/cli/help.ts";
 import {
   CliExitCode,
   type CliFailureCategory,
 } from "../src/cli/exit-codes.ts";
-import {
-  FollowerCommands,
-  type FollowerCommandsService,
-} from "../src/cli/follower-commands.ts";
+import type { FollowerCommandsService } from "../src/cli/follower-commands.ts";
 import {
   renderCliResult,
 } from "../src/cli/render.ts";
 import {
   CliCommandFailure,
-  SourceCommands,
   type CliPayload,
   type SourceCommandsService,
 } from "../src/cli/source-commands.ts";
-import {
-  SetupCommands,
-  type SetupCommandsService,
-} from "../src/cli/setup-commands.ts";
-import { BlobTransferProgress } from "../src/enrollment/blob-transfer-progress.ts";
+import type { SetupCommandsService } from "../src/cli/setup-commands.ts";
 import { clientReviewSteps, plannedFileChanges } from "../src/synchronization/client-review.ts";
 import { PlannedAction } from "../src/domain/synchronization.ts";
 
@@ -46,11 +46,11 @@ const invitation = Buffer.from(JSON.stringify({
   expiresAt: "2026-08-16T00:00:00.000Z",
 })).toString("base64url");
 
-const recordingLayers = (
+const recordingCommands = (
   invocations: Array<Invocation>,
   failure?: CliFailureCategory,
   synchronize?: FollowerCommandsService["synchronize"],
-) => {
+): CliCommandHandlers => {
   const invoke = (
     route: string,
     input?: CliPayload,
@@ -66,6 +66,9 @@ const recordingLayers = (
   };
   const source: SourceCommandsService = {
     initialize: () => invoke("source.init"),
+    fleetStatus: () => invoke("source.update.status"),
+    startFleetUpdate: (input) => invoke("source.update", input),
+    stopFleetUpdate: (apply) => invoke("source.update.stop", { apply }),
     scan: (input) => invoke("source.scan", input),
     publish: (input) => invoke("source.publish", input),
     serve: (input) => invoke("source.serve", input),
@@ -81,12 +84,11 @@ const recordingLayers = (
     enroll: (input) => invoke("follower.enroll", input),
     unenroll: () => invoke("follower.unenroll"),
     synchronize: synchronize ?? ((input) => invoke("sync", input)),
-    recover: (input) => invoke("recover", input),
-    abandon: () => invoke("abandon", {}),
     restore: (input) => invoke("restore", input),
+    exportArchive: (input) => invoke("export", input),
+    importArchive: (input) => invoke("import", input),
     harnesses: (input) => invoke("harnesses", input),
     shield: (input) => invoke("shield", input),
-    overlays: (input) => invoke("overlays", input),
     localPreservation: (input) => invoke("local.preservation", input),
     status: (input) => invoke("status", input),
     setAgentPolicy: (input) => invoke("agent.policy.set", input),
@@ -95,24 +97,23 @@ const recordingLayers = (
     getAgentHarness: () => invoke("agent.harness.get"),
     setSchedule: (input) => invoke("schedule.set", input),
     scheduleStatus: () => invoke("schedule.status"),
+    runSchedule: (input) => invoke("schedule.run", input),
     removeSchedule: () => invoke("schedule.remove"),
+    watch: () => invoke("watch"),
+    watchStatus: () => invoke("watch.status"),
+    enableWatch: () => invoke("watch.enable"),
+    disableWatch: () => invoke("watch.disable"),
     doctor: () => invoke("doctor"),
-    startTunnel: (input) => invoke("tunnel.start", input),
-    restartTunnel: (input) => invoke("tunnel.restart", input),
+    configureTunnel: (input) => invoke("tunnel.configure", input),
     tunnelStatus: () => invoke("tunnel.status"),
-    stopTunnel: (input) => invoke("tunnel.stop", input),
+    removeTunnel: () => invoke("tunnel.remove"),
   };
   const setup: SetupCommandsService = {
     plan: (input) => invoke("setup.plan", input),
-    approve: (input) => invoke("setup.approve", input),
     apply: () => invoke("setup.apply"),
     status: () => invoke("setup.status"),
   };
-  return Layer.mergeAll(
-    Layer.succeed(SourceCommands, SourceCommands.of(source)),
-    Layer.succeed(FollowerCommands, FollowerCommands.of(follower)),
-    Layer.succeed(SetupCommands, SetupCommands.of(setup)),
-  );
+  return { source, follower, setup };
 };
 
 const execute = async (
@@ -130,9 +131,7 @@ const execute = async (
     setExitCode: (code) => exitCodes.push(code),
   };
   await Effect.runPromise(
-    runCli(arguments_, io).pipe(
-      Effect.provide(recordingLayers(invocations, failure, synchronize)),
-    ),
+    runCliWithCommands(arguments_, io, recordingCommands(invocations, failure, synchronize)),
   );
   return {
     stdout: stdout.join(""),
@@ -143,6 +142,13 @@ const execute = async (
 };
 
 describe("typed CLI command boundary", () => {
+  it("preserves child flags after the Shield separator", () => {
+    const argv = ["agent", "--help", "--version", "--json", "--no-input"];
+    expect(evaluateCli(["shield", "run", "--", ...argv])).toMatchObject({
+      _tag: "Command", format: "human", command: { _tag: "Shield", input: { action: "run", argv } },
+    });
+  });
+
   it.each([
     [["source", "init"], "source.init"],
     [["source", "scan"], "source.scan"],
@@ -163,8 +169,6 @@ describe("typed CLI command boundary", () => {
     [["follower", "enroll", invitation, "--name", "workstation"], "follower.enroll"],
     [["sync", "--plan"], "sync"],
     [["sync", "--apply"], "sync"],
-    [["recover"], "recover"],
-    [["abandon"], "abandon"],
     [["status", "--follower", "follower-one"], "status"],
     [["doctor"], "doctor"],
     [["profile", "list"], "profile.list"],
@@ -189,7 +193,7 @@ describe("typed CLI command boundary", () => {
     ], "agent.harness.set"],
     [[
       "tunnel",
-      "start",
+      "configure",
       "--invitation",
       "/tmp/canonfig-invite",
       "--ssh-host",
@@ -198,12 +202,9 @@ describe("typed CLI command boundary", () => {
       "operator",
       "--ssh-host-key-file",
       "/tmp/source-host-key.pub",
-    ], "tunnel.start"],
-    [["tunnel", "start"], "tunnel.restart"],
-    [["tunnel", "start", "--timeout-ms", "5000"], "tunnel.restart"],
+    ], "tunnel.configure"],
     [["tunnel", "status"], "tunnel.status"],
-    [["tunnel", "stop"], "tunnel.stop"],
-    [["tunnel", "stop", "--forget"], "tunnel.stop"],
+    [["tunnel", "remove"], "tunnel.remove"],
     [["source", "service", "install", "--port", "17400"], "source.service.install"],
     [["source", "service", "status"], "source.service.status"],
     [["source", "service", "remove"], "source.service.remove"],
@@ -217,14 +218,19 @@ describe("typed CLI command boundary", () => {
       "--intent",
       "prepare source",
     ], "setup.plan"],
-    [["setup", "approve", "--approver", "operator"], "setup.approve"],
     [["setup", "apply"], "setup.apply"],
     [["setup", "status"], "setup.status"],
     [["schedule", "set", "daily@00:00"], "schedule.set"],
     [["schedule", "set", "weekly:Mon@12:30"], "schedule.set"],
     [["schedule", "set", "--default"], "schedule.set"],
     [["schedule", "status"], "schedule.status"],
+    [["schedule", "run"], "schedule.run"],
+    [["schedule", "run", "--timeout-ms", "600000"], "schedule.run"],
     [["schedule", "remove"], "schedule.remove"],
+    [["watch"], "watch"],
+    [["watch", "enable"], "watch.enable"],
+    [["watch", "status"], "watch.status"],
+    [["watch", "disable"], "watch.disable"],
   ] as const)("routes %j through %s", async (arguments_, expectedRoute) => {
     const result = await execute([...arguments_, "--json"]);
     expect(result.exitCode).toBe(CliExitCode.success);
@@ -430,6 +436,7 @@ describe("typed CLI command boundary", () => {
       command: "usage",
       status: "error",
       exitCode: CliExitCode.usageOrConfiguration,
+      category: "usage-or-configuration",
       message: "--plan and --apply are mutually exclusive",
     });
   });
@@ -474,7 +481,7 @@ describe("typed CLI command boundary", () => {
     for (
       const arguments_ of [
         ["schedule", "status", "--executable", "/x"],
-        ["agent", "policy", "--no-input"],
+        ["agent", "policy", "--unknown"],
       ]
     ) {
       const result = await execute(arguments_);
@@ -504,11 +511,11 @@ describe("typed CLI command boundary", () => {
     expect(result.invocations).toEqual([]);
   });
 
-  it("restarts the recorded tunnel only when no new configuration is given", async () => {
-    const result = await execute(["tunnel", "start", "--ssh-host", "source.example"]);
+  it("requires invitation and SSH options for tunnel configure", async () => {
+    const result = await execute(["tunnel", "configure", "--ssh-host", "source.example"]);
     expect(result.exitCode).toBe(CliExitCode.usageOrConfiguration);
     expect(result.invocations).toEqual([]);
-    expect(result.stderr).toContain("pass --invitation to configure a new tunnel");
+    expect(result.stderr).toContain("--invitation");
   });
 
   it("reports the exit code it set, so source serve can wait only on success", async () => {
@@ -516,19 +523,19 @@ describe("typed CLI command boundary", () => {
     // result, because runCli turns every failure into an exit code rather than
     // into a failed effect.
     const succeeded = await Effect.runPromise(
-      runCli(["source", "serve"], {
+      runCliWithCommands(["source", "serve"], {
         writeStdout: () => {},
         writeStderr: () => {},
         setExitCode: () => {},
-      }).pipe(Effect.provide(recordingLayers([]))),
+      }, recordingCommands([])),
     );
     expect(succeeded).toBe(CliExitCode.success);
     const failed = await Effect.runPromise(
-      runCli(["source", "serve"], {
+      runCliWithCommands(["source", "serve"], {
         writeStdout: () => {},
         writeStderr: () => {},
         setExitCode: () => {},
-      }).pipe(Effect.provide(recordingLayers([], "transport"))),
+      }, recordingCommands([], "transport")),
     );
     expect(failed).toBe(CliExitCode.transport);
   });
@@ -664,6 +671,7 @@ describe("CLI rendering and exit semantics", () => {
       exitCode: CliExitCode.success,
       data: {
         mode: "plan",
+        planDigest: "a".repeat(64),
         revision: "workstation:abc",
         downloadedBlobs: 1,
         reusedBlobs: 0,
@@ -690,9 +698,54 @@ describe("CLI rendering and exit semantics", () => {
     expect(rendered).toContain("write-config");
     expect(rendered).toContain("~/.codex/config.toml  keys: model");
     expect(rendered).toMatch(/\n {6}retains: mcp_servers\.old\n {6}mcp_servers\.old stays because ownership narrowed\n/u);
-    expect(rendered).toContain("Apply these actions with: canonfig sync --apply");
+    expect(rendered).toContain(`canonfig sync --apply --expect-plan ${"a".repeat(64)}`);
     expect(rendered).not.toContain("encoded");
     expect(rendered).not.toContain("{");
+  });
+
+  it("emits the recorded human instruction instead of recommending a blocked apply", () => {
+    const rendered = renderCliResult({
+      command: "sync.plan", message: "Synchronization plan", exitCode: CliExitCode.success,
+      data: { planDigest: "a".repeat(64), plan: { actions: [
+        { kind: "human-action", detail: { kind: "human-action", instructions: "Sign in to GitHub.", reason: "The tool is signed out." } },
+      ] } },
+    }, "json");
+    expect(JSON.parse(rendered).next).toMatchInlineSnapshot(`
+      [
+        {
+          "actor": "human",
+          "instructions": "Sign in to GitHub.",
+          "why": "The tool is signed out.",
+        },
+      ]
+    `);
+  });
+
+  it("shows which newer tool version an at-least pin keeps", () => {
+    const notice = 'Keeps @openai/codex 0.172.0, which is newer than the pinned 0.167.1 (versionPolicy "at-least"). Set versionPolicy to "exact" to install 0.167.1 instead.';
+    const rendered = renderCliResult({
+      command: "sync.plan",
+      message: "sync.plan completed",
+      exitCode: CliExitCode.success,
+      data: {
+        mode: "plan",
+        revision: "workstation:abc",
+        agentResolutions: [],
+        plan: {
+          encoded: "{\"actions\":[]}",
+          agentTasks: [],
+          actions: [{
+            id: "action:tools:codex:0:no-op",
+            kind: "no-op",
+            resource: "tools:codex",
+            before: [],
+            detail: { kind: "no-op", versionNotice: notice },
+          }],
+        },
+      },
+    }, "human");
+    expect(rendered).toMatch(/\n {2}no-op +tools:codex\n/u);
+    expect(rendered).toContain("Keeps @openai/codex 0.172.0, which is newer than the pinned 0.167.1");
   });
 
   it("says why a planned human-action blocks its resource and what to do", () => {
@@ -833,36 +886,6 @@ describe("CLI rendering and exit semantics", () => {
     expect(result.stderr).toContain("[REDACTED]");
   });
 
-  // Usability 15: a large revision downloaded for minutes with no output.
-  it("shows a long blob download on stderr for a person, never in --json or scheduled runs", async () => {
-    const mebibyte = 1024 * 1024;
-    const downloading: FollowerCommandsService["synchronize"] = () => Effect.gen(function*() {
-      const report = yield* BlobTransferProgress;
-      const first = { blob: "a".repeat(64), blobIndex: 1, blobCount: 2, blobBytes: 4 * mebibyte, total: 5 * mebibyte };
-      report({ ...first, blobReceived: mebibyte, received: mebibyte });
-      // Within the interval of the start: quiet.
-      report({ ...first, blobReceived: 2 * mebibyte, received: 2 * mebibyte });
-      vi.setSystemTime(Date.now() + 1500);
-      report({ ...first, blobReceived: 3 * mebibyte, received: 3 * mebibyte });
-      report({ ...first, blobReceived: 4 * mebibyte, received: 4 * mebibyte });
-      report({ ...first, blob: "b".repeat(64), blobIndex: 2, blobBytes: mebibyte, blobReceived: mebibyte, received: 5 * mebibyte });
-      return { mode: "apply" };
-    });
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      const human = await execute(["sync", "--apply"], undefined, downloading);
-      expect(human.stderr).toBe(
-        "downloading blob 1/2 (aaaaaaaaaaaa): 3.0 MiB of 4.0 MiB; 3.0 MiB of 5.0 MiB in total\n"
-          + "downloaded 2 blob(s), 5.0 MiB in 2 s\n",
-      );
-      for (const arguments_ of [["sync", "--apply", "--json"], ["sync", "--apply", "--no-input", "--scheduled"]]) {
-        expect((await execute(arguments_, undefined, downloading)).stderr).toBe("");
-      }
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("recursively redacts secret values while preserving references", () => {
     const rendered = renderCliResult({
       command: "status",
@@ -881,8 +904,36 @@ describe("CLI rendering and exit semantics", () => {
     expect(evaluateCli(["--help"])._tag).toBe("Help");
     expect(evaluateCli(["--version"])).toEqual({
       _tag: "Version",
-      text: "7.2.0",
+      text: "8.1.0",
       exitCode: 0,
+    });
+  });
+});
+
+describe("schedule run command", () => {
+  it("uses the bounded default and passes an explicit timeout in the stable envelope", async () => {
+    for (const [args, timeoutMilliseconds] of [
+      [[], 7200000],
+      [["--timeout-ms", "600000"], 600000],
+    ] as const) {
+      const result = await execute(["schedule", "run", ...args, "--json"]);
+      expect(result.invocations).toEqual([{ route: "schedule.run", input: { timeoutMilliseconds } }]);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        schema: "canonfig.cli/v1", command: "schedule.run", exitCode: 0,
+      });
+    }
+  });
+
+  it.each(["0", "-1", "1.5", "NaN", "9007199254740992"])("refuses invalid timeout %s", (timeout) => {
+    expect(evaluateCli(["schedule", "run", "--timeout-ms", timeout])).toMatchObject({
+      _tag: "InvalidInput", exitCode: 2,
+    });
+  });
+
+  it("rejects positional arguments and documents the remote-shell command", () => {
+    expect(evaluateCli(["schedule", "run", "extra"])).toMatchObject({ _tag: "InvalidInput" });
+    expect(evaluateCli(["schedule", "--help"])).toMatchObject({
+      _tag: "Help", text: expect.stringContaining("schedule run [--timeout-ms <ms>]"),
     });
   });
 });
@@ -903,6 +954,39 @@ describe("automatic secret synchronization result", () => {
 });
 
 
+it("routes an explicit plan digest and the global noninteractive flag", () => {
+  const digest = "f".repeat(64);
+  expect(evaluateCli(["--no-input", "sync", "--apply", "--expect-plan", digest]))
+    .toMatchObject({ command: { mode: "apply", expectedPlanDigest: digest, noInput: true } });
+  expect(evaluateCli(["sync", "--plan", "--expect-plan", digest])).toMatchObject({ _tag: "InvalidInput" });
+  expect(evaluateCli(["setup", "apply", "--expect-plan", digest, "--no-input"]))
+    .toMatchObject({ command: { _tag: "SetupApply", planDigest: digest } });
+  expect(evaluateCli(["agent", "harness", "custom", "--executable", "/opt/agent", "--argument", "--", "--no-input"]))
+    .toMatchObject({ command: { configuration: { arguments: ["--"] } } });
+});
+
+it.each(["skills", "secrets", "update", "report-issue"])("answers %s JSON help in the entrypoint", (area) => {
+  const home = mkdtempSync(join(tmpdir(), "canonfig-help-"));
+  try {
+    const check = spawnSync(process.execPath, ["--import", "tsx", "src/runtime/main.ts", "--no-input", area, "--help", "--json"], {
+      cwd: new URL("..", import.meta.url),
+      encoding: "utf8",
+      env: { ...process.env, HOME: home, USERPROFILE: home, CANONFIG_LOG: "off" },
+    });
+    expect(check.status).toBe(0);
+    expect(JSON.parse(check.stdout)).toMatchObject({
+      command: area === "secrets" ? "secrets.help" : "help", data: {
+        helpGroups: [{ areas: [area] }],
+        exitCodes: expect.arrayContaining([{ exitCode: 4, category: "conflict-or-drift" }]),
+        globalOptions: expect.arrayContaining([expect.objectContaining({ flags: ["--no-input"] })]),
+      },
+    });
+    expect(readdirSync(home)).toEqual([]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 it.each([
   [["source", "init", "extra"], "canonfig source init accepts no arguments"],
   [["profile", "list", "extra"], "canonfig profile list accepts no arguments"],
@@ -921,4 +1005,228 @@ it.each([
 
 it.each(["source", "schedule", "setup", "tunnel", "profile", "agent", "follower"])("names the missing action for %s", (group) => {
   expect(evaluateCli([group])).toMatchObject({ _tag: "InvalidInput", message: `Missing ${group} command` });
+});
+
+
+describe("report-issue command", () => {
+  const standaloneToken = "ghp_" + "aB1".repeat(12);
+  const input = JSON.stringify({
+    title: "Local settings exposes discard-this for 𠮷",
+    body: `## Steps to reproduce\nOpen Local settings.\n\nAPI_KEY=discard-this\n\n\`\`\`\n${standaloneToken}\n\`\`\``,
+  });
+
+  const isolatedHome = <A>(run: (home: string) => A): A => {
+    const home = mkdtempSync(join(tmpdir(), "canonfig-report-"));
+    try { return run(home); }
+    finally { rmSync(home, { recursive: true, force: true }); }
+  };
+  const invoke = (home: string, args: string[], stdin = input, fixtureAccount?: string, revoke = false, nodeDebug?: string) =>
+    spawnSync(process.execPath, ["--import", "tsx", "src/runtime/main.ts", ...args], {
+      cwd: new URL("..", import.meta.url),
+      encoding: "utf8",
+      env: {
+        SystemRoot: process.env.SystemRoot,
+        HOME: home,
+        USERPROFILE: home,
+        GH_CONFIG_DIR: home,
+        GH_TOKEN: "canonfig-test-invalid-token",
+        CANONFIG_LOG: "off",
+        PATH: home,
+        FIXTURE_ACCOUNT: fixtureAccount,
+        FIXTURE_NODE: process.execPath,
+        FIXTURE_REVOKE: revoke ? "1" : undefined,
+        NODE_DEBUG: nodeDebug,
+      },
+      input: stdin,
+      timeout: 10000,
+    });
+  const runReport = (args: string[], stdin = input) => isolatedHome((home) => invoke(home, args, stdin));
+
+  it("requires machine-local consent for automatic submission and remembers opting out", () => isolatedHome((home) => {
+    const initial = invoke(home, ["report-issue", "automatic", "status", "--json"]);
+    expect(initial.status).toBe(0);
+    expect(JSON.parse(initial.stdout).data).toEqual({ status: "ask" });
+
+    const blocked = invoke(home, ["report-issue", "--stdin", "--automatic", "--json"]);
+    expect(blocked.status).toBe(CliExitCode.humanActionRequired);
+    expect(blocked.stderr).toContain("requires consent");
+
+    expect(invoke(home, ["report-issue", "automatic", "disable"]).status).toBe(0);
+    const later = invoke(home, ["report-issue", "automatic", "status", "--json"]);
+    expect(later.status).toBe(0);
+    expect(JSON.parse(later.stdout).data).toEqual({ status: "disabled" });
+
+    const refused = invoke(home, ["report-issue", "--stdin", "--automatic", "--json"]);
+    expect(refused.status).toBe(CliExitCode.humanActionRequired);
+    expect(refused.stderr).toContain("requires consent");
+  }));
+
+  // Windows execFile requires a native executable. The default-off and
+  // opt-out tests exercise the normal CLI on all supported platforms.
+  it.skipIf(process.platform === "win32")("files automatically only with the account that opted in", () => isolatedHome((home) => {
+    writeFileSync(join(home, "gh"), '#!/bin/sh\nexec "$FIXTURE_NODE" "$0.cjs" "$@"\n', { mode: 0o700 });
+    writeFileSync(join(home, "gh.cjs"), `
+      const fs = require("node:fs");
+      const [command] = process.argv.slice(2);
+      const login = process.env.FIXTURE_ACCOUNT;
+      const token = "fixture-" + login;
+      if (command === "auth") console.log(token);
+      else if (command === "api" && process.env.GH_TOKEN === token) {
+        if (process.env.FIXTURE_REVOKE === "1") {
+          const { spawnSync } = require("node:child_process");
+          const disable = spawnSync(process.execPath, ["--import", "tsx", "src/runtime/main.ts", "report-issue", "automatic", "disable"]);
+          if (disable.status !== 0) process.exit(99);
+        }
+        console.log(JSON.stringify({ id: login === "alicia" ? 42 : 43, login }));
+      } else if (command === "issue" && login === "alicia" && process.env.GH_TOKEN === token) {
+        const body = fs.readFileSync(0, "utf8");
+        if (!body.includes("API_KEY=[REDACTED]") || body.includes("discard-this") || body.includes("ghp_")) process.exit(99);
+        fs.writeFileSync(process.env.HOME + "/created", "");
+        console.log("https://github.com/Microck/canonfig/issues/999999");
+      } else process.exit(99);
+    `);
+
+    const account = invoke(home, ["report-issue", "automatic", "account", "--json"], input, "alicia");
+    expect(JSON.parse(account.stdout).data).toMatchObject({ status: "ask", account: { id: 42, login: "alicia" } });
+    const enable = (revision: string) => ["report-issue", "automatic", "enable", "--account", "42", "--revision", revision, "--json"];
+    const currentRevision = () => JSON.parse(invoke(home, ["report-issue", "automatic", "account", "--json"], input, "alicia").stdout).data.revision;
+    const offeredRevision = JSON.parse(account.stdout).data.revision;
+    expect(invoke(home, enable(offeredRevision), input, "brenda").status).toBe(CliExitCode.humanActionRequired);
+
+    const afterDisable = invoke(home, ["report-issue", "automatic", "account", "--json"], input, "alicia", true);
+    expect(afterDisable.status).toBe(0);
+    expect(JSON.parse(afterDisable.stdout).data.status).toBe("disabled");
+    expect(invoke(home, enable(offeredRevision), input, "alicia").status).toBe(CliExitCode.conflictOrDrift);
+    expect(invoke(home, enable(currentRevision()), input, "alicia", true).status).toBe(CliExitCode.conflictOrDrift);
+    expect(JSON.parse(invoke(home, ["report-issue", "automatic", "status", "--json"]).stdout).data).toEqual({ status: "disabled" });
+
+    const optedIn = invoke(home, enable(currentRevision()), input, "alicia");
+    expect(optedIn.status).toBe(0);
+    expect(JSON.parse(optedIn.stdout).data).toEqual({ status: "enabled", account: { id: 42, login: "alicia" } });
+
+    const submit = ["report-issue", "--stdin", "--automatic", "--json"];
+    expect(invoke(home, submit, input, "brenda").status).toBe(CliExitCode.humanActionRequired);
+    expect(existsSync(join(home, "created"))).toBe(false);
+
+    const debug = invoke(home, submit, input, "alicia", false, "child_process");
+    expect(debug.status).toBe(CliExitCode.usageOrConfiguration);
+    expect(debug.stderr).toContain("Turn off NODE_DEBUG=child_process");
+    expect(debug.stderr).not.toContain("canonfig-test-invalid-token");
+    expect(debug.stderr).not.toContain("fixture-alicia");
+    expect(existsSync(join(home, "created"))).toBe(false);
+
+    const state = join(home, ".canonfig-issue-reporting");
+    const lease = join(state, `${readdirSync(state).find((name) => name.endsWith(".json"))}.run-lock`);
+    writeFileSync(lease, JSON.stringify({ pid: process.pid, operation: "fixture", since: new Date().toISOString(), token: "fixture" }));
+    const busy = invoke(home, ["report-issue", "automatic", "disable"]);
+    expect(busy.status).toBe(CliExitCode.conflictOrDrift);
+    expect(busy.stderr).toContain("another operation in progress");
+    expect(invoke(home, submit, input, "alicia").status).toBe(CliExitCode.conflictOrDrift);
+    expect(existsSync(join(home, "created"))).toBe(false);
+    rmSync(lease);
+
+    const created = invoke(home, submit, input, "alicia");
+    expect(created.status).toBe(0);
+    expect(JSON.parse(created.stdout).data).toEqual({ url: "https://github.com/Microck/canonfig/issues/999999" });
+
+    const directory = join(home, ".canonfig-issue-reporting");
+    const moved = join(home, "moved-consent");
+    renameSync(directory, moved);
+    symlinkSync(moved, directory, "dir");
+    expect(invoke(home, submit, input, "alicia").status).toBe(CliExitCode.usageOrConfiguration);
+    expect(invoke(home, ["report-issue", "automatic", "disable"]).status).toBe(CliExitCode.usageOrConfiguration);
+  }));
+
+  it("uses different consent files for different machines with the same home", () => isolatedHome((home) => {
+    const first = issueReportingPath(home, "linux", "0123456789abcdef0123456789abcdef");
+    const second = issueReportingPath(home, "linux", "123456789abcdef0123456789abcdef0");
+    expect(first).not.toBe(second);
+    expect(first).not.toContain("0123456789abcdef0123456789abcdef");
+  }));
+
+  it("preserves one-time preview after opting out of automatic reporting", () => isolatedHome((home) => {
+    expect(invoke(home, ["report-issue", "automatic", "disable"]).status).toBe(0);
+    const preview = invoke(home, ["report-issue", "--stdin", "--json"]);
+    expect(preview.status).toBe(0);
+    expect(JSON.parse(preview.stdout).data.repository).toBe("Microck/canonfig");
+  }));
+
+  it("previews a public report without GitHub CLI or enrollment", () => {
+    const preview = runReport(["--json", "report-issue", "--stdin"]);
+
+    expect(preview.status).toBe(0);
+    expect(preview.stdout).not.toContain(standaloneToken);
+    expect(JSON.parse(preview.stdout)).toMatchObject({
+      schema: "canonfig.cli/v1",
+      command: "report-issue",
+      data: {
+        repository: "Microck/canonfig",
+        title: "Local settings exposes [REDACTED] for 𠮷",
+        body: expect.stringContaining("API_KEY=[REDACTED]\n\n```\n[REDACTED]\n```\n\n---\nCanonfig " + programVersion),
+      },
+    });
+  });
+
+  it.each([
+    { title: "x ".repeat(30).trim(), body: "API_KEY=x", field: "title" },
+    { title: "Unexpected output", body: `API_KEY=x\n${"x ".repeat(7000)}`, field: "body" },
+  ])("rejects a $field that exceeds the limit after redaction", ({ title, body, field }) => {
+    const preview = runReport(["report-issue", "--stdin", "--json"], JSON.stringify({ title, body }));
+
+    expect(preview.status).toBe(CliExitCode.usageOrConfiguration);
+    expect(preview.stdout).toBe("");
+    expect(preview.stderr).toContain(`Shorten the report ${field}`);
+  });
+
+  it.each([
+    { title: "Invalid \ud800", body: "Report text" },
+    { title: "Unexpected output", body: "Invalid \udc00" },
+    { title: "Output for 𠮷", body: String.raw`Log fragment: {"API_KEY":"\ud842"}` },
+  ])("rejects malformed Unicode before preview", (draft) => {
+    const preview = runReport(["report-issue", "--stdin", "--json"], JSON.stringify(draft));
+
+    expect(preview.status).toBe(CliExitCode.usageOrConfiguration);
+    expect(preview.stdout).toBe("");
+  });
+
+  it("rejects a pipe left open without echoing its contents", async () => {
+    const home = mkdtempSync(join(tmpdir(), "canonfig-report-"));
+    const child = spawn(process.execPath, ["--import", "tsx", "src/runtime/main.ts", "report-issue", "--stdin", "--json"], {
+      cwd: new URL("..", import.meta.url),
+      env: { ...process.env, HOME: home, USERPROFILE: home, GH_CONFIG_DIR: home, CANONFIG_LOG: "off" },
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    const close = once(child, "close");
+    const deadline = setTimeout(() => child.kill("SIGKILL"), 16_000);
+    try {
+      child.stdin.write(input);
+      const [code] = await close;
+      expect(code).toBe(CliExitCode.usageOrConfiguration);
+      expect(JSON.parse(stderr)).toMatchObject({
+        category: "usage-or-configuration",
+        message: "Standard input did not close within 10 seconds. Pipe a complete JSON report into --stdin.",
+      });
+      expect(stderr).not.toContain("discard-this");
+    } finally {
+      clearTimeout(deadline);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 18_000);
+
+  it("requires GitHub CLI for explicit submission", () => {
+    const submission = runReport(["report-issue", "--stdin", "--submit", "--json"]);
+
+    expect(submission.status).toBe(CliExitCode.humanActionRequired);
+    expect(submission.stdout).toBe("");
+    expect(submission.stderr).toContain("gh auth login --hostname github.com");
+  });
+
+  it("rejects invalid input before submission", () => {
+    const invalid = runReport(["report-issue", "--stdin", "--submit"], '{"body":"private fixture"}');
+
+    expect(invalid.status).toBe(CliExitCode.usageOrConfiguration);
+    expect(invalid.stdout).toBe("");
+    expect(invalid.stderr).not.toContain("private fixture");
+  });
 });

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { gunzipSync } from "node:zlib";
 
 import { Effect, Layer } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
@@ -47,7 +48,7 @@ const home = () => {
   write(join(folder, "AGENTS.md"), "# Instructions\n");
   const machine = linuxMachineStateLayer({
     environment: [{ name: "HOME", value: homeDirectory }, { name: "XDG_CACHE_HOME", value: join(homeDirectory, ".cache") }],
-    credentialPolicy: { kind: "local-file", path: join(homeDirectory, "credentials") },
+    credentialDirectory: join(homeDirectory, "credentials"),
   });
   const run = <A, E>(effect: Effect.Effect<A, E, MachineState>, layer: Layer.Layer<MachineState> = machine) =>
     Effect.runPromise(effect.pipe(Effect.provide(layer)));
@@ -112,6 +113,29 @@ describe("export refuses what must not leave the machine", () => {
 });
 
 describe("export publishes without replacing", () => {
+  it("exports fromSecret references but excludes the machine's credential material", async () => {
+    const target = home();
+    const config = { version: 1, harnesses: [], mcp: {
+      github: { transport: "streamable-http", url: "https://example.invalid/mcp", headers: { Authorization: { fromSecret: "github.token" } } },
+    } };
+    write(join(target.folder, "canonfig.jsonc"), JSON.stringify(config));
+    write(join(target.folder, "local", "local.jsonc"), JSON.stringify({ mcp: {
+      local: { transport: "stdio", command: "server", env: { TOKEN: { fromSecret: "local.token" } } },
+    } }));
+    write(join(target.folder, "secrets.json"), SECRET);
+    write(join(target.folder, "credentials", "github"), SECRET);
+    await Effect.runPromise(exportFolder({
+      folder: target.folder, output: target.output, cwd: target.home,
+      includeHarnesses: false, force: false, now: new Date("2026-11-05T00:00:00.000Z"), sourceSigner,
+    }).pipe(Effect.provide(Layer.merge(stateRepositoryLayer(join(target.folder, "state.sqlite")), target.machine))));
+    const archive = gunzipSync(readFileSync(target.output)).toString("utf8");
+    expect(archive).toContain('"fromSecret":"github.token"');
+    expect(archive).toContain('"fromSecret":"local.token"');
+    expect(archive).not.toContain(SECRET);
+    expect(archive).not.toContain("folder/secrets.json");
+    expect(archive).not.toContain("folder/credentials/");
+  });
+
   it("refuses an output that appears after the checks, keeping its content", async () => {
     const target = home();
     // The real writer, after another process created the output.
@@ -170,34 +194,7 @@ describe("export keeps a Windows Source's hook intent", () => {
   });
 });
 
-describe.skipIf(!posix)("anchored machine reads and writes", () => {
-  it("refuses to read or write through an ancestor link below the anchor", async () => {
-    const target = home();
-    const outside = join(target.root, "outside");
-    write(join(outside, "secret.txt"), "outside the anchor\n");
-    symlinkSync(outside, join(target.home, "linked"));
-    const read = await target.run(Effect.gen(function*() {
-      const machine = yield* MachineState;
-      return yield* machine.readFile({
-        path: yield* machine.normalizePath({ path: join(target.home, "linked", "secret.txt") }),
-        anchor: yield* machine.normalizePath({ path: target.home }),
-        maximumBytes: 1024,
-      }).pipe(Effect.flip);
-    }));
-    expect(read._tag).toBe("MachineFilesystemError");
-    const written = await target.run(Effect.gen(function*() {
-      const machine = yield* MachineState;
-      return yield* machine.atomicWrite({
-        path: yield* machine.normalizePath({ path: join(target.home, "linked", "out.tar.gz") }),
-        anchor: yield* machine.normalizePath({ path: target.home }),
-        content: new TextEncoder().encode("archive"),
-        mode: 0o600,
-      }).pipe(Effect.flip);
-    }));
-    expect(written._tag).toBe("MachineFilesystemError");
-    expect(existsSync(join(outside, "out.tar.gz"))).toBe(false);
-  });
-
+describe.skipIf(!posix)("machine atomic writes and identity-checked removal", () => {
   it("fails a no-replace write on an existing file and leaves it alone", async () => {
     const target = home();
     write(target.output, "keep me");
@@ -205,7 +202,6 @@ describe.skipIf(!posix)("anchored machine reads and writes", () => {
       const machine = yield* MachineState;
       return yield* machine.atomicWrite({
         path: yield* machine.normalizePath({ path: target.output }),
-        anchor: yield* machine.normalizePath({ path: target.home }),
         noReplace: true,
         content: new TextEncoder().encode("replaced"),
         mode: 0o600,

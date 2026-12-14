@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import type { InstalledUpdate } from "./live/self-update";
+import type { InstalledUpdate } from "./live/update";
 import type { GuiSession, WorkspaceBackend } from "../gui-client";
 import { ScreenContext } from "./screen-context";
 import { SharedStateProvider, WorkspaceContext } from "./store";
@@ -22,21 +22,23 @@ export function livePageResources(session: GuiSession, route: WorkspaceRoute): r
   const shared = session.role === "source" ? ["/api/status", "/api/source-service"] : ["/api/status"];
   const pages: Partial<Record<Workspace["view"], readonly string[]>> = {
     // The Source Overview states what was published; it has no fleet telemetry to read.
-    ...(session.role === "source" ? { overview: ["/api/revisions"] } : {}),
+    // The Overview also reports whether this Source applies its own folder automatically.
+    ...(session.role === "source" ? { overview: ["/api/revisions", "/api/watch"] } : {}),
     profile: ["/api/profile/items", "/api/revisions", ...(route.profileTab === "items" ? ["/api/skills"] : []), ...(route.profileTab === "harnesses" ? ["/api/harnesses"] : []), ...(route.profileTab === "groups" ? ["/api/machines"] : [])],
     revisions: ["/api/revisions"],
-    machines: session.role === "source" ? ["/api/machines", "/api/profile/items", "/api/source-look"] : ["/api/enrollment", "/api/source-look"],
+    machines: session.role === "source"
+      ? ["/api/machines", "/api/profile/items", "/api/source-look", ...(route.machinesMode === "map" ? ["/api/harnesses", "/api/local/items"] : [])]
+      : ["/api/enrollment", "/api/source-look", ...(route.machinesMode === "map" ? ["/api/harnesses", "/api/local/items"] : [])],
     secrets: session.role === "source" ? ["/api/secrets", "/api/machines"] : ["/api/secrets", "/api/tunnel"],
-    sync: ["/api/tunnel"],
+    sync: session.role === "follower" ? ["/api/tunnel", "/api/watch"] : ["/api/watch"],
     schedule: ["/api/schedule"],
-    local: ["/api/local/items", "/api/harnesses", "/api/local/overlays"],
-    backups: ["/api/backups", "/api/local/items"],
     shield: ["/api/shield", "/api/harnesses"],
-    tunnel: ["/api/tunnel"],
+    local: ["/api/local/items", "/api/harnesses"],
+    backups: ["/api/backups", ...(session.role === "follower" ? ["/api/local/items"] : [])],
+    tunnel: ["/api/tunnel", "/api/enrollment"],
     machine: ["/api/enrollment", "/api/tunnel", "/api/local/items"],
     agent: ["/api/agent/policy", "/api/agent/harness"],
-    installers: ["/api/installers"],
-    version: session.role === "source" ? ["/api/self-update", "/api/fleet-update", "/api/machines"] : ["/api/self-update"],
+    version: session.role === "source" ? ["/api/update", "/api/fleet-update", "/api/machines"] : ["/api/update"],
     setup: ["/api/setup"],
   };
   return [...shared, ...(pages[route.view] ?? [])];
@@ -64,29 +66,35 @@ function LiveWorkspace({ backend, session, route, cache, paths, onInstalled, chi
   onInstalled: (result: InstalledUpdate) => void;
 }) {
   const admin = useLiveAdministration(backend, session, paths, onInstalled);
+  const reloadService = admin.service.reload;
   const reload = useCallback(() => {
     cache.invalidate(paths);
-    if (paths.includes("/api/source-service")) admin.service.reload();
-  }, [cache, paths, admin.service.reload]);
+    if (paths.includes("/api/source-service")) reloadService();
+  }, [cache, paths, reloadService]);
   const invalidate = useCallback(() => cache.invalidate(), [cache]);
   const overview = useLiveOverview(backend, session, route, reload);
   const profile = useLiveProfile(backend, session, invalidate, reload);
   const machines = useLiveMachines(backend, session, invalidate);
-  const follower = useLiveFollower(backend, session, overview.status, invalidate);
   // Shield writes local/local.jsonc, which other pages' authoring snapshots carry a digest for.
   const shield = useLiveShield(backend, session, invalidate);
+  const follower = useLiveFollower(backend, session, invalidate);
   const service = admin.service.data;
   const resources: Partial<Record<Workspace["view"], ResourceState>> = {
     overview: overview.overviewState,
     profile: resourceState([profile.profileState, follower.followerStates.harnesses, machines.machineStates.inventory]), revisions: profile.profileStates.revisions,
     secrets: session.role === "follower" ? follower.followerState : resourceState([profile.profileStates.secrets, machines.machineStates.inventory]),
     // The service resource is not part of Machines: its state and request failures show once, in ServiceNotice.
-    machines: resourceState([machines.machinesState, profile.profileStates.items]),
+    // Map mode reads local harnesses/preferences and runs local mutations, so include those error states.
+    machines: resourceState([
+      machines.machinesState,
+      profile.profileStates.items,
+      ...(route.machinesMode === "map" ? [follower.followerStates.local] : []),
+    ]),
     sync: follower.followerState, schedule: follower.followerStates.schedule,
     local: follower.followerStates.local,
-    backups: resourceState([follower.followerStates.backups, follower.followerStates.local]),
     // The skeleton shows only before the first read; refreshes after a change keep the page mounted.
     shield: { ...resourceState([shield.state, follower.followerStates.harnesses]), loading: shield.data === null && shield.state.loading },
+    backups: session.role === "follower" ? resourceState([follower.followerStates.backups, follower.followerStates.local]) : follower.followerStates.backups,
     tunnel: follower.followerStates.tunnel,
     machine: resourceState([follower.followerState, follower.followerStates.local]),
     setup: machines.machineStates.setup,

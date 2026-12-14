@@ -2,11 +2,10 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { parseSelfUpdateArguments } from "../../src/runtime/self-update/cli.ts";
+import { parseUpdateArguments } from "../../src/runtime/update/cli.ts";
 import { parseSkillsArguments } from "../../src/skills/cli.ts";
 import { evaluateCli } from "../../src/cli/cli.ts";
-import { installerArguments } from "../../src/runtime/command-routing.ts";
-import { parseInstallerArguments } from "../../src/runtime/installer-cli.ts";
+import { parseToolRunArguments, parseMcpProxyArguments, parseReportIssueArguments, validMcpRunArguments } from "../../src/runtime/command-routing.ts";
 import {
   isPrivateEnrollmentCommand,
   privateEnrollmentArguments,
@@ -106,20 +105,9 @@ const validSecretsCommand = (arguments_: ReadonlyArray<string>): boolean => {
     || action === "--help"
     || action === "-h"
   ) return rest.length === 0;
-  if (action === "list" || action === "sync" || action === "bootstrap") return rest.length === 0;
+  if (action === "list" || action === "sync") return rest.length === 0;
   if (action === "set" || action === "remove") return rest.length === 1;
   return false;
-};
-
-/** The installer command is handled before evaluateCli, like secrets and skills. */
-const validInstallerCommand = (arguments_: ReadonlyArray<string>): boolean => {
-  if (arguments_.includes("--help") || arguments_.includes("-h")) return true;
-  try {
-    parseInstallerArguments(installerArguments(arguments_));
-    return true;
-  } catch {
-    return false;
-  }
 };
 
 export interface DocumentationValidationResult {
@@ -149,15 +137,25 @@ export const validateDocumentation = async (
         if (!validSecretsCommand(arguments_)) {
           throw new Error(`${path} contains an invalid CLI example: ${example}`);
         }
-      } else if (arguments_[0] === "self-update") {
-        parseSelfUpdateArguments(arguments_.slice(1));
+      } else if (arguments_[0] === "update") {
+        parseUpdateArguments(arguments_.slice(1));
       } else if (arguments_[0] === "skills") {
         try { parseSkillsArguments(arguments_.slice(1)); }
         catch { throw new Error(`${path} contains an invalid CLI example: ${example}`); }
-      } else if (arguments_[0] === "installer") {
-        if (!validInstallerCommand(arguments_)) {
+      } else if (arguments_[0] === "report-issue") {
+        if (parseReportIssueArguments(arguments_) === undefined) {
           throw new Error(`${path} contains an invalid CLI example: ${example}`);
         }
+      } else if (arguments_[0] === "tool") {
+        if (parseToolRunArguments(arguments_.slice(1)) === undefined) {
+          throw new Error(`${path} contains an invalid CLI example: ${example}`);
+        }
+      } else if (arguments_[0] === "mcp") {
+        const mcp = arguments_.slice(1);
+        if (!validMcpRunArguments(mcp) && parseMcpProxyArguments(mcp) === undefined) {
+          throw new Error(`${path} contains an invalid CLI example: ${example}`);
+        }
+
       } else {
         const evaluatedArguments = isPrivateEnrollmentCommand(arguments_)
           ? [...privateEnrollmentArguments(arguments_), invitation]

@@ -1,18 +1,20 @@
 import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
-import { Effect, Option, Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { sourceEndpointUrl } from "../enrollment/tailnet.ts";
 
 import {
-  AgentResolution,
   executableAllowed,
   isNestedCommandLauncher,
+  makeAgentResolverWithSecrets,
   pathWithin,
-} from "../agent/agent-resolution.service.ts";
+  type AgentResolver,
+} from "../agent/agent-resolution.ts";
 import type { AgentResolutionOutcome } from "../agent/agent-resolution.types.ts";
 import {
   ContentDigest,
+  parseSurfaceResourceId,
   ProfileId,
   ProfileRevisionId,
   ResourceId,
@@ -21,7 +23,6 @@ import {
 import {
   type ProfileRevision,
   type PublishedResourceSpec,
-  type VerificationInput,
 } from "../domain/profile.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
 import {
@@ -37,7 +38,6 @@ import { detectHarnesses } from "../projection/detect.ts";
 import { ingestShield } from "../projection/shield-ingest.ts";
 import {
   CanonicalFolderError,
-  LocalItemCollisionError,
   loadCanonicalFolder,
   type FolderFile,
 } from "../projection/folder.ts";
@@ -45,7 +45,6 @@ import { mirrorItem, renderMirrorConfig, type MirrorEntry } from "../projection/
 import {
   buildProjection,
   fileResource,
-  parseSurfaceResourceId,
   planBuilt,
   releaseExcludedSkillRecords,
   rootContext,
@@ -53,14 +52,11 @@ import {
   type BuiltResource,
 } from "../projection/plan.ts";
 import {
-  finishProjectionRun,
-  finishAbandonedProjection,
-  loadRunArtifacts,
   runProjection,
   writeAdoptionReviews,
   type LocalSyncOptions,
 } from "../projection/sync.ts";
-import { ScheduleManager } from "../schedule/schedule-manager.service.ts";
+import { makeScheduleManager, type ScheduleManagerService } from "../schedule/schedule-manager.ts";
 import {
   desiredScheduleInput,
   scheduleAvailableDetail,
@@ -73,9 +69,7 @@ import {
   sha256BytesHex,
   sha256Hex,
 } from "../profile/profile-codec.ts";
-import { ActiveRunExistsError } from "../state/state-repository.errors.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
-import { Synchronization } from "./synchronization.service.ts";
 import { renderConfigDocument } from "./config-codec.ts";
 import {
   defaultLocalExecution,
@@ -84,11 +78,12 @@ import {
   type FollowerAgentHarnessConfiguration,
 } from "./follower-sync-config.ts";
 import {
+  cleanupAbandonedStagingEntries,
   preflightPathLengths,
 } from "./executor.ts";
 import { withRunLock } from "./run-lock.ts";
-import { assertUpgradeGate } from "./upgrade-gate.ts";
-import { installerRefusals } from "./installer-bindings.ts";
+import { synchronizationReviewDigest } from "./planner.ts";
+import { SynchronizationPlanChangedError } from "./synchronization.errors.ts";
 import { clientReviewSteps, plannedFileChanges } from "./client-review.ts";
 import type {
   DesiredResource,
@@ -179,8 +174,9 @@ export const loadFollowerSynchronizationConfiguration = Effect.fn(
 const transportInput = (
   configuration: FollowerSynchronizationConfiguration,
   signal?: AbortSignal,
+  endpointOverride?: string,
 ) => ({
-  endpoint: configuration.source.endpoint,
+  endpoint: endpointOverride ?? configuration.source.endpoint,
   tlsFingerprint: configuration.source.tlsFingerprint,
   credentialReference: configuration.credentialReference,
   sourceFingerprint: configuration.source.signingFingerprint,
@@ -194,8 +190,9 @@ const selectedRevision = Effect.fn(
   configuration: FollowerSynchronizationConfiguration,
   requestedRevision?: string,
   signal?: AbortSignal,
+  endpointOverride?: string,
 ) {
-  const revisions = yield* listRevisions(transportInput(configuration, signal));
+  const revisions = yield* listRevisions(transportInput(configuration, signal, endpointOverride));
   const matching = revisions.revisions
     .filter((revision) => revision.profileId === configuration.profile)
     .sort((left, right) => right.sequence - left.sequence);
@@ -270,7 +267,6 @@ interface HydratedDesiredResource {
 const desiredFor = (
   spec: PublishedResourceSpec,
   contentByBlob: ReadonlyMap<string, Uint8Array>,
-  verification: VerificationInput,
 ): HydratedDesiredResource => {
   switch (spec.kind) {
     case "file": {
@@ -326,9 +322,6 @@ const desiredFor = (
             ? spec.login.howTo
             : undefined,
           agentInstall: spec.agentInstall,
-          qualification: verification.method === "mcp-qualification"
-            ? verification
-            : undefined,
         },
         artifacts: [],
       };
@@ -347,8 +340,6 @@ const desiredFor = (
 
 /** The resource id of a follower's rendered `canonfig.jsonc`. */
 const mirrorConfigResource = Schema.decodeUnknownSync(ResourceId)("mirror:canonfig.jsonc");
-
-const McpRequires = Schema.Struct({ requires: Schema.optional(Schema.Array(Schema.String)) });
 
 const encoder = new TextEncoder();
 
@@ -400,7 +391,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
       continue;
     }
     const { verify, ...published } = entry.resource;
-    const hydration = desiredFor(entry.spec, entry.content, verify);
+    const hydration = desiredFor(entry.spec, entry.content);
     if (item.kind === "file") {
       built.push({
         resource: { ...published, spec: undefined, target: yield* inFolder(item.path), dependsOn: [], blobs: [], groups: undefined },
@@ -418,6 +409,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
       }
       continue;
     }
+    if (item.entry !== undefined) entries.push(item.entry);
     const tool = hydration.desired.kind === "tool" ? hydration.desired : undefined;
     // `agentInstall.paths` are authored once for every follower, so `~`
     // means this follower's home. Resolving them here gives the Agent Task,
@@ -448,7 +440,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   let loaded = yield* Effect.tryPromise({
     try: () => loadCanonicalFolder(folder, mirrorFiles),
     catch: (error) =>
-      error instanceof CanonicalFolderError || error instanceof LocalItemCollisionError
+      error instanceof CanonicalFolderError
         ? error
         : new CanonicalFolderError({ path: folder, message: String(error) }),
   });
@@ -465,11 +457,6 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   });
   const policyCurrent = diskConfig !== undefined && Buffer.from(configContent).equals(diskConfig);
   if (ingest && loaded.local.shield?.enabled && policyCurrent) {
-    // Ingestion writes local items and removes native ones, so it waits until any unfinished run is recovered,
-    // the same refusal startRun gives later.
-    if ((yield* repository.loadRecovery(configuration.follower.id)) !== undefined) {
-      return yield* new ActiveRunExistsError({ follower: configuration.follower.id });
-    }
     const report = yield* ingestShield({ target: { folder, scope: "local", statePath: configuration.stateLocation }, context, loaded, applied: appliedResources });
     if (report.imported.length > 0) loaded = yield* Effect.tryPromise({
       try: () => loadCanonicalFolder(folder, mirrorFiles),
@@ -486,14 +473,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   const projectionApplied = releaseExcludedSkillRecords(appliedResources, loaded.local.excludeSkills);
   const projection = yield* buildProjection(loaded, context, takeovers, projectionApplied, notInstalled, "local");
   const authorized = new Set<string>(built.map((item) => item.resource.id));
-  const requiredTools = entries.flatMap((entry) =>
-    entry.key.startsWith("mcp.")
-      ? Option.match(Schema.decodeUnknownOption(McpRequires)(entry.value), {
-        onNone: () => [],
-        onSome: (server) => (server.requires ?? []).map((reference) => reference.replace("/", ":")),
-      })
-      : []
-  ).filter((id) => authorized.has(id));
+  const requiredTools = [...projection.requiredMcpTools].filter((id) => authorized.has(id));
   const pluginTools = loaded.model.plugins.filter((plugin) => plugin.reviewed).flatMap((plugin) => plugin.manifest.variants
     .filter((variant) => variant.platforms.includes(context.platform) && loaded.model.harnesses.includes(variant.harness))
     .flatMap((variant) => (variant.requires ?? []).map((reference) => reference.replace("/", ":"))));
@@ -753,7 +733,7 @@ const reconcileSchedule = Effect.fn(
 )(function*(
   configuration: FollowerSynchronizationConfiguration,
   scheduleDefault: RevisionMetadata["scheduleDefault"],
-  scheduleManager: ScheduleManager["Service"] | undefined,
+  scheduleManager: ScheduleManagerService | undefined,
 ): Effect.fn.Return<ScheduleSyncReport | undefined> {
   const override = configuration.scheduleOverride;
   // `schedule remove` already removed the job; anything there now is the user's.
@@ -827,6 +807,7 @@ export const resolveAgentTasks = Effect.fn("FollowerOrchestration.resolveAgentTa
     scheduled: boolean,
     signal?: AbortSignal,
     planning = false,
+    agentOverride?: AgentResolver,
   ) {
     const noResolutions: ReadonlyArray<AgentResolutionOutcome> = [];
     if (
@@ -862,7 +843,7 @@ export const resolveAgentTasks = Effect.fn("FollowerOrchestration.resolveAgentTa
         agentResolutions: noResolutions,
       };
     }
-    const agent = yield* AgentResolution;
+    const agent = agentOverride ?? (yield* makeAgentResolverWithSecrets());
     const resolutions: Array<AgentResolutionOutcome> = [];
     const replacements = new Map<string, "resolved" | "human">();
     const reasons = new Map<string, string>();
@@ -959,37 +940,50 @@ export const synchronizeFollower = Effect.fn(
   projection: LocalSyncOptions,
   signal?: AbortSignal,
   scheduled = false,
+  endpointOverride?: string,
+  overrides?: {
+    readonly agentResolution?: AgentResolver | undefined;
+    readonly scheduleManager?: ScheduleManagerService | null | undefined;
+  },
 ) {
   const repository = yield* StateRepository;
   const machine = yield* MachineState;
-  const agentResolution = Option.getOrUndefined(
-    yield* Effect.serviceOption(AgentResolution),
-  );
-  const scheduleManager = Option.getOrUndefined(
-    yield* Effect.serviceOption(ScheduleManager),
-  );
+  const agentResolution = overrides?.agentResolution ?? (yield* makeAgentResolverWithSecrets());
+  const scheduleManager = overrides?.scheduleManager === null
+    ? undefined
+    : overrides?.scheduleManager ?? (yield* makeScheduleManager());
   const configuration = yield* loadFollowerSynchronizationConfiguration(
     stateLocation,
   );
-  if (mode === "apply") {
-    yield* assertUpgradeGate(configuration.follower.id);
-  }
-  const selected = yield* selectedRevision(configuration, undefined, signal);
+  const selected = yield* selectedRevision(configuration, undefined, signal, endpointOverride);
   const fetched = yield* fetchRevision({
-    ...transportInput(configuration, signal),
+    ...transportInput(configuration, signal, endpointOverride),
     revisionId: selected.id,
     cacheDirectory: configuration.cacheDirectory,
     maximumMetadataBytes:
       configuration.scheduledInvocation.maximumMetadataBytes,
-    maximumBlobBytes: configuration.scheduledInvocation.maximumBlobBytes,
+    maximumBundleBytes: configuration.scheduledInvocation.maximumBundleBytes,
   }).pipe(Effect.provideService(MachineState, machine));
   const appliedResources = yield* repository.loadAppliedResources(
     configuration.follower.id,
   );
+  if (mode === "apply") {
+    const takeovers = yield* repository.loadHarnessTakeovers();
+    yield* cleanupAbandonedStagingEntries(appliedResources, [
+      dirname(stateLocation),
+      ...takeovers.map((entry) => entry.root),
+    ]).pipe(Effect.provideService(MachineState, machine));
+  }
   const followerPlan = yield* planFollowerRun(fetched, configuration, appliedResources, projection.environment, mode === "apply");
   // `sync --plan` must not accept a target this machine cannot write; the
   // apply repeats the check before it records the run.
   yield* preflightPathLengths(followerPlan.plan.actions, followerPlan.revision.desired);
+  const backup = !projection.noBackup && followerPlan.backups;
+  const agent = agentConfigurationFor(configuration, scheduled, signal);
+  const planDigest = synchronizationReviewDigest(followerPlan.plan, backup, agent);
+  if (mode === "apply" && projection.expectedPlanDigest !== undefined && projection.expectedPlanDigest !== planDigest) {
+    return yield* new SynchronizationPlanChangedError({});
+  }
   const noAgentResolutions: ReadonlyArray<AgentResolutionOutcome> = [];
   // `agent-propose` records a proposal and stops, which is what the operator
   // documentation and the glossary describe. Apply used to skip resolution
@@ -1009,11 +1003,12 @@ export const synchronizeFollower = Effect.fn(
       scheduled,
       signal,
       mode === "plan",
+      agentResolution,
     )
     : { plan: followerPlan.plan, agentResolutions: noAgentResolutions };
   const appliedAgentResolutions: Array<AgentResolutionOutcome> = [];
-  const journaledAgentResolution = mode === "apply" && agentResolution !== undefined
-    ? AgentResolution.of({
+  const journaledAgentResolution: AgentResolver | undefined = mode === "apply"
+    ? {
       resolve: (input) =>
         agentResolution.resolve(input).pipe(
           Effect.tap((outcome) =>
@@ -1022,11 +1017,12 @@ export const synchronizeFollower = Effect.fn(
             })
           ),
         ),
-    })
+    }
     : undefined;
-  const backup = !projection.noBackup && followerPlan.backups;
   const base = {
     mode,
+    planDigest,
+    noBackup: projection.noBackup === true ? true : undefined,
     revision: selected.id,
     downloadedBlobs: fetched.downloadedBlobs,
     reusedBlobs: fetched.reusedBlobs,
@@ -1042,11 +1038,6 @@ export const synchronizeFollower = Effect.fn(
       configuration.scheduleOverride === undefined && fetched.metadata.scheduleDefault !== undefined
         ? { action: "available", detail: scheduleAvailableDetail(fetched.metadata.scheduleDefault) }
         : undefined;
-    // An installer this machine refuses would stop the apply partway; the
-    // plan says so now, with the command that fixes it.
-    const warnings = yield* installerRefusals(planned.plan.actions.flatMap((action) =>
-      action.detail.kind === "install-tool" ? [action.detail.method] : []
-    ));
     const adoptionReviews = projection.reviewLocal === true
       ? yield* writeAdoptionReviews(stateLocation, planned.plan, followerPlan.artifacts)
       : undefined;
@@ -1055,7 +1046,7 @@ export const synchronizeFollower = Effect.fn(
       plan: planned.plan,
       agentResolutions: planned.agentResolutions,
       schedule,
-      warnings: warnings.length === 0 ? undefined : warnings,
+      warnings: undefined,
       adoptionReviews,
       outcome: undefined,
     };
@@ -1069,7 +1060,7 @@ export const synchronizeFollower = Effect.fn(
     planned: { ...followerPlan, plan: planned.plan },
     backup,
     home: followerPlan.home,
-    agent: agentConfigurationFor(configuration, scheduled, signal),
+    agent,
     agentResolution: journaledAgentResolution,
     limits: {
       // The transport timeout used to be passed here, which killed any
@@ -1103,95 +1094,3 @@ export const synchronizeFollower = Effect.fn(
   };
 }, (effect, ...args) =>
   args[1] === "plan" ? effect : withRunLock(args[0], "sync --apply", effect));
-
-/**
- * Closes an interrupted run without recovering it.
- *
- * `recover` needs the run's stored revision, so a follower whose state lost
- * it could not close its run at all: `recover` failed and `sync --apply` was
- * refused with `ActiveRunExistsError` on every attempt, with no way out short
- * of editing the database.
- *
- * This is deliberately not a rollback. Whatever the interrupted run had already
- * applied stays applied, and the next run reconciles it like any other
- * follower state. Abandoning only stops the open run from blocking that, and
- * releases takeovers of surfaces the run never applied, as after an early stop.
- */
-export const abandonFollowerRun = Effect.fn(
-  "FollowerOrchestration.abandon",
-)(function*(stateLocation: string) {
-  const repository = yield* StateRepository;
-  const configuration = yield* loadFollowerSynchronizationConfiguration(
-    stateLocation,
-  );
-  const recovery = yield* repository.loadRecovery(configuration.follower.id);
-  if (recovery === undefined) {
-    return yield* configurationError(
-      "stale",
-      "no durable interrupted synchronization run is available",
-    );
-  }
-  yield* assertUpgradeGate(configuration.follower.id);
-  yield* finishAbandonedProjection(stateLocation, recovery);
-  return {
-    run: recovery.run.id,
-    revision: recovery.run.revision,
-    abandoned: true as const,
-  };
-}, (effect, ...args) => withRunLock(args[0], "abandon", effect));
-
-/**
- * `canonfig recover` on a follower: resume the interrupted run from the
- * revision and content it stored when it started, so recovery needs neither
- * the Source nor the run's original environment.
- */
-export const recoverFollower = Effect.fn(
-  "FollowerOrchestration.recover",
-)(function*(stateLocation: string, signal?: AbortSignal) {
-  const repository = yield* StateRepository;
-  const synchronization = yield* Synchronization;
-  const agentResolution = Option.getOrUndefined(
-    yield* Effect.serviceOption(AgentResolution),
-  );
-  const configuration = yield* loadFollowerSynchronizationConfiguration(
-    stateLocation,
-  );
-  const recovery = yield* repository.loadRecovery(configuration.follower.id);
-  if (recovery === undefined) {
-    return yield* configurationError(
-      "stale",
-      "no durable interrupted synchronization run is available",
-    );
-  }
-  yield* assertUpgradeGate(configuration.follower.id);
-  if (recovery.run.lifecycle._tag === "Abandoning") {
-    yield* finishAbandonedProjection(stateLocation, recovery);
-    return { revision: recovery.run.revision, outcome: recovery.run.lifecycle.outcome };
-  }
-  // A run whose revision cannot be read back can only be closed. Saying so
-  // ends the loop where recover failed and sync --apply sent the operator
-  // back to recover.
-  const revision = yield* repository.getLocalRevision(recovery.run.revision).pipe(
-    Effect.mapError(() => configurationError(
-      "stale",
-      `run ${recovery.run.id} cannot be recovered: its revision ${recovery.run.revision} is not stored on this machine. run 'canonfig abandon' to close it without rollback, then 'canonfig sync --apply'`,
-    )),
-  );
-  const artifacts = yield* loadRunArtifacts(recovery.run.id, revision);
-  const outcome = yield* synchronization.recover({
-    follower: configuration.follower.id,
-    revision,
-    artifacts,
-    agent: agentConfigurationFor(configuration, false, signal),
-    agentResolution,
-    limits: {
-      processTimeoutMilliseconds: localProcessTimeout(configuration),
-    },
-  });
-  yield* finishProjectionRun(stateLocation, configuration.follower.id, recovery.run.id, outcome, revision);
-  if (outcome.outcome === "Converged") {
-    const published = yield* repository.findRevision(recovery.run.revision);
-    yield* persistProfileScheduleDefault(configuration, published?.scheduleDefault);
-  }
-  return { revision: recovery.run.revision, outcome };
-}, (effect, ...args) => withRunLock(args[0], "recover", effect));

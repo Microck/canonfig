@@ -2,22 +2,24 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 import { Effect, Layer, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { describeRuntimeError } from "../../src/cli/failure-taxonomy.ts";
 import { SourceIdentity } from "../../src/domain/identity.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
 import { importLocal } from "../../src/projection/sync.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
+import { localProjectionFollower } from "../../src/domain/synchronization.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
 import {
   defaultScheduledInvocation,
   FollowerSynchronizationConfiguration,
 } from "../../src/synchronization/follower-sync-config.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
 
 /**
  * Hand-built archives that a Canonfig export never produces, imported with
@@ -109,12 +111,9 @@ const machine = (wrap: (base: Layer.Layer<MachineState>) => Layer.Layer<MachineS
   const statePath = join(folder, "state.sqlite");
   const machineLayer = wrap(linuxMachineStateLayer({
     environment: [{ name: "HOME", value: home }, { name: "XDG_CACHE_HOME", value: join(home, ".cache") }],
-    credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+    credentialDirectory: join(home, "credentials"),
   }));
-  const layer = SynchronizationLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(statePath)),
-    Layer.provideMerge(machineLayer),
-  );
+  const layer = Layer.merge(stateRepositoryLayer(statePath), machineLayer);
   const importing = (archive: string) =>
     Effect.runPromise(importLocal(statePath, archive, "apply", false, undefined).pipe(Effect.flip, Effect.provide(layer)));
   const withArchive = (bytes: Uint8Array) => {
@@ -215,8 +214,26 @@ describe("import refuses archives a Canonfig export never produces", () => {
   });
 });
 
+const installTrigger = async (target: ReturnType<typeof machine>, trigger: string) => {
+  await Effect.runPromise(Effect.flatMap(StateRepository, (repository) => repository.databaseFile()).pipe(Effect.provide(target.layer)));
+  const database = new DatabaseSync(target.statePath);
+  try { database.exec(trigger); }
+  finally { database.close(); }
+};
+
+it("does not write folder files if recording the archive revision fails", async () => {
+  const target = machine();
+  await installTrigger(target, `CREATE TRIGGER block_revision BEFORE INSERT ON local_revisions
+    BEGIN SELECT RAISE(ABORT, 'revision blocked'); END;`);
+  const error = await target.withArchive(archiveOf([config]));
+  expect(error._tag).toBe("RepositorySqlError");
+  expect(existsSync(join(target.folder, "canonfig.jsonc"))).toBe(false);
+  expect(await Effect.runPromise(Effect.flatMap(StateRepository, (repository) =>
+    repository.latestCompletedRun(localProjectionFollower)).pipe(Effect.provide(target.layer)))).toBeUndefined();
+});
+
 describe("import never overwrites a file that appears while it runs", () => {
-  it("keeps a canonfig.jsonc created after the check, rolls back and reports a conflict", async () => {
+  it.each([false, true] as const)("keeps the conflict classification when recording fails: %s", async (blockRecording) => {
     let racedPath: string | undefined;
     const target = machine((base) =>
       Layer.effect(MachineState, Effect.gen(function*() {
@@ -235,16 +252,25 @@ describe("import never overwrites a file that appears while it runs", () => {
         });
       })).pipe(Layer.provide(base))
     );
+    if (blockRecording) await installTrigger(target, `
+      CREATE TRIGGER block_finish BEFORE INSERT ON synchronization_runs
+        BEGIN SELECT RAISE(ABORT, 'private finish error'); END;
+      CREATE TRIGGER block_journal BEFORE INSERT ON archive_events
+        WHEN NEW.outcome = 'Error' BEGIN SELECT RAISE(ABORT, 'private journal error'); END;`);
     const error = await target.withArchive(archiveOf([
       config,
       { path: "folder/AGENTS.md", content: "# imported\n" },
       { path: "folder/rules/style.md", content: "imported rule\n" },
     ]));
-    expect(error._tag).toBe("ArchiveConflictError");
-    expect(error).toMatchObject({ path: racedPath });
+    const described = describeRuntimeError(error);
+    expect(described.category).toBe("conflict-or-drift");
+    expect(described.message).toContain(racedPath);
+    if (blockRecording) {
+      expect(described.message).toContain("could not record the outcome");
+      expect(described.message).toContain("could not record this failure in the archive history");
+      expect(described.message).not.toContain("private finish error");
+      expect(described.message).not.toContain("private journal error");
+    }
     expect(readFileSync(join(target.folder, "canonfig.jsonc"), "utf8")).toBe("raced");
-    // Everything else the run wrote was rolled back.
-    expect(existsSync(join(target.folder, "AGENTS.md"))).toBe(false);
-    expect(existsSync(join(target.folder, "rules", "style.md"))).toBe(false);
   });
 });

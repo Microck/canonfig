@@ -5,6 +5,7 @@ import { Schema } from "effect";
 import {
   collectLiteralCredentialValues,
   credentialAssignments,
+  commandFlag,
   isSecretField,
   isEncodedEnvironmentReference,
   privateKeyBlock,
@@ -153,7 +154,7 @@ export const redactArguments = (
       redactNext = false;
       return replacement;
     }
-    const flag = /^--([A-Za-z][A-Za-z0-9_-]*)(?:=(.*))?$/u.exec(value);
+    const flag = commandFlag.exec(value);
     if (flag !== null && isSecretField(flag[1]!)) {
       if (flag[2] !== undefined) return `--${flag[1]}=${replacement}`;
       redactNext = true;

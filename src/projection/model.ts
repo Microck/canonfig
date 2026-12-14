@@ -1,5 +1,5 @@
-import type { ConfigValue } from "../domain/resource.ts";
 import type { NativePlugin } from "./native-plugin.ts";
+import type { ConfigValue, Platform } from "../domain/resource.ts";
 
 /**
  * The Canonical Model: everything `~/.canonfig/` says, after `local/` is
@@ -13,6 +13,14 @@ export const TARGET_IDS = [
 ] as const;
 
 export type TargetId = (typeof TARGET_IDS)[number];
+
+/** Expand the authored shorthand once; projection uses only harness membership. */
+export const preservedMcpHarnesses = (value: boolean | ReadonlyArray<TargetId> | undefined): ReadonlySet<TargetId> =>
+  new Set(value === true ? TARGET_IDS : value === false || value === undefined ? [] : TARGET_IDS.filter((id) => value.includes(id)));
+
+/** Stable local.jsonc shorthand, including all harnesses rather than only installed ones. */
+export const preservedMcpConfig = (harnesses: ReadonlySet<TargetId>): boolean | TargetId[] =>
+  harnesses.size === TARGET_IDS.length ? true : harnesses.size === 0 ? false : TARGET_IDS.filter((id) => harnesses.has(id));
 
 export const HOOK_EVENTS = [
   "session_start", "session_end", "prompt_submit", "before_agent", "after_agent",
@@ -40,9 +48,16 @@ export interface SecretReference {
   readonly default?: string | undefined;
 }
 
-export type SecretValue = string | SecretReference;
+export interface StoredSecretReference {
+  readonly fromSecret: string;
+}
+
+export type SecretValue = string | SecretReference | StoredSecretReference;
 
 interface McpBase {
+  /** An omitted list allows every eligible harness. */
+  readonly harnesses?: ReadonlyArray<TargetId> | undefined;
+  readonly requires?: ReadonlyArray<string> | undefined;
   readonly timeoutMs?: number | undefined;
   readonly enabledTools?: ReadonlyArray<string> | undefined;
   readonly disabledTools?: ReadonlyArray<string> | undefined;
@@ -60,6 +75,7 @@ export interface RemoteMcpServer extends McpBase {
   readonly transport: "streamable-http" | "sse";
   readonly url: string;
   readonly headers: Readonly<Record<string, SecretValue>>;
+  readonly proxy?: true | undefined;
 }
 
 export type McpServer = StdioMcpServer | RemoteMcpServer;
@@ -142,11 +158,13 @@ export type AppendLocalCategory = (typeof APPEND_LOCAL_CATEGORIES)[number];
  * (`resources.<id>` in canonfig.jsonc). `target` is home-relative as
  * authored (`~/.gitconfig`); projection resolves it on each machine.
  */
+export type FolderResourceTarget = string | Readonly<Partial<Record<Platform, string>>>;
+
 export type FolderResource<File = SkillFile> =
   | {
     readonly id: string;
     readonly kind: "file";
-    readonly target: string;
+    readonly target: FolderResourceTarget;
     readonly policy: "replace" | "append-local";
     /** The authored file, relative to the folder (`files/gitconfig`). */
     readonly source: string;
@@ -155,7 +173,7 @@ export type FolderResource<File = SkillFile> =
   | {
     readonly id: string;
     readonly kind: "directory";
-    readonly target: string;
+    readonly target: FolderResourceTarget;
     readonly policy: "replace" | "append-local";
     readonly source: string;
     /** Relative to `source`, forward slashes. */
@@ -164,8 +182,9 @@ export type FolderResource<File = SkillFile> =
   | {
     readonly id: string;
     readonly kind: "config";
-    readonly target: string;
+    readonly target: FolderResourceTarget;
     readonly format: "json" | "toml" | "yaml";
+    /** A value may hold `{ "fromSecret": name }`; projection resolves it on each machine. */
     readonly keys: ReadonlyArray<SettingsKey>;
   };
 

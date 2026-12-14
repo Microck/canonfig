@@ -1,4 +1,8 @@
 import { version } from "../../../package.json";
+import type { SurfaceCategory } from "../../../src/projection/model";
+export { SURFACE_CATEGORIES, type SurfaceCategory } from "../../../src/projection/model";
+import type { GuiRevisions } from "../../../src/gui/contract/profile";
+import type { MachineHarness } from "./machine-map/harnesses";
 
 // Shared labels and presentation types. No demo records or simulated actions.
 export type Role = "source" | "follower" | "unconfigured";
@@ -60,10 +64,25 @@ export interface Follower {
   behind?: string;
   /** Per-resource state for the convergence matrix. */
   resources?: Record<string, FollowerState | "excluded">;
+  /** Its latest `canonfig doctor` report, when it has sent one. */
+  health?: MachineHealthView;
+  /** Reported harness inventory from this machine's latest health check, or demo fixtures. */
+  harnesses?: readonly MachineHarness[];
+}
+
+/** A machine's latest doctor report, reduced to what needs attention. */
+export interface MachineHealthView {
+  status: "healthy" | "degraded" | "unhealthy";
+  recordedAt: string;
+  version: string;
+  /** Checks that warned or failed, with the failing items from their details (such as MCP servers). */
+  problems: { check: string; status: "warning" | "fail"; message: string; items: string[] }[];
 }
 
 export interface Revision {
   id: string;
+  profileId?: string;
+  resourceChanges?: GuiRevisions["revisions"][number]["resourceChanges"];
   sequence: number;
   digest: string;
   publishedAt: string;
@@ -96,7 +115,7 @@ export function itemPath(category: ItemCategory, name: string): string {
   return `canonfig.jsonc ${category}.${name}`;
 }
 
-/** Categories a follower's ~/.canonfig/local/ may add to, as canonfig.jsonc `local.allow` names them (LOCAL_CATEGORIES). */
+/** Categories a machine's ~/.canonfig/local/ may hold (LOCAL_CATEGORIES). */
 export type LocalCategory = "instructions" | "rules" | "skills" | "plugins" | "agents" | "commands" | "mcp" | "settings";
 export const LOCAL_CATEGORIES: LocalCategory[] = ["instructions", "rules", "skills", "plugins", "agents", "commands", "mcp", "settings"];
 
@@ -176,40 +195,6 @@ export const HARNESS_NAMES: Record<HarnessId, string> = {
   qwen: "Qwen Code",
 };
 
-/**
- * Places a `resources.<id>` target may not overlap, with the owner Canonfig names when it refuses one
- * (projectResources in src/projection/plan.ts): the Canonfig folder, the shared ~/.agents, and every adapter's
- * root, surfaces and never-touch paths, whether or not that harness is listed. Reduced to the outermost paths of
- * each adapter's layout with the default environment on Linux and macOS; Windows keeps some under AppData, and
- * each machine checks again with its own paths.
- */
-const HARNESS_PATHS: Record<HarnessId, string[]> = {
-  codex: ["~/.codex"],
-  "claude-code": ["~/.claude", "~/.claude.json"],
-  amp: ["~/.config/amp", "~/.local/share/amp/secrets.json", "~/.local/share/amp/threads", "~/.cache/amp"],
-  "oh-my-pi": ["~/.omp/agent", "~/.omp/logs", "~/.omp/install-id"],
-  pi: ["~/.pi/agent"],
-  "factory-droid": ["~/.factory"],
-  cursor: ["~/.cursor"],
-  devin: ["~/.config/devin", "~/.devin/rules", "~/.local/share/devin"],
-  opencode: ["~/.config/opencode", "~/.local/share/opencode", "~/.cache/opencode"],
-  "grok-build": ["~/.grok"],
-  antigravity: ["~/.gemini"],
-  "copilot-cli": ["~/.copilot"],
-  kimi: ["~/.kimi-code"],
-  kilo: ["~/.config/kilo", "~/.local/share/kilo", "~/.local/state/kilo/daemon.json", "~/.cache/kilo"],
-  hermes: ["~/.hermes"],
-  qwen: ["~/.qwen"],
-};
-export const RESERVED_PATHS: ReadonlyArray<readonly [path: string, owner: string]> = [
-  ["~/.canonfig", "the Canonical Folder"],
-  ["~/.agents", "the shared agent directory"],
-  ...(Object.keys(HARNESS_PATHS) as HarnessId[]).flatMap((h) => HARNESS_PATHS[h].map((path) => [path, HARNESS_NAMES[h]] as const)),
-];
-
-/** canonfig.jsonc `surfaces` categories, in the order of SURFACE_CATEGORIES in src/projection/model.ts. */
-export const SURFACE_CATEGORIES = ["instructions", "rules", "skills", "plugins", "agents", "commands", "hooks", "mcp", "settings"] as const;
-export type SurfaceCategory = (typeof SURFACE_CATEGORIES)[number];
 export const SURFACE_NAMES: Record<SurfaceCategory, string> = {
   instructions: "AGENTS.md",
   rules: "Rules",
@@ -222,55 +207,7 @@ export const SURFACE_NAMES: Record<SurfaceCategory, string> = {
   settings: "Settings",
 };
 
-/** Every category minus the ones a harness cannot take. */
-const allBut = (...missing: SurfaceCategory[]): SurfaceCategory[] => SURFACE_CATEGORIES.filter((c) => !missing.includes(c));
 
-/**
- * The categories each harness can be given, as `supportedCategories` in src/projection/plan.ts derives them from
- * the adapters. tests/projection-adapters.test.ts fails when the two disagree.
- */
-export const SURFACE_SUPPORT: Record<HarnessId, SurfaceCategory[]> = {
-  codex: allBut("commands"),
-  "claude-code": allBut(),
-  amp: allBut(),
-  "oh-my-pi": allBut(),
-  pi: allBut("agents"),
-  "factory-droid": allBut("plugins"),
-  cursor: allBut("instructions", "rules", "commands", "plugins"),
-  devin: allBut("commands", "plugins"),
-  opencode: allBut(),
-  "grok-build": allBut("commands", "plugins"),
-  antigravity: allBut("commands", "plugins"),
-  "copilot-cli": allBut("commands", "plugins"),
-  kimi: allBut("commands", "plugins"),
-  kilo: allBut(),
-  hermes: allBut("instructions", "rules", "agents", "commands", "settings", "plugins"),
-  qwen: allBut(),
-};
-
-/**
- * Each harness's settings file as the adapters declare it (the config surface with `settings` in
- * src/projection/adapters): the keys Canonfig always owns there, each written as one value, and the keys the
- * harness keeps for itself (`*` matches one segment). A key claim, `settings/<harness>#<key>`, may name only a
- * harness listed here and never a reserved key. tests/projection-adapters.test.ts fails when the two disagree.
- */
-export const SETTINGS_FILES: Partial<Record<HarnessId, { readonly owned: string[]; readonly reserved: string[] }>> = {
-  codex: { owned: ["mcp_servers"], reserved: [] },
-  "claude-code": { owned: ["hooks"], reserved: [] },
-  amp: { owned: ["amp\\.mcpServers"], reserved: [] },
-  "oh-my-pi": { owned: [], reserved: [] },
-  pi: { owned: [], reserved: [] },
-  "factory-droid": { owned: [], reserved: [] },
-  cursor: { owned: [], reserved: [] },
-  devin: { owned: ["hooks"], reserved: [] },
-  opencode: { owned: ["mcp"], reserved: ["provider"] },
-  "grok-build": { owned: ["mcp_servers"], reserved: ["model.*.api_key"] },
-  antigravity: { owned: [], reserved: ["trustedWorkspaces", "gcp"] },
-  "copilot-cli": { owned: [], reserved: [] },
-  kimi: { owned: ["hooks"], reserved: ["providers", "services.*.api_key"] },
-  kilo: { owned: ["mcp"], reserved: ["provider"] },
-  qwen: { owned: ["mcpServers", "hooks"], reserved: [] },
-};
 
 /**
  * One harness as `canonfig harnesses` reports it on this machine. Canonfig projects a harness that is listed
@@ -283,7 +220,7 @@ export interface Harness {
   installed: boolean;
   /** Named in canonfig.jsonc `harnesses`. */
   listed: boolean;
-  /** Named in local/local.jsonc `excludeHarnesses`. */
+  /** Named in local/local.jsonc `exclusions.harnesses`. */
   excluded: boolean;
   /** The root pinned at takeover, or null before Canonfig first wrote there. */
   root: string | null;
@@ -324,8 +261,8 @@ export const STATE_META: Record<FollowerState | "excluded", StateMeta> = {
     selfLabel: "You edited this",
     tone: "warn",
     term: "Follower Drift",
-    hint: "Someone changed a file Canonfig manages, on that machine.\nCanonfig keeps the change, reports it and holds what it writes from that file.",
-    selfHint: "You changed a file Canonfig manages.\nCanonfig keeps your change, reports it and holds what it writes from that file.\nMove the change into your local folder, or ask the Source to publish it.",
+    hint: "Someone changed a file Canonfig manages, on that machine.\nCanonfig keeps the edit. The conflict can stop the update.",
+    selfHint: "You changed a file Canonfig manages.\nCanonfig keeps your edit. The conflict can stop the update.\nMove the change into your local folder, or ask the Source to publish it.",
   },
   "human-action": { label: "Needs you", tone: "act", term: "Human Action Required", hint: "A step only a person can do, like signing in to a tool.\nSyncing continues once it's done." },
   failed: { label: "Update failed", tone: "bad", term: "a failed Synchronization Run", hint: "The last update failed, so Canonfig put back the files and settings it had changed.\nTools it installed stay installed." },

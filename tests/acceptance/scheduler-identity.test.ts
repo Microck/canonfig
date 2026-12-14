@@ -1,4 +1,4 @@
-import { snapshotsEqual } from "../../src/schedule/schedule-manager.layer.ts";
+import { snapshotsEqual } from "../../src/schedule/schedule-manager.ts";
 import { renewWindowsTaskRegistration, windowsTaskRegistration } from "../../src/machine/windows.layer.ts";
 import { mkdtemp, writeFile, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";

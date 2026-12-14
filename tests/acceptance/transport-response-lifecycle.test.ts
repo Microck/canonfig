@@ -40,7 +40,7 @@ const machine = Layer.effect(MachineState, Effect.gen(function*() {
   });
 })).pipe(Layer.provide(linuxMachineStateLayer()));
 
-const source = async (route: "json" | "list" | "metadata" | "blob") => {
+const source = async (route: "json" | "list" | "metadata" | "bundle") => {
   const certificate = await generate([{ name: "commonName", value: "loopback-test" }], {
     keyType: "ec",
     curve: "P-256",
@@ -75,43 +75,27 @@ const source = async (route: "json" | "list" | "metadata" | "blob") => {
   };
   const sockets = new Set<Socket>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
-  const state = { truncate: true, blobRequests: 0 };
+  const state = { truncate: true, bundleRequests: 0 };
+  const bundle = { metadata, blobs: { [blobId]: blob.toString("base64") } };
   const server = createServer({ key: certificate.private, cert: certificate.cert }, (request, response) => {
     request.resume();
-    const isBlob = request.url?.includes("/blobs/") === true;
-    const isMetadata = request.url?.startsWith("/v1/transport/revisions/") === true
-      && !isBlob;
+    const isRevision = request.url?.startsWith("/v1/transport/revisions/") === true;
     const shouldTruncate = state.truncate && (
-      route === "blob" ? isBlob
-      : route === "metadata" ? isMetadata
+      route === "bundle" || route === "metadata" ? isRevision
       : route === "list" ? request.url === "/v1/transport/revisions"
       : true
     );
-    const range = Schema.is(Schema.String)(request.headers.range)
-      ? /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range)
-      : null;
-    const rangeStart = Number(range?.[1] ?? 0);
-    const rangeEnd = Number(range?.[2] ?? blob.length - 1);
-    if (isBlob) state.blobRequests += 1;
-    const bytes = isBlob
-      ? blob.subarray(rangeStart, Math.min(rangeEnd + 1, blob.length))
-      : Buffer.from(JSON.stringify(isMetadata ? metadata : { revisions: [] }));
+    if (isRevision) state.bundleRequests += 1;
+    const bytes = Buffer.from(JSON.stringify(isRevision ? bundle : { revisions: [] }));
     const versionHeader = { [canonfigVersionHeader]: buildIdentity.packageVersion };
-    const blobHeaders = isBlob
-      ? {
-        ...versionHeader,
-        "content-range": `bytes ${rangeStart}-${rangeStart + bytes.length - 1}/${blob.length}`,
-        "accept-ranges": "bytes",
-      }
-      : versionHeader;
     if (!shouldTruncate) {
-      response.writeHead(isBlob ? 206 : 200, { "content-length": bytes.length, ...blobHeaders });
+      response.writeHead(200, { "content-length": bytes.length, ...versionHeader });
       response.end(bytes);
       return;
     }
-    response.writeHead(isBlob ? 206 : 200, {
+    response.writeHead(200, {
       "content-length": bytes.length + 100,
-      ...blobHeaders,
+      ...versionHeader,
     });
     response.write(bytes.subarray(0, Math.max(1, Math.floor(bytes.length / 2))));
     const timer = setTimeout(() => {
@@ -219,32 +203,28 @@ describe("pinned HTTP response lifecycle", () => {
     if (result._tag === "Failure") expect(result.failure._tag).toBe("EnrollmentTransportError");
   });
 
-  it("never caches partial blob bytes and retries the same revision successfully", async () => {
-    const fixture = await source("blob");
+  it("never caches a truncated revision bundle and retries the same revision successfully", async () => {
+    const fixture = await source("bundle");
     const cache = await mkdtemp(join(tmpdir(), "canonfig-response-"));
     cleanup.push(() => rm(cache, { recursive: true, force: true }));
     const input = {
       ...fixture.input,
       revisionId: "fixture:one",
       cacheDirectory: cache,
-      maximumBlobBytes: 5,
     };
     const result = await Effect.runPromise(
       Effect.result(fetchRevision(input)).pipe(Effect.timeoutOption(3000), Effect.provide(machine)),
     );
-    expect(Option.isSome(result), "partial blob request remained unsettled").toBe(true);
+    expect(Option.isSome(result), "truncated bundle request remained unsettled").toBe(true);
     if (Option.isSome(result)) expect(result.value._tag).toBe("Failure");
-    expect(await readdir(join(cache, "blobs"))).toEqual([]);
-    expect(await readdir(join(cache, "revisions"))).toEqual([]);
+    expect(await readdir(cache)).toEqual([]);
 
     fixture.state.truncate = false;
     const fetched = await Effect.runPromise(fetchRevision(input).pipe(Effect.provide(machine)));
     expect(fetched.downloadedBlobs).toBe(1);
     expect(await readFile(fetched.blobs[0]!.path)).toEqual(fixture.blob);
-    expect(await readdir(join(cache, "blobs"))).toEqual([fixture.blobId]);
-    expect(fixture.state.blobRequests).toBeGreaterThan(
-      Math.ceil(fixture.blob.byteLength / input.maximumBlobBytes),
-    );
+    expect(await readdir(join(cache, "revisions"))).toHaveLength(1);
+    expect(fixture.state.bundleRequests).toBe(2);
 
     const repeated = await Effect.runPromise(fetchRevision(input).pipe(Effect.provide(machine)));
     expect(repeated.downloadedBlobs).toBe(0);

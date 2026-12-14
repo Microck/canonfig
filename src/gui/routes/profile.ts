@@ -1,35 +1,29 @@
+import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { Effect, Schema } from "effect";
-import { CliCommandFailure, SourceCommands } from "../../cli/source-commands.ts";
-import { commandFailureExitCode } from "../../cli/command-output.ts";
-import type { CliFailureCategory } from "../../cli/exit-codes.ts";
+import { CliCommandFailure } from "../../cli/source-commands.ts";
 import { ProfileRevisionId } from "../../domain/brand.ts";
-import { validateMachineProfile } from "../../domain/profile.ts";
+import type { ProfileRevision } from "../../domain/profile.ts";
+import { StateRepository } from "../../state/state-repository.service.ts";
 import { MachineState } from "../../machine/machine-state.service.ts";
 import { asJson } from "../../profile/profile-codec.ts";
-import { folderProfile } from "../../profile/publication.ts";
-import { publicationCredentialIssue } from "../../profile/publication-credentials.ts";
-import { InvalidPublicationInputError } from "../../profile/profile-catalog.errors.ts";
+import { compileReviewedFolder } from "../../profile/publication.ts";
+import { InvalidPublicationResourcesError } from "../../profile/profile-catalog.errors.ts";
 import { decodeFolderConfig } from "../../projection/folder.ts";
 import { readAuthoringItems, writeAuthoringItems, editAuthoringConfig, type AuthoringChange } from "../../projection/authoring.ts";
-import { adapterFor } from "../../projection/adapters/index.ts";
-import { TARGET_IDS } from "../../projection/model.ts";
 import { emptyModel } from "../../projection/detect.ts";
-import { rootContext, supportedCategories } from "../../projection/plan.ts";
-import { CanonfigError } from "../../skills/errors.ts";
-import { listSkills, trackSkill, checkSkills, updateSkills } from "../../skills/manager.ts";
-import { GuiProfileConfigWrite, GuiProfileWrite, GuiPublicationRequest, GuiRevisionSelection, GuiSkillSelection, GuiSkillTrack, profileEndpoints } from "../contract/profile.ts";
-import { GuiOperations } from "../operations.ts";
-import { GuiQueries } from "../queries.ts";
-import { EmptyBody, commandFailure, maximumAuthoringBodyBytes, mutationRoute, queryRoute, type GuiRoute } from "../routing.ts";
+import { rootContext } from "../../projection/plan.ts";
+import { projectionProfileMetadata } from "../../projection/layout-metadata.ts";
+import { describeSkillFailure } from "../../skills/errors.ts";
+import { listSkills, trackSkill, checkSkills, updateSkills, skillUpdateOperations } from "../../skills/manager.ts";
+import { GuiProfileConfigWrite, GuiProfileValidationRequest, GuiProfileWrite, GuiPublicationRequest, GuiRevisionSelection, GuiScanAcceptance, GuiSkillSelection, GuiSkillTrack, GuiSkillUpdate, profileEndpoints } from "../contract/profile.ts";
+import { EmptyBody, commandFailure, maximumAuthoringBodyBytes, mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
 const changesFrom = (changes: typeof GuiProfileWrite.Type.changes): AuthoringChange[] => changes.map((change) => ({ ...change, files: change.files.map((file) => ({ path: file.path, executable: file.executable, content: Buffer.from(file.base64, "base64") })) }));
 
-export const profileRoutes = Effect.gen(function*() {
-  const source = yield* SourceCommands;
-  const queries = yield* GuiQueries;
+export const profileRoutes = ({ source, queries, operations }: GuiRouteDependencies) => Effect.gen(function*() {
   const machine = yield* MachineState;
-  const operations = yield* GuiOperations;
+  const repository = yield* StateRepository;
   const target = Effect.gen(function*() {
     const session = yield* queries.session();
     if (session.role !== "source") return yield* Effect.fail(new CliCommandFailure({ category: "usage-or-configuration", message: "Profile authoring requires a Source Machine. A follower's Canonical Folder is its Source's mirror." }));
@@ -42,18 +36,13 @@ export const profileRoutes = Effect.gen(function*() {
     const config = yield* Effect.try({ try: () => configItem?.files[0] === undefined ? {} : decodeFolderConfig("canonfig.jsonc", new TextDecoder("utf-8", { fatal: true }).decode(configItem.files[0].content)), catch: (error) => new CliCommandFailure({ category: "usage-or-configuration", message: String(error) }) });
     const context = yield* rootContext((name) => process.env[name]).pipe(Effect.provideService(MachineState, machine), Effect.mapError(commandFailure));
     const model = emptyModel(location.folder);
-    const supportedSurfaces = Object.fromEntries(TARGET_IDS.map((harness) => { const adapter = adapterFor(harness); return [harness, supportedCategories(adapter, adapter.layout(context, model))]; }));
-    return asJson({ config, supportedSurfaces, items: items.map((item) => ({ path: item.path, digest: item.digest, files: item.files.map((file) => ({ path: file.path, base64: Buffer.from(file.content).toString("base64"), executable: file.executable })) })) });
+    const { supportedSurfaces, reservedPaths, caseSensitive } = projectionProfileMetadata(context, model);
+    return asJson({ config, supportedSurfaces, reservedPaths, caseSensitive, items: items.map((item) => ({ path: item.path, digest: item.digest, files: item.files.map((file) => ({ path: file.path, base64: Buffer.from(file.content).toString("base64"), executable: file.executable })) })) });
   });
   const skillCall = <A>(run: (location: { root: string; config: string }) => Promise<A>) => target.pipe(
     Effect.flatMap((location) => Effect.tryPromise({
       try: () => run({ root: location.folder, config: "skills-sources.json" }),
-      catch: (error) => {
-        const code = error instanceof CanonfigError ? error.code : undefined;
-        const categories = { 0: "internal", 1: "internal", 2: "usage-or-configuration", 3: "human-action-required", 4: "conflict-or-drift", 5: "authentication-or-revocation", 6: "transport", 7: "verification-or-apply-failure" } satisfies Record<number, CliFailureCategory>;
-        const exit = code === "SKILL_FETCH_FAILED" ? 6 : code === "SKILL_RECOVERY_REQUIRED" ? 3 : code === "SKILL_VERIFY_FAILED" ? 7 : commandFailureExitCode(code);
-        return new CliCommandFailure({ category: categories[exit], message: error instanceof Error ? error.message : String(error) });
-      },
+      catch: (error) => new CliCommandFailure(describeSkillFailure(error)),
     })),
     Effect.map(asJson),
   );
@@ -62,42 +51,95 @@ export const profileRoutes = Effect.gen(function*() {
     // scope and command lease until they settle, including during shutdown.
     Effect.andThen(operations.start(skillCall(run).pipe(Effect.uninterruptible), () => Effect.succeed(null))),
   );
+  const revisionHistory = Effect.gen(function*() {
+    const stored = yield* repository.listRevisions().pipe(Effect.mapError(commandFailure));
+    const previous = new Map<string, ProfileRevision>();
+    return yield* Effect.forEach([...stored].sort((a, b) => a.profileId.localeCompare(b.profileId) || a.sequence - b.sequence), (revision) => Effect.gen(function*() {
+      const before = previous.get(revision.profileId);
+      previous.set(revision.profileId, revision);
+      const beforeResources = new Map(before?.resources.map((resource) => [resource.id, resource]));
+      const remaining = new Set(beforeResources.keys());
+      const added: string[] = [], changed: string[] = [];
+      for (const resource of revision.resources) {
+        const old = beforeResources.get(resource.id);
+        if (old === undefined) added.push(resource.id);
+        else if (JSON.stringify(old) !== JSON.stringify(resource)) changed.push(resource.id);
+        remaining.delete(resource.id);
+      }
+      const approval = yield* repository.loadRevisionApproval(revision.id).pipe(Effect.mapError(commandFailure));
+      return {
+        id: revision.id, profileId: revision.profileId, sequence: revision.sequence, digest: revision.digest, publishedAt: revision.publishedAt,
+        approval: approval ?? null,
+        resourceChanges: { previousRevision: before?.id ?? null, added, changed, removed: [...remaining] },
+      };
+    }));
+  }).pipe(Effect.map((revisions) => ({ revisions })));
   const routes: GuiRoute[] = [
     queryRoute(profileEndpoints.items, snapshot),
     mutationRoute("PUT", profileEndpoints.items, GuiProfileWrite, (input) => target.pipe(Effect.flatMap((location) => writeAuthoringItems(location, changesFrom(input.changes)).pipe(Effect.provideService(MachineState, machine), Effect.mapError(commandFailure))), Effect.as({ saved: true })), 200, { maximumBodyBytes: maximumAuthoringBodyBytes }),
     mutationRoute("PUT", profileEndpoints.config, GuiProfileConfigWrite, (input) => target.pipe(Effect.flatMap((location) => editAuthoringConfig(location, input.expectedDigest, input.edits.map((edit) => ({ path: edit.path, value: edit.value })), changesFrom(input.changes)).pipe(Effect.provideService(MachineState, machine), Effect.mapError(commandFailure))), Effect.as({ saved: true })), 200, { maximumBodyBytes: maximumAuthoringBodyBytes }),
     mutationRoute("POST", profileEndpoints.scan, EmptyBody, () => target.pipe(Effect.andThen(source.scan({ write: false })), Effect.map(asJson))),
-    mutationRoute("POST", profileEndpoints.validate, EmptyBody, () => Effect.gen(function*() {
-      const location = yield* target;
-      const profile = yield* Effect.tryPromise({ try: () => folderProfile(location.folder), catch: (error) => commandFailure(new InvalidPublicationInputError({ reason: String(error) })) });
-      const errors = validateMachineProfile(profile).map((error) => JSON.stringify(error));
-      const credentialIssue = publicationCredentialIssue(profile.resources);
-      if (credentialIssue !== undefined) errors.push(credentialIssue);
-      return { valid: errors.length === 0, errors, profile: asJson(profile) };
-    })),
+    mutationRoute("POST", profileEndpoints.acceptScan, GuiScanAcceptance, (input) => target.pipe(Effect.andThen(source.scan({ write: true, reviewDigest: input.reviewDigest })), Effect.map(asJson))),
+    // Validation compiles the folder exactly as publication does. Any refusal
+    // is a finding; a valid folder returns the digest a publication must name.
+    mutationRoute("POST", profileEndpoints.validate, GuiProfileValidationRequest, ({ items }) => target.pipe(
+      Effect.flatMap((location) => Effect.gen(function*() {
+        const observed = yield* readAuthoringItems(location).pipe(
+          Effect.provideService(MachineState, machine),
+          Effect.mapError(commandFailure),
+        );
+        if (!isDeepStrictEqual(items, observed.map(({ path, digest }) => ({ path, digest })))) {
+          return yield* Effect.fail(new CliCommandFailure({ category: "conflict-or-drift", message: "The Canonical Folder changed. Review the refreshed Profile items and validate again." }));
+        }
+        const files = new Map(observed.flatMap((item) => item.files.map((file) => [file.path, file] as const)));
+        const { profile, reviewDigest } = yield* compileReviewedFolder(location.folder, files);
+        return { valid: true, errors: [], reviewDigest, profile: asJson(profile) };
+      })),
+      Effect.catch((error) => error instanceof CliCommandFailure
+        ? Effect.fail(error)
+        : Effect.succeed({
+          valid: false,
+          errors: error instanceof InvalidPublicationResourcesError ? error.errors.map((finding) => JSON.stringify(finding)) : [commandFailure(error).message],
+          reviewDigest: null,
+          profile: null,
+        })),
+      Effect.timeoutOrElse({ duration: "30 seconds", orElse: () => Effect.fail(new CliCommandFailure({
+        category: "transport", message: "Folder validation timed out. Retry once the files are available.",
+      })) }),
+    ), 200, { maximumBodyBytes: maximumAuthoringBodyBytes }),
     mutationRoute("POST", profileEndpoints.publications, GuiPublicationRequest, (input) => Effect.gen(function*() {
       yield* target;
       // There is no in-progress publication journal. After commit, read this ticket's exact persisted revision.
       let revisionId: typeof ProfileRevisionId.Type | undefined;
-      const publish = source.publish(input).pipe(
+      const publish = source.publish({ reviewer: input.reviewer, reviewedDigest: input.reviewDigest }).pipe(
         Effect.map(asJson),
-        Effect.tap((revision) => Schema.decodeUnknownEffect(Schema.Struct({ id: ProfileRevisionId }))(revision).pipe(
+        Effect.flatMap((revision) => Schema.decodeUnknownEffect(Schema.StructWithRest(Schema.Struct({ id: ProfileRevisionId }), [Schema.Record(Schema.String, Schema.Json)]))(revision).pipe(
           Effect.mapError((error) => new CliCommandFailure({ category: "internal", message: error.message })),
-          Effect.tap(({ id }) => Effect.sync(() => { revisionId = id; })),
+          Effect.flatMap((published) => {
+            revisionId = published.id;
+            return repository.loadRevisionApproval(published.id).pipe(
+              Effect.mapError(commandFailure),
+              Effect.map((approval) => asJson({ ...published, retainedReviewer: approval && approval.reviewer !== input.reviewer ? approval.reviewer : null })),
+            );
+          }),
         )),
       );
       return yield* operations.start(publish, () => revisionId === undefined ? Effect.succeed(null) : source.inspectProfile(revisionId).pipe(Effect.map(asJson)));
     }), 202),
-    queryRoute(profileEndpoints.revisions, () => target.pipe(Effect.andThen(source.listProfiles()), Effect.map(asJson))),
-    mutationRoute("POST", profileEndpoints.revision, GuiRevisionSelection, (input) => target.pipe(Effect.andThen(Schema.decodeUnknownEffect(ProfileRevisionId)(input.revision).pipe(Effect.mapError((error) => new CliCommandFailure({ category: "usage-or-configuration", message: error.message })))), Effect.flatMap(source.inspectProfile), Effect.map(asJson))),
+    queryRoute(profileEndpoints.revisions, () => target.pipe(Effect.andThen(revisionHistory), Effect.map(asJson))),
+    mutationRoute("POST", profileEndpoints.revision, GuiRevisionSelection, (input) => target.pipe(
+      Effect.andThen(Schema.decodeUnknownEffect(ProfileRevisionId)(input.revision).pipe(Effect.mapError((error) => new CliCommandFailure({ category: "usage-or-configuration", message: error.message })))),
+      Effect.flatMap((id) => Effect.gen(function*() {
+        const revision = yield* repository.findRevision(id).pipe(Effect.mapError(commandFailure));
+        if (revision === undefined) return null;
+        const approval = yield* repository.loadRevisionApproval(id).pipe(Effect.mapError(commandFailure));
+        return asJson({ ...revision, approval: approval ?? null });
+      })),
+    )),
     queryRoute(profileEndpoints.skills, () => skillCall(listSkills)),
     mutationRoute("POST", profileEndpoints.track, GuiSkillTrack, (input) => skillOperation((location) => trackSkill(location, { ...input, path: `skills/${input.name}` })), 202),
-    mutationRoute("POST", profileEndpoints.check, GuiSkillSelection, (input) => skillOperation(async (location) => {
-      const checks = await checkSkills(location, [input.name]);
-      if (checks.some((check) => check.status === "local-edits")) throw new CanonfigError("SKILL_LOCAL_EDITED", `Local edits detected in ${input.name}. Reconcile the local files before updating.`);
-      return checks;
-    }), 202),
-    mutationRoute("POST", profileEndpoints.update, GuiSkillSelection, (input) => skillOperation((location) => updateSkills(location, [input.name])), 202),
+    mutationRoute("POST", profileEndpoints.check, GuiSkillSelection, (input) => skillOperation((location) => checkSkills(location, input.names)), 202),
+    mutationRoute("POST", profileEndpoints.update, GuiSkillUpdate, (input) => skillOperation((location) => updateSkills(location, input.expected.map(({ name }) => name), skillUpdateOperations, undefined, input.expected)), 202),
   ];
   return routes;
 });

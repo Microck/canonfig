@@ -13,7 +13,10 @@ usage and notes.
 | --- | --- |
 | `-h`, `--help` | Show help. After a command group, show that group's help. |
 | `-V`, `--version` | Show the version. With `--json`, also show the build identity. |
+| `--no-input` | Run without interactive prompts. For `secrets set`, pipe the value on standard input. |
 | `--json` | Print the `canonfig.cli/v1` [JSON envelope](#json-envelope). Allowed anywhere in the command. |
+
+Run `canonfig --help --json` for the installed version’s command groups, global options and exit categories. Add a command group to narrow the response.
 
 Human output starts with a one-line message, then one line per action,
 resource, or check. A failure ends with a line such as
@@ -25,7 +28,6 @@ use `--json` for the full value and in scripts.
 | `CANONFIG_LOG=off` | Turn off the command log at `~/.canonfig/canonfig.log`. |
 | `CANONFIG_LOG_FILE` | Write the command log to another path. |
 | `CANONFIG_DEBUG=1` | Add error details to internal failures (exit 1). |
-| `CANONFIG_LOCAL_CREDENTIAL_ROOT` | Store credentials in plaintext files under this directory instead of the OS credential store. |
 | `CANONFIG_POWERSHELL` | Path to PowerShell 7 on Windows 10 ARM64. |
 
 ## Exit codes
@@ -46,6 +48,80 @@ use `--json` for the full value and in scripts.
 Every failure Canonfig can explain uses a code other than 1, so a script can
 tell a refusal from a crash.
 
+## Report a Canonfig issue
+
+Preview a report with `canonfig report-issue --stdin`. Pipe in a UTF-8 JSON
+object with a single-line `title` and a Markdown `body`. The pipe must close within 10 seconds. For example, save a
+report as `issue.json` with these fields:
+
+```json
+{
+  "title": "The harness list omits Cursor after setup",
+  "body": "## Steps to reproduce\n1. Install Cursor.\n2. Open Local settings and check the harness list.\n\n## Expected\nCursor should appear in the list."
+}
+```
+
+```bash
+cat issue.json | canonfig report-issue --stdin
+```
+
+On PowerShell, set the pipeline output encoding before previewing or
+submitting the report.
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Get-Content -Raw -Encoding UTF8 issue.json | canonfig report-issue --stdin
+```
+
+Review the title and body, including the Canonfig version and platform
+added to the draft. Remove private details before sharing. Once you
+approve the draft for the public Canonfig tracker, submit the same
+input with the GitHub CLI installed and signed in to GitHub.com.
+
+```bash
+cat issue.json | canonfig report-issue --stdin --submit
+```
+
+On PowerShell, add `--submit` to the preview command above.
+
+The command returns the new issue URL. With `--json`, the preview includes
+`data.title` and `data.body`, and a successful submission includes `data.url`.
+If submission fails, check the tracker for the report before retrying.
+You can also open **Issue reporting** in the browser interface, then select
+**Report an issue on GitHub** to choose a template and submit there.
+
+Check for an existing issue before filing. Use the private advisory form
+for security vulnerabilities. [Issue tracker](https://github.com/Microck/canonfig/issues)
+· [Private advisory form](https://github.com/Microck/canonfig/security/advisories/new)
+
+### Report future bugs automatically
+
+When your agent finds a Canonfig bug, you can opt in to automatic public issue
+reporting. Reports use the GitHub account that opted in on this machine. Your
+agent can file verified bugs it finds in later sessions without asking again.
+
+To opt in yourself, sign in to GitHub.com with the GitHub CLI. Check the login
+and review the command printed for that account.
+
+```sh
+canonfig report-issue automatic account
+```
+
+Run the printed command to enable automatic reporting. It includes the
+account ID and preference revision so a stale approval cannot override
+a later choice.
+
+```sh
+canonfig report-issue automatic enable --account 12345 --revision absent
+```
+
+For an agent or script, pipe the same UTF-8 JSON into
+`canonfig report-issue --stdin --automatic --json`. Canonfig checks the
+saved preference and GitHub account before posting. Use `automatic status`
+to see what’s configured and `automatic disable` to turn it off.
+You can also turn it off from **Issue reporting** in the browser interface.
+A report that has already started sending may still finish.
+
 ## Browser interface
 
 ```bash
@@ -60,6 +136,33 @@ Starts the browser interface in the foreground on this machine. It uses the
 same commands as the CLI for setup, profile authoring and publishing,
 enrollment, sync, local settings and administration, including self-updates.
 The public interactive demo uses made-up machines instead.
+
+On Sources and Followers, Local settings manages this machine's harness
+exclusions, local items, kept skills and native MCP preservation. Ownership
+choices stay in `~/.canonfig/local/local.jsonc` and never change the published
+profile. You can clear an exclusion even when a harness is not listed.
+Including it does not add it to the profile or apply files.
+
+Local items and settings keys with the same name as a published one
+automatically shadow the published version on this machine, so no separate
+overlay declaration is needed.
+
+On the first Source step in onboarding, **Skip reading existing tool configuration**
+uses the CLI's `setup plan --no-import` behavior before any import candidates are read.
+Settings > Setup > Technical details shows the persisted role, scope,
+discovery paths and diagnostic evidence, including after reload.
+
+On an enrolled Follower, Settings > Enrollment offers **Replace enrollment with a
+new invitation**. Review the invitation and compare its fingerprints before
+confirming. A new identity revokes the old identity and removes its credential,
+resets agent policy to deterministic-only, removes the agent harness and its
+secret bindings, and resets stored schedule and local-execution choices. If the
+old Source cannot be reached to revoke it, for example because the SSH tunnel now
+leads to the new Source, a warning names the `canonfig source revoke` command to
+run there.
+Same-identity credential rotation keeps those settings. Applied files, native
+jobs, tunnel configuration and local files remain. Joining never applies the
+new profile automatically.
 
 | Option | Effect |
 | --- | --- |
@@ -86,12 +189,9 @@ mode. Check existing proxy settings first; Canonfig does not configure or
 remove them. See [Connect over Tailscale or Headscale](/docs/how-to/connect-over-tailnet).
 
 Keep the terminal open while using the interface. Ctrl-C stops it with
-exit 130; SIGTERM stops it with exit 143. The command holds a self-update
-lease. The Version page in Settings can enable, disable and apply updates by
-releasing only its own lease. Other running Canonfig processes still block
-activation and disable. After a successful update, the server exits cleanly;
-run `canonfig ui` again and open its new launch URL. Stop the interface first
-if you apply an update from a separate terminal.
+exit 130; SIGTERM stops it with exit 143. The Version page in Settings can
+check for and apply updates; after a successful update, the server exits cleanly,
+so run `canonfig ui` again and open its new launch URL.
 Running bare `canonfig` still prints help.
 
 If the browser does not open, open the printed URL yourself. If its token
@@ -146,14 +246,14 @@ plugin stays inactive until review. Changing payload bytes, executable bits
 or its variant declaration invalidates that review. `source publish` refuses
 unreviewed plugins.
 
-Follower additions must be allowed by the Source's `local.allow`. A collision
-requires a different name or an explicit Local Overlay. Shield leaves the
+Follower additions stay in the local folder. A collision with an existing local item
+requires a different name or a deliberate edit. Shield leaves the
 foreign input in place when admission fails. It does not reinterpret changes
 to already-managed files as installations; those still report Follower Drift.
 Credentials in MCP entries must become environment references before admission.
 
-The launcher captures output and allows five minutes per command. It is for
-bounded commands, not interactive terminal sessions. Hard mode protects only
+`shield run` shares the terminal with the child process and supports
+interactive sessions. Hard mode protects only
 its child process tree. Mixed configuration/authentication files stay writable,
 as do runtime and session files. Run `canonfig sync --apply` outside that tree.
 macOS and Windows support hooks, explicit installer routing and ingestion,
@@ -171,49 +271,41 @@ installer kinds, never file contents or installer arguments. The browser's
 listed harnesses are protected; see
 [Keep agent installs in the folder](/docs/how-to/keep-agent-installs-in-the-folder).
 
-## Self-update
+On a Follower, open **Overview > Technical details** to inspect the stored
+completion receipt, exact applied revision and run, build identity and open
+recovery evidence. These details remain available in a fresh browser session.
+Empty sections are hidden. Source technical details show public fingerprints.
+On a Source, select a follower in **Machines** to see its enrollment date,
+credential lifecycle and any revocation, pending enrollment or missing credentials.
+
+## Update
 
 ```bash
-canonfig self-update status
-canonfig self-update check
-canonfig self-update enable --apply --confirm-idle --npm-cli /home/operator/.npm-global/lib/node_modules/npm/bin/npm-cli.js
-canonfig self-update apply --apply
-canonfig self-update auto --apply --once
-canonfig self-update disable --apply
+canonfig update status
+canonfig update check
+canonfig update apply --apply
 ```
 
-Opt-in stable updates support global npm installations under your home directory.
-Manual checks and applies offer the newest stable release in the installed major.
-Automatic updates take the newest stable patch in the current `major.minor` line,
-or the newest stable release overall when a newer major exists. They never take
-an in-major minor upgrade. Prereleases are excluded.
+Stable updates support global npm installations under your home directory.
+Checks and applies offer the newest stable release in the installed major.
+Prereleases are excluded.
 
-Manual checks report newer majors without selecting them. A newer major installs
-automatically if auto updates are on, or with
-`npm install --global @microck/canonfig@<version>`.
+Checks report newer majors without selecting them. Install a newer major
+explicitly with `npm install --global @microck/canonfig@<version>`.
 Source and Followers only pair on the same `major.minor`, so update every machine
-after a minor or major change. A new major may refuse older state: follow its
-startup refusal's recovery steps, finishing or recovering work with the old build
-first.
+after a minor or major change.
 
 | Command | Options |
 | --- | --- |
-| `enable` | `--apply`, `--confirm-idle`, and `--npm-cli <absolute path to npm-cli.js>`, all required. Configures standalone self-updates only. Stop every Canonfig process and schedule first. |
-| `disable` | `--apply` required. Disables standalone self-updates, not Source-driven Fleet Updates. |
-| `status` | Prints settings and any interrupted update. Read-only. |
+| `status` | Prints whether this installation supports in-place updates and whether an interrupted update is pending. Read-only. |
 | `check` | Asks the official npm registry for the newest stable release in this major. Reports newer majors without selecting them. Read-only. |
-| `apply` | `--apply` required. Installs, verifies, and activates that same-major release only when Canonfig is idle. |
-| `auto` | Installs current-line stable patches or the newest stable release of a newer major, never an in-major minor. Without `--apply`, previews once. `--apply` keeps running in the foreground and checks every `--interval <seconds>` (default 86400, from 60 to 604800). `--once` runs one pass, for an external scheduler. |
-| `preflight` | Reports the executable's exact version and state format without opening machine state. Used to verify staged Fleet Update candidates. |
+| `apply` | `--apply` required to mutate. Downloads, verifies SHA-512 integrity, stages, and swaps the same-major release while keeping a backup of the previous install. |
+| `preflight` | Reports the executable's exact version and state format without opening machine state. Used to verify staged candidates. |
 
-A running command or an unfinished sync blocks activation. The browser's
-Version page in Settings supports the same operations, with the npm CLI path
-and an explicit idle confirmation for first enable. Leave only that GUI
-running when you confirm. A deferred apply shows the CLI detail with exit
-code 0 and leaves the GUI open; updater failures retain Human Action Required
-exit code 3. After activation, `auto` or the GUI exits; restart it under the
-activated version. See the
-[self-update guide](https://github.com/Microck/canonfig/blob/main/docs/self-update.md).
+An incomplete sync blocks activation. The browser's Version page in Settings
+exposes the same status, check, and apply controls; after activation, restart
+`canonfig ui`. See the
+[update guide](https://github.com/Microck/canonfig/blob/main/docs/self-update.md).
 
 ## Source Machine
 
@@ -356,28 +448,32 @@ Revokes one Follower Identity. Its next request fails with exit 5.
 ### `source update`
 
 ```bash
-canonfig source update --canary laptop-dana
-canonfig source update --canary laptop-dana --apply
+canonfig source update
+canonfig source update --apply
 canonfig source update status --json
 canonfig source update stop --apply
 ```
 
-Rolls out the Source's exact stable Canonfig release to its enrolled followers.
-The canary goes first. Every enrolled follower accepts Fleet Updates automatically
-and checks on its next CLI `sync --apply`, including native schedules. No local
-enablement, follower daemon or immediate push is required.
-Start and stop preview unless you pass `--apply`.
+Rolls out the Source's exact stable Canonfig release to all active enrolled
+followers. Every active enrolled follower accepts updates automatically on its
+next CLI `sync --apply`, including native schedules. Start and stop preview
+unless you pass `--apply`. Plan-only and browser syncs do not install releases.
 
-Every follower verifies the Source signature and the official package's publisher
-provenance and integrity. Active commands or unfinished runs defer activation.
-The new executable must complete a fresh Converged run before the next follower
-is admitted. The first failed health check halts the rollout. Offline followers
-stay queued. Downgrades and state-format changes need manual recovery.
+If the Source cannot complete the fleet check, the CLI reports
+`Fleet Update check deferred` and continues with configuration sync.
+`canonfig schedule status` shows a deferred fleet check from the most recent
+unattended invocation.
 
-The Source's Settings > Version page exposes the same canary, rollout and status
-controls. Stop prevents further admission, but cannot undo an activation already
-in progress. Rollback is manual because restoring code does not reverse applied
-configuration. See the [fleet and recovery guide](https://github.com/Microck/canonfig/blob/main/docs/self-update.md#roll-out-the-sources-release).
+Every follower verifies the Source signature on the directive and the official
+npm package's SHA-512 integrity, swaps the installation, and runs the requested
+sync under the newly installed executable. Incomplete sync runs defer
+activation. A failed health check halts the rollout. Downgrades and
+state-format changes need manual recovery.
+
+The Source's Settings > Version page exposes the same start, stop, and status
+controls. Stop prevents further directives while leaving installed releases and
+applied configuration in place. See the
+[fleet and recovery guide](https://github.com/Microck/canonfig/blob/main/docs/self-update.md#roll-out-the-sources-release).
 
 
 ## Machine-local preservation
@@ -389,12 +485,15 @@ canonfig local skills remove deploy
 canonfig local mcp status
 canonfig local mcp preserve
 canonfig local mcp project
+canonfig local mcp preserve --harness codex
+canonfig local mcp project --harness codex --harness claude-code
 ```
 
 These commands work on Sources and Followers and edit only
 `~/.canonfig/local/local.jsonc`. Concurrent edits are refused; read the current
-settings before retrying. The list and status commands report `excludeSkills`
-and `preserveMcp`.
+settings before retrying. The list and status commands report `excludeSkills` (stored under `exclusions.skills` in `local/local.jsonc`),
+`preserveMcp` (true only when every harness is preserved), and
+`preservedMcpHarnesses` (the preserved harness ids).
 
 Skill changes require the Source's `local.appendLocal` to include `skills`.
 Names use lowercase letters, digits and hyphens, starting with a letter or digit.
@@ -402,8 +501,12 @@ Kept names stay outside projection in every skill directory.
 
 `mcp preserve` keeps native MCP maps on this machine; it does not disable servers
 or verify startup, authentication or connectivity. `mcp project` turns preservation
-off. Removing either policy does not adopt conflicting local content.
-The machine-local settings page exposes the same choices under **Kept on this machine**.
+off. Without `--harness`, either command applies to every harness. Repeat
+`--harness <id>` to add or remove only those harnesses. Unknown ids are rejected.
+The saved value collapses to `true` for all harnesses and `false` for none.
+Removing either policy does not adopt conflicting local content.
+The machine-local settings page exposes the same choices under **Kept on this machine**,
+including **Choose harnesses** under **Native MCP**, on both Sources and Followers.
 
 ## Follower enrollment
 
@@ -460,7 +563,7 @@ with `source init`; its folder still holds the last mirror.
 
 ```bash
 canonfig schedule remove
-canonfig tunnel stop --forget
+canonfig tunnel remove
 ```
 
 ## Synchronization
@@ -490,9 +593,9 @@ it, reports it, exits 4, and leaves its projections as they were last applied.
 
 | Option | Effect |
 | --- | --- |
-| `--plan` | Default. Downloads and compares; changes nothing. |
+| `--plan` | Default. Computes a plan without changing the mirror or managed targets. On a Follower, it downloads Profile Revision data to the local cache. |
 | `--apply` | Applies the plan and verifies every resource. Cannot be combined with `--plan`. |
-| `--no-input` | Never prompts. |
+| `--expect-plan <digest>` | With `--apply`, require the reviewed `data.planDigest` from `sync --plan --json`. A changed plan exits 4 before application. |
 | `--no-backup` | Takes over harness surfaces without a takeover snapshot. |
 | `--review-local` | With `--plan` only: writes each append-local first adoption's exact texts to a private JSON file under `~/.canonfig/.reviews/` and lists the files. Refused with `--apply`, `--scheduled`, or `--no-input` (exit 2). See [Keep a machine's own instructions and skills](/docs/how-to/keep-local-content). |
 | `--scheduled` | Set only by the native schedule, which runs `sync --apply --no-input --scheduled`. |
@@ -538,33 +641,26 @@ When the profile suggests a schedule and you have not chosen one, the output
 says "schedule available" and names `canonfig schedule set --default`. Sync
 never installs a schedule.
 
-A scheduled run restarts a managed tunnel that is down, once, before fetching.
-If the Source Machine is still unreachable, the run exits 6 and says to run
-`canonfig tunnel start`.
+When a Follower download is interrupted, the next sync can reuse verified
+files and resume a partial file from the same Source and Profile Revision.
+Canonfig checks the expected length and digest before using the complete file.
 
-## Recovery
+When a tunnel is configured, each scheduled run opens an ephemeral SSH tunnel
+on demand before fetching and closes it when finished.
+
+## Restore
 
 ```bash
-canonfig recover
-canonfig recover --no-input
-canonfig abandon
 canonfig restore
 canonfig restore 2026-11-03T09-30-00-000Z
 ```
 
-`recover` resumes or rolls back an interrupted run. It accepts only
-`--no-input`; on a follower it needs that run's revision to still be
-authorized, and a local projection run resumes from the revision it recorded.
-`abandon` closes a run `recover` cannot finish; it does not undo anything, and
-the next run reconciles what was applied. Both exit 4 while another Canonfig
-process holds the run, and print its process ID. See [Recover from a failed or blocked sync](/docs/how-to/recover).
-
 `restore [<snapshot>]` writes a takeover snapshot back, the latest one when
-no id is given. It runs as a journaled run: it rewrites the files, directories
+no id is given. It rewrites the files, directories
 and owned keys the snapshot holds, removes what Canonfig added where the
 snapshot recorded nothing, deletes Canonfig's ownership records for those
-surfaces, and adds their harnesses to `excludeHarnesses` (and authored
-resources to `excludeResources`) in `~/.canonfig/local/local.jsonc` so the next
+surfaces, and adds their harnesses to `exclusions.harnesses` (and authored
+resources to `exclusions.resources`) in `~/.canonfig/local/local.jsonc` so the next
 sync leaves them alone. A surface Canonfig shares with the machine
 (append-local) is not overwritten from the snapshot: restore removes only
 Canonfig's section or entries, which leaves what the machine had and added.
@@ -593,7 +689,7 @@ canonfig import ~/canonfig-setup.tar.gz --expect-key 3f1c0a9e6b2d4f8a7c5e1b3d9f0
 `AGENTS.md`, `rules/`, `skills/`, `agents/`, `commands/`, `hooks/`, `files/`
 and `local/`, stored under `folder/`. Nothing else in `~/.canonfig/` is read, so
 `state.sqlite` and its `-wal` and `-shm` files, `.backups/`, `.runtime/`,
-`canonfig.log`, `installers/`, the tunnel state and any credential files stay
+`canonfig.log`, the tunnel state and any credential files stay
 on the machine. Without `--output` the archive is
 `canonfig-export-<UTC time>.tar.gz` in the working directory. The output must
 end in `.tar.gz`, sit in an existing directory inside your home directory and
@@ -645,9 +741,8 @@ output's `signer` is the signing key's fingerprint, or `unsigned`. With
 `--expect-key <fingerprint>`, import also refuses an unsigned archive and one
 another key signed; the fingerprint is the `sourceFingerprint` that
 `canonfig status` shows on the Source Machine.
-Import then writes the folder entries into `~/.canonfig/` as one journaled
-Synchronization Run, which rolls back on failure and resumes with
-`canonfig recover` after an interruption. Files get mode `0600`, or `0700`
+Import then writes the folder entries into `~/.canonfig/` using atomic writes.
+Files get mode `0600`, or `0700`
 when the archive marks them executable. Harness files are verified and
 counted, never written: the next `canonfig sync` projects the imported folder
 and takes each harness over with a takeover snapshot.
@@ -709,7 +804,7 @@ Canonfig's install directories, `~/.local/bin`, then `PATH`, the same search a
 tool verifier uses. Nothing is run. A root directory alone does not count, and
 Cursor's generic `agent` executable counts only when `~/.cursor` exists.
 
-`exclude` and `include` edit `excludeHarnesses` in
+`exclude` and `include` edit `exclusions.harnesses` in
 `~/.canonfig/local/local.jsonc`, keeping the file's comments. They never change
 the list in `canonfig.jsonc`. Including a harness that is not listed warns:
 "`<harness>` is not listed in `<folder>/canonfig.jsonc`; add it to "harnesses"
@@ -717,49 +812,6 @@ there to project it". An unknown id fails with exit 2: "Unknown harness:
 `<id>`; expected one of codex, claude-code, ...". `doctor` reports the same
 detection and selection in its `harnesses` probe. See
 [Choose which harnesses Canonfig manages](/docs/how-to/choose-harnesses).
-
-## Local overlays
-
-```bash
-canonfig overlay list
-canonfig overlay set mcp/docs
-canonfig overlay remove mcp/docs
-canonfig overlay set 'settings/codex#model'
-canonfig overlay remove 'settings/codex#model'
-```
-
-A Local Overlay lets this machine's item in `~/.canonfig/local/` replace the
-published item with the same name. Without one, the same name stops the run
-with Human Action Required (exit 3). An item is `rules/<id>`, `skills/<name>`,
-`agents/<id>`, `commands/<id>`, `mcp/<name>`, or `settings/<harness>`; for
-settings, each local key replaces the published keys it overlaps and the other
-published keys stay. The Source Machine's `local.allow` must still admit the
-category.
-
-A key claim, `settings/<harness>#<key>`, makes one key of that harness's
-settings file this machine's: Canonfig never writes, removes, or reports drift
-on the key or anything under it there, and the other keys it owns in the file
-still follow the Source. Removing the claim lets the next sync write the
-published value again. `set` refuses a claim, with exit 2 and the file
-unchanged, when the harness has no settings file Canonfig writes or the key is
-one the harness keeps for itself. A sync refuses, with exit 2 before writing
-anything, a claim inside a value Canonfig writes as one key ("overlay
-settings/codex#mcp_servers.docs claims part of mcp_servers, which Canonfig
-writes as one value; claim mcp_servers instead") and a claimed key that
-`local/local.jsonc` also sets. A plan warns (`CLAIM_UNUSED`) about a claim that
-covers no key Canonfig writes.
-
-`set` and `remove` edit `overlays` in `~/.canonfig/local/local.jsonc`, keeping
-the file's comments, and print the list; they work before the first sync.
-`list` loads the folder (the mirror on a Follower Machine) and reports each
-entry with its `kind`: an item overlay with `local` (an admitted local item of
-that name exists) and `published` (a published item of that name exists), a
-key claim with its `harness` and `key`. A plan warns about an item overlay with
-no local item. Overlays and claims are never published or mirrored, and a new
-revision does not change them. An entry in another form fails with exit 2:
-"invalid overlay `<item>`: expected rules|skills|agents|commands|mcp/`<name>`,
-settings/`<harness>`, or settings/`<harness>`#`<key>`". See
-[Replace a published item on one machine](/docs/how-to/use-local-overlays).
 
 ## Status
 
@@ -775,7 +827,14 @@ while a run is open or interrupted, or when the last run did not converge. On
 the Source Machine, `--follower <id>` reports that Follower Machine's
 enrollment.
 
-`status --json` includes `completionReceipt`, which separates: signed
+`status --json` includes `lastRun` for the local machine. The
+last run includes its ID, revision, and recorded outcome, including any Human
+Action Required steps and Follower Drift. On a Follower Machine,
+`lifecycle.converged.revision` identifies the authorized revision when known.
+On a Source Machine or before enrollment, `watch.state` reports whether a
+watcher is applying saved changes.
+
+The Follower Machine’s `completionReceipt` which separates: signed
 publication, apply result, client-load evidence, native scheduling, and journal
 verification. `secondRunNoOp` is true only when the latest converged run
 changed nothing. `scheduled` stays `pending` until a scheduled run has
@@ -791,49 +850,45 @@ Runs independent checks of this machine and its connection to the Source
 Machine. `--timeout-ms` limits each check (default 5000, at most 300000). See
 [Doctor probes and exit codes](/docs/reference/diagnostics).
 
-## Managed SSH tunnel
+## On-demand SSH tunnel
 
 ```bash
-canonfig tunnel start --invitation ./canonfig-invite --ssh-host source.example.net --ssh-user dana --ssh-host-key-file ./source-host-key.pub
-canonfig tunnel start
+canonfig tunnel configure --invitation ./canonfig-invite --ssh-host source.example.net --ssh-user dana --ssh-host-key-file ./source-host-key.pub
 canonfig tunnel status
-canonfig tunnel stop
-canonfig tunnel stop --forget
+canonfig tunnel remove
 ```
 
-Start the Source Machine's endpoint first, then the tunnel.
+Start the Source Machine's endpoint first, then configure the tunnel on the
+Follower Machine.
 
-| `tunnel start` option | Value |
+| `tunnel configure` option | Value |
 | --- | --- |
-| `--invitation <path>` | Required on first start. |
+| `--invitation <path>` | Required. Pins the Source endpoint, TLS fingerprint, and signing key. |
 | `--ssh-host <host>` | Required. Hostname, IPv4, or IPv6 address without brackets. |
 | `--ssh-user <user>` | Required. |
 | `--ssh-host-key-file <path>` | Required. The verified SSH public key of the Source Machine's host. |
 | `--ssh-port <port>` | Default 22. |
-| `--local-host <host>` | `127.0.0.1` (default) or `::1`. |
-| `--local-port <port>` | Default 17342. |
 | `--ssh-executable <path>` | OpenSSH client to run. |
 | `--ssh-argument <arg>` | One extra OpenSSH argument; repeat for each. Options that disable host key checks or add forwards are refused. |
 | `--timeout-ms <ms>` | Default 30000, at most 300000. |
 
-The first start saves everything needed to restart in
-`~/.canonfig/tunnel/tunnel.json` (mode `0600`), so you need not keep the
-invitation. `tunnel start` without `--invitation` restarts from that record and
-accepts only `--timeout-ms`; without a record it exits 2 and names the
-first-start command. To use a specific SSH key, add
-`--ssh-argument -i --ssh-argument ~/.ssh/source_ed25519` to the first start.
+`tunnel configure` opens a one-shot ephemeral SSH tunnel on a free loopback
+port, verifies the SSH host key, TLS certificate, and Source signing key,
+tears down the temporary process, and saves the configuration in
+`~/.canonfig/tunnel/tunnel.json` (mode `0600`). Every later command that talks
+to the Source (`enroll`, `sync`, `status`, `doctor`, `secrets sync`, `unenroll`)
+opens a fresh ephemeral tunnel automatically and closes it before exiting. To
+use a specific SSH key, pass `--ssh-argument -i --ssh-argument ~/.ssh/source_ed25519`.
 
-`tunnel status` reports `running`, `down`, `stopped`, or `not-configured`, and
-the command to run. When the tunnel does not come up, the error says which of
-three things happened: SSH exited, SSH never opened the forward, or SSH
-connected but the Source Machine is not answering.
+`tunnel status` reports whether a tunnel is configured and shows its pinned
+identities. `tunnel remove` deletes the saved configuration so future commands
+connect directly.
 
-`tunnel stop` records stopped intent before it tears down the process, so
-unattended sync cannot restart an intentional stop. `tunnel stop --forget`
-forgets the restart configuration only after cleanup succeeds. Failed cleanup
-keeps the process identity and pinned host key for inspection; finish it with
-`tunnel stop` before starting again. Concurrent start and stop operations refuse
-to overlap.
+In the browser, Follower **Settings > SSH tunnel** configures, replaces, or
+removes the saved tunnel independently of enrollment.
+These actions do not change enrollment or its Source endpoint. Match the local
+loopback address and port to that endpoint when carrying its sync traffic.
+Custom SSH executables and extra arguments remain CLI-only.
 
 ## Profiles
 
@@ -845,6 +900,18 @@ canonfig profile show workstation:3f9a2c41
 On the Source Machine, `list` shows every published Profile Revision with its
 id, sequence number, digest, and publication time, and `show` prints one
 Profile Revision by id.
+
+In the browser, Source > Revisions lists every stored profile history and can
+filter by profile ID. It shows publication times, fingerprints, recorded
+reviewers and resource-change counts against the preceding stored revision of
+the same profile. The first stored revision compares against an empty inventory.
+These counts do not claim to be a complete configuration diff.
+
+Select a row or enter an exact revision ID to inspect its labeled summary.
+Expand **Raw record** for the remaining fields, including resource specifications,
+groups, schedule defaults when present, signature, approval metadata and canonical
+bytes. Missing IDs show "No revision with this ID." IDs identify revisions across
+histories; sequence numbers do not. Missing approval metadata is shown as not recorded.
 
 ## Agent policy
 
@@ -881,14 +948,13 @@ A secret bound with `--bind-secret` is read when the harness starts, so a
 changed value takes effect on the next start. Only the variable name and
 secret name are saved.
 
-## Journaled setup
+## Guided setup
 
 ```bash
-canonfig setup plan --role source --file ~/.codex/AGENTS.md --mode advanced --intent "prepare the Source Machine"
+canonfig setup plan --role source --file ~/.codex/AGENTS.md --intent "prepare the Source Machine"
 canonfig setup plan --role source --harness codex --harness claude-code --import claude-code
 canonfig setup plan --role source --no-import
 canonfig setup plan --role follower
-canonfig setup approve --approver dana
 canonfig setup apply
 canonfig setup status
 ```
@@ -898,34 +964,34 @@ canonfig setup status
 | `--role <source\|follower>` | Required. |
 | `--scope <scope>` | `full` (default) or `cli-only` (checks only that the CLI runs). |
 | `--file <path>` | A file for tool discovery. Repeatable. It does not choose which files sync. |
-| `--mode <simple\|advanced>` | Records the interview depth. Does not change the plan; kept by later plans. |
 | `--intent <text>` | A note recorded with the plan. |
 | `--harness <id>` | Full Source plans only. Lists this harness in `canonfig.jsonc`. Repeatable; replaces the detected list. |
 | `--import <harness\|item-id>` | Full Source plans only. Imports every offered item of a harness, or one item by id. Repeatable. |
 | `--import-all` | Full Source plans only. Imports every offered item without a name collision. |
 | `--no-import` | Full Source plans only. Does not read the harnesses' files at all. |
 
-`setup plan` changes nothing. It exits 2 before any inspection when the
-machine holds the other role: `--role source` on an enrolled Follower Machine,
-or `--role follower` on a Source Machine, with the same messages as
-[`source init`](#source-machine) and [`follower enroll`](#follower-enroll).
-`setup apply` checks again, because the machine can change role after the plan:
-it exits 2 before any item runs and leaves `setup.json` unchanged.
-A `full` plan for the Source Machine fails early
-when the credential store cannot hold the Source Machine's keys. `setup approve` approves the
-current plan, including the exact content of every `--file`. `setup apply`
-runs the next stages; run it again to continue. If a discovery file changed
-after approval, apply clears the approval without running anything: plan and
-approve again.
+Setup is two-phase: `setup plan` inspects the machine without changing it and
+writes `~/.canonfig/setup.json`, and `setup apply` executes the planned steps
+in order. `setup plan` exits 2 before any inspection when the machine holds the
+other role: `--role source` on an enrolled Follower Machine, or `--role follower`
+on a Source Machine, with the same messages as [`source init`](#source-machine)
+and [`follower enroll`](#follower-enroll). `setup apply` checks again, because
+the machine can change role after planning: it exits 2 before any item runs and
+leaves `setup.json` unchanged. A `full` plan for the Source Machine fails early
+when the credential store cannot hold the Source Machine's keys. Pass
+`--expect-plan <digest>` to `setup apply` to bind the write to the plan you
+reviewed; if the plan changed, the command exits 4. If a discovery file changed
+after planning, apply stops before running anything so you can run `setup plan`
+again.
 
-A full Source plan has a `harnesses` stage. It lists the harnesses `--harness`
-names, else the ones an existing `~/.canonfig/canonfig.jsonc` lists, else the
-installed ones, and its `canonfig-folder` item creates `canonfig.jsonc` with
-that list and a `profile` (`name` is the hostname, `id` its slug, or
-`workstation` when the hostname has no usable character), an empty `AGENTS.md`
-and `skills/`. An existing `canonfig.jsonc` only gets its `harnesses` list
-updated and a `profile` added when it has none; nothing else is replaced. The
-plan digest covers the proposed profile.
+A full Source plan includes a `canonfig-folder` item. It lists the harnesses
+`--harness` names, else the ones an existing `~/.canonfig/canonfig.jsonc`
+lists, else the installed ones, and creates `canonfig.jsonc` with that list
+and a `profile` (`name` is the hostname, `id` its slug, or `workstation` when
+the hostname has no usable character), an empty `AGENTS.md` and `skills/`. An
+existing `canonfig.jsonc` only gets its `harnesses` list updated and a
+`profile` added when it has none; nothing else is replaced. The plan digest
+covers the proposed profile.
 
 The same plan offers a one-time import of what each selected harness already
 holds, read from the paths Canonfig would take over: instructions, rules,
@@ -939,16 +1005,13 @@ Two items with the same name and different content, or an item the folder
 already holds with different content, are listed in `exclusions` and imported
 only once one id is named. The plan digest covers the harness list and every
 chosen item; apply re-reads each item and stops, writing nothing, if one
-changed since approval.
+changed since planning.
 
-`setup status` shows the role, scope, mode, intent, discovery files, approval,
-completed stages, and the reason for each failed or skipped item. The record is
-`~/.canonfig/setup.json`. Before each item runs, setup records it as `running`.
-If the process stops without a confirmed outcome, status shows `interrupted`.
-Run `setup apply` again to check that item's result without repeating its
-installer or import. If the result cannot be verified, setup stops and names
-the uncertain item. Inspect its possible changes before backing up and removing
-`setup.json` and reviewing another plan. Do not remove `state.sqlite`.
+`setup status` shows the phase (`unplanned`, `planned`, `applied`, or
+`failed`), role, scope, intent, discovery files, plan digest, and the result
+of each planned item recorded in `~/.canonfig/setup.json`. If a run fails, fix
+the issue and run `setup plan` and `setup apply` again without removing
+`state.sqlite`.
 
 ## Scheduling
 
@@ -958,6 +1021,7 @@ canonfig schedule set weekly:Mon,Thu@12:30 --timezone Europe/Paris
 canonfig schedule set daily@09:00 --executable /usr/local/bin/canonfig
 canonfig schedule set --default
 canonfig schedule status
+canonfig schedule run --timeout-ms 600000 --json
 canonfig schedule remove
 ```
 
@@ -970,6 +1034,161 @@ day; it never starts a run for a time already past today. `set` refuses while a
 native override of the job exists. See
 [Sync on a schedule](/docs/how-to/manage-schedules).
 
+`schedule run [--timeout-ms <ms>]` starts the installed native job now with
+the same identity and logon as the schedule.
+Windows requires the user to be logged on; macOS requires the GUI session.
+It refuses missing, disabled, stopped, or drifted jobs with exit 3 and directs
+you to `canonfig schedule set`.
+
+The default wait is 7200000 milliseconds (two hours). The command reports the
+next invocation's synchronization outcome and run id in human output or the
+`canonfig.cli/v1` JSON envelope. Converged exits 0, Human Action Required exits
+3, Follower Drift exits 4, and failed or interrupted synchronization exits 7.
+Timeout exits 7 and does not stop the job, which may still be running. Check
+`canonfig schedule status` and `canonfig status` before retrying.
+
+## Automatic local sync
+
+```bash
+canonfig watch
+canonfig watch enable
+canonfig watch status
+canonfig watch disable
+```
+
+`watch` runs on the Source or an unenrolled machine. It runs
+`sync --apply --no-input` when it starts, then again 0.5 seconds after the last
+change to the folder entries that projection reads: `canonfig.jsonc`,
+`AGENTS.md`, `rules/`, `skills/`, `agents/`, `commands/`, `hooks/`, `files/`
+and `local/`. Changes Canonfig makes to its own state, journals and backups do
+not start a run. Each run reports its result: applied runs on stdout, failed
+runs on stderr with their exit category. A failed run does not stop the
+watcher. It waits for the next change, and retries once after 10 seconds when
+another run held the lock. `watch` runs until you stop it. A Follower refuses
+it with exit 2, because it applies its Source's revisions when it syncs. Use
+[`schedule set`](#scheduling) there.
+
+`watch enable` runs `watch` as a user service: a systemd user unit
+`canonfig-watch.service` on Linux, a LaunchAgent `dev.canonfig.watch` on macOS,
+or a Task Scheduler at-logon task `Canonfig\canonfig-watch` on Windows. It
+waits up to 10 seconds for the manager to report the watcher running, and exits
+7 otherwise, leaving the service installed so you can inspect it. Running it
+again on a running, current service changes nothing. On Linux it does not
+enable lingering, so the watcher runs while you have a login session. The
+Linux and macOS watcher keeps the absolute directories from the `PATH` used to
+enable it. Run `watch enable` again after changing where a harness is installed.
+With a different `PATH`, `watch status` can report `drifted` for a running
+watcher. If a harness root moves only through a variable your shell sets,
+such as `CODEX_HOME`, the watcher refuses to project into a second location
+until the service sees the same value.
+
+`watch status` reports one of the following states, plus the latest run in
+`lastPass`:
+
+| State | Exit | Meaning |
+| --- | ---: | --- |
+| `running` | 0 | Installed and running. |
+| `not-installed` | 0 | No service. |
+| `not-running` | 3 | Installed but stopped. |
+| `drifted` | 4 | The service definition changed. Run `watch enable` again. |
+
+`watch disable` stops and deletes the service. Publishing to Followers stays
+[`source publish`](#source-publish). See
+[Apply changes automatically](/docs/how-to/apply-changes-automatically).
+
+## MCP launcher
+
+```bash
+canonfig mcp run github
+```
+
+Runs the enabled MCP server named `github` from this machine's applied
+`~/.canonfig/canonfig.jsonc`, including local items from `local/local.jsonc`
+(which automatically shadow published servers with the same name). It does not
+fetch a Source revision or sync
+secrets. Harness configs use this command for `fromSecret` entries unless the
+server opts into the shared proxy.
+
+For stdio servers it inherits stdin, stdout and stderr, forwards termination
+signals and returns the child's exit code. Canonfig writes no status text to
+stdout, which is reserved for MCP frames. Remote servers use
+`mcp-remote@0.16.6` through the npm shipped beside the running Node executable,
+with header values passed in environment variables, not arguments.
+The first remote launch needs npm registry access unless that version is cached.
+
+Launcher failures print an actionable message on stderr:
+
+| Exit | Meaning | Recovery |
+| --- | --- | --- |
+| `2` | Invalid invocation, unreadable folder, unknown or disabled server, or missing environment variable. | Check the applied folder and launch environment. |
+| `20` | A named secret is missing. | Run `canonfig secrets sync` on an authorized follower, or `canonfig secrets set <name>`. |
+| `21` | The secret manifest or credential store cannot be read. | Unlock the native store in the harness's login session and retry. |
+| `22` | The child could not start or the launcher failed. | Check the server command, working directory and npm beside Node. |
+
+Child exit codes pass through unchanged, so they can overlap these launcher
+codes. See [Share MCP credentials](/docs/how-to/share-mcp-credentials).
+
+### Shared MCP proxy
+
+```bash
+canonfig mcp proxy
+```
+
+Runs one foreground Streamable HTTP proxy on `127.0.0.1` for enabled servers
+with `proxy: true`. Start it on each machine that projects those servers,
+in a login session with access to the credential store. A service manager
+can supervise the same command. SIGINT and SIGTERM stop the listener and close
+active streams.
+
+The default port is 17343. To choose another port on first start, use
+`canonfig mcp proxy --port 18443`. The machine keeps its chosen port and
+local authorization seed in `~/.canonfig/mcp-proxy.json`. To change the port,
+stop the proxy, remove that binding file, start it on the new port and sync
+your harnesses again.
+
+The proxy reads the applied MCP declarations and resolves their credentials
+on each request. It connects directly to the configured upstream URL and sends
+the configured headers. It rejects redirects and returns generic errors for
+upstream HTTP failures. Doctor omits the text of upstream JSON-RPC errors for
+these routes because the server can include credentials in that text.
+If the upstream URL changes, the proxy rejects old session IDs with HTTP 404
+so harnesses initialize a new session at the new destination.
+Harnesses use a separate local access token for each route. Keep their
+configuration files and the binding file private.
+
+## Tool launcher
+
+Declare a tool in the Source Machine's `~/.canonfig/canonfig.jsonc`. Add an
+`env` entry for each environment variable the tool reads.
+
+```jsonc
+"tools": {
+  "cloudflare": {
+    "executable": "cf",
+    "recipes": [],
+    "env": { "CLOUDFLARE_API_TOKEN": { "fromSecret": "cloudflare-api-token" } }
+  }
+}
+```
+
+Store the value with `canonfig secrets set cloudflare-api-token`. On an enrolled
+Follower Machine, apply the published revision and sync secrets through
+`canonfig:secrets`. Launch the tool by its declared ID:
+
+```bash
+canonfig tool run cloudflare -- --version
+```
+
+Pass tool arguments after `--`. Canonfig gives the values to the child process
+in its environment and leaves your shell environment unchanged. The tool can
+read the values and pass them to its own children. Canonfig returns the tool's
+exit code. If a secret is missing, the credential store is unavailable, or the
+tool cannot start, Canonfig exits with 20, 21, or 22 respectively.
+
+For a shorter interactive command, set a shell alias such as
+`alias cf='canonfig tool run cloudflare --'`. In PowerShell, use
+`function cf { canonfig tool run cloudflare -- @args }`.
+
 ## Shared secrets
 
 ```bash
@@ -978,7 +1197,6 @@ canonfig secrets set github-token
 canonfig secrets list
 canonfig secrets sync
 canonfig secrets remove github-token
-canonfig secrets bootstrap
 ```
 
 | Command | Effect |
@@ -987,7 +1205,7 @@ canonfig secrets bootstrap
 | `list` | Lists names and where each came from. Never values. |
 | `remove <name>` | Deletes a stored secret. Removing a name the Source Machine owns discards that value on this Follower Machine. |
 | `sync` | Fetches authorized secrets from the Source Machine. `sync --apply` already does this. |
-| `bootstrap` | Checks the credential store end to end and reports the storage it selected. |
+| `bootstrap` | Checks Linux credential storage and reports the selected policy, backup encryption and persistence evidence. |
 
 `secrets set` never takes the value as an argument:
 
@@ -1002,28 +1220,6 @@ canonfig secrets bootstrap
 
 A credential-store failure exits 3 with the store's recovery text. See
 [Opt-in shared secrets](/docs/reference/security#opt-in-shared-secrets).
-
-### Headless Linux storage
-
-`secrets bootstrap` runs as you, never uses `sudo`, and stores only test items
-it removes again. Install `libsecret-tools` and a Secret Service provider such
-as `gnome-keyring` first. From a background shell, point it at your session bus:
-
-```bash
-env -i HOME=$HOME PATH=$PATH XDG_RUNTIME_DIR=/run/user/$(id -u) canonfig secrets bootstrap
-```
-
-If `/run/user/<uid>/bus` does not exist, run `sudo loginctl enable-linger
-<user>`. The login keyring must be unlocked, which a password login does. When
-it cannot prove storage survives a logout without disturbing your session, the
-result says `manual`: restart, then run the same command.
-
-On a machine without Secret Service, you can choose unencrypted files with
-mode `0600` instead. Shared secrets still require a secure store.
-
-```bash
-CANONFIG_LOCAL_CREDENTIAL_ROOT="$HOME/.canonfig/credentials" canonfig secrets bootstrap
-```
 
 See [Run Canonfig unattended](/docs/how-to/run-unattended#headless-linux-credential-storage).
 
@@ -1055,29 +1251,16 @@ A local edit to a skill blocks its update; nothing is overwritten by force.
 Private and SSH repositories are not supported. Updates copy files and never
 run them. With a Source Machine, update skills there, then publish.
 
-## Installer bindings
-
-```bash
-canonfig installer list
-canonfig installer set uv --executable /home/dana/.local/bin/uv
-canonfig installer set npm --executable /usr/local/bin/node --arg /usr/local/lib/node_modules/npm/bin/npm-cli.js
-canonfig installer check npm
-canonfig installer remove npm
-```
-
-A binding tells this Follower Machine exactly how to start a package manager. It is
-local and never comes from the Source Machine. Methods are `apt`, `brew`,
-`bun`, `cargo`, `npm`, `pnpm`, `uv`, and `winget`.
-
-`set` takes one absolute `--executable` and at most one absolute `--arg` entry
-point, checks them by running `--version`, and saves the binding in
-`~/.canonfig/installers/<method>.json`. A binding cannot add options,
-environment variables, or a shell. `check` runs that check again. `remove`
-records that the method is not allowed; installs with it then need Human
-Action Required instead of using `PATH`.
-
-On Windows, bind npm to `node.exe` plus `npm-cli.js`; see
-[Windows package managers](/docs/reference/cross-platform#windows-package-managers).
+In the browser on the Source, open **Profile > Skills > Skill updates**. All tracked
+skills start selected. **Check** previews commits, file changes and local-edit conflicts,
+then apply the selected set together. Any local edit blocks the whole set.
+Apply refuses changed commits or baselines and asks you to check again before
+replacing anything. It updates only the reviewed names, not skills tracked after
+the preview, and does not publish a revision.
+If a poll fails, **Resume status check** keeps observing that operation.
+Arbitrary roots, source configuration paths and continuous `skills auto` workers
+remain CLI-only; their filesystem scope and process lifetime do not belong to a
+browser tab.
 
 ## JSON envelope
 
@@ -1088,13 +1271,21 @@ On Windows, bind npm to `node.exe` plus `npm-cli.js`; see
   "status": "success",
   "exitCode": 0,
   "message": "status completed",
-  "data": {}
+  "data": {},
+  "next": []
 }
 ```
 
 Successes go to standard output and failures to standard error. A usage error
 with `--json` is an envelope with `status` `"error"` and `exitCode` `2`. Every
-command group, including `secrets`, uses this schema. Secret-like fields are
+command group, including `secrets`, uses this schema. Failures include
+`category` and include `code` when Canonfig can identify a stable error.
+`status`, `sync`, `recover`, `abandon` and `setup` include a `next` array with
+agent commands or recorded human instructions. Each entry explains why the
+step applies, and an agent entry says whether the command mutates state.
+An empty array gives no evidence of Convergence.
+
+Secret-like fields are
 removed from `data` before printing. With `CANONFIG_DEBUG=1`, an internal
 failure adds `data.diagnostic`; review it before you share it, because it can
 contain paths.

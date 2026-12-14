@@ -7,8 +7,9 @@ import { applyEdits, modify } from "jsonc-parser";
 import { TaggedError } from "../domain/tagged-error.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
-import { AUTHORING_ENTRIES, LOCAL_CATEGORIES, keptLocalSkillName, decodeFolderConfig, decodeLocalConfig, listFolderFiles, loadCanonicalFiles, type FolderFile } from "./folder.ts";
+import { AUTHORING_ENTRIES, keptLocalSkillName, decodeFolderConfig, decodeLocalConfig, listFolderFiles, loadCanonicalFiles, type FolderFile } from "./folder.ts";
 import { projectResources, rootContext } from "./plan.ts";
+import { preservedMcpConfig, preservedMcpHarnesses, TARGET_IDS, type TargetId } from "./model.ts";
 
 export class AuthoringConflict extends TaggedError<AuthoringConflict>()("AuthoringConflict", {
   path: Schema.String, message: Schema.String,
@@ -52,7 +53,7 @@ const digest = (content: Uint8Array) => createHash("sha256").update(content).dig
 const validPath = (path: string) => path.length > 0 && !path.includes("\\") && !path.includes("\0") &&
   path.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 const configurationKeys: Readonly<Record<string, true>> = Object.fromEntries(["harnesses", "surfaces", "mcp", "hooks", "settings", "tools", "credentials", "groups", "scheduleDefault", "local", "resources", "profile"].map((key) => [key, true]));
-const localKeys: Readonly<Record<string, true>> = Object.fromEntries(["mcp", "settings", "excludeHarnesses", "excludeResources", "excludeSkills", "preserveMcp", "overlays", "backups", "excludePlugins", "shield"].map((key) => [key, true]));
+const localKeys: Readonly<Record<string, true>> = Object.fromEntries(["mcp", "settings", "exclusions", "backups", "shield"].map((key) => [key, true]));
 const invalid = (path: string, message: string) => new AuthoringInvalid({ path, message });
 const conflict = (path: string) => new AuthoringConflict({ path, message: `${path} changed since it was read. Reload it before saving; no authoring files were written.` });
 
@@ -81,7 +82,6 @@ const itemFrom = (path: string, files: ReadonlyMap<string, FolderFile>): Authori
 const readFiles = Effect.fn("Authoring.readFiles")(function*(folder: string) {
   const machine = yield* MachineState;
   const root = yield* Effect.tryPromise({ try: () => realpath(folder), catch: (error) => invalid(folder, String(error)) });
-  const anchor = yield* machine.normalizePath({ path: root });
   const files = new Map<string, FolderFile>();
   const names = yield* Effect.tryPromise({
     try: async () => {
@@ -110,7 +110,7 @@ const readFiles = Effect.fn("Authoring.readFiles")(function*(folder: string) {
   let remaining = maximumAuthoringBytes;
   for (const entry of names) {
     const path = yield* machine.normalizePath({ path: join(root, entry.path) });
-    const content = yield* machine.readFile({ path, anchor, maximumBytes: remaining });
+    const content = yield* machine.readFile({ path, maximumBytes: remaining });
     remaining -= content.length;
     files.set(entry.path, { content, executable: entry.executable });
   }
@@ -141,21 +141,11 @@ const prepareChanges = (target: AuthoringTarget, files: Map<string, FolderFile>,
   const changed = new Set<string>();
   const configBytes = files.get("canonfig.jsonc")?.content;
   const canonical = configBytes === undefined ? undefined : decodeFolderConfig("canonfig.jsonc", new TextDecoder().decode(configBytes));
-  const allow = canonical?.local?.allow ?? [];
   for (const change of changes) {
     if (!itemPath(change.path, target.scope) || changed.has(change.path)) throw invalid(change.path, "Invalid or repeated folder item.");
     changed.add(change.path);
     const previous = itemFrom(change.path, scoped);
     if (previous.digest !== change.expectedDigest) throw conflict(change.path);
-    if (target.scope === "local" && change.path !== "local.jsonc") {
-      const category = change.path === "AGENTS.md" ? "instructions" : change.path.split("/")[0];
-      if (!LOCAL_CATEGORIES.some((known) => known === category && allow.includes(known)) && change.files.some((file) => {
-        const prior = scoped.get(file.path);
-        return prior === undefined || prior.executable !== file.executable || digest(prior.content) !== digest(file.content);
-      })) {
-        throw invalid(change.path, `The Source does not allow local ${category}. Change local.allow on the Source first.`);
-      }
-    }
     const prefix = target.scope === "local" ? "local/" : "";
     for (const file of previous.files) candidate.delete(prefix + file.path);
     const seen = new Set<string>();
@@ -170,18 +160,11 @@ const prepareChanges = (target: AuthoringTarget, files: Map<string, FolderFile>,
   if (target.scope === "local") {
     const local = candidate.get("local/local.jsonc");
     if (local !== undefined) {
-      // Retained entries may be ignored by a narrowed Source policy; only new or changed entries need permission.
       const next = decodeLocalConfig("local/local.jsonc", new TextDecoder().decode(local.content));
       const previousBytes = files.get("local/local.jsonc")?.content;
       const previous = previousBytes === undefined ? {} : decodeLocalConfig("local/local.jsonc", new TextDecoder().decode(previousBytes));
-      if (!isDeepStrictEqual(next.excludeSkills ?? [], previous.excludeSkills ?? []) && !canonical?.local?.appendLocal?.includes("skills")) {
+      if (!isDeepStrictEqual(next.exclusions?.skills ?? [], previous.exclusions?.skills ?? []) && !canonical?.local?.appendLocal?.includes("skills")) {
         throw invalid("local/local.jsonc", 'Keeping skills local requires local.appendLocal to include "skills" on the Source first.');
-      }
-      for (const category of ["mcp", "settings"] as const) {
-        if (!allow.includes(category) && Object.entries(next[category] ?? {}).some(([name, entry]) =>
-          !isDeepStrictEqual(entry, previous[category]?.[name]))) {
-          throw invalid("local/local.jsonc", `The Source does not allow local ${category}.`);
-        }
       }
     }
   }
@@ -249,7 +232,7 @@ export const writeAuthoringItemsLocked = Effect.fn("Authoring.writeItemsLocked")
       if (exists !== undefined && !exists.isDirectory()) return yield* Effect.fail(invalid(parent.absolute, "An authoring parent must be a real directory."));
       if (exists === undefined) yield* machine.ensureDirectory({ path: parent, mode: 0o700 });
     }
-    yield* machine.atomicWrite({ path, anchor, content: file.content, mode: file.executable ? 0o700 : 0o600, noReplace: prior === undefined });
+    yield* machine.atomicWrite({ path, content: file.content, mode: file.executable ? 0o700 : 0o600, noReplace: prior === undefined });
   }
   const scoped = scopedFiles(target, candidate);
   return changes.map(({ path }) => itemFrom(path, scoped));
@@ -279,18 +262,22 @@ export const editAuthoringConfig = Effect.fn("Authoring.editConfig")(function*(t
   return yield* writeAuthoringItems(target, [...changes, { path, expectedDigest, files: [{ path, content, executable: false }] }]);
 });
 
+export type LocalPreservationChange =
+  | { readonly skill: string; readonly action: "add" | "remove" }
+  | { readonly preserveMcp: boolean; readonly harnesses?: ReadonlyArray<TargetId> };
+
 /** Read and edit machine-local preservation through the same digest-checked path as the GUI. */
 export const localPreservation = Effect.fn("Authoring.localPreservation")(function*(
   target: AuthoringTarget,
-  change?: { readonly skill: string; readonly action: "add" | "remove" } | { readonly preserveMcp: boolean },
+  change?: LocalPreservationChange,
 ) {
   const item = yield* readAuthoringItem(target, "local.jsonc");
   const config = item.files[0] === undefined ? {} : yield* Effect.try({
     try: () => decodeLocalConfig("local.jsonc", new TextDecoder().decode(item.files[0].content)),
     catch: (cause) => invalid("local.jsonc", String(cause)),
   });
-  let excludeSkills = [...new Set(config.excludeSkills ?? [])].sort();
-  let preserveMcp = config.preserveMcp ?? false;
+  let excludeSkills = [...new Set(config.exclusions?.skills ?? [])].sort();
+  const preserved = new Set(preservedMcpHarnesses(config.exclusions?.mcp));
   if (change !== undefined) {
     if ("skill" in change) {
       if (!keptLocalSkillName.test(change.skill)) return yield* Effect.fail(invalid("local.jsonc", "Invalid skill name: use lowercase letters, digits and hyphens, starting with a letter or digit."));
@@ -301,10 +288,15 @@ export const localPreservation = Effect.fn("Authoring.localPreservation")(functi
       }));
       if (!shared) return yield* Effect.fail(invalid("local.jsonc", 'Keeping skills local requires local.appendLocal to include "skills" on the Source first.'));
       excludeSkills = change.action === "add" ? [...new Set([...excludeSkills, change.skill])].sort() : excludeSkills.filter((name) => name !== change.skill);
-    } else preserveMcp = change.preserveMcp;
+    } else {
+      for (const id of change.harnesses ?? TARGET_IDS) {
+        if (change.preserveMcp) preserved.add(id);
+        else preserved.delete(id);
+      }
+    }
     yield* editAuthoringConfig(target, item.digest, "skill" in change
-      ? [{ path: ["excludeSkills"], value: excludeSkills }]
-      : [{ path: ["preserveMcp"], value: preserveMcp }]);
+      ? [{ path: ["exclusions", "skills"], value: excludeSkills }]
+      : [{ path: ["exclusions", "mcp"], value: preservedMcpConfig(preserved) }]);
   }
-  return { excludeSkills, preserveMcp };
+  return { excludeSkills, preserveMcp: preserved.size === TARGET_IDS.length, preservedMcpHarnesses: [...preserved].sort() };
 });

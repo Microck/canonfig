@@ -18,7 +18,8 @@ const failure = (path: string, message: string) => new CanonicalFolderError({ pa
 
 /** An existing managed item is drift, never a newly installed item to adopt. */
 const wasManaged = (candidate: ImportCandidate, records: ReadonlyArray<AppliedResourceRecord>, loaded: LoadedFolder): boolean => {
-  if (candidate.category === "mcp") return loaded.model.mcp.some(([name]) => name === candidate.name);
+  if (candidate.category === "mcp") return loaded.model.mcp.some(([name]) => name === candidate.name)
+    || records.some((record) => record.target === candidate.path && record.ownership === "ConfigKeys" && record.mcpNames?.includes(candidate.name));
   return records.some((record) => {
     if (candidate.path === record.target) return record.ownership !== "DirectoryEntries";
     if (record.ownership !== "DirectoryEntries") return false;
@@ -52,20 +53,21 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
   // A machine's excludeSkills and preserveMcp keep those items native on purpose, so Shield leaves them where they are
   // rather than moving them into the folder and deleting the native copy.
   const keptLocal = (candidate: ImportCandidate) => (candidate.category === "skills" && loaded.local.excludeSkills.includes(candidate.name))
-    || (candidate.category === "mcp" && loaded.local.preserveMcp);
+    || (candidate.category === "mcp" && candidate.harnesses.some((id) => loaded.local.preserveMcp.has(id)));
+  const warnings = [...native.warnings, ...scan.skipped.map((entry) => `${entry.path}: ${entry.reason}`)];
   const candidates = [...new Map(scan.candidates.filter((candidate) =>
     !native.roots.some((root) => candidate.path === root || candidate.path.startsWith(root + sep))
     && (!wasManaged(candidate, input.applied, loaded) || input.installer)
     && !keptLocal(candidate)
     && input.unchanged?.has(candidate.digest) !== true)
     .map((candidate) => [`${candidate.path}\0${candidate.name}`, candidate])).values()];
-  if (candidates.length === 0 && native.installs.length === 0) return { imported: [], digests: [], warnings: scan.skipped.map((entry) => `${entry.path}: ${entry.reason}`) };
+  if (candidates.length === 0 && native.installs.length === 0) return { imported: [], digests: [], warnings };
   const items = yield* readAuthoringItems(target);
   const changes = new Map<string, AuthoringChange>();
   const sources: Array<ImportCandidate> = [];
   const plugins: Array<{ install: typeof native.installs[number]; digest: string; target: string }> = [];
   for (const install of native.installs) {
-    const admission = yield* Effect.tryPromise({ try: () => nativeInstallChange(install, context.platform), catch: (error) => failure(install.path, String(error)) });
+    const admission = yield* Effect.tryPromise({ try: () => nativeInstallChange(install, context.platform, "move"), catch: (error) => failure(install.path, String(error)) });
     const previous = changes.get(admission.change.path) ?? items.find((item) => item.path === admission.change.path);
     if (previous !== undefined) {
       const priorDigest = yield* Effect.try({
@@ -92,7 +94,7 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
       const key = formatConfigPath(["mcp", candidate.name]);
       const previous = getConfigPath(parseConfigDocument("json", config), key);
       const server = Schema.decodeUnknownSync(Schema.MutableJson)(content.server);
-      if (previous !== undefined && JSON.stringify(previous) !== JSON.stringify(server)) return yield* failure(configPath, `${candidate.name} collides with an existing MCP entry; review it and choose a Local Overlay or a different name`);
+      if (previous !== undefined && JSON.stringify(previous) !== JSON.stringify(server)) return yield* failure(configPath, `${candidate.name} collides with an existing MCP entry; review it or choose a different name`);
       config = editConfigText("json", config, { sets: [{ path: key, value: server }] });
     } else {
       const files = content.kind === "tree" ? content.files.map((file) => ({ ...file, path: `${candidate.target}/${file.path}` }))
@@ -119,7 +121,7 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
   for (const plugin of plugins) {
     yield* Effect.tryPromise({
       try: async () => {
-        const current = await nativeInstallChange(plugin.install, context.platform);
+        const current = await nativeInstallChange(plugin.install, context.platform, "move");
         if (current.digest !== plugin.digest) throw new Error("native package changed after admission");
       }, catch: (error) => failure(plugin.install.path, `canonical copy saved, but native cleanup refused: ${String(error)}`),
     });
@@ -132,7 +134,7 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
       }), catch: (error) => failure(disable.path, String(error)) });
       if (text !== undefined) {
         const updated = editConfigText(disable.format, text, { sets: [{ path: disable.key, value: false }] });
-        yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: disable.path }), anchor: yield* machine.normalizePath({ path: context.home }), content: new TextEncoder().encode(updated), mode: 0o600 });
+        yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: disable.path }), content: new TextEncoder().encode(updated), mode: 0o600 });
       }
     }
     yield* Effect.tryPromise({ try: () => rm(plugin.install.path, { recursive: true }), catch: (error) => failure(plugin.install.path, `canonical copy saved, native cleanup failed: ${String(error)}`) });
@@ -162,11 +164,10 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
   }
   // A receipt contains only paths and hashes, never native configuration or credential bytes.
   const receipt = { at: new Date().toISOString(), scope: target.scope, items: [...sources.map(({ path, target, digest }) => ({ path, target, digest })), ...plugins.map(({ install, target, digest }) => ({ path: install.path, target, digest }))] };
-  const root = yield* machine.normalizePath({ path: target.folder });
   const directory = yield* machine.normalizePath({ path: join(target.folder, ".shield") });
   yield* machine.ensureDirectory({ path: directory, mode: 0o700 });
   const path = yield* machine.normalizePath({ path: join(directory.absolute, "last-ingestion.json") });
-  yield* machine.atomicWrite({ path, anchor: root, content: new TextEncoder().encode(JSON.stringify(receipt, null, 2) + "\n"), mode: 0o600 });
+  yield* machine.atomicWrite({ path, content: new TextEncoder().encode(JSON.stringify(receipt, null, 2) + "\n"), mode: 0o600 });
   // Installer staging homes are logged once by `shield install` with the installer's kind; this logs what sync found.
   if (input.installer !== true) {
     const at = receipt.at;
@@ -183,6 +184,6 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
      * Files and folders are removed after admission, so a later install that recreates one is admitted again.
      */
     digests: sources.filter((entry) => entry.category === "mcp").map((entry) => entry.digest),
-    warnings: scan.skipped.map((entry) => `${entry.path}: ${entry.reason}`),
+    warnings,
   };
 });

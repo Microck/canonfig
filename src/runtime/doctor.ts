@@ -5,12 +5,16 @@ import { request as httpsRequest } from "node:https";
 import { connect as tlsConnect } from "node:tls";
 import { dirname, join } from "node:path";
 
-import { Effect, Option, Redacted, Ref, Schema } from "effect";
+import { Effect, Option, Predicate, Redacted, Ref, Schema } from "effect";
 
-import { installerMethods } from "../domain/installer-binding.ts";
+import { installerMethods } from "../domain/installer-method.ts";
 import { harnessReport } from "../projection/detect.ts";
+import { CanonicalFolderError, readMcpDiagnosticInput } from "../projection/folder.ts";
+import { diagnoseMcpConfiguration } from "../projection/mcp-diagnostics.ts";
+import { TARGET_IDS } from "../projection/model.ts";
+import { checkInstalledHarnessMcp, MCP_MAXIMUM_STARTUP_MILLISECONDS, MCP_STARTUP_TIMEOUT_MILLISECONDS, type McpCheckResult } from "./mcp-check.ts";
 import { rootContext } from "../projection/plan.ts";
-import { resolveInstallerInvocation } from "../synchronization/installer-bindings.ts";
+import { resolveInstallerInvocation } from "../synchronization/tool-installer.ts";
 import { programVersion } from "../cli/help.ts";
 import { shieldStatus } from "../cli/shield.ts";
 import {
@@ -22,6 +26,9 @@ import { canonfigVersionHeader } from "../enrollment/version-handshake.ts";
 import { credentialReadiness, proveCredentialStorage, scheduledDefinitionReadiness } from "./readiness.ts";
 import type { ScheduleFireEvidence } from "./readiness.ts";
 import { AgentPolicy } from "../domain/identity.ts";
+import {
+  type DoctorSourceReport, failingDetailPrefix, machineHealthKeyLimit, machineHealthTextLimit, type MachineHealthProbe, type MachineHealthReport, warningDetailPrefix,
+} from "../domain/fleet-update.ts";
 import type { CliFailureCategory } from "../cli/exit-codes.ts";
 import {
   CertificateFingerprint,
@@ -32,7 +39,7 @@ import {
   type MachineStateError,
 } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import { ScheduleManager } from "../schedule/schedule-manager.service.ts";
+import { makeScheduleManager, type ScheduleManagerService } from "../schedule/schedule-manager.ts";
 import {
   type SyncSchedule,
   unmanagedScheduleDetail,
@@ -52,6 +59,8 @@ export const doctorProbeNames = [
   "agent-adapter",
   "harnesses",
   "shield",
+  "mcp",
+  "mcp-config",
   "tailscale",
 ] as const;
 
@@ -72,7 +81,54 @@ export interface DoctorReport {
   readonly noInput: boolean;
   readonly timeoutMilliseconds: number;
   readonly probes: ReadonlyArray<DoctorProbe>;
+  /**
+   * Where the Source's Machines view gets this report: sent by an enrolled
+   * Follower, recorded locally by a Source, or why sending failed.
+   */
+  readonly sourceReport?: DoctorSourceReport | undefined;
 }
+
+const clip = (text: string): string =>
+  text.length <= machineHealthTextLimit ? text : `${text.slice(0, machineHealthTextLimit - 1)}…`;
+
+/**
+ * Leaves room under the Source's 64 KiB request limit (source-server.ts) for
+ * the HTTP framing; clipping each field alone does not bound a machine with
+ * many MCP servers.
+ */
+const machineHealthByteBudget = 48 * 1024;
+const serializedBytes = (report: MachineHealthReport): number => Buffer.byteLength(JSON.stringify(report));
+
+/**
+ * The report as the Source stores it, with text clipped to the wire limits.
+ * When it is still too large, passing detail lines go first, then every
+ * detail line; the messages still name what failed.
+ */
+export const machineHealthOf = (report: DoctorReport): MachineHealthReport => {
+  const full: MachineHealthReport = {
+    recordedAt: new Date().toISOString(),
+    version: buildIdentity.packageVersion,
+    status: report.status,
+    probes: report.probes.map((probe) => {
+      const health: MachineHealthProbe = { name: probe.name, status: probe.status, message: clip(probe.message) };
+      if (probe.details === undefined) return health;
+      const details = Object.fromEntries(Object.entries(probe.details).map(([key, value]) =>
+        [key.slice(0, machineHealthKeyLimit), Predicate.isString(value) ? clip(value) : value]));
+      return { ...health, details };
+    }),
+  };
+  if (serializedBytes(full) <= machineHealthByteBudget) return full;
+  const failingOnly: MachineHealthReport = {
+    ...full,
+    probes: full.probes.map((probe) => probe.details === undefined ? probe : {
+      ...probe,
+      details: Object.fromEntries(Object.entries(probe.details).filter(([, value]) =>
+        Predicate.isString(value) && (value.startsWith(failingDetailPrefix) || value.startsWith(warningDetailPrefix)))),
+    }),
+  };
+  if (serializedBytes(failingOnly) <= machineHealthByteBudget) return failingOnly;
+  return { ...full, probes: full.probes.map(({ details: _details, ...probe }) => probe) };
+};
 
 export interface DoctorSourceConfiguration {
   readonly endpoint: string;
@@ -113,14 +169,20 @@ export interface DoctorInput {
   readonly fires?: ReadonlyArray<ScheduleFireEvidence> | undefined;
   readonly source?: DoctorSourceConfiguration | undefined;
   /**
-   * The managed tunnel, when the configured Source endpoint is reached through
-   * it. A transport failure of the source probe is then reported as the
-   * tunnel outage, with the command that restarts it.
+   * The on-demand SSH tunnel, when the configured Source endpoint is reached
+   * through it. If opening the ephemeral tunnel failed before probing the
+   * Source, `tunnelError` carries that diagnostic.
    */
   readonly tunnel?: TunnelStatusReport | undefined;
+  readonly tunnelError?: string | undefined;
   readonly agent?: DoctorAgentConfiguration | undefined;
   /** The environment harness roots resolve from. */
   readonly environment: (name: string) => string | undefined;
+  /**
+   * The environment and folder harnesses would start MCP servers with. The mcp
+   * probe starts real processes, so it runs only when the caller supplies this.
+   */
+  readonly mcpLaunch?: { readonly environment: NodeJS.ProcessEnv; readonly cwd: string } | undefined;
 }
 
 const pass = (
@@ -271,9 +333,9 @@ const credentialProbe = (
 ): Effect.Effect<DoctorProbe, MachineStateError> =>
   machine.credentialCapability().pipe(
     Effect.flatMap((found) =>
-      found.kind === "secure-noninteractive" && found.verification === "provider-presence"
+      found.kind === "local-file"
         ? proveCredentialStorage(machine).pipe(
-          Effect.as(credentialReadiness({ ...found, verification: "session-probe" })),
+          Effect.as(credentialReadiness(found)),
           Effect.catch((reason) => Effect.succeed(credentialReadiness(found, reason))),
         )
         : Effect.succeed(credentialReadiness(found))
@@ -402,29 +464,29 @@ const sourceProbe = (
 };
 
 /**
- * The source probe, told what the managed tunnel carrying it is doing. An
- * unreachable Source behind a down tunnel is the tunnel's outage, and the
- * operator needs `canonfig tunnel start`, not a hunt for a network fault.
+ * Annotate the source probe when traffic is routed through an on-demand SSH
+ * tunnel, or surface an ephemeral tunnel launch failure directly.
  */
 const withTunnelEvidence = (
   probe: DoctorProbe,
   tunnel: TunnelStatusReport | undefined,
+  tunnelError: string | undefined,
 ): DoctorProbe => {
-  if (tunnel === undefined || tunnel.lifecycle === "not-configured") return probe;
-  const details = { ...probe.details, tunnel: tunnel.lifecycle };
-  if (probe.status !== "fail" || probe.category !== "transport" || tunnel.lifecycle === "running") {
-    return { ...probe, details };
+  if (tunnel === undefined || !tunnel.configured) return probe;
+  const details = { ...probe.details, tunnel: tunnel.mode };
+  if (tunnelError !== undefined) {
+    return failed(
+      "source",
+      "transport",
+      `configured source is unreachable because opening the on-demand SSH tunnel failed: ${tunnelError}`,
+      details,
+    );
   }
-  return failed(
-    "source",
-    "transport",
-    `configured source is unreachable because the managed tunnel ${tunnel.endpoint ?? ""} is ${tunnel.lifecycle}: ${tunnel.detail}`,
-    { ...details, recovery: tunnel.recovery ?? "canonfig tunnel start" },
-  );
+  return { ...probe, details };
 };
 
 export const schedulerProbe = (
-  schedules: Pick<ScheduleManager["Service"], "status">,
+  schedules: Pick<ScheduleManagerService, "status">,
   input: Pick<DoctorInput, "schedule" | "unscheduledDetail" | "fires">,
 ): Effect.Effect<DoctorProbe, object> => {
   if (input.schedule === undefined) {
@@ -584,24 +646,105 @@ const shieldProbe = (statePath: string, machine: MachineState["Service"]) =>
     return pass("shield", status.note, details);
   });
 
+// A failing line starts with `failingDetailPrefix` (src/domain/fleet-update.ts), which the GUI relies on.
+const mcpLine = (result: McpCheckResult): string =>
+  [result.status, result.harnesses.join(","), result.detail, ...result.milliseconds === undefined ? [] : [`${result.milliseconds} ms`]].join(" · ");
+
+/**
+ * Launches every MCP server the installed harnesses are configured to start,
+ * the way they start them, and requires initialize and tools/list to answer.
+ * Each server gets at least Codex's default startup budget, because a doctor
+ * timeout shorter than the harness's would report healthy servers as failing.
+ */
+const mcpProbe = (input: DoctorInput, perServerMilliseconds: number) =>
+  Effect.gen(function*() {
+    if (input.mcpLaunch === undefined) return skipped("mcp", "MCP servers are checked only by canonfig doctor and the GUI health check");
+    const results = yield* checkInstalledHarnessMcp({
+      context: yield* rootContext(input.environment),
+      folder: dirname(input.statePath),
+      environment: input.mcpLaunch.environment,
+      cwd: input.mcpLaunch.cwd,
+      timeoutMilliseconds: perServerMilliseconds,
+    });
+    if (results.length === 0) return skipped("mcp", "no installed harness declares an MCP server");
+    // A name declared differently by several harnesses gets one row per launch, keyed by its harnesses.
+    const nameCounts = new Map<string, number>();
+    for (const result of results) nameCounts.set(result.name, (nameCounts.get(result.name) ?? 0) + 1);
+    const label = (result: McpCheckResult) =>
+      (nameCounts.get(result.name) ?? 0) > 1 ? `${result.name} (${result.harnesses.join(",")})` : result.name;
+    const details = Object.fromEntries(
+      [...results].sort((left, right) => left.name.localeCompare(right.name)).map((result) => [label(result), mcpLine(result)]),
+    );
+    const failing = results.filter((result) => result.status === "fail");
+    const unchecked = results.filter((result) => result.status === "skipped");
+    const answered = results.length - failing.length - unchecked.length;
+    if (failing.length > 0) {
+      const names = failing.map((result) => `${result.name} (${result.harnesses.join(",")})`).join(", ");
+      return failed("mcp", "verification-or-apply-failure", `${failing.length} of ${results.length} MCP server(s) failed to start or answer: ${names}`, details);
+    }
+    const message = `${answered} MCP server(s) started and listed their tools`;
+    return unchecked.length > 0
+      ? { name: "mcp" as const, status: "warning" as const, message: `${message}; ${unchecked.length} not checked`, details }
+      : pass("mcp", message, details);
+  });
+
+/**
+ * Checks MCP configuration in `canonfig.jsonc` and `local/local.jsonc` for
+ * active `preserveMcp` locks, stale or wrong-OS overlays, dropped `fromSecret`
+ * bindings, plaintext tokens, and missing stdio MCP binaries. Always
+ * non-blocking (`warning` severity).
+ */
+const mcpConfigProbe = (
+  statePath: string,
+  environment: (name: string) => string | undefined,
+) =>
+  Effect.gen(function*() {
+    const folder = dirname(statePath);
+    const input = yield* Effect.tryPromise({
+      try: () => readMcpDiagnosticInput(folder),
+      catch: (error) => error instanceof CanonicalFolderError
+        ? error
+        : new CanonicalFolderError({ path: folder, message: String(error) }),
+    });
+    if (input === undefined) {
+      return skipped("mcp-config", `${join(folder, "canonfig.jsonc")} does not exist yet`);
+    }
+    const diagnostics = yield* diagnoseMcpConfiguration(input, yield* rootContext(environment));
+    if (diagnostics.length === 0) {
+      return pass("mcp-config", "no MCP overlay, preservation, or command issues found", { warnings: 0 });
+    }
+    // Use neutral detail keys (`warning.1`, ...) so JSON output redaction for
+    // secret-named keys never obscures MCP_OVERLAY_*_SECRET warning messages.
+    const details = Object.fromEntries(
+      diagnostics.map((diagnostic, position) => [
+        `warning.${position + 1}`,
+        `${warningDetailPrefix}[${diagnostic.code}] ${diagnostic.message}`,
+      ]),
+    );
+    const codes = [...new Set(diagnostics.map((diagnostic) => diagnostic.code))];
+    const message = `${diagnostics.length} MCP configuration warning${diagnostics.length === 1 ? "" : "s"} (${codes.join(", ")})`;
+    return { name: "mcp-config" as const, status: "warning" as const, message, details };
+  });
+
 export const runDoctorProbes = Effect.fn("runDoctorProbes")(function*(
   input: DoctorInput,
 ): Effect.fn.Return<
   DoctorReport,
   never,
-  MachineState | ScheduleManager | StateRepository
+  MachineState | StateRepository
 > {
   const machine = yield* MachineState;
-  const schedules = yield* ScheduleManager;
+  const schedules = yield* makeScheduleManager();
   const repository = yield* StateRepository;
   const timeout = input.timeoutMilliseconds;
+  const mcpPerServerMilliseconds = Math.max(timeout, MCP_STARTUP_TIMEOUT_MILLISECONDS);
   const sourceStage = yield* Ref.make<SourceProbeStage>("not-started");
   const sourceTimedOut = Effect.map(Ref.get(sourceStage), (stage) =>
     stage === "loading-credential"
       ? failed(
         "source",
         "human-action-required",
-        `this machine's credential store did not return the follower credential within ${timeout} ms, so no Source request was made; a locked keyring or Keychain may be waiting for an unlock prompt that this session cannot show`,
+        `this machine's private credential store did not return the follower credential within ${timeout} ms, so no Source request was made`,
         { timeoutMilliseconds: timeout, stage: "credential-load" },
       )
       : failed("source", "transport", "source probe timed out", { timeoutMilliseconds: timeout })
@@ -633,15 +776,23 @@ export const runDoctorProbes = Effect.fn("runDoctorProbes")(function*(
         ),
       "human-action-required",
     ),
-    isolated(
-      "source",
-      timeout,
-      sourceProbe(machine, input.source, sourceStage),
-      (error) =>
-        failed("source", categoryForSourceError(error), sourceFailureMessage(error)),
-      "transport",
-      sourceTimedOut,
-    ).pipe(Effect.map((probe) => withTunnelEvidence(probe, input.tunnel))),
+    (input.tunnelError !== undefined
+      ? Effect.succeed(
+        withTunnelEvidence(
+          failed("source", "transport", input.tunnelError),
+          input.tunnel,
+          input.tunnelError,
+        ),
+      )
+      : isolated(
+        "source",
+        timeout,
+        sourceProbe(machine, input.source, sourceStage),
+        (error) =>
+          failed("source", categoryForSourceError(error), sourceFailureMessage(error)),
+        "transport",
+        sourceTimedOut,
+      ).pipe(Effect.map((probe) => withTunnelEvidence(probe, input.tunnel, undefined)))),
     isolated(
       "scheduler",
       timeout,
@@ -674,6 +825,25 @@ export const runDoctorProbes = Effect.fn("runDoctorProbes")(function*(
     isolated(
       "shield", timeout, shieldProbe(input.statePath, machine),
       (error) => failed("shield", "usage-or-configuration", `Shield status could not be read: ${error.message}`),
+      "internal",
+    ),
+    isolated(
+      "mcp",
+      // The probe bounds each server and checks one harness at a time, so this
+      // only guards against a hang outside them.
+      // Entry budgets may exceed the default but are capped, so this bounds a harness's slowest server.
+      // Each harness batch may also spend up to 2 s closing HTTP sessions.
+      (Math.max(mcpPerServerMilliseconds, MCP_MAXIMUM_STARTUP_MILLISECONDS) + 2_000) * TARGET_IDS.length + 5_000,
+      mcpProbe(input, mcpPerServerMilliseconds),
+      () => failed("mcp", "internal", "MCP server check failed"),
+      "verification-or-apply-failure",
+    ),
+    isolated(
+      "mcp-config",
+      timeout,
+      mcpConfigProbe(input.statePath, input.environment),
+      (error) =>
+        failed("mcp-config", "usage-or-configuration", `MCP configuration could not be read: ${error.message}`),
       "internal",
     ),
     isolated("tailscale", timeout, detectTailnet().pipe(Effect.map((report): DoctorProbe => ({

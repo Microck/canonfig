@@ -43,7 +43,7 @@ export const addNativePlugin = Effect.fn("Shield.addNativePlugin")(function*(inp
 }) {
   const platform = (yield* (yield* MachineState).userDirectories()).home.platform;
   const { change, digest } = yield* Effect.tryPromise({
-    try: () => nativeInstallChange({ path: resolve(input.directory), harness: input.harness, entry: input.entry }, platform),
+    try: () => nativeInstallChange({ path: resolve(input.directory), harness: input.harness, entry: input.entry }, platform, "copy"),
     catch: (error) => failure(input.directory, String(error)),
   });
   const existing = yield* readAuthoringItem(input.target, change.path);

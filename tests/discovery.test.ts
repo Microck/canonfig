@@ -11,8 +11,6 @@ import {
   DiscoveryParseError,
   InvalidDiscoveryInputError,
 } from "../src/profile/profile-catalog.errors.ts";
-import { ProfileCatalogLive } from "../src/profile/profile-catalog.layer.ts";
-import { ProfileCatalog } from "../src/profile/profile-catalog.service.ts";
 
 describe("profile discovery", () => {
   let directory = "";
@@ -684,18 +682,13 @@ describe("profile discovery", () => {
     ]);
   });
 
-  it("scans the Canonical Folder through the ProfileCatalog layer without writing", async () => {
+  it("scans the Canonical Folder without writing", async () => {
     const folder = join(directory, ".canonfig");
     await mkdir(join(folder, "skills", "search"), { recursive: true });
     const config = "// my folder\n{\n  \"version\": 1,\n  \"harnesses\": [] // none yet\n}\n";
     await writeFile(join(folder, "canonfig.jsonc"), config);
     await writeFile(join(folder, "skills", "search", "SKILL.md"), "---\nname: search\ndescription: Search\n---\n```sh\nrg --version\n```\n");
-    const result = await Effect.runPromise(
-      Effect.gen(function*() {
-        const catalog = yield* ProfileCatalog;
-        return yield* catalog.scan({ folder, write: false, path: fixtureBin });
-      }).pipe(Effect.provide(ProfileCatalogLive)),
-    );
+    const result = await Effect.runPromise(scanFolder({ folder, write: false, path: fixtureBin }));
 
     expect(result.tools.map((tool) => tool.id)).toEqual(["rg"]);
     expect(result.scannedPaths).toEqual([join(folder, "canonfig.jsonc"), join(folder, "skills", "search", "SKILL.md")]);
@@ -723,6 +716,20 @@ describe("profile discovery", () => {
     const second = await scan();
     expect(second).toMatchObject({ written: [], declared: ["ruff"] });
     expect(await readFile(join(folder, "canonfig.jsonc"), "utf8")).toBe(written);
+  });
+
+  it("refuses reviewed acceptance after the authored configuration changes", async () => {
+    const folder = join(directory, ".canonfig");
+    await mkdir(folder);
+    const configPath = join(folder, "canonfig.jsonc");
+    await writeFile(configPath, '{"version":1,"harnesses":[]}');
+    await writeFile(join(folder, "AGENTS.md"), "```sh\nuv tool install ruff==0.6.9\n```\n");
+    const reviewed = await Effect.runPromise(scanFolder({ folder, write: false, path: fixtureBin }));
+    const changed = '// A new author edit\n{"version":1,"harnesses":[]}';
+    await writeFile(configPath, changed);
+    const failure = await Effect.runPromise(scanFolder({ folder, write: true, path: fixtureBin, reviewDigest: reviewed.reviewDigest }).pipe(Effect.flip));
+    expect(failure).toBeInstanceOf(InvalidDiscoveryInputError);
+    expect(await readFile(configPath, "utf8")).toBe(changed);
   });
 
   it("reports typed input and parse errors", async () => {

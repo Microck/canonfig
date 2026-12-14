@@ -12,7 +12,8 @@ import { adapterFor } from "../projection/adapters/index.ts";
 import { editAuthoringConfig, readAuthoringItem, writeAuthoringItems, type AuthoringTarget } from "../projection/authoring.ts";
 import { CanonicalFolderError, decodeLocalConfig, loadCanonicalFolder } from "../projection/folder.ts";
 import { NativePluginManifest, NATIVE_PLUGIN_HARNESSES, nativePluginDigest } from "../projection/native-plugin.ts";
-import { parseSurfaceResourceId, rootContext } from "../projection/plan.ts";
+import { parseSurfaceResourceId } from "../domain/brand.ts";
+import { rootContext } from "../projection/plan.ts";
 import { TARGET_IDS } from "../projection/model.ts";
 import { ingestShield } from "../projection/shield-ingest.ts";
 import { addNativePlugin, installerKind, redirectInstaller, shieldLaunch } from "../projection/shield-install.ts";
@@ -79,7 +80,7 @@ export const shieldStatus = Effect.fn("Shield.status")(function*(statePath: stri
     scope: configuration === undefined ? "canonical" as const : "local" as const,
     destination: configuration === undefined ? folder : join(folder, "local"),
     projected,
-    excludedPlugins: policy.excludePlugins ?? [],
+    excludedPlugins: policy.exclusions?.plugins ?? [],
     note: "Hooks apply after sync and client reload. Hard protection applies only to shield run. Mixed config files stay writable for native authentication." };
 });
 
@@ -108,9 +109,9 @@ export const runShield = Effect.fn("Shield.command")(function*(statePath: string
     const current = yield* readAuthoringItem(local, "local.jsonc");
     const path = join(folder, "local", "local.jsonc");
     const text = current.files[0] === undefined ? "{}" : new TextDecoder().decode(current.files[0].content);
-    const excluded = (yield* Effect.try({ try: () => decodeLocalConfig(path, text), catch: (error) => new CanonicalFolderError({ path, message: String(error) }) })).excludePlugins ?? [];
+    const excluded = (yield* Effect.try({ try: () => decodeLocalConfig(path, text), catch: (error) => new CanonicalFolderError({ path, message: String(error) }) })).exclusions?.plugins ?? [];
     const exclusions = input.action === "exclude" ? [...new Set([...excluded, input.id])] : excluded.filter((id) => id !== input.id);
-    yield* editAuthoringConfig(local, current.digest, [{ path: ["excludePlugins"], value: exclusions }]);
+    yield* editAuthoringConfig(local, current.digest, [{ path: ["exclusions", "plugins"], value: exclusions }]);
     return { excludedPlugins: exclusions, next: "canonfig sync --apply" };
   }
   if (input.action === "review") {

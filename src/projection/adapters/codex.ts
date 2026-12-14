@@ -4,6 +4,7 @@ import { stringify as stringifyToml } from "smol-toml";
 import type { ConfigValue } from "../../domain/resource.ts";
 import type { Diagnostic, HarnessAdapter, SurfaceContent } from "../harness.ts";
 import type { AgentDocument, McpServer, SecretValue } from "../model.ts";
+import { usesSharedSecret } from "../mcp-launcher.ts";
 import {
   claudeStyleHooks,
   CODEX_EVENTS,
@@ -15,7 +16,6 @@ import {
   mcpTable,
   nativeHooks,
   under,
-  unsupportedFeatures,
   VERIFIED_AT,
 } from "./shared.ts";
 
@@ -31,7 +31,8 @@ function splitSecrets(values: Readonly<Record<string, SecretValue>>): SplitSecre
   const references: Array<[string, string]> = [];
   for (const [key, value] of Object.entries(values)) {
     if (Predicate.isString(value)) literal.push([key, value]);
-    else references.push([key, value.fromEnv]);
+    else if ("fromEnv" in value) references.push([key, value.fromEnv]);
+    else throw new Error("Shared secrets must use the Canonfig MCP launcher");
   }
   return { literal, references };
 }
@@ -65,6 +66,7 @@ function codexMcpServer(server: McpServer): ConfigTable {
 function codexMcpDiagnostics(servers: ReadonlyArray<readonly [string, McpServer]>): Array<Diagnostic> {
   const diagnostics = mcpGapDiagnostics("codex", servers, ["timeoutMs"]);
   for (const [name, server] of servers) {
+    if (usesSharedSecret(server)) continue;
     if (server.transport === "sse") {
       diagnostics.push({
         level: "warning", code: "MCP_TRANSPORT_UNSUPPORTED", harness: "codex",
@@ -73,7 +75,7 @@ function codexMcpDiagnostics(servers: ReadonlyArray<readonly [string, McpServer]
     }
     if (server.transport !== "stdio") continue;
     for (const [key, value] of Object.entries(server.env)) {
-      if (Predicate.isString(value) || value.fromEnv === key) continue;
+      if (Predicate.isString(value) || "fromSecret" in value || value.fromEnv === key) continue;
       diagnostics.push({
         level: "warning", code: "MCP_ENV_RENAME_UNSUPPORTED", harness: "codex",
         message: `Codex forwards environment variables only under their own name, so ${value.fromEnv} cannot become ${key} for MCP server ${name}; the binding was omitted.`,
@@ -97,6 +99,7 @@ export const codexAdapter: HarnessAdapter = {
     name: "OpenAI Codex",
     executables: ["codex"],
     docs: [
+      "https://learn.chatgpt.com/docs/custom-prompts",
       "https://developers.openai.com/codex/guides/agents-md",
       "https://developers.openai.com/codex/config-reference",
       "https://developers.openai.com/codex/skills",
@@ -107,9 +110,10 @@ export const codexAdapter: HarnessAdapter = {
     verifiedAt: VERIFIED_AT,
     capabilities: {
       instructions: "native", rules: "translated", skills: "portable", mcp: "native",
-      hooks: "native", agents: "native", commands: "unsupported",
+      hooks: "native", agents: "native", commands: "translated",
     },
     notes: [
+      "Commands become Agent Skills in the harness's skill directory.",
       "Rules are linked from ~/.codex/AGENTS.md; ~/.codex/rules/ holds the execution policy Codex writes.",
       "Skills go to the shared ~/.agents/skills/.",
     ],
@@ -139,9 +143,7 @@ export const codexAdapter: HarnessAdapter = {
   },
   project(model, _layout, runtime) {
     const contents: Array<SurfaceContent> = [];
-    const diagnostics = unsupportedFeatures("codex", model, [
-      ["commands", "Codex has no global slash-command directory."],
-    ]);
+    const diagnostics: Array<Diagnostic> = [];
 
     const instructions = instructionsText(model, true);
     if (instructions) contents.push({ kind: "file", surface: "instructions", content: instructions });

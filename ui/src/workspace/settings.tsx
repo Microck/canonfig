@@ -1,22 +1,23 @@
 // Settings shared by both machine roles where the feature exists on both.
-import { useEffect, useState } from "react";
-import { Check, Circle, HourglassMedium, Warning, WarningCircle, X } from "@/components/icons";
+import { useEffect, useRef, useState } from "react";
+import { Check, Circle, HourglassMedium, Warning, X } from "@/components/icons";
 import { cn, removeKeepingFocus } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { agentHarnessOriginProblem, isAgentModelToken, parseAgentSecretBinding } from "../../../src/domain/agent-harness-bounds";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { CliText, DitherProgress, Hint, Mono, StatusMark, Term } from "@/shared/shared";
-import { shq } from "@/shared/shell";
+import { CliText, DitherProgress, Hint, Mono, StatusMark } from "@/shared/shared";
 import { ErrorNotice } from "@/live/session";
 import { SetupJournal } from "@/onboarding/enrollment-controller";
-import { useWorkspace, type Workspace } from "./store";
-import type { InstallerChoice, SavedPolicy } from "./administration-types";
+import { sharedKey, useSharedState, useWorkspace, type Workspace } from "./store";
+import { CHECK_LABEL, type SavedPolicy } from "./administration-types";
 export type { SavedPolicy } from "./administration-types";
-import { Body, CommandBox, EmptyState, Field, ListHead, ListRow, PageHeader, SectionLabel, SettingRow, settingsGroup, useDialogReturnFocus, useLeaveGuard } from "./kit";
+import { Body, CommandBox, Field, PageHeader, SectionLabel, SettingRow, settingsGroup, useDialogReturnFocus, useLeaveGuard } from "./kit";
 import { focusPageHeading, workspaceHref } from "./routes";
 
 
@@ -43,6 +44,7 @@ function ConfirmDialog({
   body,
   confirm,
   onConfirm,
+  confirmVariant = "destructive",
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
@@ -50,6 +52,7 @@ function ConfirmDialog({
   body: React.ReactNode;
   confirm: string;
   onConfirm: () => void;
+  confirmVariant?: "destructive" | "primary";
 }) {
   // Cancel returns to the button that asked; confirming often removes it, so focus then goes to the page heading.
   const returnFocus = useDialogReturnFocus(focusPageHeading);
@@ -58,14 +61,14 @@ function ConfirmDialog({
       <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-md" {...returnFocus}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription className="text-base text-pretty">{body}</DialogDescription>
+          <DialogDescription asChild className="text-base text-pretty"><div>{body}</div></DialogDescription>
         </DialogHeader>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
           <Button
-            variant="destructive"
+            variant={confirmVariant}
             onClick={() => {
               onConfirm();
               onOpenChange(false);
@@ -120,8 +123,7 @@ export function ServiceView() {
               <span className={cn("inline-flex items-center gap-1.5 text-base", !report.linger && "text-warn")}>
                 <StatusMark kind={report.linger ? "ok" : "warn"} />
                 {report.linger ? "Also after you log out" : "Only while you're logged in"}
-                {service.lingerMarked && <Hint label="Keeps running">{"You marked linger as turned on when you resumed setup.\nCanonfig didn't check it."}</Hint>}
-                {!report.linger && admin.setup && <Hint label="Keeps running">{`Linger is off, so systemd stops the service when you log out. Canonfig never turns linger on.\nTo keep it running, run ${admin.setup.lingerCommand} yourself.`}</Hint>}
+                {!report.linger && admin.setup && <Hint label="Keeps running">Simulate setup to keep this demo service running after logout.</Hint>}
               </span>
             </SettingRow>}
           </div>
@@ -178,8 +180,14 @@ const MODES = [
 
 const MAX_EVIDENCE_BYTES = 1024 * 1024;
 const MODEL_EXAMPLE: Record<string, string> = { codex: "gpt-5-codex", claude: "opus" };
-/** Mirrors the CLI: one token, never starting with "-", so it can't become a second flag. */
-const MODEL_SHAPE = /^[^\s-]\S*$/u;
+const CAPABILITIES = [
+  { value: "elevation", label: "Elevation", consequence: "May request elevated privileges to change protected system state." },
+  { value: "login", label: "Login", consequence: "May establish an authenticated session." },
+  { value: "restart", label: "Restart", consequence: "May restart services or applications, interrupting their work." },
+  { value: "reboot", label: "Reboot", consequence: "May reboot this machine, interrupting all running work." },
+] as const;
+
+const boundLines = (text: string) => text.split("\n").map((line) => line.trim()).filter(Boolean);
 
 /** JSON preserves every argv entry, including empty strings and embedded quotes. */
 function splitArguments(text: string): string[] | null {
@@ -206,119 +214,413 @@ export function AgentPolicyView() {
   return <AgentPolicyForm saved={agent.data} />;
 }
 
+type SavedHarness = NonNullable<SavedPolicy["harness"]>;
+type HarnessKind = SavedHarness["kind"];
+type CapabilityValue = SavedHarness["capabilities"][number];
+
+interface AgentPolicyDraft {
+  mode: SavedPolicy["mode"] | null;
+  harness: HarnessKind | null;
+  model: string;
+  executable: string;
+  argsText: string;
+  paths: string[];
+  newPath: string;
+  maximumInputBytes: string;
+  originsText: string;
+  executablesText: string;
+  bindingsText: string;
+  capabilities: readonly CapabilityValue[];
+}
+
+function initialAgentPolicyDraft(saved: SavedPolicy | null): AgentPolicyDraft {
+  const initialHarness = saved?.harness ?? null;
+  return {
+    mode: saved?.mode ?? null,
+    harness: initialHarness?.kind ?? null,
+    model: initialHarness && initialHarness.kind !== "custom" ? initialHarness.model : "",
+    executable: initialHarness?.executable ?? "",
+    argsText: joinArguments(initialHarness?.kind === "custom" ? initialHarness.args : []),
+    paths: initialHarness?.paths ?? [],
+    newPath: "",
+    maximumInputBytes: String(initialHarness?.maximumInputBytes ?? 0),
+    originsText: (initialHarness?.origins ?? []).join("\n"),
+    executablesText: (initialHarness?.executables ?? []).join("\n"),
+    bindingsText: (initialHarness?.secretBindings ?? []).map(({ name, secret }) => `${name}=${secret}`).join("\n"),
+    capabilities: initialHarness?.capabilities ?? [],
+  };
+}
+
+function evaluateAgentPolicyDraft(
+  draft: AgentPolicyDraft,
+  baseline: AgentPolicyDraft,
+  initialHarness: SavedHarness | null,
+  tried: boolean,
+) {
+  const origins = boundLines(draft.originsText);
+  const executables = [...new Set(boundLines(draft.executablesText))];
+  let bindings: SavedHarness["secretBindings"] = [];
+  let bindingError: string | null = null;
+  try { bindings = boundLines(draft.bindingsText).map(parseAgentSecretBinding); }
+  catch { bindingError = "Use ENV_NAME=secret-name, one binding per line."; }
+  const originError = origins.map(agentHarnessOriginProblem).find((problem) => problem !== undefined);
+  const custom = draft.harness === "custom";
+  const off = draft.harness === null;
+  const args = splitArguments(draft.argsText);
+  const baselineArgs = initialHarness?.kind === "custom" ? initialHarness.args : [];
+  const dirty =
+    draft.mode !== baseline.mode
+    || draft.harness !== baseline.harness
+    || draft.model.trim() !== baseline.model
+    || draft.executable.trim() !== baseline.executable
+    || (custom && JSON.stringify(args) !== JSON.stringify(baselineArgs))
+    || draft.maximumInputBytes !== baseline.maximumInputBytes
+    || draft.paths.length !== baseline.paths.length
+    || draft.paths.some((path, index) => path !== baseline.paths[index]);
+  const boundsDirty =
+    draft.originsText !== baseline.originsText
+    || draft.executablesText !== baseline.executablesText
+    || draft.bindingsText !== baseline.bindingsText
+    || JSON.stringify(draft.capabilities) !== JSON.stringify(baseline.capabilities);
+  const bytes = Number(draft.maximumInputBytes);
+  const maxInvalid = !Number.isInteger(bytes) || bytes < 1 || bytes > MAX_EVIDENCE_BYTES;
+  const typedPath = draft.newPath.trim();
+  const pathPending = typedPath !== "";
+  const modelTyped = draft.model.trim();
+  const modelInvalid = !custom && modelTyped !== "" && !isAgentModelToken(modelTyped);
+  // A custom agent has no name Canonfig could look up on PATH, so it needs one.
+  const executableInvalid = custom && draft.executable.trim() === "";
+  const argsInvalid = custom && args === null;
+  const showErrors = tried && !off;
+  return {
+    origins, executables, bindings, originError, bindingError, custom, off, args, bytes, typedPath, pathPending,
+    hasChanges: dirty || boundsDirty || pathPending,
+    modelTyped, maxInvalid, modelInvalid, executableInvalid, argsInvalid,
+    maxError: showErrors && maxInvalid ? `Enter a whole number from 1 to ${MAX_EVIDENCE_BYTES.toLocaleString("en-US")} bytes.` : null,
+    modelError: showErrors && modelInvalid ? "Enter one model name with no spaces, like opus." : null,
+    executableError: showErrors && executableInvalid ? "Enter the command or full path of your agent." : null,
+    argsError: showErrors && argsInvalid ? "Enter a JSON array of strings, such as [\"run\", \"--plan\"]." : null,
+    pathError: showErrors && pathPending ? "Add this path or clear the field before saving." : null,
+  };
+}
+
+type EvaluatedAgentPolicy = ReturnType<typeof evaluateAgentPolicyDraft>;
+
+function buildNextSavedPolicy(
+  draft: AgentPolicyDraft,
+  evaluated: EvaluatedAgentPolicy,
+  initialHarness: SavedHarness | null,
+): SavedPolicy {
+  const harness = draft.harness;
+  return {
+    mode: draft.mode!,
+    harness: harness === null ? null : {
+      executable: draft.executable.trim(),
+      paths: draft.paths,
+      maximumInputBytes: evaluated.bytes,
+      origins: evaluated.origins,
+      executables: evaluated.executables,
+      secretBindings: evaluated.bindings,
+      capabilities: draft.capabilities,
+      executableAuthorizations: evaluated.executables.map((entry) =>
+        initialHarness?.executableAuthorizations.find(({ executable: savedExecutable }) => savedExecutable === entry)
+        ?? { executable: entry, behavior: "leaf" }
+      ),
+      environmentNames: initialHarness?.environmentNames ?? [],
+      argumentsDisclosed: initialHarness?.argumentsDisclosed ?? true,
+      ...(harness === "custom" ? { kind: "custom", args: evaluated.args ?? [] } : { kind: harness, model: evaluated.modelTyped }),
+    },
+  };
+}
+
+function AgentHarnessBoundsSection({
+  harness,
+  draft,
+  evaluated,
+  tried,
+  initialHarness,
+  harnessLabels,
+  busy,
+  onPatch,
+  onAddPath,
+}: {
+  harness: HarnessKind;
+  draft: AgentPolicyDraft;
+  evaluated: EvaluatedAgentPolicy;
+  tried: boolean;
+  initialHarness: SavedHarness | null;
+  harnessLabels: Record<string, string>;
+  busy: boolean;
+  onPatch: (patch: Partial<AgentPolicyDraft>) => void;
+  onAddPath: () => void;
+}) {
+  return (
+    <div className="mt-8 grid gap-4" inert={busy}>
+      <SectionLabel>Harness bounds</SectionLabel>
+      <div className={cn(settingsGroup, "max-sm:[&>div]:flex-col max-sm:[&>div]:items-start max-sm:[&>div]:gap-2")}>
+        <SettingRow title="Agent harness" htmlFor="ap-harness">
+          <Select value={harness} onValueChange={(value) => { if (value === "codex" || value === "claude" || value === "custom") onPatch({ harness: value }); }}>
+            <SelectTrigger id="ap-harness" className="w-40" data-tour="agent-harness">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {Object.entries(harnessLabels).map(([name, label]) => (
+                <SelectItem key={name} value={name}>{label}</SelectItem>
+              ))}
+              <SelectItem value="custom">Custom command</SelectItem>
+            </SelectContent>
+          </Select>
+        </SettingRow>
+        {evaluated.custom ? (
+          <>
+            <SettingRow title="Command" htmlFor="ap-exec" description="Your agent's executable, by name or full path." error={evaluated.executableError}>
+              <Input
+                id="ap-exec"
+                value={draft.executable}
+                onChange={(e) => onPatch({ executable: e.target.value })}
+                aria-invalid={!!evaluated.executableError}
+                aria-describedby={evaluated.executableError ? "ap-exec-note" : undefined}
+                placeholder="/usr/local/bin/my-agent"
+                autoComplete="off"
+                spellCheck={false}
+                className="h-[28px] w-64 font-mono text-sm"
+              />
+            </SettingRow>
+            <SettingRow
+              title="Arguments (JSON)"
+              htmlFor="ap-args"
+              description={
+                <>
+                  {initialHarness?.kind === "custom" && !initialHarness.argumentsDisclosed && " Stored arguments are hidden. Leave [] to keep them, or enter replacement arguments."}
+                  Enter a JSON array of arguments, passed without a shell. Include your agent's own plan or read-only flag.
+                  <Hint label="How a custom agent talks to Canonfig">
+                    Canonfig writes the task as JSON to the command's standard input and reads a proposal as JSON from its standard output.{"\n"}Anything else is refused, and every proposed action is still checked against the bounds on this page.
+                  </Hint>
+                </>
+              }
+              error={evaluated.argsError}
+            >
+              <Input
+                id="ap-args"
+                value={draft.argsText}
+                onChange={(e) => onPatch({ argsText: e.target.value })}
+                aria-invalid={!!evaluated.argsError}
+                aria-describedby={evaluated.argsError ? "ap-args-note" : undefined}
+                placeholder={'["run", "--plan", "--json"]'}
+                autoComplete="off"
+                spellCheck={false}
+                className="h-[28px] w-64 font-mono text-sm"
+              />
+            </SettingRow>
+          </>
+        ) : (
+          <>
+            <SettingRow title="Model" htmlFor="ap-model" description="Blank uses the agent's default." error={evaluated.modelError}>
+              <Input
+                id="ap-model"
+                value={draft.model}
+                onChange={(e) => onPatch({ model: e.target.value })}
+                aria-invalid={!!evaluated.modelError}
+                aria-describedby={evaluated.modelError ? "ap-model-note" : undefined}
+                placeholder={MODEL_EXAMPLE[harness]}
+                autoComplete="off"
+                spellCheck={false}
+                className="h-[28px] w-40 font-mono text-sm"
+              />
+            </SettingRow>
+            <SettingRow title="Executable" htmlFor="ap-exec" description={<>Blank runs <Mono>{harness}</Mono> from your PATH.</>}>
+              <Input
+                id="ap-exec"
+                value={draft.executable}
+                onChange={(e) => onPatch({ executable: e.target.value })}
+                placeholder={harness}
+                autoComplete="off"
+                spellCheck={false}
+                className="h-[28px] w-40 font-mono text-sm"
+              />
+            </SettingRow>
+          </>
+        )}
+        <SettingRow title="Max evidence per task" htmlFor="ap-max" error={evaluated.maxError}>
+          <Input
+            id="ap-max"
+            value={draft.maximumInputBytes}
+            onChange={(e) => onPatch({ maximumInputBytes: e.target.value.replace(/\D/g, "") })}
+            aria-invalid={!!evaluated.maxError}
+            aria-describedby={evaluated.maxError ? "ap-max-note" : undefined}
+            inputMode="numeric"
+            autoComplete="off"
+            className="h-[28px] w-20 font-mono text-sm tabular-nums"
+          />
+          <span className="text-sm text-muted-foreground">bytes</span>
+        </SettingRow>
+      </div>
+      <Field label="Writable paths" htmlFor="ap-path" hint="Everything else is read-only." error={evaluated.pathError}>
+        <div data-tour="agent-paths" className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-1">
+          {draft.paths.map((p) => (
+            <div key={p} title={p} className="flex h-8 items-center gap-2 rounded-md border border-border pr-1 pl-2.5">
+              <Mono className="min-w-0 truncate text-foreground">{p}</Mono>
+              <Button variant="ghost" size="icon-xs" className="ml-auto size-6 shrink-0 text-faint" data-remove="writable-paths" aria-label={`Remove ${p}`} onClick={(e) => removeKeepingFocus(e.currentTarget, () => onPatch({ paths: draft.paths.filter((x) => x !== p) }), "ap-path")}>
+                <X />
+              </Button>
+            </div>
+          ))}
+          <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); onAddPath(); }}>
+            <Input
+              id="ap-path"
+              value={draft.newPath}
+              onChange={(e) => onPatch({ newPath: e.target.value })}
+              aria-invalid={!!evaluated.pathError}
+              aria-describedby={evaluated.pathError ? "ap-path-note" : undefined}
+              placeholder="~/.cursor"
+              autoComplete="off"
+              spellCheck={false}
+              className="h-[28px] font-mono text-sm"
+            />
+            <Button type="submit" variant="outline" size="sm" disabled={!draft.newPath.trim()}>Add path</Button>
+          </form>
+        </div>
+      </Field>
+      <Field label="Allowed network origins" htmlFor="ap-origins" hint="One exact HTTPS origin per line, e.g. https://api.example.com." error={tried ? evaluated.originError : undefined}>
+        <Textarea id="ap-origins" value={draft.originsText} onChange={(event) => onPatch({ originsText: event.target.value })} autoComplete="off" spellCheck={false} aria-invalid={tried && !!evaluated.originError} className="font-mono text-sm" rows={3} />
+      </Field>
+      <AgentAdvancedBoundsSection draft={draft} initialHarness={initialHarness} tried={tried} bindingError={evaluated.bindingError} onPatch={onPatch} />
+    </div>
+  );
+}
+
+function AgentAdvancedBoundsSection({
+  draft,
+  initialHarness,
+  tried,
+  bindingError,
+  onPatch,
+}: {
+  draft: AgentPolicyDraft;
+  initialHarness: SavedHarness | null;
+  tried: boolean;
+  bindingError: string | null;
+  onPatch: (patch: Partial<AgentPolicyDraft>) => void;
+}) {
+  return (
+    <details className="mt-2">
+      <summary className="h-7 cursor-pointer text-base leading-7 font-medium text-muted-foreground">Advanced authorization bounds</summary>
+      <div className="mt-4 grid gap-4">
+        <Field label="Allowed executables" htmlFor="ap-executables" hint="One leaf executable per line.">
+          <Textarea id="ap-executables" value={draft.executablesText} onChange={(event) => onPatch({ executablesText: event.target.value })} autoComplete="off" spellCheck={false} className="font-mono text-sm" rows={3} />
+        </Field>
+        {initialHarness?.executableAuthorizations.some(({ behavior }) => behavior === "script-interpreter") && <p className="text-sm text-muted-foreground">Saved execution models: {initialHarness.executableAuthorizations.map(({ executable, behavior }) => `${executable} (${behavior})`).join(", ")}.</p>}
+        <Field label="Secret bindings" htmlFor="ap-bindings" hint="One ENV_NAME=secret-name per line." error={tried ? bindingError : undefined}>
+          <Textarea id="ap-bindings" value={draft.bindingsText} onChange={(event) => onPatch({ bindingsText: event.target.value })} autoComplete="off" spellCheck={false} aria-invalid={tried && !!bindingError} className="font-mono text-sm" rows={3} />
+        </Field>
+        {!!initialHarness?.environmentNames?.length && <div className={settingsGroup}>
+          <SettingRow title="Environment names">
+            <span className="text-sm">{initialHarness.environmentNames.join(", ")}</span>
+          </SettingRow>
+        </div>}
+        <SectionLabel className="mt-2">Capabilities</SectionLabel>
+        <div className={settingsGroup}>
+          {CAPABILITIES.map(({ value, label, consequence }) => <Label key={value} className="flex cursor-pointer items-start gap-3 px-4 py-3 font-normal">
+            <Checkbox checked={draft.capabilities.includes(value)} onCheckedChange={(checked) => onPatch({ capabilities: checked === true ? [...draft.capabilities, value] : draft.capabilities.filter((entry) => entry !== value) })} />
+            <span><span className="font-medium">{label}</span><span className="mt-1 block text-sm text-muted-foreground">{consequence}</span></span>
+          </Label>)}
+        </div>
+      </div>
+    </details>
+  );
+}
+
 function AgentPolicyForm({ saved }: { saved: SavedPolicy | null }) {
   const agent = useWorkspace().admin.agent;
   // No policy is selected until the CLI reports one or the person chooses one.
   const initial = saved ?? { mode: null, harness: null };
   const initialHarness = initial.harness;
-  const [mode, setMode] = useState<SavedPolicy["mode"] | null>(initial.mode);
-  const [harness, setHarness] = useState(initialHarness?.kind ?? null);
-  const [model, setModel] = useState(initialHarness && initialHarness.kind !== "custom" ? initialHarness.model : "");
-  const [executable, setExecutable] = useState(initialHarness?.executable ?? "");
+  const baseline = initialAgentPolicyDraft(saved);
   // Per-mode field drafts intentionally survive switching the selected harness.
-  const [argsText, setArgsText] = useState(joinArguments(initialHarness?.kind === "custom" ? initialHarness.args : []));
-  const [paths, setPaths] = useState<string[]>(initialHarness?.paths ?? []);
-  const [newPath, setNewPath] = useState("");
-  // A digits-only string while editing; Save stores it as a number.
-  const [maximumInputBytes, setMaximumInputBytes] = useState(String(initialHarness?.maximumInputBytes ?? 0));
-  const custom = harness === "custom";
-  const args = splitArguments(argsText);
-  const dirty =
-    mode !== initial.mode ||
-    harness !== (initialHarness?.kind ?? null) ||
-    model.trim() !== (initialHarness && initialHarness.kind !== "custom" ? initialHarness.model : "") ||
-    executable.trim() !== (initialHarness?.executable ?? "") ||
-    (custom && JSON.stringify(args) !== JSON.stringify(initialHarness?.kind === "custom" ? initialHarness.args : [])) ||
-    maximumInputBytes !== String(initialHarness?.maximumInputBytes ?? 0) ||
-    paths.length !== (initialHarness?.paths.length ?? 0) ||
-    paths.some((path, i) => path !== initialHarness?.paths[i]);
+  const [draft, setDraft] = useState<AgentPolicyDraft>(() => baseline);
+  const [review, setReview] = useState<SavedPolicy | null>(null);
   // Errors show only after a Save attempt, then follow the fields as they change.
   const [tried, setTried] = useState(false);
-  const off = mode === "deterministic-only" || harness === null;
-  const bytes = Number(maximumInputBytes);
-  const maxInvalid = !Number.isInteger(bytes) || bytes < 1 || bytes > MAX_EVIDENCE_BYTES;
-  const typedPath = newPath.trim();
-  const pathPending = typedPath !== "";
-  const hasChanges = dirty || pathPending;
-  const maxError = tried && !off && maxInvalid ? `Enter a whole number from 1 to ${MAX_EVIDENCE_BYTES.toLocaleString("en-US")} bytes.` : null;
-  const modelTyped = model.trim();
-  const modelInvalid = !custom && modelTyped !== "" && !MODEL_SHAPE.test(modelTyped);
-  const modelError = tried && !off && modelInvalid ? "Enter one model name with no spaces, like opus." : null;
-  // A custom agent has no name Canonfig could look up on PATH, so it needs one.
-  const executableInvalid = custom && executable.trim() === "";
-  const executableError = tried && !off && executableInvalid ? "Enter the command or full path of your agent." : null;
-  const argsInvalid = custom && args === null;
-  const argsError = tried && !off && argsInvalid ? "Enter a JSON array of strings, such as [\"run\", \"--plan\"]." : null;
-  const pathError = !off && pathPending && tried ? "Add this path or clear the field before saving." : null;
+  const patchDraft = (patch: Partial<AgentPolicyDraft>) => setDraft((prev) => ({ ...prev, ...patch }));
+  const evaluated = evaluateAgentPolicyDraft(draft, baseline, initialHarness, tried);
   // A typed but unadded path is part of the draft too, as it is for Save.
-  const { dialog: leaveDialog } = useLeaveGuard(hasChanges, "the agent policy");
-  const discard = () => {
-    setMode(initial.mode);
-    setHarness(initialHarness?.kind ?? null);
-    setModel(initialHarness && initialHarness.kind !== "custom" ? initialHarness.model : "");
-    setExecutable(initialHarness?.executable ?? "");
-    setArgsText(joinArguments(initialHarness?.kind === "custom" ? initialHarness.args : []));
-    setPaths(initialHarness?.paths ?? []);
-    setMaximumInputBytes(String(initialHarness?.maximumInputBytes ?? 0));
-    setNewPath("");
-    setTried(false);
-  };
-  const save = async () => {
-    if (mode === null) return;
-    if (off) {
-      if (await agent.save({ ...initial, mode })) {
-        discard();
-        setMode(mode);
+  const { dialog: leaveDialog } = useLeaveGuard(evaluated.hasChanges, "the agent policy");
+  const discard = () => { setDraft(baseline); setTried(false); };
+  const save = async (confirmed?: SavedPolicy) => {
+    if (confirmed) {
+      setReview(null);
+      if (await agent.save(confirmed)) {
+        setTried(false);
+        if (confirmed.harness) {
+          patchDraft({
+            originsText: confirmed.harness.origins.join("\n"),
+            executablesText: confirmed.harness.executables.join("\n"),
+            bindingsText: confirmed.harness.secretBindings.map(({ name, secret }) => `${name}=${secret}`).join("\n"),
+            maximumInputBytes: String(confirmed.harness.maximumInputBytes),
+          });
+        }
+      }
+      return;
+    }
+    if (draft.mode === null) return;
+    if (evaluated.off) {
+      if (await agent.save({ ...initial, mode: draft.mode })) {
+        setDraft({ ...baseline, mode: draft.mode });
+        setTried(false);
       }
       return;
     }
     setTried(true);
     const checks: Array<[boolean, string]> = [
-      [modelInvalid, "ap-model"], [executableInvalid, "ap-exec"], [argsInvalid, "ap-args"],
-      [maxInvalid, "ap-max"], [pathPending, "ap-path"],
+      [evaluated.modelInvalid, "ap-model"], [evaluated.executableInvalid, "ap-exec"], [evaluated.argsInvalid, "ap-args"],
+      [evaluated.maxInvalid, "ap-max"], [evaluated.pathPending, "ap-path"],
+      [!!evaluated.originError, "ap-origins"], [!!evaluated.bindingError, "ap-bindings"],
     ];
     const firstInvalid = checks.find(([bad]) => bad);
     if (firstInvalid) {
-      document.getElementById(firstInvalid[1])?.focus();
+      const field = document.getElementById(firstInvalid[1]);
+      const section = field?.closest("details");
+      if (section) section.open = true;
+      field?.focus();
       return;
     }
-    const next: SavedPolicy = { mode, harness: harness === null ? null : {
-      executable: executable.trim(), paths, maximumInputBytes: bytes, origins: initialHarness?.origins ?? [],
-      ...(harness === "custom" ? { kind: "custom", args: args ?? [] } : { kind: harness, model: modelTyped }),
-    } };
-    if (await agent.save(next)) {
-      setMaximumInputBytes(String(bytes));
-      setTried(false);
-    }
+    setReview(buildNextSavedPolicy(draft, evaluated, initialHarness));
   };
   const addPath = () => {
-    if (!pathPending) return;
-    if (!paths.includes(typedPath)) setPaths([...paths, typedPath]);
-    setNewPath("");
+    if (!evaluated.pathPending) return;
+    patchDraft({
+      paths: draft.paths.includes(evaluated.typedPath) ? draft.paths : [...draft.paths, evaluated.typedPath],
+      newPath: "",
+    });
   };
+  const harnessErrorTitle = agent.saveState.kind === "HarnessFailed"
+    ? agent.savedMessage
+    : agent.saveState.kind === "HarnessFirstFailed"
+    ? "Harness not saved"
+    : "Harness unavailable";
   return (
     <>
       <PageHeader
         crumbs={["Settings", "Agent policy"]}
         actions={
           <>
-            <Button size="sm" variant="outline" disabled={agent.busy || hasChanges} onClick={agent.reload}>Reload settings</Button>
-            {hasChanges && <Button size="sm" variant="ghost" disabled={agent.busy} onClick={discard}>Discard</Button>}
-            <Button size="sm" variant="primary" disabled={(!hasChanges && (off || agent.harnessConfigured)) || mode === null || agent.busy} onClick={() => void save()}>{agent.busy ? "Saving…" : "Save policy"}</Button>
+            <Button size="sm" variant="outline" disabled={agent.busy || evaluated.hasChanges} onClick={agent.reload}>Reload settings</Button>
+            {evaluated.hasChanges && <Button size="sm" variant="ghost" disabled={agent.busy} onClick={discard}>Discard</Button>}
+            <Button size="sm" variant="primary" disabled={(!evaluated.hasChanges && (evaluated.off || agent.harnessConfigured)) || draft.mode === null || agent.busy} onClick={() => void save()}>{agent.busy ? "Saving…" : "Review settings"}</Button>
           </>
         }
       />
       <Body reloading={agent.loading || agent.harnessLoading}>
         <Column>
-          {agent.error && <ErrorNotice error={agent.error} />}
-          {agent.harnessError && <ErrorNotice title="Harness unavailable" error={agent.harnessError} />}
-          {agent.savedMessage && <p role="status" className="mb-4 text-sm">{agent.savedMessage}</p>}
-          <RadioGroup value={mode ?? ""} onValueChange={(value) => { if (value === "deterministic-only" || value === "agent-propose" || value === "agent-apply") setMode(value); }} disabled={agent.busy} aria-label="Agent policy" className={settingsGroup} data-tour="agent-mode">
+          {agent.error && <ErrorNotice title={agent.saveState.kind === "PolicyLastFailed" ? agent.savedMessage : undefined} error={agent.error} />}
+          {agent.harnessError && <ErrorNotice title={harnessErrorTitle} error={agent.harnessError} />}
+          {agent.savedMessage && !agent.error && !agent.harnessError && <p role="status" className="mb-4 text-sm">{agent.savedMessage}</p>}
+          <RadioGroup value={draft.mode ?? ""} onValueChange={(value) => { if (value === "deterministic-only" || value === "agent-propose" || value === "agent-apply") patchDraft({ mode: value }); }} disabled={agent.busy} aria-label="Agent policy" variant="settings" data-tour="agent-mode">
             {MODES.map((m) => (
               <Label
                 key={m.value}
                 htmlFor={`mode-${m.value}`}
-                className={cn("flex cursor-pointer items-start gap-3 px-[16px] py-[12px] font-normal hover:bg-raised/40", mode === m.value && "bg-raised/60")}
+                className={cn("flex cursor-pointer items-start gap-3 px-[16px] py-[12px] font-normal hover:bg-raised/40", draft.mode === m.value && "bg-raised/60")}
               >
                 <RadioGroupItem id={`mode-${m.value}`} value={m.value} className="mt-0.5" />
                 <span className="grid gap-0.5">
@@ -330,269 +632,31 @@ function AgentPolicyForm({ saved }: { saved: SavedPolicy | null }) {
           </RadioGroup>
 
           {!agent.harnessConfigured && !agent.harnessError && <p className="mt-4 text-sm text-muted-foreground">Harness not saved yet.</p>}
-          {/* inert keeps the disabled bounds out of the tab order, not just greyed out. */}
-          {harness !== null && <div className={cn("mt-8 grid gap-4", off && "opacity-40")} inert={off || agent.busy}>
-            <SectionLabel>Harness bounds</SectionLabel>
-            <div className={cn(settingsGroup, "max-sm:[&>div]:flex-col max-sm:[&>div]:items-start max-sm:[&>div]:gap-2")}>
-              <SettingRow title="Agent harness" htmlFor="ap-harness">
-                <Select value={harness} onValueChange={(value) => { if (value === "codex" || value === "claude" || value === "custom") setHarness(value); }}>
-                  <SelectTrigger id="ap-harness" className="w-40" data-tour="agent-harness">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {Object.entries(agent.harnessLabels).map(([name, label]) => (
-                      <SelectItem key={name} value={name}>
-                        {label}
-                      </SelectItem>
-                    ))}
-                    <SelectItem value="custom">Custom command</SelectItem>
-                  </SelectContent>
-                </Select>
-              </SettingRow>
-              {custom ? (
-                <>
-                  <SettingRow title="Command" htmlFor="ap-exec" description="Your agent's executable, by name or full path." error={executableError}>
-                    <Input
-                      id="ap-exec"
-                      value={executable}
-                      onChange={(e) => setExecutable(e.target.value)}
-                      aria-invalid={!!executableError}
-                      aria-describedby={executableError ? "ap-exec-note" : undefined}
-                      placeholder="/usr/local/bin/my-agent"
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="h-[28px] w-64 font-mono text-sm"
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    title="Arguments (JSON)"
-                    htmlFor="ap-args"
-                    description={
-                      <>
-                        Enter a JSON array of arguments, passed without a shell. Include your agent's own plan or read-only flag.
-                        <Hint label="How a custom agent talks to Canonfig">
-                          Canonfig writes the task as JSON to the command's standard input and reads a proposal as JSON from its standard output.{"\n"}Anything else is refused, and every proposed action is still checked against the bounds on this page.
-                        </Hint>
-                      </>
-                    }
-                    error={argsError}
-                  >
-                    <Input
-                      id="ap-args"
-                      value={argsText}
-                      onChange={(e) => setArgsText(e.target.value)}
-                      aria-invalid={!!argsError}
-                      aria-describedby={argsError ? "ap-args-note" : undefined}
-                      placeholder={'["run", "--plan", "--json"]'}
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="h-[28px] w-64 font-mono text-sm"
-                    />
-                  </SettingRow>
-                </>
-              ) : (
-                <>
-                  <SettingRow title="Model" htmlFor="ap-model" description="Blank uses the agent's default." error={modelError}>
-                    <Input
-                      id="ap-model"
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      aria-invalid={!!modelError}
-                      aria-describedby={modelError ? "ap-model-note" : undefined}
-                      placeholder={MODEL_EXAMPLE[harness]}
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="h-[28px] w-40 font-mono text-sm"
-                    />
-                  </SettingRow>
-                  <SettingRow title="Executable" htmlFor="ap-exec" description={<>Blank runs <Mono>{harness}</Mono> from your PATH.</>}>
-                    <Input
-                      id="ap-exec"
-                      value={executable}
-                      onChange={(e) => setExecutable(e.target.value)}
-                      placeholder={harness}
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="h-[28px] w-40 font-mono text-sm"
-                    />
-                  </SettingRow>
-                </>
-              )}
-              <SettingRow title="Max evidence per task" htmlFor="ap-max" error={maxError}>
-                <Input
-                  id="ap-max"
-                  value={maximumInputBytes}
-                  onChange={(e) => setMaximumInputBytes(e.target.value.replace(/\D/g, ""))}
-                  aria-invalid={!!maxError}
-                  aria-describedby={maxError ? "ap-max-note" : undefined}
-                  inputMode="numeric"
-                  autoComplete="off"
-                  className="h-[28px] w-20 font-mono text-sm tabular-nums"
-                />
-                <span className="text-sm text-muted-foreground">bytes</span>
-              </SettingRow>
-            </div>
-            <Field label="Writable paths" htmlFor="ap-path" hint="Everything else is read-only." error={pathError}>
-              <div data-tour="agent-paths" className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-1">
-                {paths.map((p) => (
-                  <div key={p} title={p} className="flex h-8 items-center gap-2 rounded-md border border-border pr-1 pl-2.5">
-                    <Mono className="min-w-0 truncate text-foreground">{p}</Mono>
-                    <Button variant="ghost" size="icon-xs" className="ml-auto size-6 shrink-0 text-faint" data-remove="writable-paths" aria-label={`Remove ${p}`} onClick={(e) => removeKeepingFocus(e.currentTarget, () => setPaths(paths.filter((x) => x !== p)), "ap-path")}>
-                      <X />
-                    </Button>
-                  </div>
-                ))}
-                <form
-                  className="flex gap-1.5"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    addPath();
-                  }}
-                >
-                  <Input
-                    id="ap-path"
-                    value={newPath}
-                    onChange={(e) => setNewPath(e.target.value)}
-                    aria-invalid={!!pathError}
-                    aria-describedby={pathError ? "ap-path-note" : undefined}
-                    placeholder="~/.cursor"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="h-[28px] font-mono text-sm"
-                  />
-                  <Button type="submit" variant="outline" size="sm" disabled={!newPath.trim()}>
-                    Add path
-                  </Button>
-                </form>
-              </div>
-            </Field>
-            <Field label="Allowed network origins" description="Requests anywhere else are blocked.">
-              <div className="flex flex-wrap gap-1">
-                {(initialHarness?.origins ?? []).map((o) => (
-                  <span key={o} className="rounded border border-border px-2 py-0.5 font-mono text-xs text-muted-foreground">
-                    {o}
-                  </span>
-                ))}
-              </div>
-            </Field>
-          </div>}
+          {draft.harness !== null && (
+            <AgentHarnessBoundsSection
+              harness={draft.harness}
+              draft={draft}
+              evaluated={evaluated}
+              tried={tried}
+              initialHarness={initialHarness}
+              harnessLabels={agent.harnessLabels}
+              busy={agent.busy}
+              onPatch={patchDraft}
+              onAddPath={addPath}
+            />
+          )}
         </Column>
       </Body>
+      <ConfirmDialog open={review !== null} onOpenChange={(open) => { if (!open) setReview(null); }} title="Save agent settings?" confirm="Save settings" confirmVariant="primary" onConfirm={() => { if (review) void save(review); }}
+        body={<div className="grid gap-3">
+          <p>{MODES.find(({ value }) => value === review?.mode)?.label}</p>
+          {CAPABILITIES.filter(({ value }) => review?.harness?.capabilities.includes(value)).map(({ value, label, consequence }) => <p key={value}><strong>{label}:</strong> {consequence}</p>)}
+          {!review?.harness?.capabilities.length && <p>Capabilities: none.</p>}
+        </div>} />
       {leaveDialog}
     </>
   );
 }
-
-/** Package managers a binding can name; mirrors the CLI's installer methods. */
-const INSTALLER_METHODS: readonly InstallerChoice["method"][] = ["apt", "brew", "bun", "cargo", "npm", "pnpm", "uv", "winget"];
-
-/**
- * Add an installer by hand: the method plus the exact executable, and for npm or pnpm run through Node, the
- * JavaScript entrypoint. Saving runs the same --version check as `canonfig installer set` before anything is written.
- */
-function AddInstallerDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const installers = useWorkspace().admin.installers;
-  const [method, setMethod] = useState<InstallerChoice["method"]>(installers.detected[0]?.method ?? "brew");
-  const found = installers.detected.find((choice) => choice.method === method);
-  // Untouched fields follow the chosen method's detected path; typing takes over.
-  const [executable, setExecutable] = useState<string | null>(null);
-  const [entrypoint, setEntrypoint] = useState<string | null>(null);
-  const executableValue = executable ?? found?.executable ?? "";
-  const entrypointValue = entrypoint ?? found?.arguments[0] ?? "";
-  const save = async () => {
-    const saved = await installers.add({ method, executable: executableValue.trim(), arguments: entrypointValue.trim() ? [entrypointValue.trim()] : [] });
-    if (saved) onOpenChange(false);
-  };
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>Add installer</DialogTitle>
-          <DialogDescription>Canonfig checks it runs before saving.</DialogDescription>
-        </DialogHeader>
-        <div className="grid gap-4">
-          <Field label="Package manager" htmlFor="installer-method">
-            <Select value={method} onValueChange={(value) => { const next = INSTALLER_METHODS.find((entry) => entry === value); if (next) { setMethod(next); setExecutable(null); setEntrypoint(null); } }}>
-              <SelectTrigger id="installer-method" className="w-40"><SelectValue /></SelectTrigger>
-              <SelectContent>{INSTALLER_METHODS.map((entry) => <SelectItem key={entry} value={entry}>{entry}</SelectItem>)}</SelectContent>
-            </Select>
-          </Field>
-          <Field label="Executable" htmlFor="installer-executable">
-            <Input id="installer-executable" className="font-mono text-sm" spellCheck={false} autoComplete="off" placeholder="/usr/bin/apt-get" value={executableValue} onChange={(event) => setExecutable(event.target.value)} />
-          </Field>
-          {(method === "npm" || method === "pnpm") && <Field label="Entrypoint" htmlFor="installer-entrypoint" hint="When the executable is Node: the npm-cli.js or pnpm.cjs file it runs.">
-            <Input id="installer-entrypoint" className="font-mono text-sm" spellCheck={false} autoComplete="off" value={entrypointValue} onChange={(event) => setEntrypoint(event.target.value)} />
-          </Field>}
-          {installers.error && <ErrorNotice title="Not added" error={installers.error} />}
-        </div>
-        <DialogFooter>
-          <Button variant="ghost" disabled={installers.busy} onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button variant="primary" disabled={installers.busy || !executableValue.trim()} onClick={() => void save()}>{installers.busy ? "Checking…" : "Add installer"}</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-export function InstallersView() {
-  const installers = useWorkspace().admin.installers;
-  const checking = installers.checking;
-  const [adding, setAdding] = useState(false);
-  const [removing, setRemoving] = useState<string | null>(null);
-  const cols = "120px minmax(200px,360px) 160px minmax(150px,1fr)";
-  const bound = installers.data ?? [];
-  const addButton = <Button size="sm" variant="primary" disabled={installers.busy} onClick={() => setAdding(true)}>Add installer</Button>;
-  return (
-    <>
-      <PageHeader crumbs={["Settings", "Installers"]} actions={<>
-        <Button size="sm" variant="outline" disabled={installers.busy} onClick={installers.reload}>Reload</Button>
-        {bound.length > 0 && addButton}
-      </>} />
-      <Body reloading={installers.loading}>
-        {installers.error && !adding && <div className="px-[18px] py-3"><ErrorNotice error={installers.error} /></div>}
-        {installers.data && bound.length === 0 && installers.detected.length === 0 && (
-          <EmptyState title="No installers set up" body="Add the package managers Canonfig may use to install tools on this machine." action={addButton} />
-        )}
-        {bound.length > 0 && <ListHead cols={cols} data-tour="installers-list">
-          <span>Installer</span>
-          <span>Executable</span>
-          <span>Status</span>
-          <span />
-        </ListHead>}
-        {bound.map((r) => (
-          <ListRow key={r.name} cols={cols} data-tour="installers-list">
-            <span className="font-medium">{r.name}</span>
-            <div className="min-w-0"><Mono className={r.path === "-" ? "text-faint" : "text-foreground"}>{r.path === "-" ? "None" : r.path}</Mono>
-              {r.arguments.length > 0 && <p className="break-all font-mono text-xs text-muted-foreground">{r.arguments.map(shq).join(" ")}</p>}
-            </div>
-            <span className={cn("text-sm", r.status === "bound" ? "text-ok" : "text-faint")}>{installers.checked === r.name ? "Verified this session" : r.status === "bound" ? "Bound" : "Not on this platform"}</span>
-            <span className="flex justify-end gap-1">
-              {r.status === "bound" && <Button variant="outline" size="xs" disabled={installers.busy} onClick={() => installers.check(r.name)}>
-                {checking === r.name ? "Checking…" : "Check"}
-              </Button>}
-              <Button variant="ghost" size="xs" disabled={installers.busy} onClick={() => setRemoving(r.name)}>Remove</Button>
-            </span>
-          </ListRow>
-        ))}
-        {installers.detected.length > 0 && <Column>
-          <SectionLabel action={bound.length === 0 ? addButton : undefined}>Found on this machine</SectionLabel>
-          <div className={cn("mt-1", settingsGroup)}>
-            {installers.detected.map((choice) => (
-              <SettingRow key={choice.method} title={choice.method} description={<Mono className="break-all">{[choice.executable, ...choice.arguments].join(" ")}</Mono>}>
-                <Button variant="outline" size="xs" disabled={installers.busy} onClick={() => void installers.add(choice)}>Add</Button>
-              </SettingRow>
-            ))}
-          </div>
-        </Column>}
-      </Body>
-      {adding && <AddInstallerDialog open onOpenChange={setAdding} />}
-      <ConfirmDialog open={removing !== null} onOpenChange={(open) => { if (!open) setRemoving(null); }} title={`Remove the ${removing ?? ""} installer?`}
-        body="Canonfig stops using it to install tools here until you add it again. Nothing is uninstalled."
-        confirm="Remove" onConfirm={() => { if (removing) installers.remove(removing); }} />
-    </>
-  );
-}
-
 
 export function SetupView() {
   const ws = useWorkspace();
@@ -606,12 +670,8 @@ export function SetupView() {
   const last = steps.length - 1;
   const primary =
     phase === "planned" ? (
-      <Button size="sm" variant="primary" onClick={setup.approve}>
-        Approve plan
-      </Button>
-    ) : phase === "approved" ? (
       <Button size="sm" variant="primary" onClick={setup.apply}>
-        Apply
+        Simulate setup
       </Button>
     ) : null;
   return (
@@ -620,7 +680,7 @@ export function SetupView() {
       <Body>
         <Column>
           <SectionLabel action={<span className="text-xs text-faint tabular-nums">{setup.journalLabel}</span>}>
-            {phase === "planned" ? "Plan" : phase === "complete" ? "Done" : "Approved plan"}
+            {phase === "planned" ? "Plan" : phase === "complete" ? "Done" : "Applying plan"}
           </SectionLabel>
           <ol data-tour="setup-plan" className={cn("mt-1", settingsGroup)} aria-live="polite">
             {steps.map((s, i) => {
@@ -629,15 +689,13 @@ export function SetupView() {
               const blocked = phase === "paused" && i === last;
               // A finished install step can't stay ticked once the service is removed elsewhere.
               const removed = done && s.id === "service" && !installed;
-              // Canonfig can't check linger; Resume records the person's word for it, and the row says so.
-              const marked = done && s.id === "linger";
               return (
                 <li key={s.id} className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-base">
                   <span className="flex size-4 shrink-0 items-center justify-center">
                     {removed ? (
                       <Warning className="size-3.5 text-warn" aria-label="Removed since setup" />
                     ) : done ? (
-                      <Check className="size-3.5 text-ok" aria-label={marked ? "Marked done by you" : "Done"} />
+                      <Check className="size-3.5 text-ok" aria-label="Done" />
                     ) : running ? (
                       <HourglassMedium className="size-3.5 text-muted-foreground" aria-label="Running" />
                     ) : blocked ? (
@@ -649,8 +707,6 @@ export function SetupView() {
                   <span>{s.label}</span>
                   {removed ? (
                     <span className="ml-auto truncate text-sm text-warn">Removed since setup</span>
-                  ) : marked ? (
-                    <span className="ml-auto truncate text-sm text-muted-foreground">Marked done by you</span>
                   ) : (
                     <Mono className="ml-auto truncate text-faint">{s.detail}</Mono>
                   )}
@@ -662,16 +718,15 @@ export function SetupView() {
           {phase === "paused" && (
             <div className="mt-5 grid gap-2">
               <p className="text-base">
-                <Term term="Human Action Required">This step needs you.</Term> Canonfig never changes linger itself, so run this in a terminal, then resume.
+                Keeping the Source service running lets other machines get updates after you log out. This demo only simulates that setting. Nothing changes on your computer.
               </p>
-              <CommandBox>{setup.lingerCommand}</CommandBox>
               <div>
                 <Button
                   variant="outline"
                   size="sm"
                   onClick={setup.resume}
                 >
-                  I ran it, resume setup
+                  Simulate and finish setup
                 </Button>
               </div>
             </div>
@@ -682,11 +737,6 @@ export function SetupView() {
   );
 }
 
-/** Plain names for the CLI's doctor probes; the demo's names are already plain and pass through. */
-const CHECK_LABEL: Record<string, string> = {
-  runtime: "Node.js runtime", state: "Local database", credentials: "Credential storage", source: "Connection to the Source",
-  scheduler: "Update schedule", "package-managers": "Package managers", "agent-adapter": "AI agent", harnesses: "AI coding tools",
-};
 
 /**
  * Where a problem can be fixed in the GUI, keyed by the CLI probe name or the demo's display name (lowercased,
@@ -696,7 +746,6 @@ const CHECK_ACTION: Record<string, { label: string; open: (ws: Workspace) => voi
   harnesses: { label: "Edit list", open: (ws) => ws.role === "source" ? ws.navigate(workspaceHref("source", "profile", { profileTab: "harnesses" })) : ws.go("local") },
   "agent-adapter": { label: "Open agent policy", open: (ws) => ws.go("agent") },
   "configuration-agent": { label: "Open agent policy", open: (ws) => ws.go("agent") },
-  "package-managers": { label: "Open installers", open: (ws) => ws.go("installers") },
   scheduler: { label: "Open schedule", open: (ws) => ws.go("schedule") },
   "native-scheduler": { label: "Open schedule", open: (ws) => ws.go("schedule") },
   source: { label: "Open sync", open: (ws) => ws.go("sync") },
@@ -707,34 +756,41 @@ export function useChecks() {
   return useWorkspace().admin.doctor.data ?? [];
 }
 
+const doctorTimeoutKey = sharedKey("5000");
+
 export function DoctorView() {
   const ws = useWorkspace();
   const doctor = ws.admin.doctor;
   const running = doctor.busy;
+  const [timeout, setTimeout] = useSharedState(doctorTimeoutKey);
+  const checkForm = useRef<HTMLFormElement>(null);
   const progress = doctor.progress;
   // A skipped check does not apply to this machine (a Source has no tunnel or schedule), so it is not shown.
   const relevant = (doctor.data ?? []).filter((check) => check.result !== "off");
   const issues = relevant.filter((check) => check.result === "warn" || check.result === "bad").length;
-  const run = doctor.run;
-  // Opened from ⌘K "Run doctor" or the guide: start immediately, even if this page is already open.
   const { focus, go } = ws;
+  const requested = focus === "run";
+  const needsFirstReport = doctor.data === null && doctor.error === null;
   useEffect(() => {
-    if (focus !== "run") return;
-    go("doctor", undefined, { replace: true });
-    run();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus]);
-  // A fresh page has no result to show, so check once on open instead of showing an empty page.
-  useEffect(() => {
-    if (!doctor.data && !doctor.error && !running && focus !== "run") run();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (running) {
+      // Settle the intent now so a check finishing before the next frame cannot run it again.
+      if (requested) go("doctor", undefined, { replace: true });
+      return;
+    }
+    if (!requested && !needsFirstReport) return;
+    // Start after the page commits. Leaving the page or replaying its effects cancels the pending launch.
+    const frame = requestAnimationFrame(() => {
+      if (requested) go("doctor", undefined, { replace: true });
+      checkForm.current?.requestSubmit();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [requested, needsFirstReport, running, go]);
   return (
     <>
       <PageHeader
         crumbs={["Settings", "Health check"]}
         actions={
-          <Button size="sm" variant="primary" disabled={running} onClick={run}>
+          <Button size="sm" variant="primary" disabled={running} type="submit" form="doctor-check">
             {running ? "Checking…" : "Run checks"}
           </Button>
         }
@@ -746,6 +802,12 @@ export function DoctorView() {
           {doctor.data && <p role="status" className="mb-4 text-base font-medium">
             {issues === 0 ? "Everything checks out" : `${issues} ${issues === 1 ? "thing needs" : "things need"} attention`}
           </p>}
+          {/* Only a failed share needs words: the Source can no longer see this machine's health. */}
+          {doctor.data && !running && doctor.sourceReport?.status === "failed" && (
+            <p className="-mt-2 mb-4 flex items-center gap-2 text-sm text-pretty text-muted-foreground">
+              <StatusMark kind="warn" /> Results not shown on the Source: {doctor.sourceReport.detail}
+            </p>
+          )}
           <div className="mb-4 h-1.5">{running && progress !== undefined && <DitherProgress label="Running health check" value={progress} />}</div>
           <div data-tour="doctor-results" className={cn(relevant.length > 0 && "border-t border-border")} aria-live="polite">
             {relevant.map((d, i) => {
@@ -762,6 +824,11 @@ export function DoctorView() {
                   {/* A passing check needs no sentence; a problem says what is wrong and what to do. */}
                   {/* Commands get their own copy box below, so the sentence points at it instead of repeating it. */}
                   {problem && <p className="mt-1 ml-6.5 text-sm text-pretty text-muted-foreground"><CliText>{d.commands?.length ? d.detail.replace(/`[^`]+`/gu, d.commands.length === 1 ? "the command below" : "the commands below") : d.detail}</CliText></p>}
+                  {problem && d.items && d.items.length > 0 && (
+                    <ul className="mt-1 ml-6.5 grid gap-0.5">
+                      {d.items.map((item) => <li key={item}><Mono className="text-xs break-all">{item}</Mono></li>)}
+                    </ul>
+                  )}
                   {problem && d.fix && (
                     <div className="mt-2 ml-6.5 grid gap-1.5">
                       <p className="text-sm text-pretty text-muted-foreground"><CliText>{d.fix.why}</CliText></p>
@@ -773,6 +840,15 @@ export function DoctorView() {
               );
             })}
           </div>
+          <form ref={checkForm} id="doctor-check" className="mt-5" onSubmit={(event) => { event.preventDefault(); doctor.run(Number(timeout)); }}>
+            <details onInvalid={(event) => { event.currentTarget.open = true; }}>
+              <summary className="cursor-pointer text-sm text-muted-foreground">Advanced checks</summary>
+              <div className="mt-3 grid max-w-sm gap-2">
+                <Label htmlFor="doctor-timeout">Timeout per probe (ms)</Label>
+                <Input id="doctor-timeout" type="number" required min={1} max={300000} step={1} value={timeout} disabled={running} onChange={(event) => setTimeout(event.target.value)} />
+              </div>
+            </details>
+          </form>
         </Column>
       </Body>
     </>
@@ -782,7 +858,7 @@ export function DoctorView() {
 /** The machine menu reads the same last check as this screen. */
 export function useSelfUpdate() {
   const version = useWorkspace().admin.version;
-  return [{ npmCli: version.npmCli, latest: version.latest }] as const;
+  return [{ latest: version.latest }] as const;
 }
 
 const RESTART_COMMAND = "canonfig ui";
@@ -790,17 +866,15 @@ const RESTART_COMMAND = "canonfig ui";
 export function VersionView() {
   const ws = useWorkspace();
   const version = ws.admin.version;
-  const [confirmation, setConfirmation] = useState<{ kind: "none" | "enable" | "disable" } | { kind: "install"; candidate: string }>({ kind: "none" });
+  const [confirmation, setConfirmation] = useState<{ kind: "none" } | { kind: "install"; candidate: string }>({ kind: "none" });
   const closeConfirmation = (open: boolean) => { if (!open) setConfirmation({ kind: "none" }); };
-  const enableFocus = useDialogReturnFocus(focusPageHeading);
-  const on = version.data?.enabled;
-  const available = !!on && version.checked?.status === "available";
+  const supported = version.data?.supported ?? false;
+  const available = supported && version.checked?.status === "available";
   const updated = version.checked?.status === "updated";
   return <>
     <PageHeader crumbs={["Settings", "Version"]} actions={<>
       <Button size="sm" variant="outline" disabled={version.busy || updated || version.lifecycle.kind === "observation-lost"} onClick={version.reload}>Reload status</Button>
-      {!on ? <Button size="sm" variant="primary" disabled={version.busy || updated || !version.data} onClick={() => setConfirmation({ kind: "enable" })}>Turn on updates…</Button>
-        : <Button size="sm" variant="primary" disabled={version.busy || updated || version.lifecycle.kind === "observation-lost"} onClick={version.check}>{version.checking ? "Checking…" : "Check for updates"}</Button>}
+      <Button size="sm" variant="primary" disabled={version.busy || updated || !supported || version.lifecycle.kind === "observation-lost"} onClick={version.check}>{version.checking ? "Checking…" : "Check for updates"}</Button>
     </>} />
     <Body reloading={version.loading}>
       <Column>
@@ -809,11 +883,10 @@ export function VersionView() {
         <SectionLabel>This machine</SectionLabel>
         <div className={cn("mt-1", settingsGroup)}>
           <SettingRow title="Version"><Mono className="text-foreground">{version.current}</Mono></SettingRow>
-          <SettingRow title="Self-updates">
-            <span className="inline-flex items-center gap-1.5 text-base"><StatusMark kind={on ? "ok" : "off"} />{version.data ? on ? "On" : "Off" : "Not loaded"}</span>
+          <SettingRow title="In-place updates" description={version.data?.detail}>
+            <span className="inline-flex items-center gap-1.5 text-base"><StatusMark kind={supported ? "ok" : "off"} />{version.data ? supported ? "Ready" : "Manual only" : "Not loaded"}</span>
           </SettingRow>
-          {version.npmCli && <SettingRow title="npm" description={<><Mono className="break-all">{version.npmCli}</Mono></>} />}
-          {(on || version.checked) && <SettingRow title="Newest same-major release">
+          {(supported || version.checked) && <SettingRow title="Newest same-major release">
             <span className="inline-flex items-center gap-1.5 text-base" aria-live="polite">
               <StatusMark kind={available ? "warn" : version.checked?.status === "current" || updated ? "ok" : "off"} />
               {version.checking ? "Checking…" : version.checked ? `${version.checked.candidate}: ${version.checked.status}` : "Not checked yet"}
@@ -823,135 +896,42 @@ export function VersionView() {
         {version.progress && <p role="status" className="mt-4 text-base capitalize">{version.progress.phase}{version.progress.candidate ? ` ${version.progress.candidate}` : ""}</p>}
         {version.checked && <p role="status" className="mt-4 text-sm text-pretty">{updated ? <>Canonfig {version.checked.candidate} is installed. Start <Mono>{RESTART_COMMAND}</Mono> again.</> : version.checked.detail}</p>}
         {updated && <p className="mt-2 text-sm">{version.checked?.detail}</p>}
-        {version.checked?.status === "deferred" && <p className="mt-2 text-sm">Exit code 0</p>}
         {updated && <CommandBox>{RESTART_COMMAND}</CommandBox>}
         {available && <Button size="sm" variant="primary" className="mt-5" disabled={version.busy} onClick={() => setConfirmation({ kind: "install", candidate: version.latest! })}>Install {version.latest}…</Button>}
-        {version.unfinished && <p className="mt-5 text-base text-warn">An interrupted operation needs attention before updates can proceed.</p>}
-        {!on && version.unfinished && <Button size="sm" variant="outline" className="mt-2" disabled={version.busy || updated} onClick={() => ws.setView("sync")}>Open Sync</Button>}
-        {on && <Button variant="destructive" size="sm" className="mt-6" disabled={version.busy || updated || version.lifecycle.kind === "observation-lost"} onClick={() => setConfirmation({ kind: "disable" })}>Turn off updates…</Button>}
+        {version.unfinished && <p className="mt-5 text-base text-warn">An interrupted update needs attention before updating again.</p>}
         {ws.role === "source" && ws.admin.fleet !== null && <FleetUpdates />}
       </Column>
     </Body>
-    <Dialog open={confirmation.kind === "enable"} onOpenChange={closeConfirmation}>
-      <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-md" {...enableFocus}>
-        <EnableUpdatesForm unfinished={version.unfinished} onCancel={() => setConfirmation({ kind: "none" })} onEnable={(npmCli, confirmIdle) => { version.enable(npmCli, confirmIdle); setConfirmation({ kind: "none" }); }} />
-      </DialogContent>
-    </Dialog>
-    <ConfirmDialog open={confirmation.kind === "disable"} onOpenChange={closeConfirmation} title="Turn off Canonfig updates?"
-      body="Manual and periodic self-updates stop on this machine. Source-driven Fleet Updates remain automatic. Backups and update records stay."
-      confirm="Turn off updates" onConfirm={version.disable} />
     <ConfirmDialog open={confirmation.kind === "install"} onOpenChange={closeConfirmation} title={`Install Canonfig ${confirmation.kind === "install" ? confirmation.candidate : ""}?`}
-      body="Stop every other Canonfig process and pause its schedules first. After installation, this GUI stops. Start canonfig ui again to use the installed version. Canonfig restarts nothing."
+      body="After installation, this GUI stops. Start canonfig ui again to use the installed version."
       confirm="Install update" onConfirm={version.apply} />
   </>;
-}
-
-/** An npm-cli.js path, as `self-update enable --npm-cli` takes it: absolute, ending in npm's bin/npm-cli.js. */
-const NPM_CLI_SHAPE = /^(?:\/|[A-Za-z]:[\\/]|\\\\)[\s\S]*[\\/]npm-cli\.js$/;
-
-/**
- * The standalone opt-in form (`self-update enable --apply --confirm-idle --npm-cli <path>`).
- * Closing the dialog resets it. Older builds may lack command leases, so the person
- * confirms other processes are stopped; unfinished syncs still block enablement.
- */
-function EnableUpdatesForm({ unfinished, onCancel, onEnable }: { unfinished: boolean; onCancel: () => void; onEnable: (npmCli: string, confirmIdle: boolean) => void }) {
-  const ws = useWorkspace();
-  const [path, setPath] = useState("");
-  const [idle, setIdle] = useState(false);
-  const [tried, setTried] = useState(false);
-  const example = ws.admin.version.data?.platform === "win32"
-    ? "C:\\Users\\you\\npm\\node_modules\\npm\\bin\\npm-cli.js"
-    : `${ws.role === "source" ? "/home/you" : "/Users/you"}/.npm-global/lib/node_modules/npm/bin/npm-cli.js`;
-  const pathError = tried && !NPM_CLI_SHAPE.test(path.trim()) ? "Enter the absolute path to npm's npm-cli.js file." : null;
-  const idleError = tried && !idle ? "Tick this once every other Canonfig process is stopped and its schedules are paused." : null;
-  const refusal = tried && !pathError && !idleError && unfinished ? "A sync was interrupted. Recover or abandon it on Sync first, then turn updates on." : null;
-  return (
-    <form
-      className="contents"
-      noValidate
-      onSubmit={(e) => {
-        e.preventDefault();
-        setTried(true);
-        if (!NPM_CLI_SHAPE.test(path.trim())) return e.currentTarget.querySelector<HTMLElement>("#npm-cli")?.focus();
-        if (!idle) return e.currentTarget.querySelector<HTMLElement>("#npm-idle")?.focus();
-        if (!unfinished) onEnable(path.trim(), idle);
-      }}
-    >
-      <DialogHeader>
-        <DialogTitle>Turn on Canonfig updates</DialogTitle>
-        <DialogDescription className="text-base text-pretty">
-          Canonfig updates itself with the npm you name here, in a global npm folder inside your home. Stop every other Canonfig process and pause its schedules first.
-        </DialogDescription>
-      </DialogHeader>
-      <div className="grid gap-4">
-        <Field label="npm's npm-cli.js" htmlFor="npm-cli" error={pathError} description={`The file itself, not an npm shortcut, like ${example}.`}>
-          <Input
-            id="npm-cli"
-            value={path}
-            onChange={(e) => setPath(e.target.value)}
-            placeholder={example}
-            aria-invalid={!!pathError}
-            aria-describedby="npm-cli-note"
-            autoComplete="off"
-            spellCheck={false}
-            className="font-mono text-sm"
-          />
-        </Field>
-        <div className="grid gap-1.5">
-          <Label htmlFor="npm-idle" className="flex cursor-pointer items-start gap-2.5 text-base font-normal">
-            <Checkbox id="npm-idle" checked={idle} onCheckedChange={(c) => setIdle(c === true)} aria-invalid={!!idleError} aria-describedby={idleError ? "npm-idle-note" : undefined} className="mt-0.5" />
-            I stopped every other Canonfig process and paused its schedules.
-          </Label>
-          {idleError && (
-            <p id="npm-idle-note" role="alert" className="flex items-start gap-1.5 text-sm text-bad">
-              <WarningCircle className="mt-0.5 size-3.5 shrink-0" />
-              {idleError}
-            </p>
-          )}
-        </div>
-        {refusal && (
-          <p role="alert" className="flex items-start gap-1.5 text-sm text-pretty text-bad">
-            <StatusMark kind="bad" className="mt-0.5" />
-            {refusal}
-          </p>
-        )}
-      </div>
-      <DialogFooter>
-        <Button type="button" variant="ghost" onClick={onCancel}>
-          Cancel
-        </Button>
-        <Button type="submit" variant="primary">
-          Turn on updates
-        </Button>
-      </DialogFooter>
-    </form>
-  );
 }
 
 function FleetUpdates() {
   const ws = useWorkspace();
   const fleet = ws.admin.fleet;
-  const [canary, setCanary] = useState("");
   const [confirmation, setConfirmation] = useState<"start" | "stop" | null>(null);
   if (fleet === null) return null;
+  const inventory = ws.machineStates.inventory;
+  const inventoryLoaded = ws.enrollmentFollowers !== undefined;
+  const enrollmentFollowers = ws.enrollmentFollowers ?? [];
+  const activeFollowers = enrollmentFollowers.filter((follower) => !follower.revoked && !follower.pending);
   const running = fleet.data?.status === "running";
-  const selected = ws.followers.find((follower) => follower.id === canary);
-  return <section className="mt-10" aria-label="Fleet Update">
+  const busy = fleet.busy || fleet.loading || inventory.loading;
+  const canStart = !running && !busy && inventory.error === null && activeFollowers.length > 0;
+  return <section className="mt-10" aria-label="Follower updates">
     <SectionLabel>Follower releases</SectionLabel>
     {fleet.error && <ErrorNotice error={fleet.error} />}
-    <p className="mt-2 text-sm">Roll out this Source's {ws.admin.version.current} release. Followers update on their next sync, one at a time, after the canary proves Convergence.</p>
-    <form className="mt-4 flex flex-wrap items-end gap-3" onSubmit={(event) => { event.preventDefault(); if (selected) setConfirmation("start"); }}>
-      <Field label="Canary follower" htmlFor="fleet-canary">
-        <Select value={canary} onValueChange={setCanary} disabled={running || fleet.busy || fleet.loading}>
-          <SelectTrigger id="fleet-canary" className="min-w-52"><SelectValue placeholder="Choose a follower" /></SelectTrigger>
-          <SelectContent>{ws.followers.map((follower) => <SelectItem key={follower.id} value={follower.id}>{follower.name}</SelectItem>)}</SelectContent>
-        </Select>
-      </Field>
-      <Button type="submit" variant="primary" disabled={!selected || running || fleet.busy || fleet.loading}>Start Fleet Update…</Button>
-      <Button type="button" variant="outline" disabled={fleet.busy} onClick={fleet.reload}>Refresh followers</Button>
+    {inventory.error && <ErrorNotice error={inventory.error} />}
+    <p className="mt-2 text-sm">Roll out this Source's {ws.admin.version.current} release to active enrolled followers on their next sync.</p>
+    <div className="mt-4 flex flex-wrap items-center gap-3">
+      <Button type="button" variant="outline" disabled={!canStart} onClick={() => setConfirmation("start")}>Update followers…</Button>
+      <Button type="button" variant="outline" disabled={busy} onClick={fleet.reload}>Refresh followers</Button>
       {running && <Button type="button" variant="destructive" disabled={fleet.busy} onClick={() => setConfirmation("stop")}>Stop rollout…</Button>}
-    </form>
-    {ws.followers.length === 0 && <p className="mt-3 text-sm">Enroll a follower before starting a Fleet Update.</p>}
+    </div>
+    {inventoryLoaded && enrollmentFollowers.length === 0 && <p className="mt-3 text-sm">Enroll a follower before updating followers.</p>}
+    {inventoryLoaded && enrollmentFollowers.length > 0 && activeFollowers.length === 0 && <p className="mt-3 text-sm">No active enrolled followers are available to update.</p>}
     {fleet.data && <div className="mt-4" aria-live="polite">
       <p className="text-sm">{fleet.data.version}: {fleet.data.status}</p>
       <div className={cn("mt-2", settingsGroup)}>{fleet.data.followers.map((follower) => <SettingRow key={follower.id} title={follower.name} description={follower.detail}>
@@ -959,10 +939,10 @@ function FleetUpdates() {
       </SettingRow>)}</div>
     </div>}
     <ConfirmDialog open={confirmation === "start"} onOpenChange={(open) => { if (!open) setConfirmation(null); }} title={`Roll out Canonfig ${ws.admin.version.current}?`}
-      body={`${selected?.name ?? "The canary"} updates first, then the other enrolled followers. A failed health check halts the rollout; rollback is manual.`}
-      confirm="Start rollout" onConfirm={() => fleet.start(canary)} />
+      body={`All ${activeFollowers.length} active enrolled ${activeFollowers.length === 1 ? "follower" : "followers"} will update on their next sync.`}
+      confirm="Start rollout" onConfirm={() => { if (canStart) fleet.start(); }} />
     <ConfirmDialog open={confirmation === "stop"} onOpenChange={(open) => { if (!open) setConfirmation(null); }} title="Stop this rollout?"
-      body="No more followers will be admitted. A follower already activating may finish. Installed releases and applied configuration stay in place."
+      body="No more followers will receive directives. Installed releases and applied configuration stay in place."
       confirm="Stop rollout" onConfirm={fleet.stop} />
   </section>;
 }

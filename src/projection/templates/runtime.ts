@@ -1,5 +1,5 @@
 import type { NativeHook } from "../adapters/shared-hooks.ts";
-import type { AgentDocument, CommandDocument, Hook, HookEvent } from "../model.ts";
+import type { AgentDocument, Hook, HookEvent } from "../model.ts";
 
 /**
  * Generated runtime files. The hook runner lives at
@@ -7,31 +7,56 @@ import type { AgentDocument, CommandDocument, Hook, HookEvent } from "../model.t
  * harness hook configs and plugins call it by absolute path.
  */
 
-/** Amp plugin events: https://ampcode.com/docs/markdown/customize/plugins */
+/** Amp plugin events: https://ampcode.com/docs/plugin-api */
 export const AMP_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["before_tool", "tool.call"],
   ["after_tool", "tool.result"],
   ["session_start", "session.start"],
+  ["prompt_submit", "agent.start"],
   ["before_agent", "agent.start"],
   ["after_agent", "agent.end"],
+  ["stop", "agent.end"],
 ]);
 
-/** Pi and Oh My Pi extension events. */
+/** Pi extension events: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md */
 export const PI_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["before_tool", "tool_call"],
   ["after_tool", "tool_result"],
   ["session_start", "session_start"],
   ["session_end", "session_shutdown"],
+  ["prompt_submit", "before_agent_start"],
   ["before_agent", "before_agent_start"],
+  ["after_agent", "agent_end"],
   ["before_compact", "session_before_compact"],
+  ["after_compact", "session_compact"],
   ["stop", "agent_end"],
 ]);
 
-/** OpenCode and Kilo plugins expose tool hooks only. */
+/** Oh My Pi extension events, extending Pi with native stop and subagent spawn hooks. */
+export const OMP_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
+  ...PI_PLUGIN_EVENTS,
+  ["stop", "session_stop"],
+  ["subagent_start", "before_subagent_spawn"],
+]);
+
+/** OpenCode v1 and Kilo plugin hooks and event-bus mappings. */
 export const OPENCODE_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
+  ["session_start", "session.created"],
+  ["session_end", "session.deleted"],
+  ["prompt_submit", "chat.message"],
+  ["before_agent", "chat.params"],
+  ["after_agent", "session.idle"],
   ["before_tool", "tool.execute.before"],
   ["after_tool", "tool.execute.after"],
+  ["before_compact", "experimental.session.compacting"],
+  ["after_compact", "session.compacted"],
+  ["stop", "session.idle"],
+  ["subagent_start", "subagent.created"],
+  ["subagent_stop", "subagent.idle"],
 ]);
+
+/** Kilo keeps the OpenCode v1 plugin API. */
+export const KILO_PLUGIN_EVENTS = OPENCODE_PLUGIN_EVENTS;
 
 export function hookRegistryJson(hooks: ReadonlyArray<Hook>): string {
   return `${JSON.stringify({ version: 1, hooks }, null, 2)}\n`;
@@ -41,6 +66,19 @@ export function hookRegistryJson(hooks: ReadonlyArray<Hook>): string {
  * The hook runner. It reads `hooks.json` next to itself, applies the hook's
  * canonical matcher to the harness payload, and runs the hook in the
  * harness's working directory with `CANONFIG_ROOT` set to the folder.
+ *
+ * Prompt hooks: Antigravity names the prompt `lastUserInput` and Hermes
+ * `extra.user_message`; other harnesses and Canonfig's plugins send `prompt`.
+ * Antigravity has no prompt event. Its PreInvocation runs before every model
+ * call of a turn and restarts `invocationNum` at 0 for each user prompt, so a
+ * prompt hook runs on the first call only. Antigravity's PreInvocation and
+ * Hermes's pre_llm_call ignore exit code 2, so blocks on those events are
+ * written as the stdout JSON they honor. A prompt hook's `additionalContext`
+ * is written in the shape each harness adds to the model's context; the
+ * generated plugins (`pluginTargets`) read plain JSON and translate it.
+ *
+ * Comments here stay out of the template: it ships as text in the package,
+ * which has a size budget (tools/release/validate-release.ts).
  */
 export function hookRunnerSource(registryFile: string): string {
   return `#!/usr/bin/env node
@@ -70,6 +108,8 @@ let raw;
 try { raw = rawText.trim() ? JSON.parse(rawText) : {}; } catch { raw = { raw: rawText }; }
 const toolName = String(raw.tool_name ?? raw.toolName ?? raw.toolCall?.name ?? raw.tool ?? raw.name ?? raw.input?.tool ?? raw.input?.toolName ?? "");
 const toolInput = raw.tool_input ?? raw.toolInput ?? raw.toolCall?.args ?? raw.toolArgs ?? raw.input ?? raw.args ?? {};
+const prompt = event === "prompt_submit" ? raw.prompt ?? raw.lastUserInput ?? raw.extra?.user_message : undefined;
+if (event === "prompt_submit" && target === "antigravity" && raw.invocationNum > 0) process.exit(0);
 const serialized = JSON.stringify({ toolName, toolInput, raw });
 
 const capabilityPatterns = {
@@ -103,6 +143,7 @@ const normalized = {
   cwd: process.cwd(),
   toolName,
   toolInput,
+  ...(typeof prompt === "string" ? { prompt } : {}),
   raw,
 };
 const [command, ...commandArgs] = hook.run;
@@ -120,6 +161,7 @@ const result = spawnSync(command, commandArgs, {
   encoding: "utf8",
   timeout: hook.timeoutMs,
   maxBuffer: 16 * 1024 * 1024,
+  windowsHide: true,
 });
 
 let output;
@@ -127,6 +169,8 @@ try { output = result.stdout?.trim() ? JSON.parse(result.stdout) : undefined; } 
 const reason = String(output?.reason ?? result.stderr?.trim() ?? result.error?.message ?? \`Canonfig hook \${hook.id} failed\`);
 const denied = result.status === 2 || output?.decision === "deny" || output?.permission === "deny" || output?.block === true;
 const failed = result.error || result.status === null || (result.status !== 0 && result.status !== 2);
+const pluginTargets = new Set(["amp", "pi", "oh-my-pi", "kilo", "opencode"]);
+const modelEvent = event === "prompt_submit" || event === "before_agent";
 if (denied || (failed && hook.onFailure === "block")) {
   if (target === "copilot-cli" && event === "before_tool") {
     console.log(JSON.stringify({ permissionDecision: "deny", permissionDecisionReason: reason }));
@@ -140,17 +184,65 @@ if (denied || (failed && hook.onFailure === "block")) {
     console.log(JSON.stringify({ permission: "deny", user_message: reason, agent_message: reason }));
     process.exit(0);
   }
+  if (modelEvent && target === "antigravity") {
+    console.log(JSON.stringify({ injectSteps: [{ errorMessage: { userMessage: reason } }], terminationBehavior: "terminate" }));
+    process.exit(0);
+  }
+  if (modelEvent && target === "hermes") {
+    console.log(JSON.stringify({ decision: "block", reason }));
+    process.exit(0);
+  }
   console.error(reason);
   process.exit(2);
 }
 if (failed && hook.onFailure === "warn") console.error(reason);
-// Cursor and Antigravity read stdout as exactly one JSON permission object, so a hook's own text goes to stderr there.
-const permission = event === "before_tool" && (target === "cursor" || target === "antigravity");
-const say = permission ? (text) => process.stderr.write(text) : (text) => process.stdout.write(text);
-if (output?.message) say(String(output.message) + "\\n");
-else if (result.stdout && !output) say(result.stdout);
-if (target === "cursor" && permission) console.log(JSON.stringify({ permission: "allow" }));
-if (target === "antigravity" && permission) console.log(JSON.stringify({ decision: "allow" }));
+
+const additionalContext = output?.additionalContext;
+const promptHook = hook.event === "prompt_submit" && event === hook.event;
+const sessionStartHook = hook.event === "session_start" && event === hook.event;
+let advisory;
+if ((promptHook || sessionStartHook) && !failed && typeof additionalContext === "string" && additionalContext.trim()) {
+  switch (target) {
+    case "codex":
+    case "claude-code":
+    case "factory-droid":
+    case "devin":
+    case "kimi":
+    case "qwen":
+      advisory = {
+        hookSpecificOutput: {
+          hookEventName: sessionStartHook ? "SessionStart" : "UserPromptSubmit",
+          additionalContext,
+        },
+      };
+      break;
+    case "antigravity":
+      advisory = { injectSteps: [{ systemMessage: { systemMessage: additionalContext } }] };
+      break;
+    case "hermes":
+      if (promptHook) advisory = { context: additionalContext };
+      break;
+    case "copilot-cli":
+      if (sessionStartHook) advisory = { additionalContext };
+      // userPromptTransformed replaces the model-facing content; the displayed prompt stays as typed.
+      else if (typeof raw.transformedPrompt === "string") {
+        advisory = { modifiedTransformedPrompt: \`\${raw.transformedPrompt}\\n\\n\${additionalContext}\` };
+      }
+      break;
+    default:
+      if (pluginTargets.has(target)) advisory = { additionalContext };
+  }
+}
+if (advisory) console.log(JSON.stringify(advisory));
+else if ((!promptHook && !sessionStartHook) || !pluginTargets.has(target)) {
+  // Cursor and Antigravity read stdout as exactly one JSON permission object, so a hook's own text goes to stderr there.
+  const permission = event === "before_tool" && (target === "cursor" || target === "antigravity");
+  const say = permission ? (text) => process.stderr.write(text) : (text) => process.stdout.write(text);
+  if (output?.message) say(String(output.message) + "\\n");
+  else if (result.stdout && !output) say(result.stdout);
+  if (target === "cursor" && permission) console.log(JSON.stringify({ permission: "allow" }));
+  if (target === "antigravity" && permission) console.log(JSON.stringify({ decision: "allow" }));
+}
 process.exit(0);
 `;
 }
@@ -158,9 +250,11 @@ process.exit(0);
 /**
  * Shared plugin prelude, after the plugin's own `imports`. `runCanonfig` runs
  * the hook runner at its absolute path with the system `node`, because some
- * clients embed a different runtime in `process.execPath`.
+ * clients embed a different runtime in `process.execPath`. A hook with
+ * onFailure "warn" fails without blocking: the runner exits 0 with the warning
+ * on stderr, which `runCanonfig` relays with `console.warn`.
  */
-function pluginPreamble(target: string, runner: string, imports: ReadonlyArray<string>): string {
+function pluginPreamble(target: string, runner: string, imports: ReadonlyArray<string>, payloadCwd = false): string {
   return `// Generated by Canonfig. Edit hooks in ~/.canonfig/canonfig.jsonc instead.
 import { execFile } from "node:child_process";${imports.map((line) => `\n${line}`).join("")}
 
@@ -171,14 +265,16 @@ function runCanonfig(hookId, event, payload, timeoutMs) {
       "node",
       [runner, "--hook", hookId, "--target", ${JSON.stringify(target)}, "--event", event],
       {
-        cwd: process.cwd(),
+        cwd: ${payloadCwd ? "payload.cwd" : "process.cwd()"},
         encoding: "utf8",
         timeout: Math.max(1, timeoutMs + 1000),
         maxBuffer: 16 * 1024 * 1024,
+        windowsHide: true,
       },
       (error, stdout, stderr) => {
         const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-        resolve({ blocked: error !== null, reason });
+        if (error === null && stderr.trim()) console.warn(stderr.trim());
+        resolve({ blocked: error !== null, reason, stdout });
       },
     );
     child.stdin?.on("error", () => {});
@@ -190,6 +286,42 @@ function runCanonfig(hookId, event, payload, timeoutMs) {
 
 function runCall(hook: Hook): string {
   return `const result = await runCanonfig(${JSON.stringify(hook.id)}, ${JSON.stringify(hook.event)}, payload, ${hook.timeoutMs});`;
+}
+
+/**
+ * Plugin code that runs context-producing hooks (`prompt_submit` or `session_start`)
+ * in order with `payload` and collects their `additionalContext` in `advice`.
+ * The first block runs `onBlock`, which must leave or log in the handler.
+ */
+function contextHookLoop(
+  event: "prompt_submit" | "session_start",
+  hooks: ReadonlyArray<Hook>,
+  onBlock: string,
+  indent: string,
+): string {
+  const list = JSON.stringify(hooks.map(({ id, timeoutMs }) => ({ id, timeoutMs })));
+  return [
+    "const advice = [];",
+    `for (const hook of ${list}) {`,
+    `  const result = await runCanonfig(hook.id, ${JSON.stringify(event)}, payload, hook.timeoutMs);`,
+    `  if (result.blocked) ${onBlock}`,
+    "  let output;",
+    "  try { output = JSON.parse(result.stdout); } catch { continue; }",
+    '  if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);',
+    "}",
+  ].map((line) => indent + line).join("\n");
+}
+
+function runHooksLines(hooks: ReadonlyArray<Hook>, onBlock: string, indent: string): Array<string> {
+  return hooks.map((hook) => `${indent}{ ${runCall(hook)} if (result.blocked) ${onBlock} }`);
+}
+
+/** Splits mapped hooks into prompt hooks, which a plugin runs together, and the rest. */
+function splitPromptHooks(hooks: ReadonlyArray<NativeHook>) {
+  return {
+    prompts: hooks.filter(({ hook }) => hook.event === "prompt_submit").map(({ hook }) => hook),
+    others: hooks.filter(({ hook }) => hook.event !== "prompt_submit"),
+  };
 }
 
 /** A subagent for the Amp plugin with its native tool names. */
@@ -225,72 +357,415 @@ function ampAgentRegistration({ agent, tools }: AmpAgent): Array<string> {
   ];
 }
 
-/** A command palette entry that appends the command prompt to the thread. */
-function ampCommandRegistration(command: CommandDocument): Array<string> {
-  const argument = command.argumentHint
-    ? [
-      `      const input = await ctx.ui.input({ title: ${JSON.stringify(command.argumentHint)} });`,
-      "      if (input === undefined || input === null) return;",
-      "      const content = input.trim() ? `${prompt}\\n\\nArguments: ${input.trim()}` : prompt;",
-    ]
-    : ["      const content = prompt;"];
-  return [
-    "  {",
-    `    const prompt = ${JSON.stringify(command.content.trim())};`,
-    `    amp.registerCommand(${JSON.stringify(command.id)}, { title: ${JSON.stringify(command.id)}, description: ${JSON.stringify(command.description)} }, async (ctx) => {`,
-    "      if (!ctx.thread) { await ctx.ui.notify(\"Open a thread first, then run this command again.\"); return; }",
-    ...argument,
-    "      await ctx.thread.append([{ type: \"user-message\", content }]);",
-    "    });",
-    "  }",
-  ];
-}
-
-/** Amp plugin carrying hooks, subagents and commands. */
+/** Amp plugin carrying hooks and subagents. */
 export function ampPluginSource(
   runner: string,
   hooks: ReadonlyArray<NativeHook>,
   agents: ReadonlyArray<AmpAgent>,
-  commands: ReadonlyArray<CommandDocument>,
 ): string {
-  const registrations = hooks.map(({ hook, event }) => {
+  const { prompts, others } = splitPromptHooks(hooks);
+  const registrations = others.map(({ hook, event }) => {
     const rejection = event === "tool.call"
       ? "if (result.blocked) return { action: \"reject-and-continue\", message: result.reason };"
-      : "if (result.blocked) throw new Error(result.reason);";
+      : hook.event === "stop"
+        ? "if (result.blocked) return { action: \"continue\", userMessage: result.reason };"
+        : "if (result.blocked) throw new Error(result.reason);";
     return `  amp.on(${JSON.stringify(event)}, async (payload) => { ${runCall(hook)} ${rejection} });`;
   });
+  // agent.start fires once per submitted prompt. A returned message is appended,
+  // hidden, to the user message; ctx.thread.cancel() keeps the turn from starting.
+  const promptRegistration = prompts.length === 0 ? [] : [
+    "  amp.on(\"agent.start\", async (event, ctx) => {",
+    "    const payload = { ...event, prompt: event.message };",
+    contextHookLoop("prompt_submit", prompts, "{ await ctx.ui.notify(result.reason); await ctx.thread.cancel(); return; }", "    "),
+    "    if (advice.length > 0) return { message: { content: advice.join(\"\\n\\n\"), display: false } };",
+    "  });",
+  ];
   const body = [
     ...registrations,
+    ...promptRegistration,
     ...agents.flatMap(ampAgentRegistration),
-    ...commands.flatMap(ampCommandRegistration),
   ];
   return `${pluginPreamble("amp", runner, ['import type { PluginAPI } from "@ampcode/plugin";'])}\nexport default function canonfig(amp: PluginAPI) {\n${body.join("\n")}\n}\n`;
 }
 
 /** Pi or Oh My Pi extension carrying hooks. */
 export function piPluginSource(target: "pi" | "oh-my-pi", runner: string, hooks: ReadonlyArray<NativeHook>): string {
-  const registrations = hooks.map(({ hook, event }) => {
-    const result = hook.event === "before_tool"
+  const { prompts, others } = splitPromptHooks(hooks);
+  const registrations = others.map(({ hook, event }) => {
+    const result = hook.event === "before_tool" || hook.event === "subagent_start"
       ? "if (result.blocked) return { block: true, reason: result.reason };"
-      : "if (result.blocked) throw new Error(result.reason);";
+      : hook.event === "before_compact"
+        ? "if (result.blocked) return { cancel: true };"
+        : hook.event === "stop" && event === "session_stop"
+          ? "if (result.blocked) return { decision: \"block\", reason: result.reason };"
+          : "if (result.blocked) throw new Error(result.reason);";
     return `  pi.on(${JSON.stringify(event)}, async (payload) => { ${runCall(hook)} ${result} });`;
-  }).join("\n");
+  });
+  // before_agent_start adds a hidden message to the run, but it reports a thrown
+  // error and starts the run anyway. Pi also has `input`, which sees every
+  // submitted prompt and can stop it, so Pi runs the hooks there and hands the
+  // advice to the run it starts. Oh My Pi fires `input` only in interactive and
+  // RPC modes, so it runs them on before_agent_start and cannot block; it revives
+  // parked subagents with an empty prompt and discards the result.
+  //
+  // A Pi prompt sent while a run is going, or still starting with its own advice,
+  // is queued and starts no run. Pi 0.77 and later set streamingBehavior; older Pi
+  // only reports it through ctx.isIdle(). Pi cannot attach hidden context to a
+  // queued message: a separate custom message drains on its own and gets its own
+  // model turn first. So a queued prompt can be blocked, but its advice is dropped.
+  const message = "{ message: { customType: \"canonfig\", content: advice.join(\"\\n\\n\"), display: false } }";
+  if (prompts.length > 0 && target === "pi") {
+    registrations.push([
+      "  let pendingAdvice = [];",
+      "  pi.on(\"input\", async (event, ctx) => {",
+      "    const queued = Boolean(event.streamingBehavior) || !ctx.isIdle();",
+      "    if (!queued) pendingAdvice = [];",
+      "    const payload = { prompt: event.text, source: event.source };",
+      contextHookLoop("prompt_submit", prompts, "{ ctx.ui.notify(result.reason, \"error\"); return { action: \"handled\" }; }", "    "),
+      "    if (!queued) pendingAdvice = advice;",
+      "  });",
+      "  pi.on(\"before_agent_start\", async (event) => {",
+      "    const advice = pendingAdvice;",
+      "    pendingAdvice = [];",
+      `    if (advice.length > 0 && event.messageType !== "custom") return ${message};`,
+      "  });",
+    ].join("\n"));
+  } else if (prompts.length > 0) {
+    registrations.push([
+      "  pi.on(\"before_agent_start\", async (event) => {",
+      "    if (event.reason === \"revive\") return;",
+      "    const payload = { prompt: event.prompt };",
+      contextHookLoop("prompt_submit", prompts, "throw new Error(result.reason);", "    "),
+      `    if (advice.length > 0) return ${message};`,
+      "  });",
+    ].join("\n"));
+  }
   const packageName = target === "pi" ? "@earendil-works/pi-coding-agent" : "@oh-my-pi/pi-coding-agent";
-  return `${pluginPreamble(target, runner, [`import type { ExtensionAPI } from ${JSON.stringify(packageName)};`])}\nexport default function canonfig(pi: ExtensionAPI) {\n${registrations}\n}\n`;
+  return `${pluginPreamble(target, runner, [`import type { ExtensionAPI } from ${JSON.stringify(packageName)};`])}\nexport default function canonfig(pi: ExtensionAPI) {\n${registrations.join("\n")}\n}\n`;
 }
 
-/** OpenCode or Kilo plugin carrying tool hooks. */
-export function openCodePluginSource(target: "opencode" | "kilo", runner: string, hooks: ReadonlyArray<NativeHook>): string {
-  if (target === "opencode") {
-    const registrations = hooks.map(({ hook, event }) => {
-      const name = event === "tool.execute.before" ? "execute.before" : "execute.after";
-      return `    await context.tool.hook(${JSON.stringify(name)}, async (payload) => { ${runCall(hook)} if (result.blocked) throw new Error(result.reason); });`;
-    });
-    return `${pluginPreamble(target, runner, [])}\nexport default {\n  id: "canonfig",\n  async setup(context) {\n${registrations.join("\n")}\n  },\n};\n`;
+function groupOpenCodeHooks(hooks: ReadonlyArray<Hook>) {
+  const by = (event: HookEvent): Array<Hook> => hooks.filter((hook) => hook.event === event);
+  const sessionStart = by("session_start");
+  const sessionEnd = by("session_end");
+  const prompts = by("prompt_submit");
+  const beforeAgent = by("before_agent");
+  const afterAgent = by("after_agent");
+  const beforeTool = by("before_tool");
+  const afterTool = by("after_tool");
+  const beforeCompact = by("before_compact");
+  const afterCompact = by("after_compact");
+  const stop = by("stop");
+  const subagentStart = by("subagent_start");
+  const subagentStop = by("subagent_stop");
+  const idle = [...afterAgent, ...stop];
+  const trackChildren = subagentStart.length > 0 || subagentStop.length > 0 || sessionEnd.length > 0 || idle.length > 0;
+  const hasEvents = sessionStart.length > 0 || sessionEnd.length > 0 || afterCompact.length > 0
+    || idle.length > 0 || subagentStart.length > 0 || subagentStop.length > 0;
+  return {
+    sessionStart, sessionEnd, prompts, beforeAgent, beforeTool, afterTool,
+    beforeCompact, afterCompact, idle, subagentStart, subagentStop, trackChildren, hasEvents,
+  };
+}
+
+function openCodeEventBranches(
+  grouped: ReturnType<typeof groupOpenCodeHooks>,
+  variant: "v1" | "v2",
+): Array<string> {
+  const indent = variant === "v1" ? "    " : "        ";
+  const inner = `${indent}  `;
+  const deep = `${indent}    `;
+  const onBlock = "console.warn(result.reason);";
+  const onContextBlock = "{ console.warn(result.reason); continue; }";
+  const eventVar = variant === "v1" ? "event" : "item";
+  const cwdField = variant === "v2" ? ", cwd: location.directory" : "";
+  const compactType = variant === "v1" ? "session.compacted" : "session.compaction.ended";
+  const idleType = variant === "v1" ? "session.idle" : "session.execution.succeeded";
+  const branches: Array<string> = [];
+
+  const dispatch = (lines: ReadonlyArray<string>, pad: string): Array<string> => variant === "v1"
+    ? [...lines]
+    : [`${pad}enqueueSession(sessionID, async () => {`, ...lines.flatMap((line) => line.split("\n")).map((line) => `  ${line}`), `${pad}});`,];
+  const onStartError = "console.warn(error instanceof Error ? error.message : String(error));";
+
+  const sessionStartBlock = (): Array<string> => [
+    `${deep}let finish;`,
+    `${deep}const ready = new Promise((resolve) => { finish = resolve; });`,
+    `${deep}if (sessionID) sessionAdviceBySession.set(sessionID, ready);`,
+    ...dispatch([
+      `${deep}try {`,
+      `${deep}  const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+      contextHookLoop("session_start", grouped.sessionStart, onContextBlock, `${deep}  `),
+      `${deep}  finish(advice);`,
+      `${deep}  if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);`,
+      `${deep}} catch (error) {`,
+      `${deep}  finish([]);`,
+      `${deep}  if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);`,
+      `${deep}  ${onStartError}`,
+      `${deep}}`,
+    ], deep),
+  ];
+
+  if (grouped.sessionStart.length > 0 || grouped.trackChildren) {
+    const body: Array<string> = [];
+    if (grouped.trackChildren) {
+      body.push(`${inner}if (parentID) {`);
+      body.push(`${deep}if (sessionID) childSessions.add(sessionID);`);
+      if (grouped.subagentStart.length > 0) {
+        body.push(...dispatch([
+          `${deep}const payload = { ...${eventVar}, session_id: sessionID, parent_session_id: parentID${cwdField} };`,
+          ...runHooksLines(grouped.subagentStart, onBlock, deep),
+        ], deep));
+      }
+      if (grouped.sessionStart.length > 0) {
+        body.push(`${inner}} else {`);
+        body.push(...sessionStartBlock());
+      }
+      body.push(`${inner}}`);
+    } else {
+      body.push(`${inner}if (!parentID) {`);
+      body.push(...sessionStartBlock());
+      body.push(`${inner}}`);
+    }
+    branches.push(`if (${eventVar}?.type === "session.created") {\n${body.join("\n")}\n${indent}}`);
   }
-  const handler = (nativeEvent: string): string => hooks
-    .filter(({ event }) => event === nativeEvent)
-    .map(({ hook }) => `      { const payload = { ...input, ...output }; ${runCall(hook)} if (result.blocked) throw new Error(result.reason); }`)
-    .join("\n");
-  return `${pluginPreamble(target, runner, [])}\nexport const CanonfigPlugin = async () => ({\n  "tool.execute.before": async (input, output) => {\n${handler("tool.execute.before")}\n  },\n  "tool.execute.after": async (input, output) => {\n${handler("tool.execute.after")}\n  },\n});\n`;
+
+  const needsDeleteCleanup = grouped.sessionEnd.length > 0 || grouped.sessionStart.length > 0
+    || grouped.trackChildren || (variant === "v1" && grouped.prompts.length > 0);
+  if (needsDeleteCleanup) {
+    const body: Array<string> = [];
+    if (variant === "v1" && grouped.prompts.length > 0) body.push(`${inner}if (sessionID) adviceBySession.delete(sessionID);`);
+    if (grouped.sessionStart.length > 0) body.push(`${inner}if (sessionID) sessionAdviceBySession.delete(sessionID);`);
+    if (grouped.trackChildren) body.push(`${inner}const isChild = sessionID ? childSessions.delete(sessionID) : false;`);
+    if (grouped.sessionEnd.length > 0) {
+      body.push(`${inner}if (!isChild) {`);
+      body.push(...dispatch([
+        `${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+        ...runHooksLines(grouped.sessionEnd, onBlock, deep),
+      ], deep));
+      body.push(`${inner}}`);
+    }
+    branches.push(`if (${eventVar}?.type === "session.deleted") {\n${body.join("\n")}\n${indent}}`);
+  }
+
+  if (grouped.afterCompact.length > 0) {
+    const body = dispatch([
+      `${inner}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+      ...runHooksLines(grouped.afterCompact, onBlock, inner),
+    ], inner);
+    branches.push(`if (${eventVar}?.type === ${JSON.stringify(compactType)}) {\n${body.join("\n")}\n${indent}}`);
+  }
+
+  if (grouped.idle.length > 0 || grouped.subagentStop.length > 0) {
+    const body: Array<string> = [];
+    body.push(`${inner}const isChild = sessionID ? childSessions.has(sessionID) : false;`);
+    if (grouped.subagentStop.length > 0) {
+      body.push(`${inner}if (isChild) {`);
+      body.push(...dispatch([
+        `${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+        ...runHooksLines(grouped.subagentStop, onBlock, deep),
+      ], deep));
+      if (grouped.idle.length > 0) {
+        body.push(`${inner}} else {`);
+        body.push(...dispatch([
+          `${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+          ...runHooksLines(grouped.idle, onBlock, deep),
+        ], deep));
+      }
+      body.push(`${inner}}`);
+    } else {
+      body.push(`${inner}if (!isChild) {`);
+      body.push(...dispatch([
+        `${deep}const payload = { ...${eventVar}, session_id: sessionID${cwdField} };`,
+        ...runHooksLines(grouped.idle, onBlock, deep),
+      ], deep));
+      body.push(`${inner}}`);
+    }
+    branches.push(`if (${eventVar}?.type === ${JSON.stringify(idleType)}) {\n${body.join("\n")}\n${indent}}`);
+  }
+
+  return branches.length === 0 ? [] : [`${indent}${branches.join(" else ")}`];
+}
+
+/**
+ * OpenCode v1 or Kilo plugin carrying tool, prompt, compaction, and session
+ * lifecycle hooks. Prompt and session-start advice are kept per session and
+ * appended to the system prompt through `experimental.chat.system.transform`.
+ */
+export function openCodePluginSource(target: "opencode" | "kilo", runner: string, hooks: ReadonlyArray<NativeHook>): string {
+  const grouped = groupOpenCodeHooks(hooks.map(({ hook }) => hook));
+  const stateLines: Array<string> = [];
+  if (grouped.prompts.length > 0) stateLines.push("const adviceBySession = new Map();");
+  if (grouped.sessionStart.length > 0) stateLines.push("const sessionAdviceBySession = new Map();");
+  if (grouped.trackChildren) stateLines.push("const childSessions = new Set();");
+
+  const directHandler = (nativeEvent: string, entries: ReadonlyArray<Hook>): Array<string> => entries.length === 0 ? [] : [
+    `  ${JSON.stringify(nativeEvent)}: async (input, output) => {`,
+    ...entries.map((hook) => `    { const payload = { ...input, ...output }; ${runCall(hook)} if (result.blocked) throw new Error(result.reason); }`),
+    "  },",
+  ];
+
+  const handlers: Array<string> = [
+    ...directHandler("tool.execute.before", grouped.beforeTool),
+    ...directHandler("tool.execute.after", grouped.afterTool),
+    ...directHandler("chat.params", grouped.beforeAgent),
+    ...directHandler("experimental.session.compacting", grouped.beforeCompact),
+  ];
+
+  if (grouped.prompts.length > 0) {
+    handlers.push(
+      '  "chat.message": async (input, output) => {',
+      "    adviceBySession.delete(input.sessionID);",
+      '    const prompt = output.parts.filter((part) => part.type === "text" && !part.synthetic).map((part) => part.text).join("\\n");',
+      "    if (!prompt.trim()) return;",
+      "    const payload = { prompt, session_id: input.sessionID, message_id: input.messageID };",
+      contextHookLoop("prompt_submit", grouped.prompts, "throw new Error(result.reason);", "    "),
+      "    if (advice.length === 0) return;",
+      "    adviceBySession.set(input.sessionID, advice);",
+      "    if (adviceBySession.size > 128) adviceBySession.delete(adviceBySession.keys().next().value);",
+      "  },",
+    );
+  }
+
+  if (grouped.prompts.length > 0 || grouped.sessionStart.length > 0) {
+    handlers.push('  "experimental.chat.system.transform": async (input, output) => {');
+    if (grouped.sessionStart.length > 0) {
+      handlers.push(
+        "    const sessionAdvice = await sessionAdviceBySession.get(input.sessionID);",
+        "    if (sessionAdvice?.length) output.system.push(...sessionAdvice);",
+      );
+    }
+    if (grouped.prompts.length > 0) {
+      handlers.push(
+        "    const advice = adviceBySession.get(input.sessionID);",
+        "    if (advice) output.system.push(...advice);",
+      );
+    }
+    handlers.push("  },");
+  }
+
+  if (grouped.hasEvents) {
+    handlers.push(
+      "  event: async ({ event }) => {",
+      "    const sessionID = event?.properties?.sessionID ?? event?.properties?.info?.id;",
+      "    const parentID = event?.properties?.info?.parentID;",
+      ...openCodeEventBranches(grouped, "v1"),
+      "  },",
+    );
+  }
+
+  const state = stateLines.length === 0 ? "" : `${stateLines.join("\n")}\n`;
+  return `${pluginPreamble(target, runner, [])}\n${state}export const CanonfigPlugin = async () => ({\n${handlers.join("\n")}\n});\n`;
+}
+
+/** OpenCode v2 plugin carrying all hooks through the server plugin contract. */
+export function openCodePromptPluginSource(runner: string, hooks: ReadonlyArray<Hook>): string {
+  const grouped = groupOpenCodeHooks(hooks);
+  const setupLines: Array<string> = [];
+
+  if (grouped.prompts.length > 0) setupLines.push("    const adviceByMessage = new Map();");
+  if (grouped.sessionStart.length > 0) setupLines.push("    const sessionAdviceBySession = new Map();");
+  if (grouped.trackChildren) setupLines.push("    const childSessions = new Set();");
+
+  if (grouped.beforeTool.length > 0) {
+    setupLines.push(
+      '    await tool.hook("execute.before", async (item) => {',
+      "      const payload = { ...item, tool_name: item.tool, tool_input: item.input, session_id: item.sessionID, cwd: location.directory };",
+      ...runHooksLines(grouped.beforeTool, "throw new Error(result.reason);", "      "),
+      "    });",
+    );
+  }
+  if (grouped.afterTool.length > 0) {
+    setupLines.push(
+      '    await tool.hook("execute.after", async (item) => {',
+      "      const payload = { ...item, tool_name: item.tool, tool_input: item.input, session_id: item.sessionID, cwd: location.directory };",
+      ...runHooksLines(grouped.afterTool, "throw new Error(result.reason);", "      "),
+      "    });",
+    );
+  }
+  if (grouped.prompts.length > 0) {
+    setupLines.push(
+      '    await session.hook("prompt", async ({ sessionID, messageID, prompt }) => {',
+      "      if (!prompt.text.trim()) return;",
+      "      const payload = {",
+      "        prompt: prompt.text,",
+      "        session_id: sessionID,",
+      "        message_id: messageID,",
+      "        cwd: location.directory,",
+      "      };",
+      contextHookLoop("prompt_submit", grouped.prompts, "throw new Error(result.reason);", "      "),
+      "      if (advice.length === 0) return;",
+      "      adviceByMessage.set(messageID, advice);",
+      "      if (adviceByMessage.size > 128) adviceByMessage.delete(adviceByMessage.keys().next().value);",
+      "    });",
+    );
+  }
+  if (grouped.prompts.length > 0 || grouped.sessionStart.length > 0 || grouped.beforeAgent.length > 0) {
+    setupLines.push('    await session.hook("context", async (item) => {');
+    if (grouped.sessionStart.length > 0) {
+      setupLines.push(
+        "      const sessionAdvice = await sessionAdviceBySession.get(item.sessionID);",
+        '      if (sessionAdvice?.length) item.system.push(...sessionAdvice.map((text) => ({ type: "text", text })));',
+      );
+    }
+    if (grouped.prompts.length > 0) {
+      setupLines.push(
+        '      const user = item.messages.findLast((message) => message.role === "user");',
+        "      const advice = adviceByMessage.get(user?.id);",
+        '      if (advice) item.system.push(...advice.map((text) => ({ type: "text", text })));',
+      );
+    }
+    if (grouped.beforeAgent.length > 0) {
+      setupLines.push(
+        "      const payload = { ...item, session_id: item.sessionID, cwd: location.directory };",
+        ...runHooksLines(grouped.beforeAgent, "throw new Error(result.reason);", "      "),
+      );
+    }
+    setupLines.push("    });");
+  }
+  if (grouped.beforeCompact.length > 0) {
+    setupLines.push(
+      '    await session.hook("compaction", async (item) => {',
+      "      const payload = { ...item, session_id: item.sessionID, cwd: location.directory };",
+      ...runHooksLines(grouped.beforeCompact, "throw new Error(result.reason);", "      "),
+      "    });",
+    );
+  }
+  if (grouped.hasEvents) {
+    const types: Array<string> = [];
+    if (grouped.sessionStart.length > 0 || grouped.trackChildren) types.push("session.created");
+    if (grouped.sessionEnd.length > 0 || grouped.sessionStart.length > 0 || grouped.trackChildren) types.push("session.deleted");
+    if (grouped.afterCompact.length > 0) types.push("session.compaction.ended");
+    if (grouped.idle.length > 0 || grouped.subagentStop.length > 0) types.push("session.execution.succeeded");
+    setupLines.push(
+      "    const sessionQueue = new Map();",
+      "    const enqueueSession = (id, fn) => {",
+      "      const prev = id ? sessionQueue.get(id) ?? Promise.resolve() : Promise.resolve();",
+      "      const next = prev.then(fn, fn);",
+      "      if (id) {",
+      "        sessionQueue.set(id, next);",
+      "        void next.finally(() => { if (sessionQueue.get(id) === next) sessionQueue.delete(id); });",
+      "      }",
+      "      void next.catch(() => {});",
+      "    };",
+      "    const controller = new AbortController();",
+      "    void (async () => {",
+      `      for await (const item of event.subscribe({ types: ${JSON.stringify(types)}, signal: controller.signal })) {`,
+      "        const sessionID = item?.sessionID;",
+      "        const parentID = item?.parentID;",
+      ...openCodeEventBranches(grouped, "v2"),
+      "      }",
+      "    })().catch(() => {});",
+      "    return () => controller.abort();",
+    );
+  }
+
+  const params: Array<string> = [];
+  if (grouped.prompts.length > 0 || grouped.sessionStart.length > 0 || grouped.beforeAgent.length > 0 || grouped.beforeCompact.length > 0) params.push("session");
+  if (grouped.beforeTool.length > 0 || grouped.afterTool.length > 0) params.push("tool");
+  if (grouped.hasEvents) params.push("event");
+  params.push("location");
+
+  return `${pluginPreamble("opencode", runner, [], true)}\nexport default {\n  id: "canonfig.prompt-hooks",\n  async setup({ ${params.join(", ")} }) {\n${setupLines.join("\n")}\n  },\n};\n`;
 }

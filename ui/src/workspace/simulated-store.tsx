@@ -8,6 +8,8 @@ import {
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
+import { demoProjection } from "./demo-projection";
+import { effectiveRules, effectiveSettingsKeys } from "./local-collisions";
 import {
   DEMO,
   APP_VERSION,
@@ -15,6 +17,7 @@ import {
   upstreamSkills,
   DEMO_SKILLS_REPO,
   HARNESS_NAMES,
+  demoFollowerHarnesses as seedFollowerHarnesses,
   followers as seedFollowers,
   followerSelf,
   harnesses as seedHarnesses,
@@ -37,9 +40,10 @@ import type { Setup } from "@/onboarding/onboarding";
 import type { Navigate, WorkspaceRoute } from "./routes";
 import { ScreenContext, type ScreenGroup } from "./screen-context";
 import { PAGE_TIPS } from "./page-tips";
-import { SharedStateProvider, WorkspaceContext, useSharedState, useWorkspace } from "./store";
+import { SharedStateProvider, WorkspaceContext, seedSharedValue, sharedKey, useSharedState, useWorkspace } from "./store";
+import { followerScheduleKey, secretsRefreshKey, serviceInstalledKey, serviceSinceKey, skillSourcesKey } from "./shared-keys";
 import type { Workspace, ChangeGroupsRequest, Invitation, ScannedTool, Secret, PlanItem, ProfileEdit, Run } from "./workspace-types";
-import { useSimulatedAdministration } from "./simulated-administration";
+import { serviceStartedNow, updateLifecycleKeys, useSimulatedAdministration } from "./simulated-administration";
 import { useWorkspaceNavigation } from "./navigation-state";
 import type { Schedule } from "./schedule";
 import { TransitionError, useStateMachine } from "@/lib/state-machine";
@@ -47,6 +51,8 @@ import { pendingChanges, simulatedPlan, transitionPublication, transitionSimulat
 import { useSimulatedShield } from "./simulated-shield";
 
 const READY = { loading: false, error: null };
+const DEMO_PROFILE_SCHEDULE: Schedule = { cadence: "daily", days: [], time: "09:00" };
+const groupsKey = sharedKey<ScreenGroup[]>(profile.groups);
 
 
 /**
@@ -144,11 +150,55 @@ function importedItems(ids: readonly string[]): Resource[] {
 const ONBOARDING_PROPOSED = SCANNED_TOOLS.slice(0, 2).map(toolFromScan);
 
 const SEED_RUNS: Run[] = [
-  { n: 41, what: "Interrupted, 3 of 5 done", when: "Yesterday 21:14", tone: "bad" },
   { n: 40, what: "Applied revision 7", when: "Yesterday 08:45" },
   { n: 39, what: "No changes", when: "Oct 26" },
 ];
 
+
+type SourceProjectionItem = { step: PlanItem; content: string };
+
+/** The Source demo projects sample rules and settings into Claude Code, with local items shadowing published ones. */
+function sourceLocalChanges(resources: Resource[], local: LocalItem[], listed: boolean, surfaces: SurfaceCategory[] | undefined, applied: Map<string, SourceProjectionItem>) {
+  const rules = listed && (surfaces?.includes("rules") ?? true);
+  const settings = listed && (surfaces?.includes("settings") ?? true);
+  const desired = new Map<string, SourceProjectionItem>();
+  if (rules) {
+    for (const rule of effectiveRules(resources, local)) {
+      const reason = rule.origin === "local"
+        ? "Projects this machine's local rule to Claude Code (shadows any published rule with the same name)."
+        : "Projects this machine's rule to Claude Code.";
+      const step: PlanItem = { resource: rule.id, category: "rules", target: `~/.claude/${rule.path}`, action: "write", reason };
+      desired.set(rule.id, { step, content: JSON.stringify({ origin: rule.origin, detail: rule.detail }) });
+    }
+  }
+  if (settings) {
+    const published = resources.find((item) => item.change !== "removed" && item.id === "settings/claude-code");
+    const localSettings = local.find((item) => item.id === "settings/claude-code");
+    if (published || localSettings) {
+      const merged = effectiveSettingsKeys(published?.keys, localSettings?.keys);
+      const keys = Object.entries(merged).sort(([a], [b]) => a.localeCompare(b));
+      const step: PlanItem = {
+        resource: "settings/claude-code",
+        category: "settings",
+        target: "~/.claude/settings.json",
+        action: "merge",
+        reason: "Applies Canonical Folder keys that this machine lets Canonfig manage.",
+      };
+      desired.set("settings/claude-code", { step, content: JSON.stringify(keys) });
+    }
+  }
+
+  const changes: { step: PlanItem; desired: SourceProjectionItem | null }[] = [];
+  for (const [id, item] of desired) {
+    if (applied.get(id)?.content !== item.content) changes.push({ step: item.step, desired: item });
+  }
+  for (const [id, { step }] of applied) {
+    if (desired.has(id)) continue;
+    const reason = step.category === "rules" ? "Removes the rule Canonfig wrote." : "Removes the settings keys Canonfig set and keeps the other keys.";
+    changes.push({ step: { ...step, action: "remove", reason }, desired: null });
+  }
+  return changes;
+}
 
 /** The demo follower's next revision; a follower that just joined starts on the one it downloaded. */
 const DEMO_TARGET_REVISION = 8;
@@ -191,7 +241,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   const [proposed, setProposed] = useState<string[]>(newSource?.scan ? ONBOARDING_PROPOSED.map((r) => r.id) : []);
   const [followers, setFollowers] = useState<Follower[]>(newSource ? [] : seedFollowers);
   const [invitations, setInvitations] = useState<Invitation[]>([]);
-  const [secrets, setSecrets] = useState<Secret[]>(newSource ? [] : seedSecrets);
+  const [secrets, setSecrets] = useState<Secret[]>(() => newSource ? [] : seedSecrets.map((secret) => ({ ...secret, origin: role === "source" ? "local" : "source" })));
   const publishing = publication.state.kind === "publishing";
   const syncing = Object.entries(publication.state.deliveries).flatMap(([id, delivery]) => delivery.kind === "delivering" ? [id] : []);
   const markProfileEdit = useCallback((edit: ProfileEdit) => { sendPublication({ kind: "edit", edit }); }, [sendPublication]);
@@ -246,7 +296,91 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       })),
     [listed, excluded, fresh],
   );
+  const [followerHarnesses, setFollowerHarnesses] = useState(() => seedFollowerHarnesses);
+  const demoFollowerHarnesses = useMemo(
+    () =>
+      Object.fromEntries(
+        Object.entries(followerHarnesses).map(([id, rows]) => [
+          id,
+          rows.map((h) => ({ ...h, listed: listed.includes(h.id) })),
+        ]),
+      ),
+    [followerHarnesses, listed],
+  );
+  const resolveDemoHarnessIssue: NonNullable<Workspace["resolveDemoHarnessIssue"]> = useCallback(
+    (machineId, harnessId, mode) => {
+      setFollowerHarnesses((prev) => {
+        const rows = prev[machineId];
+        if (!rows) return prev;
+        return {
+          ...prev,
+          [machineId]: rows.map((h) =>
+            h.id === harnessId ? { ...h, state: "converged", issueNote: undefined, issue: undefined } : h,
+          ),
+        };
+      });
+      setFollowers((prev) =>
+        prev.map((f) => {
+          if (f.id !== machineId) return f;
+          const resources = f.resources ? { ...f.resources } : undefined;
+          if (resources) {
+            for (const [k, v] of Object.entries(resources)) {
+              if (v === "drift" || v === "human-action" || v === "failed") resources[k] = "converged";
+            }
+          }
+          return { ...f, state: "converged", note: undefined, lastRun: "Just now", ...(resources ? { resources } : {}) };
+        }),
+      );
+      const label = HARNESS_NAMES[harnessId];
+      if (mode === "keep-local") {
+        toast.success(`Kept local edit for ${label}`, {
+          description: `Saved as a local override on that machine.${DEMO ? "\nSimulated in this demo." : ""}`,
+        });
+      } else if (mode === "use-profile") {
+        toast.success(`Applied profile revision to ${label}`, {
+          description: `Replaced the held local edit with revision ${latest}.${DEMO ? "\nSimulated in this demo." : ""}`,
+        });
+      } else if (mode === "sign-in") {
+        toast.success(`Signed in for ${label}`, {
+          description: `Syncing resumed automatically.${DEMO ? "\nSimulated in this demo." : ""}`,
+        });
+      } else {
+        toast.success(`Retried sync for ${label}`);
+      }
+    },
+    [latest],
+  );
+  const retryDemoFollowerConnection = useCallback(
+    (machineId: string) => {
+      const target = followers.find((f) => f.id === machineId);
+      setFollowerHarnesses((prev) => {
+        const rows = prev[machineId];
+        if (!rows) return prev;
+        return { ...prev, [machineId]: rows.map((h) => ({ ...h, state: "converged" })) };
+      });
+      setFollowers((prev) =>
+        prev.map((f) =>
+          f.id === machineId
+            ? { ...f, state: "converged", revision: latest, note: undefined, behind: undefined, lastRun: "Just now" }
+            : f,
+        ),
+      );
+      toast.success(`Reconnected ${target?.name ?? "machine"}`, {
+        description: `Applied revision ${latest}.${DEMO ? "\nSimulated in this demo." : ""}`,
+      });
+    },
+    [followers, latest],
+  );
   const [backups, setBackups] = useState(true);
+  const [local, setLocal] = useState<LocalItem[]>(() => (joined ? [] : followerSelf.local));
+  const [watchEnabled, setWatchEnabled] = useState(false);
+  const [appliedSourceItems, setAppliedSourceItems] = useState(() => new Map<string, SourceProjectionItem>());
+  const claude = harnessRows.find((harness) => harness.id === "claude-code");
+  const sourceChanges = useMemo(() => {
+    // Local exclusion and temporary non-detection hold ownership. Unlisting retires it.
+    if (role !== "source" || !claude || claude.excluded || (claude.listed && !claude.installed)) return [];
+    return sourceLocalChanges(resources, local, claude.listed, surfaces["claude-code"], appliedSourceItems);
+  }, [role, claude, resources, local, surfaces, appliedSourceItems]);
   const snapshots = fresh ? [] : seedSnapshots;
 
   // Follower state. One that just joined has downloaded revision 7 and applied nothing: no runs,
@@ -255,17 +389,22 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   const targetRevision = joined ? JOINED_REVISION : DEMO_TARGET_REVISION;
   const [initialFollower] = useState<SimulatedFollowerState>(() => ({
     kind: "enrolled",
-    run: joined ? { kind: "planned", plan: JOINED_PLAN } : { kind: "recovery-required", run: SEED_RUNS[0], plan: FOLLOWER_PLAN.map((item) => item.action === "skip-drift" ? { ...item, appliedRevision: followerSelf.revision } : item) },
-    evidence: { appliedRevision: joined ? 0 : followerSelf.revision, humanAction: false, runs: joined ? [] : SEED_RUNS },
+    run: role === "source"
+      ? { kind: "planned", plan: [] }
+      : joined
+        ? { kind: "planned", plan: JOINED_PLAN }
+        : { kind: "planned", plan: FOLLOWER_PLAN.map((item) => item.action === "skip-drift" ? { ...item, appliedRevision: followerSelf.revision } : item) },
+    evidence: { appliedRevision: joined || role === "source" ? 0 : followerSelf.revision, humanAction: false, runs: joined || role === "source" ? [] : SEED_RUNS },
   }));
   const followerFlow = useStateMachine<SimulatedFollowerState, SimulatedFollowerEvent>(initialFollower, transitionSimulatedFollower);
   const { send: sendFollower, current: followerCurrent } = followerFlow;
   const follower = followerFlow.state;
   const evidence = follower.kind === "enrolled" ? follower.evidence : follower.lastEvidence;
-  const plan = simulatedPlan(follower);
-  const phase = follower.kind !== "enrolled" ? "plan" : follower.run.kind === "applying" ? "running" : follower.run.kind === "applied" ? "done" : "plan";
+  const running = follower.kind === "enrolled" && follower.run.kind === "applying";
+  const completed = follower.kind === "enrolled" && follower.run.kind === "applied";
+  const phase = running ? "running" : completed && (role !== "source" || sourceChanges.length === 0) ? "done" : "plan";
+  const plan = role === "source" && phase === "plan" ? sourceChanges.map(({ step }) => step) : simulatedPlan(follower);
   const progress = follower.kind === "enrolled" && follower.run.kind === "applying" ? follower.run.progress : phase === "done" ? 100 : 0;
-  const interrupted = follower.kind === "enrolled" && follower.run.kind === "recovery-required";
   const { appliedRevision, humanAction, runs } = evidence;
   const [unenrollOpen, setUnenrollOpen] = useState(false);
   const unenrolled = follower.kind === "unenrolled";
@@ -277,8 +416,6 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     if (value) throw new TransitionError("Demo follower", current.kind, "create human action");
     sendFollower({ kind: "acknowledge" });
   };
-  const [local, setLocal] = useState<LocalItem[]>(() => (joined ? [] : followerSelf.local));
-  const [overlays, setOverlays] = useState<string[]>(() => (joined ? [] : followerSelf.overlays));
   const kept = joined ? [] : followerSelf.kept;
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearInterval(timer.current), []);
@@ -287,15 +424,21 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     (id: string) => {
       const snapshot = seedSnapshots.find((s) => s.id === id);
       if (!snapshot) return;
+      const current = followerCurrent.current;
+      if (role === "source" && current.kind === "enrolled" && current.run.kind === "applying") {
+        toast.error("Wait for Local sync to finish before restoring a backup.");
+        return;
+      }
       const names = snapshot.harnesses.map((h) => HARNESS_NAMES[h]).join(", ");
       // `restore` runs as a journaled Synchronization Run, so it shows with the others.
       sendFollower({ kind: "restore", snapshot: id });
       setExcluded((prev) => [...new Set([...prev, ...snapshot.harnesses])]);
+      if (role === "source" && snapshot.harnesses.includes("claude-code")) setAppliedSourceItems(new Map());
       toast.success(`Restored ${names}`, {
         description: `Put back ${snapshot.files} files from ${id}.\nExcluded ${names} on this machine in ~/.canonfig/local/local.jsonc.${DEMO ? "\nSimulated in this demo; no files changed." : ""}`,
       });
     },
-    [sendFollower],
+    [role, followerCurrent, sendFollower],
   );
 
   // Export changes nothing Canonfig manages, so unlike restore it adds no run.
@@ -318,25 +461,19 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     });
   }, [role]);
 
-  const recover = useCallback(() => {
-    const current = followerCurrent.current;
-    const number = current.kind === "enrolled" && current.run.kind === "recovery-required" ? current.run.run.n : null;
-    sendFollower({ kind: "recover" });
-    toast.success(`Run #${number} recovered`, { description: "Finished the 2 remaining steps from the journal." });
-  }, [sendFollower, followerCurrent]);
-  const abandon = useCallback(() => {
-    const current = followerCurrent.current;
-    const number = current.kind === "enrolled" && current.run.kind === "recovery-required" ? current.run.run.n : null;
-    sendFollower({ kind: "abandon" });
-    toast(`Run #${number} abandoned`, { description: "Its 3 finished steps stay in place.\nNothing was rolled back." });
-  }, [sendFollower, followerCurrent]);
   const unenroll = useCallback(() => {
     sendFollower({ kind: "unenroll" });
     window.clearInterval(timer.current);
     toast(`${machineName} stopped syncing`, { description: "In the real app this screen would return to setup." });
   }, [machineName, sendFollower]);
   const applyPlan = useCallback(() => {
-    const started = sendFollower({ kind: "apply", target: targetRevision });
+    const local = role === "source";
+    const current = followerCurrent.current;
+    if (local && (sourceChanges.length === 0 || (current.kind === "enrolled" && current.run.kind === "applying"))) return;
+    const started = sendFollower({
+      kind: "apply", target: targetRevision,
+      plan: local ? sourceChanges.map(({ step }) => step) : undefined,
+    });
     if (started.kind !== "enrolled" || started.run.kind !== "applying") throw new TransitionError("Demo follower", started.kind, "apply");
     const id = started.run.id;
     let tick = 0;
@@ -352,20 +489,43 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       if (value < 100) return;
       window.clearInterval(timer.current);
       if (next.kind !== "enrolled" || next.run.kind !== "applied") return;
+      if (local) {
+        // Keep the bytes from the start of the pass. A later edit still needs its own pass.
+        setAppliedSourceItems((applied) => {
+          const next = new Map(applied);
+          for (const { step, desired } of sourceChanges) {
+            if (desired) next.set(step.resource, desired);
+            else next.delete(step.resource);
+          }
+          return next;
+        });
+        toast.success("Local changes applied");
+        return;
+      }
       const held = next.run.held;
       const heldText = `${held} ${held === 1 ? "item" : "items"} held`;
       if (held) toast(`Revision ${targetRevision} applied, ${heldText}`, { description: `${held === 1 ? "It keeps" : "They keep"} your local edit.\nSee Sync for how to settle ${held === 1 ? "it" : "them"}.${next.evidence.humanAction ? "\nAlso sign in to the GitHub CLI." : ""}` });
       else toast.success(`Revision ${targetRevision} applied`, { description: next.evidence.humanAction ? "One step needs you: sign in to the GitHub CLI." : "This machine is up to date." });
     }, 140);
-  }, [targetRevision, sendFollower]);
-  const [profileSchedule] = useSharedState<Schedule>("profile-schedule", { cadence: "daily", days: [], time: "09:00" });
-  const [followerSchedule] = useSharedState<Schedule | null>("follower-schedule", { cadence: "default", days: [], time: "09:00" });
-  const [tunnelUp] = useSharedState("tunnel-up", true);
-  const [secretsRefresh] = useSharedState("secrets-refresh", { busy: false, updated: "today at 08:45" });
-  const [serviceInstalled] = useSharedState("service-installed", true);
+  }, [role, sourceChanges, targetRevision, followerCurrent, sendFollower]);
+  useEffect(() => {
+    if (!watchEnabled || phase !== "plan" || sourceChanges.length === 0) return;
+    const debounce = window.setTimeout(applyPlan, 500);
+    return () => window.clearTimeout(debounce);
+  }, [applyPlan, phase, sourceChanges.length, watchEnabled]);
+  const [followerSchedule] = useSharedState(followerScheduleKey);
+  const [secretsRefresh] = useSharedState(secretsRefreshKey);
+  const [serviceInstalled] = useSharedState(serviceInstalledKey);
+  const [trackedSkillSources] = useSharedState(skillSourcesKey);
 
   return {
     ...navigation,
+    demoProjection,
+    demoWatch: role === "source" ? {
+      watch: { state: watchEnabled ? "running" : "not-installed", manager: { installed: watchEnabled }, logs: "" },
+      watchError: null,
+      setWatch: async (enabled) => { setWatchEnabled(enabled); return true; },
+    } : undefined,
     folderPath: machine.folder,
     version: APP_VERSION,
     reload: () => window.location.reload(),
@@ -376,18 +536,17 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     followerState: READY,
     profileStates: { items: READY, revisions: READY, skills: READY, secrets: READY },
     machineStates: { inventory: READY, enrollment: READY, setup: READY },
-    followerStates: { harnesses: READY, local: READY, schedule: READY, backups: READY, overlays: READY, tunnel: READY },
+    followerStates: { harnesses: READY, local: READY, schedule: READY, backups: READY, tunnel: READY },
     capabilities: { invitationCancel: true, selectiveScanWrite: true, serviceRestart: true, privateReviewDelete: true, simulatedTelemetry: true, profileWrite: true, enrollmentWrite: true, followerWrite: true },
     sourceMachine: machine,
     followerSelf,
     selfFollower: { ...seedFollowers[0], name: machineName, revision: appliedRevision === 0 ? null : appliedRevision, state: humanAction ? "human-action" : plan.some((item) => item.action === "skip-drift") ? "drift" : appliedRevision === 0 ? "never-synced" : "converged" },
     profile,
-    profileSchedule,
+    profileSchedule: DEMO_PROFILE_SCHEDULE,
     followerSchedule,
-    tunnelUp,
     secretsRefresh,
     serviceInstalled,
-    skillSources,
+    skillSources: trackedSkillSources,
     upstreamSkills,
     demoSkillsRepo: DEMO_SKILLS_REPO,
     scannedTools: SCANNED_TOOLS,
@@ -404,7 +563,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     profileName: newSource?.profileName ?? profile.name,
     endpoint: newSource ? `https://127.0.0.1:${newSource.port}` : machine.endpoint,
     justJoined: joined !== null,
-    tunnelConfigured: joined?.tunnel ?? true,
+    tunnelConfigured: role === "follower" && (joined?.tunnel ?? true),
     proposed,
     publishOpen,
     setPublishOpen,
@@ -429,15 +588,15 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     syncing,
     changeGroups,
     setChangeGroups,
+    demoFollowerHarnesses,
+    resolveDemoHarnessIssue,
+    retryDemoFollowerConnection,
     plan,
     targetRevision,
     phase,
     progress,
     applyPlan,
     driftOpen: plan.some((p) => p.action === "skip-drift"),
-    interrupted,
-    recover,
-    abandon,
     runs,
     humanAction,
     setHumanAction,
@@ -456,8 +615,6 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     exportArchive,
     local,
     setLocal,
-    overlays,
-    setOverlays,
     kept,
     unenrollOpen,
     setUnenrollOpen,
@@ -471,28 +628,25 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
 }
 
 
-/**
- * Onboarding choices that pages read through shared keys, as those keys' first values. A seeded key
- * wins over each reader's `initial`, so every page shows what the person chose until they change it.
- */
-function sharedSeed(setup: Setup | null): Record<string, unknown> {
-  if (setup?.role === "source")
-    return {
-      "service-installed": setup.service === "service",
-      // Setup just installed the service, so it started now, not at the demo's seeded time.
-      "service-since": `today ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}`,
-      // A new Source tracks no skill upstreams and hasn't turned on Canonfig updates.
-      "skill-sources": [],
-      "self-update": { kind: "ready", status: { enabled: false, pending: false, platform: "linux", settings: null }, checked: null },
-    };
-  if (setup?.role === "follower")
-    return {
-      "tunnel-up": setup.tunnel,
-      // null: no schedule was ever set. With one, the readers' initial (`schedule set --default`) is what onboarding ran.
-      ...(setup.schedule ? {} : { "follower-schedule": null }),
-      "self-update": { kind: "ready", status: { enabled: false, pending: false, platform: "darwin", settings: null }, checked: null },
-    };
-  return {};
+/** Onboarding choices override demo defaults for this workspace session. */
+function sharedSeed(setup: Setup | null) {
+  if (setup === null) return [seedSharedValue(skillSourcesKey, skillSources)];
+  const source = setup.role === "source";
+  const selfUpdate = seedSharedValue(updateLifecycleKeys[setup.role], {
+    kind: "ready",
+    status: { supported: true, pending: false, version: APP_VERSION, platform: source ? "linux" : "darwin", detail: "User-owned global npm installation is ready for updates." },
+    checked: null,
+  });
+  if (source) return [
+    selfUpdate,
+    seedSharedValue(serviceInstalledKey, setup.service === "service"),
+    seedSharedValue(serviceSinceKey, serviceStartedNow()),
+  ];
+  return [
+    selfUpdate,
+    seedSharedValue(skillSourcesKey, skillSources),
+    ...(setup.schedule ? [] : [seedSharedValue(followerScheduleKey, null)]),
+  ];
 }
 
 /** `setup` is what onboarding just created; null opens the seeded demo machine for `role`. */
@@ -502,7 +656,7 @@ export function SimulatedWorkspaceProvider({ route, navigate, setup = null, chil
   setup?: Setup | null;
   children: ReactNode;
 }) {
-  return <SharedStateProvider initial={sharedSeed(setup)}>
+  return <SharedStateProvider initial={() => sharedSeed(setup)}>
     <SimulatedWorkspace route={route} navigate={navigate} setup={setup}>{children}</SimulatedWorkspace>
   </SharedStateProvider>;
 }
@@ -515,13 +669,14 @@ function SimulatedWorkspace({ route, navigate, setup, children }: {
 }) {
   const workspace = useWorkspaceState(route, navigate, setup);
   const admin = useSimulatedAdministration(workspace);
+  if (route.role === "unconfigured") throw new Error("The demo requires a Source or Follower workspace.");
   const shield = useSimulatedShield(route.role, workspace.folderPath);
   return <WorkspaceContext value={{ ...workspace, admin, shield }}><DemoScreenContext>{children}</DemoScreenContext></WorkspaceContext>;
 }
 
 function DemoScreenContext({ children }: { children: ReactNode }) {
   const workspace = useWorkspace();
-  const groups = useSharedState<ScreenGroup[]>("groups", profile.groups);
+  const groups = useSharedState(groupsKey);
   return <ScreenContext value={{
     pageLoading: workspace.pageLoading,
     navigate: workspace.navigate,

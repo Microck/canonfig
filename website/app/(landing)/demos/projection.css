@@ -1,0 +1,198 @@
+/* Projection explorer: ~/.canonfig/ on the left, selected harness files on the right. */
+
+.proj {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-s);
+}
+
+.proj-pane {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--sa-6);
+  border-radius: var(--radius-lg);
+  background: var(--sa-2);
+  overflow: hidden;
+}
+
+.proj-pane-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2xs);
+  padding: var(--space-xs) var(--space-s);
+  border-block-end: 1px solid var(--sa-6);
+  background: var(--sa-3);
+}
+
+.proj-root {
+  font-size: var(--step--1);
+  color: var(--sa-accent-text);
+}
+
+.proj-tag {
+  font-size: var(--step--2);
+  color: var(--sa-10);
+}
+
+.proj-all-link {
+  font-size: var(--step--2);
+  color: var(--sa-10);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  transition: color var(--mo-state) var(--mo-ease-flat);
+}
+
+.proj-all-link:hover {
+  color: var(--sa-12);
+}
+
+.proj-tree {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.proj-tree li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem var(--space-xs);
+  padding: 0.65rem var(--space-s);
+  border-block-end: 1px solid var(--sa-6);
+  font-size: var(--step--1);
+}
+
+.proj-tree li:last-child {
+  border-block-end: 0;
+}
+
+.proj-tree code {
+  color: var(--sa-12);
+}
+
+.proj-tree li[data-local] code {
+  color: var(--sa-accent-text);
+}
+
+.proj-tree span {
+  color: var(--sa-10);
+  font-size: var(--step--2);
+}
+
+.proj-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3xs);
+  padding: var(--space-2xs) var(--space-xs);
+  border-block-end: 1px solid var(--sa-6);
+  background: var(--sa-1);
+}
+
+.proj-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.375rem 0.55rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  font-size: var(--step--2);
+  font-weight: 500;
+  color: var(--sa-10);
+  transition:
+    background var(--mo-state) var(--mo-ease-flat),
+    border-color var(--mo-state) var(--mo-ease-flat),
+    color var(--mo-state) var(--mo-ease-flat);
+}
+
+.proj-tab:hover {
+  background: var(--sa-3);
+  color: var(--sa-12);
+}
+
+.proj-tab[data-active] {
+  background: var(--sa-3);
+  border-color: var(--sa-7);
+  color: var(--sa-12);
+}
+
+.proj-tab-logo {
+  width: 1rem;
+  height: 1rem;
+  color: currentColor;
+}
+
+.proj-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+
+.proj-group {
+  padding: var(--space-s);
+  border-block-end: 1px solid var(--sa-6);
+}
+
+.proj-group:last-child {
+  border-block-end: 0;
+}
+
+.proj-writes {
+  list-style: none;
+  padding: 0;
+  margin-block-start: var(--space-2xs) !important;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.proj-writes li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem var(--space-xs);
+  font-size: var(--step--1);
+}
+
+.proj-writes code {
+  color: var(--sa-12);
+}
+
+.proj-writes span {
+  font-size: var(--step--2);
+  color: var(--sa-10);
+}
+
+.proj-untouched {
+  list-style: none;
+  padding: 0;
+  margin-block-start: var(--space-2xs) !important;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3xs);
+}
+
+.proj-untouched li {
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--sa-6);
+  border-radius: var(--radius-sm);
+  background: var(--sa-1);
+  font-size: var(--step--2);
+  color: var(--sa-10);
+}
+
+.proj-note {
+  padding: var(--space-xs) var(--space-s) var(--space-s);
+  font-size: var(--step--2);
+  color: var(--sa-10);
+}
+
+@media (min-width: 60rem) {
+  .proj {
+    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+    align-items: stretch;
+  }
+}

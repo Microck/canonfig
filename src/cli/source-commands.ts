@@ -1,4 +1,4 @@
-import { Context, Data, type Effect } from "effect";
+import { Data, type Effect } from "effect";
 
 import type { FleetStart } from "../domain/fleet-update.ts";
 import type {
@@ -20,17 +20,23 @@ export class CliCommandFailure extends Data.TaggedError(
   "CliCommandFailure",
 )<{
   readonly category: CliFailureCategory;
+  readonly code?: string | undefined;
   readonly message: string;
   readonly details?: CliPayload | undefined;
+  readonly deferredFleetCheck?: string | undefined;
 }> {}
 
 export interface SourceScanInput {
   /** Insert the reviewed `tools` entries into `canonfig.jsonc`. */
   readonly write: boolean;
+  /** Bind a browser acceptance to the result and configuration it reviewed. */
+  readonly reviewDigest?: string | undefined;
 }
 
 export interface SourcePublishInput {
   readonly reviewer: string;
+  /** The validated content digest a browser review approved; see PublishFolderInput. */
+  readonly reviewedDigest?: string | undefined;
 }
 
 export interface SourceServeInput {
@@ -78,7 +84,3 @@ export interface SourceCommandsService {
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
 }
 
-export class SourceCommands extends Context.Service<
-  SourceCommands,
-  SourceCommandsService
->()("canonfig/cli/SourceCommands") {}

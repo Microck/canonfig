@@ -12,7 +12,7 @@ import { AnimatedNumber, CliText, DitherProgress, Hint, Mono, StateCell, StateLa
 import { DEMO, SECRETS_GROUP, STATE_META, type Revision } from "@/shared/metadata";
 import { ErrorNotice } from "../live/session";
 import { GuiRequestError } from "../gui-client";
-import { useSharedState, useWorkspace, type PendingChange, type Workspace } from "./store";
+import { useWorkspace, type PendingChange, type Secret, type Workspace } from "./store";
 import { GetStarted } from "./guide";
 import { whyBehind } from "./machines";
 import { useChecks, warningName } from "./settings";
@@ -40,7 +40,7 @@ import {
   copy,
   useLeaveGuard,
 } from "./kit";
-import { TunnelEvidence } from "./follower-evidence";
+import { PersistentStatusEvidence, TunnelEvidence } from "./follower-evidence";
 
 /** How one unpublished change reads in review lists, and where it is edited: items in their editor, the rest on their Profile tab. */
 function pendingRow(ws: Workspace, p: PendingChange): { icon: IconComponent; name: string; what: React.ReactNode; open: () => void } {
@@ -179,7 +179,7 @@ export function SourceOverview() {
   // The same checks the Health page shows, so a removed service or resolved linger reads the same here.
   const warn = useChecks().filter((d) => d.result === "warn");
   const gridResources = ws.resources.filter((r) => r.change !== "added");
-  const [serviceInstalled] = useSharedState("service-installed", ws.serviceInstalled);
+  const { serviceInstalled } = ws;
 
   return (
     <>
@@ -393,6 +393,7 @@ export function SourceOverview() {
             <section data-tour="overview-this-machine">
               <SectionLabel>This machine</SectionLabel>
               <div className="border-t border-border">
+                <AutomaticApplyStatus />
                 <StatusRow
                   status={serviceInstalled ? "ok" : "off"}
                   label="Source service"
@@ -435,6 +436,23 @@ const LIFECYCLE_STEPS = [
   ["converged", "Up to date"],
 ] as const;
 
+function AutomaticApplyStatus() {
+  const { role, followerLive, demoWatch, setView } = useWorkspace();
+  const watch = role === "source" ? (followerLive ?? demoWatch)?.watch : undefined;
+  if (!watch) return null;
+  const installed = watch.manager.installed;
+  const running = watch.state === "running";
+  return <Prop label="Automatic apply">
+    <span className="flex flex-wrap items-center gap-x-3">
+      <span className="flex items-center gap-1.5">
+        <StatusMark kind={!installed ? "off" : running ? "ok" : "bad"} />
+        {!installed ? "Off" : running ? "On" : "Not running"}
+      </span>
+      <SectionLink onClick={() => setView("sync")}>Local sync</SectionLink>
+    </span>
+  </Prop>;
+}
+
 /** Only recorded session and status evidence belongs on a live Overview. */
 export function WorkspaceEvidence() {
   const { session, status, setView } = useWorkspace();
@@ -454,16 +472,17 @@ export function WorkspaceEvidence() {
             <Prop label="Hard protection">{shield.hard ? "Linux: shield run only" : "Off"}</Prop>
           </>}
           {machineRole.follower !== undefined && <Prop label="Follower identity"><Mono>{machineRole.follower}</Mono></Prop>}
+          <AutomaticApplyStatus />
         </div>
-        {shield.enabled !== (shield.projected.length > 0) && <p className="mt-2 text-sm"><CliText>Run canonfig sync --apply, then reload clients.</CliText></p>}
         {shield.enabled && <p className="mt-2 text-sm text-muted-foreground">{shield.note}</p>}
-        {(machineRole.sourceFingerprint !== undefined || machineRole.tlsFingerprint !== undefined) && <details className="mt-3 text-sm">
+        <details className="mt-3 text-sm">
           <summary className="cursor-pointer text-muted-foreground">Technical details</summary>
           <div className="mt-1 border-t border-border">
             {machineRole.sourceFingerprint !== undefined && <Prop label="Source fingerprint"><Mono>{machineRole.sourceFingerprint}</Mono></Prop>}
             {machineRole.tlsFingerprint !== undefined && <Prop label="TLS fingerprint"><Mono>{machineRole.tlsFingerprint}</Mono></Prop>}
           </div>
-        </details>}
+          <PersistentStatusEvidence status={status} />
+        </details>
       </section>
       {/* Enrollment lifecycle and the tunnel belong to a Follower; a Source has neither. */}
       {session.role === "follower" && <>
@@ -484,7 +503,7 @@ export function WorkspaceEvidence() {
         </section>
         <Button variant="outline" size="sm" onClick={() => setView("sync")}>Open synchronization details</Button>
         {/* A follower that joined without a tunnel has nothing to show here. */}
-        {(tunnel as { lifecycle?: unknown } | null)?.lifecycle !== "not-configured" && <section><SectionLabel>SSH tunnel</SectionLabel><TunnelEvidence report={tunnel} /></section>}
+        {(tunnel as { configured?: unknown } | null)?.configured === true && <section><SectionLabel>SSH tunnel</SectionLabel><TunnelEvidence report={tunnel} /></section>}
       </>}
     </>
   );
@@ -523,11 +542,18 @@ function PublishForm() {
   const live = ws.profileLive !== undefined;
   const validate = useEffectEvent(() => ws.profileLive?.validate());
 
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open && ws.capabilities.profileWrite && !live) {
+      setCheck(0);
+      setTried(false);
+    }
+  }
+
   useEffect(() => {
     if (!open || !ws.capabilities.profileWrite) return;
     if (live) { void validate(); return; }
-    setCheck(0);
-    setTried(false);
     const t = window.setInterval(() => setCheck((c) => (c >= 100 ? 100 : c + 8)), 90);
     return () => window.clearInterval(t);
   }, [open, ws.capabilities.profileWrite, live]);
@@ -615,7 +641,7 @@ function PublishForm() {
           <Field
             label="Reviewed by"
             htmlFor="pub-reviewer"
-            description="Recorded in the revision, so later you can see who published it."
+            description="This revision records who reviewed the changes. Enter your own name if you reviewed them yourself."
             error={reviewerError}
           >
             <Input
@@ -648,15 +674,33 @@ function PublishForm() {
 export function RevisionsView() {
   const ws = useWorkspace();
   const selected = ws.focus;
-  const current = ws.revisions.find((r) => r.id === selected);
-  const cols = "72px minmax(200px,360px) 140px 110px minmax(120px,1fr)";
-  // Column minimums + 4 gaps + row inset padding; narrower screens scroll the list sideways instead of clipping it.
-  const colsMin = 72 + 200 + 140 + 110 + 120 + 4 * 12 + 20;
+  const [lookup, setLookup] = useState("");
+  const [history, setHistory] = useState("");
+  const histories = [...new Set(ws.revisions.flatMap((revision) => revision.profileId ? [revision.profileId] : []))];
+  const visible = history ? ws.revisions.filter((revision) => revision.profileId === history) : ws.revisions;
+  const cols = "minmax(148px,1fr) minmax(180px,1.3fr) minmax(90px,.8fr) minmax(80px,.8fr) 104px";
+  const colsMin = 148 + 180 + 90 + 80 + 104 + 4 * 12 + 20;
   return (
     <>
       <PageHeader crumbs={["Revisions"]} actions={ws.profileLive ? <Button size="sm" onClick={() => ws.setPublishOpen(true)}>Publish revision</Button> : <PublishButton />} />
       <ProfileActionNotice />
-      <Body detail={current && <RevisionDetail key={current.id} revision={current} onClose={() => ws.go("revisions")} />}>
+      <Body detail={selected && (ws.profileLive || ws.revisions.some((revision) => revision.id === selected)) && <RevisionDetail key={selected} id={selected} onClose={() => ws.go("revisions")} />}>
+        {ws.profileLive && <div className="flex flex-wrap items-end gap-3 border-b border-border px-[18px] py-3">
+          <label className="grid gap-1 text-sm" htmlFor="revision-history">
+            Profile history
+            <select id="revision-history" className="h-8 max-w-72 rounded-md border border-input bg-background px-2 text-foreground" value={history} onChange={(event) => setHistory(event.target.value)}>
+              <option value="">All profiles</option>
+              {histories.map((id) => <option key={id} value={id}>{id}</option>)}
+            </select>
+          </label>
+          <form className="flex min-w-0 flex-1 items-end gap-2" onSubmit={(event) => { event.preventDefault(); if (lookup.trim()) ws.go("revisions", lookup.trim()); }}>
+            <label htmlFor="revision-lookup" className="grid min-w-0 flex-1 gap-1 text-sm">
+              Exact revision ID
+              <Input id="revision-lookup" value={lookup} onChange={(event) => setLookup(event.target.value)} placeholder="profile:revision" className="h-8 font-mono" />
+            </label>
+            <Button type="submit" size="sm" variant="outline" disabled={!lookup.trim()}>Look up revision</Button>
+          </form>
+        </div>}
         {ws.revisions.length === 0 && ws.pending.length === 0 ? (
           <EmptyState title="No revisions yet" body="Publish the profile to create revision 1." />
         ) : (
@@ -665,7 +709,7 @@ export function RevisionsView() {
               <span>
                 <Term term="Profile Revision">Revision</Term>
               </span>
-              <span>Changes</span>
+              <span>{ws.profileLive ? "Resource changes" : "Changes"}</span>
               <span>Fingerprint</span>
               <span>Reviewed by</span>
               <span>Published</span>
@@ -684,14 +728,14 @@ export function RevisionsView() {
                   </ListRow>
                 </AnimatedRow>
               )}
-              {ws.revisions.map((r) => (
+              {visible.map((r) => (
                 <AnimatedRow key={r.id}>
-                  <ListRow cols={cols} minWidth={colsMin} selected={selected === r.id} onClick={() => ws.go("revisions", r.id)} data-tour="revisions-list">
-                    <span className="font-medium tabular-nums">{r.sequence}</span>
-                    <span className="truncate">{r.changes}</span>
-                    <Mono className="truncate">{r.digest}</Mono>
-                    <span className="truncate text-sm text-muted-foreground">{r.reviewer}</span>
-                    <span className="text-sm text-muted-foreground tabular-nums">{r.publishedAt}</span>
+                  <ListRow cols={cols} minWidth={colsMin} selected={selected === r.id} onClick={() => ws.go("revisions", r.id)} className="h-auto min-h-[44px] py-2" data-tour="revisions-list">
+                    <div className="min-w-0"><span className="font-medium tabular-nums">{r.sequence}</span>{r.profileId && <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]"><Mono>{r.profileId}</Mono></div>}</div>
+                    <span className="text-sm">{r.changes}</span>
+                    <span className="truncate" title={r.digest}><Mono>{r.digest}</Mono></span>
+                    <span className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{r.reviewer}</span>
+                    <time dateTime={r.publishedAt} title={r.publishedAt} className="text-sm text-muted-foreground tabular-nums"><span className="block whitespace-nowrap">{r.publishedAt.split("T")[0]}</span><span className="block whitespace-nowrap">{r.publishedAt.split("T")[1]}</span></time>
                   </ListRow>
                 </AnimatedRow>
               ))}
@@ -705,49 +749,52 @@ export function RevisionsView() {
   );
 }
 
-function RevisionDetail({ revision: r, onClose }: { revision: Revision; onClose: () => void }) {
+function RevisionDetail({ id, onClose }: { id: string; onClose: () => void }) {
   const ws = useWorkspace();
-  const on = ws.followers.filter((f) => f.revision === r.sequence);
-  const inspectRevision = useEffectEvent((id: string) => ws.profileLive?.inspectRevision(id));
-  useEffect(() => inspectRevision(r.id), [r.id]);
-  const detail = ws.profileLive?.revisionDetail?.id === r.id ? ws.profileLive.revisionDetail : null;
+  const listed = ws.revisions.find((revision) => revision.id === id);
+  const inspectRevision = useEffectEvent((revisionId: string) => ws.profileLive?.inspectRevision(revisionId));
+  useEffect(() => inspectRevision(id), [id]);
+  const detail = ws.profileLive?.revisionDetail?.id === id ? ws.profileLive.revisionDetail : null;
   const inspected = object(detail?.data ?? undefined);
-  const publishedResources = Array.isArray(inspected.resources) ? inspected.resources.map(object) : [];
+  const { id: _id, profileId: _profileId, sequence: _sequence, digest: _digest, publishedAt: _publishedAt, approval, ...rawRecord } = inspected;
+  const { reviewer, ...approvalRecord } = object(approval);
+  if (approval !== undefined) rawRecord.approval = approval === null ? null : approvalRecord;
+  if (listed?.resourceChanges) rawRecord.resourceChanges = listed.resourceChanges;
+  const r = listed ?? {
+    id, sequence: typeof inspected.sequence === "number" ? inspected.sequence : undefined,
+    digest: typeof inspected.digest === "string" ? inspected.digest : "",
+    profileId: typeof inspected.profileId === "string" ? inspected.profileId : "",
+    publishedAt: typeof inspected.publishedAt === "string" ? inspected.publishedAt : "",
+    reviewer: typeof reviewer === "string" ? reviewer : "", changes: "",
+  };
+  const on = ws.followers.filter((f) => f.revision === r.sequence);
   return (
     <DetailPanel
-      title={`Revision ${r.sequence}`}
-      subtitle={r.sequence === ws.latest ? <span className="text-xs text-ok">Latest</span> : undefined}
+      title={r.sequence === undefined ? "Revision lookup" : `Revision ${r.sequence}`}
       onClose={onClose}
-      footer={
-        <Button variant="ghost" size="sm" onClick={() => copy(r.digest, "Fingerprint copied")}>
-          Copy fingerprint
-        </Button>
-      }
+      footer={<>
+        <Button variant="ghost" size="sm" onClick={() => copy(id, "Revision ID copied")}>Copy revision ID</Button>
+        {r.digest && <Button variant="ghost" size="sm" onClick={() => copy(r.digest, "Fingerprint copied")}>Copy fingerprint</Button>}
+      </>}
     >
       <div className="px-4 py-3">
+        <Prop label="Revision ID"><Mono>{id}</Mono></Prop>
+        {r.profileId && <Prop label="Profile"><Mono>{r.profileId}</Mono></Prop>}
         {r.publishedAt && <Prop label="Published">{r.publishedAt}</Prop>}
         {r.reviewer && <Prop label="Reviewed by">{r.reviewer}</Prop>}
-        <Prop
-          label={
-            <span className="inline-flex items-center gap-1">
-              Fingerprint{" "}
-              <Hint label="Fingerprint">
-                The digest of everything in this revision. Each machine checks it, so it knows the files weren't changed on the way.
-                {DEMO && "\nIn this demo it is a stand-in value, and no machine checks it."}
-              </Hint>
-            </span>
-          }
-        >
+        {r.digest && <Prop label="Fingerprint">
           <Mono className="text-foreground">{r.digest}</Mono>
-        </Prop>
-        {r.changes && <Prop label="Changes">{r.changes}</Prop>}
+        </Prop>}
+        {r.changes && <Prop label={ws.profileLive ? "Resource changes" : "Changes"}>{r.changes}</Prop>}
       </div>
       {ws.profileLive && <div className="border-t border-border px-4 py-3" aria-busy={!detail || detail.loading}>
-        <SectionLabel>Published resources</SectionLabel>
         {(!detail || detail.loading) && <p role="status">Loading revision…</p>}
-        {detail?.error && <ErrorNotice error={detail.error} />}
-        {publishedResources.map((resource, index) => <Prop key={index} label={String(resource.id ?? resource.kind ?? "Resource")}><Mono>{String(resource.digest ?? "")}</Mono></Prop>)}
-        {typeof inspected.signature === "string" && <Prop label="Signature"><Mono>{inspected.signature}</Mono></Prop>}
+        {detail && !detail.loading && !detail.error && detail.data === null && <p role="status" className="text-sm text-muted-foreground">No revision with this ID.</p>}
+        {detail?.error && <><ErrorNotice error={detail.error} /><Button variant="outline" size="sm" onClick={() => ws.profileLive?.inspectRevision(id)}>Retry lookup</Button></>}
+        {detail?.data && <details className="text-sm">
+          <summary className="cursor-pointer text-muted-foreground">Raw record</summary>
+          <pre className="mt-3 whitespace-pre-wrap break-all font-mono text-xs">{JSON.stringify(rawRecord, null, 2)}</pre>
+        </details>}
       </div>}
       {ws.capabilities.simulatedTelemetry && <><div className="border-t border-border px-4 pt-3">
         <SectionLabel>Machines on this revision</SectionLabel>
@@ -793,8 +840,15 @@ function secretTransition(state: SecretFlow, event: SecretEvent): SecretFlow {
   throw new GuiRequestError({ category: "usage-or-configuration", exitCode: 2, message: `Cannot ${event.kind.toLowerCase()} the secret form while it is ${state.kind}.` });
 }
 
-export function SecretsView() {
+export function SecretsView({ actions, notice }: { actions?: React.ReactNode; notice?: React.ReactNode }) {
   const ws = useWorkspace();
+  const local = ws.role === "follower";
+  const secrets: readonly Secret[] = local && ws.followerLive ? ws.followerLive.secrets : ws.secrets;
+  const live = local ? ws.followerLive : ws.profileLive;
+  const busy = local ? ws.followerLive?.action.loading : ws.profileLive?.busy;
+  const canWrite = local ? ws.capabilities.followerWrite : ws.capabilities.profileWrite;
+  const error = ws.followerLive?.action.error;
+  const actionNotice = local ? error && <ErrorNotice error={error} /> : <ProfileActionNotice />;
   const [flow, setFlow] = useState<SecretFlow>({ kind: "Closed" });
   const generation = useRef(0);
   const send = (event: SecretEvent) => setFlow((state) => secretTransition(state, event));
@@ -803,16 +857,19 @@ export function SecretsView() {
   const { name, value, replaces: editing, tried } = "draft" in flow ? flow.draft : { name: "", value: "", replaces: null, tried: false };
   const setOpen = (next: boolean) => { if (!next && !submitting) send({ kind: "Close" }); };
   const [removing, setRemoving] = useState<string | null>(null);
+  const removingShared = secrets.find((secret) => secret.name === removing)?.origin === "source";
   const receivers = ws.followers.filter((f) => f.groups.includes(SECRETS_GROUP));
   const others = ws.followers.length - receivers.length;
-  const cols = "minmax(180px,240px) 120px minmax(160px,360px) minmax(40px,1fr)";
-  const colsMin = 180 + 120 + 160 + 40 + 3 * 12 + 20;
+  const showUpdated = !local && secrets.some((secret) => secret.updated !== undefined);
+  const cols = local ? "minmax(180px,240px) minmax(180px,1fr) 40px" : `minmax(180px,240px) 140px ${showUpdated ? "120px " : ""}minmax(160px,360px) minmax(40px,1fr)`;
+  const colsMin = local ? 180 + 180 + 40 + 2 * 12 + 20 : 180 + 140 + 160 + 40 + 3 * 12 + 20 + (showUpdated ? 120 + 12 : 0);
   const share = () => ws.setChangeGroups({ addGroup: SECRETS_GROUP });
 
   const openSet = (name?: string) => { if (!submitting) send({ kind: "Open", id: ++generation.current, name }); };
 
   const trimmed = name.trim();
-  const nameError = !tried || editing ? null : !trimmed ? "Enter a name." : ws.secrets.some((s) => s.name === trimmed) ? `${trimmed} already exists. Use Replace value on its row.` : null;
+  const duplicate = secrets.find((s) => s.name === trimmed);
+  const nameError = !tried || editing ? null : !trimmed ? "Enter a name." : duplicate ? duplicate.origin === "source" ? "This name belongs to the Source. Choose another name." : "This name is already stored. Use Replace value." : null;
   const valueError = tried && !value ? "Enter the secret value." : null;
   // Only an open form holds a draft: Cancel, Escape and Save secret all close it, and reopening starts blank.
   // Replacing a value has no name field, so only the value counts there.
@@ -824,27 +881,26 @@ export function SecretsView() {
         crumbs={["Secrets"]}
         actions={
           <>
-            <Button variant="outline" size="sm" disabled={!ws.capabilities.enrollmentWrite || others === 0} onClick={share} data-tour="secrets-share">
+            {actions}
+            {!local && <Button variant="outline" size="sm" disabled={!ws.capabilities.enrollmentWrite || others === 0} onClick={share} data-tour="secrets-share">
               Share with more machines
-            </Button>
-            <Button size="sm" variant="primary" disabled={!ws.capabilities.profileWrite} onClick={() => openSet()} data-tour="secrets-set">
-              Set secret
+            </Button>}
+            <Button size="sm" variant="primary" disabled={!canWrite || busy} onClick={() => openSet()} data-tour="secrets-set">
+              {local ? "Set local secret" : "Set secret"}
             </Button>
           </>
         }
       />
-      <ProfileActionNotice />
+      {actionNotice}
       <Body>
-        {ws.secrets.length > 0 && <p data-tour="secrets-about" className="border-b border-border px-[18px] py-3 text-sm text-pretty text-muted-foreground">
-          Sent to: {receivers.length ? receivers.map((f) => f.name).join(", ") : "no machines yet"}
-        </p>}
-        {ws.secrets.length === 0 ? (
+        {notice}
+        {secrets.length === 0 ? (
           <EmptyState
-            title="No shared secrets"
-            body="Machines that can receive secrets get each one you set."
+            title={local ? "No secrets stored" : "No shared secrets"}
+            body={local ? "Update secrets to fetch values shared by the Source." : "Set a secret to share it with receiving machines."}
             action={
-              <Button variant="outline" size="sm" disabled={!ws.capabilities.profileWrite} onClick={() => openSet()}>
-                Set secret
+              <Button variant="outline" size="sm" disabled={!canWrite || busy} onClick={() => openSet()}>
+                {local ? "Set local secret" : "Set secret"}
               </Button>
             }
           />
@@ -852,20 +908,22 @@ export function SecretsView() {
           <>
             <ListHead cols={cols} minWidth={colsMin} data-tour="secrets-list">
               <span>Name</span>
-              <span>Updated</span>
-              <span>Eligible machines</span>
+              <span>Origin</span>
+              {showUpdated && <span>Updated</span>}
+              {!local && <span>Eligible machines</span>}
               <span />
             </ListHead>
             <RowPresence>
-              {ws.secrets.map((s) => (
+              {secrets.map((s) => (
                 <AnimatedRow key={s.name}>
                   <ListRow cols={cols} minWidth={colsMin} data-tour="secrets-list">
                     <span className="flex min-w-0 items-center gap-2">
                       <Key className="size-3.5 shrink-0 text-faint" />
                       <span className="truncate font-mono text-sm">{s.name}</span>
                     </span>
-                    <span className="text-sm text-muted-foreground tabular-nums">{s.updated}</span>
-                    <span className="truncate text-sm text-muted-foreground">{receivers.map((f) => f.name).join(", ") || "No machines yet"}</span>
+                    <span data-tour={local ? "secrets-about" : undefined} className="text-sm text-muted-foreground">{s.origin === "source" ? "Shared by the Source" : "This machine"}</span>
+                    {showUpdated && <span className="text-sm text-muted-foreground tabular-nums">{s.updated ?? "Not recorded"}</span>}
+                    {!local && <span data-tour="secrets-about" className="truncate text-sm text-muted-foreground">{receivers.map((f) => f.name).join(", ") || "No machines yet"}</span>}
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <Button variant="ghost" size="icon-xs" className="justify-self-end" aria-label={`Actions for ${s.name}`}>
@@ -873,13 +931,13 @@ export function SecretsView() {
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        <DropdownMenuItem disabled={!ws.capabilities.profileWrite} onSelect={() => openSet(s.name)}>Replace value…</DropdownMenuItem>
-                        <DropdownMenuItem disabled={!ws.capabilities.enrollmentWrite || others === 0} onSelect={share}>
+                        <DropdownMenuItem disabled={!canWrite || busy || s.origin === "source"} onSelect={() => openSet(s.name)}>Replace value…</DropdownMenuItem>
+                        {!local && <DropdownMenuItem disabled={!ws.capabilities.enrollmentWrite || others === 0} onSelect={share}>
                           Share with more machines…
-                        </DropdownMenuItem>
+                        </DropdownMenuItem>}
                         <DropdownMenuSeparator />
-                        <DropdownMenuItem variant="destructive" disabled={!ws.capabilities.profileWrite} onSelect={() => setRemoving(s.name)}>
-                          Remove…
+                        <DropdownMenuItem variant="destructive" disabled={!canWrite || busy} onSelect={() => setRemoving(s.name)}>
+                          {local ? "Remove from this machine…" : "Remove…"}
                         </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>
@@ -900,7 +958,7 @@ export function SecretsView() {
             onSubmit={async (e) => {
               e.preventDefault();
               send({ kind: "Change", update: { tried: true } });
-              const badName = !editing && (!trimmed || ws.secrets.some((s) => s.name === trimmed));
+              const badName = !editing && (!trimmed || duplicate !== undefined);
               if (badName || !value) {
                 document.getElementById(badName ? "sec-name" : "sec-value")?.focus();
                 return;
@@ -908,22 +966,22 @@ export function SecretsView() {
               if (!("id" in flow) || submitting) return;
               const id = flow.id;
               send({ kind: "Submit" });
-              if (ws.profileLive) {
-                if (!await ws.profileLive.setSecret(editing ?? trimmed, value)) { send({ kind: "Failed", id }); return; }
+              if (live) {
+                if (!await live.setSecret(editing ?? trimmed, value)) { send({ kind: "Failed", id }); return; }
               } else {
-              ws.setSecrets((p) => (editing ? p.map((s) => (s.name === editing ? { ...s, updated: "Today" } : s)) : [...p, { name: trimmed, updated: "Today", sharedWith: receivers.length }]));
+              ws.setSecrets((p) => (editing ? p.map((s) => (s.name === editing ? { ...s, updated: "Today" } : s)) : [...p, { name: trimmed, origin: "local", updated: "Today", sharedWith: local ? 0 : receivers.length }]));
               }
               send({ kind: "Succeeded", id });
-              toast.success(editing ? `Replaced ${editing}` : `Saved ${trimmed}`, { description: DEMO ? "Saved in this demo workspace." : undefined });
+              toast.success(editing ? `Replaced ${editing}` : `Saved ${trimmed}`);
             }}
           >
             <DialogHeader>
-              <DialogTitle>{editing ? `Replace ${editing}` : "Set a shared secret"}</DialogTitle>
+              <DialogTitle>{editing ? `Replace ${editing}` : local ? "Set a local secret" : "Set a shared secret"}</DialogTitle>
               <DialogDescription className="text-base text-pretty">
-                Machines that can receive secrets get it on their next update{receivers.length ? `: ${receivers.map((f) => f.name).join(", ")}` : ""}.
+                {local ? "Available to local agent bindings." : "Receiving machines get this value on their next update."}
               </DialogDescription>
             </DialogHeader>
-            <ProfileActionNotice />
+            {actionNotice}
             <fieldset disabled={submitting} className="grid gap-3">
               {!editing && (
                 <Field label="Name" htmlFor="sec-name" error={nameError}>
@@ -943,7 +1001,6 @@ export function SecretsView() {
               <Field
                 label="Value"
                 htmlFor="sec-value"
-                description={`Canonfig keeps it in the credential store, never in the folder.${DEMO ? " This demo discards it." : ""}`}
                 error={valueError}
               >
                 <Input
@@ -952,7 +1009,7 @@ export function SecretsView() {
                   value={value}
                   onChange={(e) => send({ kind: "Change", update: { value: e.target.value } })}
                   aria-invalid={!!valueError}
-                  aria-describedby="sec-value-note"
+                  aria-describedby={valueError ? "sec-value-note" : undefined}
                   autoComplete="off"
                   data-1p-ignore
                 />
@@ -962,39 +1019,38 @@ export function SecretsView() {
               <Button type="button" variant="ghost" disabled={submitting} onClick={() => setOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" variant="primary" disabled={submitting || ws.profileLive?.busy}>
-                Save secret
+              <Button type="submit" variant="primary" disabled={submitting || busy}>
+                {submitting ? "Saving…" : "Save secret"}
               </Button>
             </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
 
-      <Dialog open={!!removing} onOpenChange={(o) => !o && setRemoving(null)}>
+      <Dialog open={!!removing} onOpenChange={(o) => !o && !busy && setRemoving(null)}>
         <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Remove {removing}?</DialogTitle>
             <DialogDescription className="text-base text-pretty">
-              Canonfig deletes it from this machine's credential store, and machines delete their copy on their next update. Tools that read it stop working until you set it again.
-              {DEMO && " This demo only removes the name from the list."}
+              {local ? removingShared ? "A shared copy can return on the next update." : "Agents using this secret will fail until you set it again." : "Receiving machines delete their copies on their next update, which can break tools using this secret."}
             </DialogDescription>
           </DialogHeader>
-          <ProfileActionNotice />
+          {actionNotice}
           <DialogFooter>
-            <Button variant="ghost" onClick={() => setRemoving(null)}>
+            <Button variant="ghost" disabled={busy} onClick={() => setRemoving(null)}>
               Cancel
             </Button>
             <Button
               variant="destructive"
-              disabled={ws.profileLive?.busy}
+              disabled={busy}
               onClick={async () => {
-                if (ws.profileLive) { if (!removing || !await ws.profileLive.removeSecret(removing)) return; }
+                if (live) { if (!removing || !await live.removeSecret(removing)) return; }
                 else ws.setSecrets((p) => p.filter((s) => s.name !== removing));
-                toast(`Removed ${removing}`, { description: DEMO ? "Removed from this demo workspace." : undefined });
+                toast(`Removed ${removing}`);
                 setRemoving(null);
               }}
             >
-              Remove secret
+              {busy ? "Removing…" : local ? "Remove local copy" : "Remove secret"}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -67,7 +67,7 @@ export const waitForPublishedVersion = async (version, {
   }
 };
 
-export const verifyPublishedRelease = async (version, { run = spawnSync } = {}) => {
+export const verifyPublishedRelease = async (version, { run = spawnSync, write = (text) => process.stdout.write(text) } = {}) => {
   const root = mkdtempSync(join(tmpdir(), "canonfig-published-"));
   try {
     const context = publicNpmContext(root);
@@ -81,7 +81,7 @@ export const verifyPublishedRelease = async (version, { run = spawnSync } = {}) 
     if (actual.status !== 0 || actual.stdout.trim() !== version || actual.stderr !== "") {
       throw new Error("Installed package did not report the expected version; do not republish this version");
     }
-    process.stdout.write(`Verified fresh public install of @microck/canonfig@${version}.\n`);
+    write(`Verified fresh public install of @microck/canonfig@${version}.\n`);
   } finally { rmSync(root, { recursive: true, force: true }); }
 };
 

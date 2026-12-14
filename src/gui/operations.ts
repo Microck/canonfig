@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { Context, Effect, Schema, Scope } from "effect";
+import { Effect, Schema, Scope } from "effect";
 import { CliCommandFailure } from "../cli/source-commands.ts";
 import { GuiOperation, type GuiOperationTicket } from "./contract.ts";
 import { failureBody, type GuiRoute } from "./routing.ts";
 
-export class GuiOperations extends Context.Service<GuiOperations, {
+export interface GuiOperationsService {
   readonly start: (
     operation: Effect.Effect<Schema.Json, CliCommandFailure>,
     journal: () => Effect.Effect<Schema.Json, CliCommandFailure>,
     onDelivered?: () => void,
   ) => Effect.Effect<GuiOperationTicket, CliCommandFailure>;
-}>()("canonfig/gui/GuiOperations") {}
+}
 
 interface OperationRecord {
   snapshot: GuiOperation;
@@ -26,7 +26,7 @@ function finish(entry: OperationRecord, snapshot: Exclude<GuiOperation, { state:
 }
 
 /** HTTP disconnection does not cancel an apply. The GUI scope still owns its lifetime. */
-export const makeGuiOperations = Effect.gen(function*() {
+export const makeGuiOperations = () => Effect.gen(function*() {
   // Register one child-scope finalizer before the HTTP listener is acquired.
   // Shutdown closes the listener first, then waits for non-cancellable work.
   const scope = yield* Effect.acquireRelease(Scope.make(), (scope, exit) => Scope.close(scope, exit));
@@ -59,13 +59,21 @@ export const makeGuiOperations = Effect.gen(function*() {
     method: "GET",
     matches: (pathname) => /^\/api\/operations\/[^/]+$/u.test(pathname),
     handle: (_request, url) => Effect.gen(function*() {
-      const id = decodeURIComponent(url.pathname.slice("/api/operations/".length));
+      const id = yield* Effect.try({
+        try: () => decodeURIComponent(url.pathname.slice("/api/operations/".length)),
+        catch: () => new CliCommandFailure({ category: "usage-or-configuration", message: "Invalid operation path encoding." }),
+      });
       const entry = operations.get(id);
       if (entry === undefined) return yield* Effect.fail(new CliCommandFailure({
         category: "usage-or-configuration", message: "Unknown operation. Tickets belong to the running GUI session.",
       }));
-      const journal = yield* entry.journal();
-      return { ...entry.snapshot, journal };
+      const journal = yield* entry.journal().pipe(Effect.result);
+      const snapshot = entry.snapshot;
+      if (journal._tag === "Success") return { ...snapshot, journal: journal.success };
+      if (snapshot.state !== "failed") return yield* Effect.fail(journal.failure);
+      // The saved operation failure is still valid when its journal is unreadable.
+      const failure = { ...snapshot.failure, message: `${snapshot.failure.message}\nCanonfig could not read the operation journal` };
+      return { ...snapshot, failure };
     }),
     afterResponse: (body) => {
       if (Schema.is(GuiOperation)(body) && body.state === "succeeded") {

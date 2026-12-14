@@ -120,6 +120,7 @@ export function useWorkspaceNavigation(route: WorkspaceRoute, navigate: Navigate
   const tourFinished = (id: string) => finishedTours.has(id);
   // Finding the tour on your own settles the offer the same way taking it does.
   const setTourPickerOpen = (open: boolean) => {
+    if (open && !DEMO && role === "source") return startTour("quick");
     if (open) dismissTourOffer();
     sendGuidance({ kind: "picker", open });
   };

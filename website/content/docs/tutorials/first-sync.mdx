@@ -43,10 +43,11 @@ The examples use `a.example` and `b.example` as host names and `maria` as the
 user on both machines. Replace them with your own.
 
 <Callout title="Canonfig replaces what it manages" type="warning">
-  The first time Canonfig writes to a harness, it copies the files it is about
-  to manage into a Takeover Snapshot, then replaces them. Afterward,
-  `~/.claude/skills/` holds exactly the skills in your folder. Anything you do
-  not import in step 2 leaves the harness and stays only in the snapshot.
+  The first time Canonfig writes to a harness, it copies the content it is
+  about to manage into a Takeover Snapshot. In the default setup used here,
+  `~/.claude/skills/` holds the skills in your Canonical Folder after apply.
+  Import any existing Claude Code skills you want to keep in this directory
+  during step 2.
 </Callout>
 
 ## 1. Install Canonfig on both machines
@@ -54,14 +55,14 @@ user on both machines. Replace them with your own.
 Run on A and on B:
 
 ```bash
-npm install --global @microck/canonfig@7.2.0
+npm install --global @microck/canonfig@8.1.0
 canonfig --version
 canonfig doctor --no-input
 ```
 
-`canonfig --version` prints `7.2.0`. `doctor` prints one line per check. Look
-at the `credentials` line: Canonfig keeps its keys in the system credential
-store (Secret Service on Linux, Keychain on macOS). If that line reports a
+`canonfig --version` prints `8.1.0`. `doctor` prints one line per check. Look
+at the `credentials` line: Canonfig keeps its keys in private owner-only files
+outside `~/.canonfig/`. If that line reports a
 problem, follow the fix it prints, or see
 [Run Canonfig unattended](/docs/how-to/run-unattended), before you continue.
 
@@ -109,10 +110,9 @@ example Claude Code's `CLAUDE.md` and Codex's `AGENTS.md`, the plan lists an
 by its `id`. An MCP value that looks like a credential becomes a `fromEnv`
 reference when it is imported, and the plan lists each one.
 
-Approve the plan, then apply it:
+Apply the plan:
 
 ```bash
-canonfig setup approve --approver "$USER"
 canonfig setup apply
 ```
 
@@ -271,18 +271,18 @@ scp /etc/ssh/ssh_host_ed25519_key.pub b.example:source-host-key.pub
 
 ## 8. Enroll machine B
 
-On B, start the tunnel to A. Skip this command if A and B are the same host, or
-if both use a tailnet and you followed
+On B, configure the on-demand SSH tunnel to A. Skip this command if A and B are
+the same host, or if both use a tailnet and you followed
 [Connect over a tailnet](/docs/how-to/connect-over-tailnet).
 
 ```bash
-canonfig tunnel start --invitation ./canonfig-invite --ssh-host a.example --ssh-user maria --ssh-host-key-file ./source-host-key.pub
+canonfig tunnel configure --invitation ./canonfig-invite --ssh-host a.example --ssh-user maria --ssh-host-key-file ./source-host-key.pub
 ```
 
-The tunnel forwards B's `127.0.0.1:17342` to A over SSH, and checks A's SSH
-host key, TLS certificate, and signing key against the values you supplied.
-Canonfig records the tunnel, so later you restart it with
-`canonfig tunnel start` alone.
+Canonfig opens a temporary SSH forward to verify A's SSH host key, TLS
+certificate, and signing key, closes it, and records the tunnel config. Every
+later enrollment, sync, or status check opens an ephemeral SSH tunnel on demand
+and tears it down when finished.
 
 Enroll B, then delete the invitation. The invitation goes through a pipe,
 never as an argument:
@@ -359,8 +359,7 @@ The schedule runs only when the machine can run it:
 
 - **Linux:** while you are logged in, unless you turn on lingering with
   `loginctl enable-linger "$USER"`.
-- **macOS:** while you are logged in to the desktop with the login Keychain
-  unlocked.
+- **macOS:** while you are logged in to the desktop session.
 
 [Sync on a schedule](/docs/how-to/manage-schedules) covers time zones, daylight
 saving time, and missed runs.
@@ -411,8 +410,8 @@ projections. To add something to B only, use its local folder; see
 | "This invitation has expired. Create a new invitation on the Source and try again." (exit 5) | B used the invitation after its `--expires` time. | Run `canonfig source invite` on A again, copy the file, and enroll with it. |
 | "This invitation has already been used. Create a new invitation on the Source and try again." (exit 5) | Each invitation enrolls one machine once. | Issue another invitation on A. |
 | "The Source's certificate fingerprint does not match this invitation." | B reached a server whose TLS certificate is not the one in the invitation: another Source Machine on the same port, or an invitation from an earlier setup. | On A, run `canonfig source service status` to confirm which Source Machine is serving, then issue an invitation from it. Do not enroll until the fingerprints match. |
-| "SSH host identity for a.example did not match its pin" (`tunnel start`) | The host key file does not belong to the host you connected to. | Copy `/etc/ssh/ssh_host_ed25519_key.pub` from A again, reading it on A itself, and check that `--ssh-host` names A. |
-| "nothing answered at the Source endpoint" (exit 6) | Nothing listens on `127.0.0.1:17342`: A is not serving, or the tunnel is down. | On A, run `canonfig source service status` and expect `running`. On B, run `canonfig tunnel status`, then `canonfig tunnel start`. If A serves on another port, use that port in `--endpoint` and in `tunnel start --local-port`. |
+| "SSH host identity for a.example did not match its pin" (`tunnel configure`) | The host key file does not belong to the host you connected to. | Copy `/etc/ssh/ssh_host_ed25519_key.pub` from A again, reading it on A itself, and check that `--ssh-host` names A. |
+| "nothing answered at the Source endpoint" (exit 6) | Nothing listens on `127.0.0.1:17342`: A is not serving, or SSH forwarding failed. | On A, run `canonfig source service status` and expect `running`. On B, run `canonfig tunnel status` or reconfigure with `canonfig tunnel configure`. |
 | "source/follower version mismatch" (exit 2) | A and B run different `major.minor` releases. The message names both. | Install the same release on both machines, as in step 1. |
 | "the follower identity is already enrolled" | A Follower Machine named `laptop` is already enrolled. | Pick another `--name`, or revoke the old one on A first with `canonfig source revoke`. |
 

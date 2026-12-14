@@ -40,15 +40,15 @@ async function fixture(category: LocalCategory = "skills", existing = false) {
   const save = async (body: unknown) => (await fetch(origin, { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } })).ok;
   const item: LocalItem | null = existing ? category === "mcp" || category === "settings" ? { id: `${category}/example`, path: `${category}/example`, category, summary: "" } : { id: "skills/example", path: "skills/example", category: "skills", summary: "" } : null;
   const live: FollowerLive = {
-    action: { loading: false, error: null }, operation: null, operationName: "", allowed: [category, ...["instructions", "skills", "mcp", "settings"].filter((entry): entry is LocalCategory => entry !== category)],
+    action: { loading: false, error: null }, operation: null, operationName: "",
     command: { kind: "Idle" }, canApply: false, resumeObservation: unexpected,
     local: { items: [{ path: "local.jsonc", digest: "config-digest", files: [] }, ...(existing ? [{ path: "skills/example", digest: "item-digest", files: [
       { path: "skills/example/SKILL.md", base64: "b3JpZ2luYWw=", executable: false, digest: "text-digest" },
       { path: "skills/example/asset.bin", base64: "/wCA", executable: true, digest: "binary-digest" },
-    ] }] : [])], config: {}, canonicalConfig: {} },
-    schedule: null, tunnel: null, enrollment: null, secrets: [], archive: null,
-    saveItems: save, savePreferences: save, check: unexpected, createReview: unexpected, saveSchedule: unexpected,
-    refreshSecrets: unexpected, toggleTunnel: unexpected, exportArchive: unexpected,
+    ] }] : [])], config: {}, settingsFiles: {}, canonicalConfig: {} },
+    schedule: null, watch: null, watchError: null, refreshWatch: unexpected, tunnel: null, enrollment: null, secrets: [], archive: null,
+    saveItems: save, savePreferences: save, check: unexpected, createReview: unexpected, saveSchedule: unexpected, removeSchedule: unexpected, setWatch: unexpected,
+    refreshSecrets: unexpected, setSecret: unexpected, removeSecret: unexpected, inspectTunnelInvitation: unexpected, configureTunnel: unexpected, removeTunnel: unexpected, exportArchive: unexpected,
   };
   let closed = 0;
   window.history.replaceState(null, "", "/follower/local-settings");
@@ -56,6 +56,7 @@ async function fixture(category: LocalCategory = "skills", existing = false) {
   document.body.append(container);
   const root = createRoot(container);
   await act(async () => { root.render(<TooltipProvider><LocalAuthoringEditor live={live} item={item} onClose={() => { closed++; }} /></TooltipProvider>); });
+  if (!existing && category !== "instructions") await input("local-kind", category);
   return {
     container, writes, pending, get closed() { return closed; },
     async refresh(local: NonNullable<FollowerLive["local"]>) {
@@ -109,8 +110,7 @@ it("freezes a submitted local draft and blocks Discard, close, Escape and naviga
     await input("local-content-0", "submitted text");
     await click("Save");
     await until(() => app.writes.length === 1);
-    // HappyDOM does not inherit :disabled from a fieldset, but browsers disable its controls.
-    for (const control of app.container.querySelectorAll("input, textarea, select")) assert.ok(control.matches(":disabled") || control.closest("fieldset[disabled]"), `${control.id} remains editable during submission`);
+    assert.equal(app.container.querySelector("fieldset")?.disabled, true);
     assert.ok(button("Discard").disabled);
     await click("Discard");
     await act(async () => {
@@ -227,7 +227,7 @@ it("refreshing local config replaces an editing draft and its save digest", asyn
   const app = await fixture("mcp", true);
   try {
     await input("local-value", "{\"command\":\"unsaved\"}");
-    await app.refresh({ items: [{ path: "local.jsonc", digest: "reloaded-digest", files: [] }], config: { mcp: { example: { command: "disk-value" } } }, canonicalConfig: {} });
+    await app.refresh({ items: [{ path: "local.jsonc", digest: "reloaded-digest", files: [] }], config: { mcp: { example: { command: "disk-value" } } }, settingsFiles: {}, canonicalConfig: {} });
     assert.equal((document.getElementById("local-value") as HTMLTextAreaElement).value, '{\n  "command": "disk-value"\n}');
     await input("local-value", "{\"command\":\"new edit\"}");
     await click("Save");
@@ -244,7 +244,7 @@ it("refreshing local config during submission keeps the frozen generation until 
     await input("local-value", "{\"command\":\"submitted\"}");
     await click("Save");
     await until(() => app.writes.length === 1);
-    await app.refresh({ items: [{ path: "local.jsonc", digest: "saved-digest", files: [] }], config: { mcp: { example: { command: "refreshed value" } } }, canonicalConfig: {} });
+    await app.refresh({ items: [{ path: "local.jsonc", digest: "saved-digest", files: [] }], config: { mcp: { example: { command: "refreshed value" } } }, settingsFiles: {}, canonicalConfig: {} });
     assert.equal((document.getElementById("local-value") as HTMLTextAreaElement).value, "{\"command\":\"submitted\"}");
     assert.ok(button("Discard").disabled);
     assert.deepEqual(app.writes[0], { expectedDigest: "config-digest", edits: [{ path: ["mcp", "example"], value: { command: "submitted" } }] });

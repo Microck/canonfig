@@ -6,8 +6,7 @@ import { macosMachineStateLayer } from "../../src/machine/macos.layer.ts";
 import { windowsMachineStateLayer } from "../../src/machine/windows.layer.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
 import { scheduleCommand } from "../../src/schedule/schedule-command.ts";
-import { scheduleManagerLayer } from "../../src/schedule/schedule-manager.layer.ts";
-import { ScheduleManager } from "../../src/schedule/schedule-manager.service.ts";
+import { makeScheduleManager } from "../../src/schedule/schedule-manager.ts";
 
 describe("scheduler runtime binding", () => {
   it("uses the current absolute Node runtime without inheriting Node flags", () => {
@@ -43,9 +42,9 @@ describe("scheduler runtime binding", () => {
     })).pipe(Layer.provide(machineLayer));
     const result = await Effect.runPromise(
       Effect.gen(function*() {
-        const manager = yield* ScheduleManager;
+        const manager = yield* makeScheduleManager();
         return yield* manager.status({ schedule: { kind: "daily", localTime: "04:00" } });
-      }).pipe(Effect.provide(scheduleManagerLayer.pipe(Layer.provide(observingMachine)))),
+      }).pipe(Effect.provide(observingMachine)),
     );
     expect(result.state).toBe("not-installed");
     expect(result.definition.service).toContain("main.js");

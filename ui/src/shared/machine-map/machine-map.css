@@ -1,4 +1,5 @@
-/* Machine map: React Flow's base.css restyled to the Canonfig dark tokens. */
+/* Machine map: React Flow's base.css restyled to the Canonfig dark tokens,
+   plus composite-only semantic-zoom flight layers and diff hover preview rules. */
 .cf-map .react-flow {
   --xy-background-color: transparent;
   --xy-node-border-radius: 8px;
@@ -50,12 +51,15 @@
   visibility: hidden;
 }
 
-/* React Flow is MIT and asks for its attribution; keep it, quietly. */
+/* React Flow is MIT and asks for its attribution; keep it, quietly, clear of the room bar. */
 .cf-map .react-flow__attribution {
   margin: 12px;
   padding: 0;
   background: transparent;
   font-size: var(--text-xs);
+}
+[data-canvas-stage][data-in-room="true"] .react-flow__attribution {
+  top: 48px;
 }
 /* Faint at full strength: it is a link, so it keeps faint's 4.5:1 on the panel. */
 .cf-map .react-flow__attribution a {
@@ -64,5 +68,154 @@
 @media (hover: hover) and (pointer: fine) {
   .cf-map .react-flow__attribution a:hover {
     color: var(--muted-foreground);
+  }
+}
+
+/*
+ * Composite-only flight layers: opacities are written directly to each cached layer element inside rAF
+ * (never via an inherited CSS variable on an ancestor), eliminating per-frame descendant style recalc.
+ */
+[data-canvas-stage][data-in-room="true"] [data-room-face="focused"],
+[data-canvas-stage][data-in-room="true"] [data-fleet-sibling],
+[data-canvas-stage][data-in-room="true"] [data-fleet-edge],
+[data-canvas-stage][data-in-room="true"] .cf-fleet-edge {
+  pointer-events: none;
+}
+
+[data-canvas-stage][data-in-room="false"] [data-interior],
+[data-canvas-stage][data-flying="true"] [data-interior] {
+  pointer-events: none;
+}
+
+/* Declarative resting and pre-flight opacities so React re-renders never reset edge or node visibility. */
+[data-canvas-stage][data-in-room="false"][data-flying="false"] [data-interior],
+[data-canvas-stage][data-in-room="false"][data-flying="false"] [data-room-shell="inner"],
+[data-canvas-stage][data-flying="true"][data-flight-dir="in"] [data-interior],
+[data-canvas-stage][data-flying="true"][data-flight-dir="in"] [data-room-shell="inner"] {
+  opacity: 0;
+}
+
+[data-canvas-stage][data-in-room="true"][data-flying="false"] [data-fleet-edge],
+[data-canvas-stage][data-in-room="true"][data-flying="false"] .cf-fleet-edge {
+  opacity: 0;
+}
+
+[data-canvas-stage][data-in-room="false"] [data-fleet-edge],
+[data-canvas-stage][data-in-room="false"] .cf-fleet-edge,
+[data-canvas-stage][data-flying="true"][data-flight-dir="out"] [data-fleet-edge],
+[data-canvas-stage][data-flying="true"][data-flight-dir="out"] .cf-fleet-edge {
+  opacity: 1;
+}
+
+[data-canvas-stage][data-in-room="true"][data-flying="false"] [data-fleet-sibling],
+[data-canvas-stage][data-in-room="true"][data-flying="false"] [data-room-face="focused"],
+[data-canvas-stage][data-in-room="true"][data-flying="false"] [data-room-shell="outer"],
+[data-canvas-stage][data-flying="true"][data-flight-dir="out"] [data-fleet-sibling],
+[data-canvas-stage][data-flying="true"][data-flight-dir="out"] [data-room-face="focused"],
+[data-canvas-stage][data-flying="true"][data-flight-dir="out"] [data-room-shell="outer"] {
+  opacity: 0;
+}
+
+[data-canvas-stage][data-in-room="true"][data-flying="false"] [data-interior],
+[data-canvas-stage][data-in-room="true"][data-flying="false"] [data-room-shell="inner"],
+[data-canvas-stage][data-flying="true"][data-flight-dir="out"] [data-interior],
+[data-canvas-stage][data-flying="true"][data-flight-dir="out"] [data-room-shell="inner"] {
+  opacity: 1;
+}
+
+[data-canvas-stage] [data-interior] {
+  contain: layout style;
+}
+
+/* Zero-rerender CSS hover preview for conflict diffs in the docked inspector and wide dialog. */
+[data-diff-preview="keep-local"] [data-diff-kind="del"],
+[data-diff-preview="use-profile"] [data-diff-kind="add"] {
+  opacity: 0.3;
+  text-decoration: line-through;
+}
+
+[data-diff-preview="keep-local"] [data-diff-kind="add"],
+[data-diff-preview="use-profile"] [data-diff-kind="del"] {
+  box-shadow: inset 2px 0 0 currentColor;
+}
+
+/* Smooth GPU-composited room bar entrance/exit. */
+[data-map-bar] {
+  transition:
+    opacity 220ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 220ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+[data-map-bar="visible"] {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+[data-map-bar="hidden-down"] {
+  opacity: 0;
+  transform: translateY(-6px);
+  pointer-events: none;
+}
+
+/* Calm, Canonfig-native Fleet card hover: crisp border/accent lift and subtle Open slide. */
+[data-map-fleet-card] {
+  transition:
+    border-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    box-shadow 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+[data-map-enter-hint] {
+  opacity: 0.62;
+  transform: translateX(-2px);
+  transition:
+    opacity 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    color 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+[data-map-card-customize] {
+  opacity: 0.55;
+  transition:
+    opacity 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    background-color 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  [data-map-fleet-card]:hover {
+    border-color: color-mix(in oklab, var(--card-accent, var(--border-strong)) 38%, var(--border-strong));
+    box-shadow:
+      0 8px 24px color-mix(in oklab, var(--background) 60%, transparent),
+      inset 0 1px 0 color-mix(in oklab, var(--foreground) 6%, transparent);
+  }
+  [data-map-fleet-card]:hover [data-map-enter-hint] {
+    opacity: 1;
+    transform: translateX(0);
+    color: var(--foreground);
+  }
+  [data-map-fleet-card]:hover [data-map-card-customize] {
+    opacity: 1;
+  }
+}
+
+[data-map-card-customize]:focus-visible {
+  opacity: 1;
+}
+
+/* Crisp React Flow PatchEdge state transitions. */
+[data-map-cable] {
+  transition:
+    opacity 150ms ease-out,
+    stroke-width 150ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-map-bar],
+  [data-map-fleet-card],
+  [data-map-enter-hint],
+  [data-map-card-customize],
+  [data-map-cable] {
+    transition: none !important;
+    animation: none !important;
   }
 }

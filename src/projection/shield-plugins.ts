@@ -10,12 +10,15 @@ import type { CanonicalModel, SkillFile } from "./model.ts";
 import { NATIVE_PLUGIN_HARNESSES, nativeManifestPath, nativePluginDigest, nativePluginIssue, type NativePluginManifest, type NativePluginVariant } from "./native-plugin.ts";
 
 /** Preserve executable intent and bundled dependencies without following links into private state. */
-export const readNativePackage = async (directory: string): Promise<ReadonlyArray<SkillFile>> => {
+const readNativePackage = async (directory: string, operation: "copy" | "move"): Promise<ReadonlyArray<SkillFile>> => {
   const files: SkillFile[] = [];
   let bytes = 0;
   const walk = async (root: string, prefix: string): Promise<void> => {
     for (const entry of await readdir(root, { withFileTypes: true })) {
-      if (entry.name === ".git") continue;
+      if (entry.name.toLowerCase() === ".git") {
+        if (operation === "move") throw new Error(`${root}: Shield cannot move a Git checkout. Use shield add-plugin to copy it and move the checkout out of the harness folder.`);
+        continue;
+      }
       const path = join(root, entry.name);
       const relative = prefix + entry.name;
       const stat = await lstat(path);
@@ -42,7 +45,7 @@ export interface NativeInstall {
 }
 
 /** Every admission clears review, even if a package shipped its own Canonfig manifest. */
-export const nativeInstallChange = async (install: NativeInstall, platform: RootContext["platform"]) => {
+export const nativeInstallChange = async (install: NativeInstall, platform: RootContext["platform"], operation: "copy" | "move") => {
   const stat = await lstat(install.path);
   let files: ReadonlyArray<SkillFile>;
   if (stat.isFile()) {
@@ -52,7 +55,7 @@ export const nativeInstallChange = async (install: NativeInstall, platform: Root
       { path: "package.json", content: new TextEncoder().encode(JSON.stringify({ name })), executable: false },
       { path: basename(install.path), content: await readFile(install.path), executable: (stat.mode & 0o100) !== 0 },
     ];
-  } else files = await readNativePackage(install.path);
+  } else files = await readNativePackage(install.path, operation);
   const manifest = files.find((file) => file.path === nativeManifestPath(install.harness));
   if (manifest === undefined) throw new Error(`${install.path}: missing ${nativeManifestPath(install.harness)}`);
   const pkg = Schema.decodeUnknownSync(packageIdentity)(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifest.content)));
@@ -80,6 +83,7 @@ const entries = (directory: string) => readdir(directory, { withFileTypes: true 
 /** Discover whole packages before skill discovery, including disabled packages awaiting review. */
 export const scanNativeInstalls = async (context: RootContext, model: CanonicalModel, applied: ReadonlyArray<AppliedResourceRecord>) => {
   const installs: NativeInstall[] = [];
+  const warnings: string[] = [];
   const roots: string[] = [];
   const managed = (path: string) => applied.some((record) => path === record.target || record.ownership === "DirectoryEntries" && record.ownedFiles.some((file) => join(record.target, file.path).startsWith(path + sep)));
   for (const harness of NATIVE_PLUGIN_HARNESSES.filter((id) => model.harnesses.includes(id))) {
@@ -94,8 +98,14 @@ export const scanNativeInstalls = async (context: RootContext, model: CanonicalM
         if (!market.isDirectory()) continue;
         for (const plugin of await entries(join(cache, market.name))) {
           if (!plugin.isDirectory()) continue;
-          for (const version of await entries(join(cache, market.name, plugin.name))) {
-            if (!version.isDirectory()) continue;
+          const directory = join(cache, market.name, plugin.name);
+          const versions = (await entries(directory)).filter((entry) => entry.isDirectory());
+          if (versions.length > 1) {
+            roots.push(directory);
+            warnings.push(`${directory}: multiple cached versions. Select one with canonfig shield add-plugin before removing old copies.`);
+            continue;
+          }
+          for (const version of versions) {
             collect({ path: join(cache, market.name, plugin.name, version.name), harness,
               disable: harness === "claude-code"
                 ? { path: join(layout.root, "settings.json"), format: "json", key: formatConfigPath(["enabledPlugins", `${plugin.name}@${market.name}`]) }
@@ -122,5 +132,5 @@ export const scanNativeInstalls = async (context: RootContext, model: CanonicalM
       }
     }
   }
-  return { installs, roots };
+  return { installs, roots, warnings };
 };

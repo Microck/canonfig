@@ -1,27 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { execFile, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import { dirname, join } from "node:path";
-import { win32 } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { describe, expect, it } from "vitest";
 import { Cause, Effect, Layer, Redacted } from "effect";
 import { MachineState } from "../src/machine/machine-state.service.ts";
-import { ActionId, ResourceId, RunId } from "../src/domain/brand.ts";
+import { ActionId, RunId, resourcesOwner, surfaceResourceId } from "../src/domain/brand.ts";
 import { CredentialStorageError } from "../src/machine/machine-state.errors.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
 import { StateRepository } from "../src/state/state-repository.service.ts";
 import { sha256BytesHex } from "../src/profile/profile-codec.ts";
-import { defaultSynchronizationExecutionLimits } from "../src/synchronization/executor.ts";
-import {
-  prepareResourceAction,
-  type ResourceExecutionContext,
-} from "../src/synchronization/resource-executors.ts";
-
+import { mcpProxyBindingFile, newMcpProxyBinding, readMcpProxyBinding } from "../src/projection/mcp-launcher.ts";
+import { removeRunTemporaryEntries } from "../src/synchronization/executor.ts";
 import {
   decodeWindowsTaskXml,
   parseWindowsTaskRuntime,
@@ -84,6 +79,71 @@ const environment = (root: string) => {
   ];
 };
 
+it.skipIf(process.platform !== "win32")("skips missing Windows ancestors while cleaning an interrupted authored write", async () => {
+  const root = await mkdtemp(join(tmpdir(), "canonfig-recovery-lease-"));
+  const localEnvironment = environment(root);
+  const home = win32.join(windowsRoot(root), "home");
+  try {
+    await mkdir(home, { recursive: true });
+    const removed = await Effect.runPromise(removeRunTemporaryEntries([{
+      id: ActionId.make("action:recovery-lease:0:write"),
+      kind: "write-file",
+      resource: surfaceResourceId(resourcesOwner, "recovery-lease"),
+      detail: {
+        kind: "write-file", target: win32.join(home, "new", "nested", "profile"),
+        digest: sha256BytesHex(Buffer.from("pending")), executable: false,
+        mode: 0o600, textTransition: { kind: "whole-file" },
+      },
+      before: [],
+    }], RunId.make("run-recovery-lease")).pipe(
+      Effect.provide(windowsMachineStateLayer({ environment: localEnvironment })),
+    ));
+    expect(removed).toEqual([]);
+    expect(await readdir(home)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+describe.skipIf(process.platform !== "win32")("Windows executable lookup", () => {
+  it("finds a tool an installer added to the saved PATH after this process started", async () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-saved-path-"));
+    const installed = join(root, "installed");
+    try {
+      mkdirSync(installed);
+      writeFileSync(join(installed, "late-tool.exe"), "");
+      let savedPathReads = 0;
+      const lookup = (kind: "verification" | "detection" | "general" | "explicit") => Effect.runPromise(Effect.gen(function*() {
+        const machine = yield* MachineState;
+        const query = kind === "verification"
+          ? { name: "late-tool", installMethods: [{ method: "winget" }], includeSavedPath: true }
+          : kind === "detection"
+          ? { name: "late-tool", installMethods: [{ method: "winget" }] }
+          : kind === "general"
+          ? { name: "late-tool" }
+          : { name: "late-tool", installMethods: [{ method: "winget" }], includeSavedPath: true, searchPath: [yield* machine.normalizePath({ path: dirname(process.execPath) })] };
+        return yield* machine.findExecutable(query).pipe(
+          Effect.match({ onFailure: (error) => error._tag, onSuccess: (found) => found.path.absolute }),
+        );
+      }).pipe(Effect.provide(windowsMachineStateLayer({
+        environment: environment(root),
+        readPersistedPath: () => Effect.sync(() => { savedPathReads += 1; return `C:\\Windows;${installed}`; }),
+      }))));
+      expect((await lookup("verification")).toLowerCase()).toBe(win32.join(installed, "late-tool.exe").toLowerCase());
+      expect(savedPathReads).toBe(1);
+      // Harness detection names install methods too, but runs inside doctor's
+      // time-bounded probe; it, a general lookup, and an explicit search path
+      // never read the saved PATH.
+      expect(await lookup("detection")).toBe("ExecutableNotFoundError");
+      expect(await lookup("general")).toBe("ExecutableNotFoundError");
+      expect(await lookup("explicit")).toBe("ExecutableNotFoundError");
+      expect(savedPathReads).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe.skipIf(process.platform !== "win32")("Windows credential staging ownership", () => {
   it("does not write credential bytes when beforeStore fails", async () => {
     const root = mkdtempSync(join(tmpdir(), "canonfig-windows-hook-failure-"));
@@ -98,7 +158,7 @@ describe.skipIf(process.platform !== "win32")("Windows credential staging owners
           })),
         }));
       }).pipe(Effect.provide(windowsMachineStateLayer({
-        credentialPolicy: { kind: "local-file", path: store }, environment: environment(root),
+        credentialDirectory: store, environment: environment(root),
       }))));
       expect(error.message).toBe("ownership write failed");
       expect(existsSync(store) ? readdirSync(store) : []).toEqual([]);
@@ -134,7 +194,7 @@ describe.skipIf(process.platform !== "win32")("Windows credential staging owners
       }).pipe(Effect.provide(Layer.merge(
         stateRepositoryLayer(${JSON.stringify(path)}),
         windowsMachineStateLayer({
-          credentialPolicy: { kind: "local-file", path: ${JSON.stringify(store)} }
+          credentialDirectory: ${JSON.stringify(store)}
         })
       ))));
     `;
@@ -159,7 +219,7 @@ describe.skipIf(process.platform !== "win32")("Windows credential staging owners
         expect(yield* repository.listEnrollmentCredentialRetirements()).toEqual([]);
       }).pipe(Effect.provide(Layer.merge(
         stateRepositoryLayer(path),
-        windowsMachineStateLayer({ credentialPolicy: { kind: "local-file", path: store }, environment: environment(root) }),
+        windowsMachineStateLayer({ credentialDirectory: store, environment: environment(root) }),
       ))));
       expect(existsSync(store) ? readdirSync(store) : []).toEqual([]);
     } finally { rmSync(root, { recursive: true, force: true }); }
@@ -177,7 +237,7 @@ describe.skipIf(process.platform !== "win32")("Windows credential staging owners
         mkdirSync(String(reference).slice("local-file:".length));
         expect((yield* Effect.result(machine.removeCredential(reference)))._tag).toBe("Failure");
       }).pipe(Effect.provide(windowsMachineStateLayer({
-        credentialPolicy: { kind: "local-file", path: store }, environment: environment(root),
+        credentialDirectory: store, environment: environment(root),
       }))));
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
@@ -199,149 +259,40 @@ describe.skipIf(process.platform !== "win32")("Windows file permission ownership
     return output.stdout.trim();
   };
 
-  it.each(["file", "directory"] as const)("restores persisted %s permissions in a fresh process", async (kind) => {
-    const root = await mkdtemp(join(tmpdir(), "canonfig-native-rollback-"));
-    const managed = join(root, "managed");
-    const nested = join(managed, "nested");
-    const target = join(nested, "settings.json");
+  it("accepts a private MCP proxy binding and rejects a broadened ACL", async () => {
+    const root = await mkdtemp(join(tmpdir(), "canonfig-proxy-acl-"));
+    const target = join(root, mcpProxyBindingFile);
+    const binding = newMcpProxyBinding(17343);
     try {
-      await mkdir(nested, { recursive: true });
-      await writeFile(target, "original content");
-      // An administrator token can create files owned by its default group.
-      // Capture a user-owned preimage so replacement must restore the owner too.
-      await promisify(execFile)(powershell, ["-NoProfile", "-NonInteractive", "-Command",
-        "$ErrorActionPreference='Stop'; $path=$env:CANONFIG_TEST_PATH; "
-          + "$acl=[IO.File]::GetAccessControl($path); "
-          + "$acl.SetOwner([Security.Principal.WindowsIdentity]::GetCurrent().User); "
-          + "[IO.File]::SetAccessControl($path,$acl)",
-      ], { env: { ...process.env, CANONFIG_TEST_PATH: target } });
-      const ownedPaths = kind === "directory" ? [managed, nested, target] : [target];
-      const originalAcls = await Promise.all(ownedPaths.map(inspectAcl));
-      const parentAcl = await inspectAcl(root);
-      const resource = ResourceId.make("permission-fixture");
-      const content = Buffer.from("desired content");
-      const digest = sha256BytesHex(content);
-      const relative = "nested/settings.json";
-      const resourceTarget = kind === "directory" ? managed : target;
-      const detail = kind === "directory"
-        ? { kind: "mirror-directory" as const, target: managed, adds: [relative], removes: [] }
-        : { kind: "write-file" as const, target, digest, executable: false, mode: 0o600, textTransition: { kind: "whole-file" as const } };
-      const context: ResourceExecutionContext = {
-        run: RunId.make("run-native-permissions"),
-        action: { id: ActionId.make("action:native-permissions:0:write"), resource, kind: detail.kind, detail, before: [] },
-        resource: { id: resource, kind, policy: kind === "directory" ? "mirror-owned" : "replace",
-          target: resourceTarget, dependsOn: [], blobs: [] },
-        desired: kind === "directory"
-          ? { kind, mode: 0o700, directories: [], files: [{ path: relative, digest, mode: 0o600, executable: false }] }
-          : { kind, digest, mode: 0o600, executable: false },
-        verification: { method: "digest", digest },
-        artifacts: new Map([[digest, { digest, content }]]),
-        limits: defaultSynchronizationExecutionLimits,
-      };
-      const localEnvironment = Object.entries(process.env).flatMap(([name, value]) =>
-        value === undefined || name.toUpperCase() === "LOCALAPPDATA" ? [] : [{ name, value }]
-      );
-      localEnvironment.push({ name: "LOCALAPPDATA", value: join(root, "cache") });
-      const layer = () => windowsMachineStateLayer({ environment: localEnvironment });
-      const reference = await Effect.runPromise(Effect.gen(function*() {
-        const prepared = yield* prepareResourceAction(context);
-        yield* prepared.execute;
-        return prepared.rollbackReference;
-      }).pipe(Effect.provide(layer())));
-      if (reference === undefined) throw new Error("expected a persisted rollback journal");
-      expect(await readFile(target, "utf8")).toBe("desired content");
-      expect(await inspectAcl(target)).not.toBe(originalAcls.at(-1));
-
-      // Reconstruct recovery from disk in a fresh process, then replay it.
-      // Compare against native observations, not the adapter's snapshot reader.
-      for (let attempt = 0; attempt < 2; attempt++) {
-        await promisify(execFile)(process.execPath, ["--import=tsx", "--input-type=module", "--eval", `
-          import { Effect } from "effect";
-          import { windowsMachineStateLayer } from "./src/machine/windows.layer.ts";
-          import { restoreRollbackReference } from "./src/synchronization/resource-executors.ts";
-          const context = JSON.parse(process.env.CANONFIG_TEST_CONTEXT);
-          context.artifacts = new Map();
-          await Effect.runPromise(restoreRollbackReference(context, process.env.CANONFIG_TEST_REFERENCE)
-            .pipe(Effect.provide(windowsMachineStateLayer())));
-        `], {
-          cwd: dirname(import.meta.dirname),
-          env: { ...process.env, LOCALAPPDATA: join(root, "cache"),
-            CANONFIG_TEST_CONTEXT: JSON.stringify({ ...context, artifacts: [] }),
-            CANONFIG_TEST_REFERENCE: reference },
-          timeout: 30_000,
-        });
-        expect(await readFile(target, "utf8")).toBe("original content");
-        expect(await Promise.all(ownedPaths.map(inspectAcl))).toEqual(originalAcls);
-        expect(await inspectAcl(root)).toBe(parentAcl);
-      }
-      // The restore helper is compiled once into the data directory and loaded
-      // from there by every later restore, including the second process above.
-      expect(await readdir(join(root, "cache", "canonfig", "native"))).toEqual([
-        expect.stringMatching(/^CanonfigPermissionRestore-[0-9a-f]{16}\.dll$/u),
-      ]);
+      await Effect.runPromise(Effect.gen(function*() {
+        const machine = yield* MachineState;
+        const path = yield* machine.normalizePath({ path: target });
+        yield* machine.atomicWrite({ path, content: Buffer.from(JSON.stringify(binding)), mode: 0o600, noReplace: true });
+      }).pipe(Effect.provide(windowsMachineStateLayer())));
+      await expect(readMcpProxyBinding(root)).resolves.toEqual(binding);
+      await promisify(execFile)(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe"),
+        [target, "/grant", "*S-1-1-0:(R)"]);
+      await expect(readMcpProxyBinding(root)).rejects.toThrow();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
-  }, 60_000);
+  });
 
-  it.each([{ parents: [] }, { parents: ["new", "nested"] }])(
-    "preserves existing ACLs and protects new file paths ($parents)",
-    async ({ parents }) => {
-      const root = await mkdtemp(join(tmpdir(), "canonfig-file-permissions-"));
-      const target = join(root, ...parents, "settings.json");
-      const sibling = join(root, "unmanaged.txt");
-      const source = join(root, "source.txt");
-      try {
-        const parentAcl = await inspectAcl(root);
-        if (parents.length > 0) {
-          const failingAclEnvironment = Object.entries(process.env).flatMap(([name, value]) =>
-            value === undefined || name === "CANONFIG_ICACLS" ? [] : [{ name, value }]
-          );
-          failingAclEnvironment.push({
-            name: "CANONFIG_ICACLS", value: join(root, "missing-icacls.exe"),
-          });
-          await expect(Effect.runPromise(Effect.gen(function*() {
-            const machine = yield* MachineState;
-            const path = yield* machine.normalizePath({ path: target });
-            yield* machine.atomicWrite({ path, content: Buffer.from("must not be written") });
-          }).pipe(Effect.provide(windowsMachineStateLayer({
-            environment: failingAclEnvironment,
-          }))))).rejects.toThrow();
-          expect(await readdir(root)).toEqual([]);
-        }
-        await writeFile(sibling, "keep sibling");
-        await writeFile(source, "file-source content");
-        const siblingAcl = await inspectAcl(sibling);
-        await Effect.runPromise(Effect.gen(function*() {
-          const machine = yield* MachineState;
-          const path = yield* machine.normalizePath({ path: target });
-          yield* machine.atomicWrite({ path, content: Buffer.from("buffer content") });
-          expect(yield* Effect.promise(() => readFile(target, "utf8"))).toBe("buffer content");
-          const sourcePath = yield* machine.normalizePath({ path: source });
-          const digest = (yield* machine.digestFile({ path: sourcePath })).value;
-          yield* machine.atomicWrite({ path, content: { file: source, digest } });
-          expect(yield* Effect.promise(() => readFile(target, "utf8"))).toBe("file-source content");
-        }).pipe(Effect.provide(windowsMachineStateLayer())));
-        expect(await inspectAcl(root)).toBe(parentAcl);
-        expect(await inspectAcl(sibling)).toBe(siblingAcl);
-        expect(await readFile(sibling, "utf8")).toBe("keep sibling");
-        expect((await readdir(root)).sort()).toEqual([
-          parents[0] ?? "settings.json", "source.txt", "unmanaged.txt",
-        ]);
-        for (let index = 1; index <= parents.length; index++) {
-          const acl = await inspectAcl(join(root, ...parents.slice(0, index)));
-          expect(acl).not.toMatch(/;;;(?:WD|AU|BU)\)/u);
-        }
-        const targetAcl = await inspectAcl(target);
-        // Protected DACLs do not regain inherited broad access on publication.
-        expect(targetAcl).toContain("D:P");
-        expect(targetAcl).not.toMatch(/;;;(?:WD|AU|BU)\)/u);
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    },
-    30_000,
-  );
+  it("keeps real bounded reads on the FileSizeLimitError contract", async () => {
+    const root = await mkdtemp(join(tmpdir(), "canonfig-size-limit-"));
+    const target = join(root, "oversized.cmd");
+    try {
+      await writeFile(target, "@ECHO off\r\n" + "\r\n".repeat(2048));
+      const error = await Effect.runPromise(Effect.gen(function*() {
+        const machine = yield* MachineState;
+        const path = yield* machine.normalizePath({ path: target });
+        return yield* machine.readFile({ path, maximumBytes: 4096 }).pipe(Effect.flip);
+      }).pipe(Effect.provide(windowsMachineStateLayer({ environment: environment(root) }))));
+      expect(error).toMatchObject({ _tag: "FileSizeLimitError", maximumBytes: 4096 });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it("surfaces the tagged error of a failing guarded mutation step", async () => {
     const root = await mkdtemp(join(tmpdir(), "canonfig-guarded-mutation-error-"));
@@ -367,7 +318,7 @@ describe.skipIf(process.platform !== "win32")("Windows file permission ownership
       if (exit._tag !== "Failure") return;
       expect(Cause.squash(exit.cause)).toMatchObject({ _tag: "ProcessStartError" });
       // The guarded parent is moved back into place; the content never lands.
-      expect(await readdir(join(root, "nested"))).toEqual([]);
+      expect(existsSync(join(root, "nested"))).toBe(false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -404,7 +355,7 @@ describe.skipIf(process.platform !== "win32")("Windows file permission ownership
           value: Redacted.make("public test fixture"),
         });
       }).pipe(Effect.provide(windowsMachineStateLayer({
-        credentialPolicy: { kind: "local-file", path: credentials },
+        credentialDirectory: credentials,
       }))));
       const credentialPath = String(reference).slice("local-file:".length);
       expect(await readFile(credentialPath, "utf8")).toBe("public test fixture");
@@ -418,6 +369,7 @@ describe.skipIf(process.platform !== "win32")("Windows file permission ownership
       await rm(root, { recursive: true, force: true });
     }
   }, 30_000);
+
 });
 
 describe.skipIf(process.platform !== "win32")("Windows native skill import boundaries", () => {
@@ -792,17 +744,13 @@ machineStateContract("Windows", {
   localFileLayer: (root) => {
     const nativeRoot = windowsRoot(root);
     return windowsMachineStateLayer({
-      credentialPolicy: {
-        kind: "local-file",
-        path: win32.join(nativeRoot, "credentials"),
-      },
+      credentialDirectory: win32.join(nativeRoot, "credentials"),
       environment: environment(root),
     });
   },
-  secureStoreLayer: (root) =>
+  unavailableCredentialLayer: (root) =>
     windowsMachineStateLayer({
-      credentialPolicy: { kind: "secure-store" },
-      credentialStoreAccess: "unavailable",
+      credentialAvailable: false,
       environment: environment(root),
     }),
   schedulerAssertions: (rendered) => {

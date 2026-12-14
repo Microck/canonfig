@@ -44,8 +44,6 @@ export const FilePermissionSnapshot = Schema.Union([
   Schema.Struct({
     platform: Schema.Literal("windows"),
     mode: Schema.Int,
-    /** Owner, group and DACL, including inheritance flags. Audit rules are not captured. */
-    securityDescriptor: Schema.NonEmptyString,
   }),
 ]);
 export type FilePermissionSnapshot = typeof FilePermissionSnapshot.Type;
@@ -58,12 +56,6 @@ export type FilePermissionPolicy =
 export type AtomicWriteInput = {
   readonly path: MachinePath;
   readonly content: FileContent;
-  /**
-   * Publish only into the existing directory reached from this one through
-   * real directories, never a link (see `anchored-directory.ts`). Missing
-   * parents are an error instead of being created.
-   */
-  readonly anchor?: MachinePath | undefined;
   /** Fail with EEXIST instead of replacing a file already at `path`; publication is a hard link. */
   readonly noReplace?: boolean | undefined;
 } & FilePermissionPolicy;
@@ -93,8 +85,6 @@ export interface ReadFileInput {
   readonly maximumBytes: number;
   /** Read only this leading byte count; maximumBytes still bounds the whole file. */
   readonly prefixBytes?: number;
-  /** Read only a file reached from this directory through real directories, never a link. */
-  readonly anchor?: MachinePath | undefined;
 }
 
 export interface RemoveFileInput {
@@ -167,6 +157,7 @@ export type MachineObjectKind =
 
 export interface MachineObject {
   readonly kind: MachineObjectKind;
+  readonly identity?: FileIdentity | undefined;
 }
 
 /** One entry found by listing a managed directory, relative to its root. */
@@ -178,6 +169,7 @@ export interface MachineDirectoryEntry {
 
 export type SetPermissionsInput = {
   readonly path: MachinePath;
+  readonly identity?: FileIdentity | undefined;
 } & (
   | { readonly mode: number; readonly permissions?: never }
   | { readonly mode?: never; readonly permissions: FilePermissionSnapshot }
@@ -198,6 +190,12 @@ export interface ExecutableQuery {
    * tool Canonfig installed resolves under a scheduler-bounded PATH too.
    */
   readonly installMethods?: ReadonlyArray<InstallDestinationHint> | undefined;
+  /**
+   * Windows only: on a miss, also search the saved Machine and User PATH, which
+   * an installer may have changed after this process started. Reading it costs
+   * a PowerShell start, so only tool verification asks for it.
+   */
+  readonly includeSavedPath?: boolean | undefined;
 }
 
 export interface DiscoveredExecutable {
@@ -237,15 +235,6 @@ export interface DigestFileInput {
 
 export type CredentialStorageCapability =
   | {
-    readonly kind: "secure-noninteractive";
-    readonly provider: "secret-service" | "keychain" | "credential-manager";
-    /**
-     * How the capability was established: a disposable write probe in the
-     * current session, or only provider presence. Presence is not permission.
-     */
-    readonly verification: "session-probe" | "provider-presence";
-  }
-  | {
     readonly kind: "local-file";
     readonly path: MachinePath;
   }
@@ -253,10 +242,6 @@ export type CredentialStorageCapability =
     readonly kind: "unavailable";
     readonly recovery: string;
   };
-
-export type CredentialPolicy =
-  | { readonly kind: "secure-store" }
-  | { readonly kind: "local-file"; readonly path: string };
 
 export interface StoreCredentialInput {
   readonly name: string;
@@ -406,6 +391,10 @@ export interface SchedulerBackend {
   readonly install: (
     definition: RenderedSchedulerJob,
   ) => Effect.Effect<void, MachineStateError>;
+  /** Start the existing native job without installing or enabling it. */
+  readonly start: (
+    definition: RenderedSchedulerJob,
+  ) => Effect.Effect<void, MachineStateError>;
   readonly remove: (
     definition: RenderedSchedulerJob,
   ) => Effect.Effect<void, MachineStateError>;
@@ -416,13 +405,12 @@ export interface SchedulerBackend {
 }
 
 export interface LinuxMachineStateOptions {
-  readonly credentialPolicy?: CredentialPolicy | undefined;
+  /** Override the outside-folder private credentials directory (defaults to XDG data dir). */
+  readonly credentialDirectory?: string | undefined;
+  /** Test seam: when false, reports private credential storage unavailable. */
+  readonly credentialAvailable?: boolean | undefined;
   readonly environment?: ReadonlyArray<ProcessEnvironmentEntry> | undefined;
   readonly schedulerBackend?: SchedulerBackend | undefined;
-  /** Test seam invoked after the managed root is opened but before traversal. */
-  readonly beforeSafeRootMutation?: (() => Promise<void>) | undefined;
-  /** Selects the descriptor-relative or rename-isolated safe-root implementation. */
-  readonly safeRootMutationStrategy?: "descriptor" | "portable" | undefined;
 }
 
 export interface FileDigest {

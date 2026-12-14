@@ -36,27 +36,3 @@ export function Offscreen({ className, children }: { className?: string; childre
     </div>
   );
 }
-
-/**
- * Reveals each `[data-reveal]` section once, the first time 12% of the window
- * has scrolled past its top edge, by setting `data-revealed` (page.css runs
- * the rise). It then stops watching that section, so nothing replays. One
- * observer for the whole page; renders nothing.
- */
-export function RevealOnScroll() {
-  useEffect(() => {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          entry.target.setAttribute('data-revealed', '');
-          observer.unobserve(entry.target);
-        }
-      },
-      { rootMargin: '0px 0px -12% 0px' },
-    );
-    for (const section of document.querySelectorAll('[data-reveal]')) observer.observe(section);
-    return () => observer.disconnect();
-  }, []);
-  return null;
-}

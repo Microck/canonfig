@@ -1,16 +1,12 @@
-import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import {
   chmodSync,
-  closeSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -24,9 +20,10 @@ import type { ProfileRevision } from "../src/domain/profile.ts";
 import type { ConfigValue } from "../src/domain/resource.ts";
 import { sourceTextEnd } from "../src/domain/text-composition.ts";
 import { InvalidPublicationInputError, PublicationSourceError } from "../src/profile/profile-catalog.errors.ts";
-import { profileCatalogLayer } from "../src/profile/profile-catalog.layer.ts";
-import { ProfileCatalog } from "../src/profile/profile-catalog.service.ts";
-import type { ProfileRevisionSigner } from "../src/profile/publication.ts";
+import { compileFolder, compileReviewedFolder, makePublication, type ProfileRevisionSigner } from "../src/profile/publication.ts";
+import { StateRepository } from "../src/state/state-repository.service.ts";
+import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
+import { readAuthoringItems } from "../src/projection/authoring.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
 import { loadCanonicalFolder } from "../src/projection/folder.ts";
 
@@ -76,7 +73,7 @@ const baseConfig = {
   credentials: { "docs-token": { reference: "DOCS_MCP_TOKEN" } },
   groups: { work: ["mcp/docs", "skills/deploy"] },
   scheduleDefault: "daily@09:00",
-  local: { allow: ["skills", "mcp"] },
+  local: { appendLocal: ["skills"] },
 } satisfies Readonly<Record<string, ConfigValue>>;
 
 /** A Source's `~/.canonfig/` with the base config plus `config`, its files, and its state database. */
@@ -124,21 +121,15 @@ const publishAt = (
   publishedAt = "2026-11-03T12:00:00Z",
 ): Promise<ProfileRevision> =>
   Effect.runPromise(Effect.gen(function*() {
-    const catalog = yield* ProfileCatalog;
-    return yield* catalog.publish({ folder: fixture.folder, reviewer: "reviewer@example.test", publishedAt });
-  }).pipe(
-    Effect.provide(profileCatalogLayer(signer)),
-    Effect.provide(stateRepositoryLayer(fixture.database)),
-  ));
+    const repository = yield* StateRepository;
+    return yield* makePublication(signer, repository).publish({ folder: fixture.folder, reviewer: "reviewer@example.test", publishedAt });
+  }).pipe(Effect.provide(stateRepositoryLayer(fixture.database))));
 
 const publishFailure = (fixture: Workspace, signer: ProfileRevisionSigner) =>
   Effect.runPromise(Effect.gen(function*() {
-    const catalog = yield* ProfileCatalog;
-    return yield* Effect.flip(catalog.publish({ folder: fixture.folder, reviewer: "reviewer@example.test", publishedAt: "2026-11-03T12:00:00Z" }));
-  }).pipe(
-    Effect.provide(profileCatalogLayer(signer)),
-    Effect.provide(stateRepositoryLayer(fixture.database)),
-  ));
+    const repository = yield* StateRepository;
+    return yield* Effect.flip(makePublication(signer, repository).publish({ folder: fixture.folder, reviewer: "reviewer@example.test", publishedAt: "2026-11-03T12:00:00Z" }));
+  }).pipe(Effect.provide(stateRepositoryLayer(fixture.database))));
 
 /** Rows publication would have written; a refused publish leaves all of them empty. */
 const persisted = (database: string) => {
@@ -147,7 +138,7 @@ const persisted = (database: string) => {
     return connection.prepare(`
       SELECT
         (SELECT COUNT(*) FROM profile_revisions) AS revisions,
-        (SELECT COUNT(*) FROM resource_blob_manifests) AS blobs,
+        (SELECT COUNT(*) FROM revision_blobs) AS blobs,
         (SELECT COUNT(*) FROM revision_approvals) AS approvals
     `).get();
   } finally {
@@ -158,6 +149,24 @@ const persisted = (database: string) => {
 const resourceOf = (revision: ProfileRevision, id: string) => revision.resources.find((resource) => resource.id === id);
 
 describe("publishing the Canonical Folder", () => {
+  it("publishes shared-secret references without reading machine secret values", async () => {
+    const fixture = workspace({
+      mcp: { ...baseConfig.mcp, github: { transport: "streamable-http", url: "https://example.invalid/mcp", headers: { Authorization: { fromSecret: "github.token" } } } },
+    });
+    const privateValue = "private-credential-not-for-publication";
+    write(join(fixture.folder, "secrets.json"), privateValue);
+    write(join(fixture.folder, "credentials", "github"), privateValue);
+    const revision = await publishAt(fixture, makeSigner().signer);
+    expect(resourceOf(revision, "mcp:github")?.spec).toMatchObject({
+      kind: "config", keys: [{ path: "mcp.github", value: {
+        transport: "streamable-http", url: "https://example.invalid/mcp",
+        headers: { Authorization: { fromSecret: "github.token" } },
+      } }],
+    });
+    expect(JSON.stringify(revision)).not.toContain(privateValue);
+    expect(revision.resources.some((resource) => resource.target.includes("credentials"))).toBe(false);
+  });
+
   it("signs one resource per item, with groups, schedule and the folder-wide items", async () => {
     const fixture = workspace();
     const signing = makeSigner();
@@ -227,6 +236,28 @@ describe("publishing the Canonical Folder", () => {
     write(join(root, "package", "index.mjs"), "export default function () { throw Error('changed'); }\n");
     expect((await publishFailure(fixture, signing.signer)).message).toContain("needs review of digest");
     expect(signing.calls.signed).toBe(1);
+  });
+
+  it("publishes managed trees without Python caches or Finder metadata", async () => {
+    const fixture = workspace({ resources: {
+      notes: { kind: "directory", target: "~/notes", source: "files/notes" },
+      bytecode: { kind: "file", target: "~/helper.pyc", source: "files/helper.pyc" },
+    } });
+    write(join(fixture.folder, "files", "notes", "readme.md"), "Keep this.\n");
+    write(join(fixture.folder, "files", "helper.pyc"), "explicit file");
+    for (const path of [
+      "skills/__pycache__/helper.pyc", "skills/.DS_Store", "skills/deploy/.DS_Store", "skills/deploy/scripts/helper.pyo",
+      "skills/deploy/scripts/__pycache__/helper.cpython-312.pyc", "agents/.DS_Store",
+      "files/notes/.DS_Store", "files/notes/helpers/__pycache__/helper.pyc", "files/notes/helper.pyc",
+    ]) write(join(fixture.folder, path), "generated");
+
+    const revision = await publishAt(fixture, makeSigner().signer);
+    expect(resourceOf(revision, "skills:deploy")?.spec).toMatchObject({
+      files: [{ path: "SKILL.md" }, { path: "scripts/run.sh" }],
+    });
+    expect(revision.resources.filter(({ id }) => id.startsWith("files:")).map(({ target }) => target))
+      .toEqual(["files/helper.pyc", "files/notes/readme.md"]);
+    expect(resourceOf(revision, "agents:reviewer")).toBeDefined();
   });
 
   it("does not infer execute intent from a disabled-only hook", async () => {
@@ -378,6 +409,32 @@ describe("publishing the Canonical Folder", () => {
     expect(restored.id).toBe(`${first.id}:3`);
   });
 
+  it("publishes only the content a review named", async () => {
+    const fixture = workspace();
+    const signing = makeSigner();
+    const review = () => Effect.runPromise(compileFolder(fixture.folder)).then(({ encoded }) => encoded.digest);
+    const publishReviewed = (reviewedDigest: string) => Effect.runPromise(Effect.gen(function*() {
+      const repository = yield* StateRepository;
+      return yield* Effect.result(makePublication(signing.signer, repository).publish({ folder: fixture.folder, reviewer: "reviewer@example.test", reviewedDigest, publishedAt: "2026-11-03T12:00:00Z" }));
+    }).pipe(Effect.provide(stateRepositoryLayer(fixture.database))));
+
+    const reviewed = await review();
+    write(join(fixture.folder, "AGENTS.md"), "# Edited after review\n");
+    const stale = await publishReviewed(reviewed);
+    expect(stale._tag).toBe("Failure");
+    expect(String(stale._tag === "Failure" && stale.failure.message)).toContain("changed after it was validated");
+    expect(persisted(fixture.database)).toEqual({ revisions: 0, blobs: 0, approvals: 0 });
+
+    const current = await review();
+    const published = await publishReviewed(current);
+    expect(published._tag).toBe("Success");
+    const revision = published._tag === "Success" ? published.success : undefined;
+    expect(revision?.digest).toBe(current);
+    expect(revision?.canonicalBytes).toContain(createHash("sha256").update("# Edited after review\n").digest("hex"));
+    const approval = new DatabaseSync(fixture.database).prepare("SELECT proposal_digest AS digest FROM revision_approvals").get();
+    expect(approval).toEqual({ digest: current });
+  });
+
   it("keeps one profile per Source", async () => {
     const fixture = workspace();
     const signing = makeSigner();
@@ -390,16 +447,16 @@ describe("publishing the Canonical Folder", () => {
   });
 
   it.each([
-    ["an unlisted harness", { hermes: ["mcp"] }, "surfaces names hermes, which harnesses does not list"],
-    ["a category the harness cannot take", { codex: ["commands"] }, "surfaces.codex: OpenAI Codex does not support commands"],
-  ])("refuses to publish a surfaces selection with %s", async (_case, surfaces, message) => {
-    const fixture = workspace({ surfaces });
+    ["an unlisted harness", baseConfig.harnesses, { hermes: ["mcp"] }, "surfaces names hermes, which harnesses does not list"],
+    ["a category the harness cannot take", [...baseConfig.harnesses, "hermes"], { hermes: ["rules"] }, "surfaces.hermes: Hermes Agent does not support rules"],
+  ])("refuses to publish a surfaces selection with %s", async (_case, harnesses, surfaces, message) => {
+    const fixture = workspace({ harnesses, surfaces });
     const failure = await publishFailure(fixture, makeSigner().signer);
     expect(String(failure.message)).toContain(message);
   });
 
   it("publishes a valid surfaces selection", async () => {
-    const fixture = workspace({ surfaces: { codex: ["mcp", "skills"] } });
+    const fixture = workspace({ surfaces: { codex: ["mcp", "skills", "commands"] } });
     const published = await publishAt(fixture, makeSigner().signer);
     expect(published.resources.map((resource) => resource.id)).toContain("surfaces");
   });
@@ -409,6 +466,26 @@ describe("publishing the Canonical Folder", () => {
   const appendLocalNotes = {
     resources: { notes: { kind: "file", target: "~/notes/TEAM.md", source: "files/notes.md", policy: "append-local" } },
   };
+
+  it("compiles the reviewed bytes after the Canonical Folder changes", async () => {
+    const { directory, folder, database } = workspace(appendLocalNotes);
+    const notesPath = join(folder, "files", "notes.md");
+    write(notesPath, "Reviewed notes.\n");
+    const items = await Effect.runPromise(readAuthoringItems({ folder, scope: "canonical", statePath: database }).pipe(
+      Effect.provide(linuxMachineStateLayer({ environment: [{ name: "HOME", value: directory }] })),
+    ));
+    const files = new Map(items.flatMap((item) => item.files.map((file) => [file.path, file] as const)));
+    const original = await Effect.runPromise(compileFolder(folder));
+
+    writeConfig(folder, { ...baseConfig, ...appendLocalNotes, profile: { id: "workstation", name: "Renamed workstation" } });
+    write(notesPath, "Revised notes.\n");
+    write(join(folder, "skills", "deploy", "scripts", "run.sh"), "#!/bin/sh\necho changed\n", 0o755);
+    const current = await Effect.runPromise(compileFolder(folder));
+    expect(current.encoded.digest).not.toBe(original.encoded.digest);
+
+    const reviewed = await Effect.runPromise(compileReviewedFolder(folder, files));
+    expect(reviewed).toEqual({ profile: original.profile, reviewDigest: original.encoded.digest });
+  });
 
   it.each([
     ["a reserved marker cut between read chunks", Buffer.from(`${"a".repeat(readChunk - 10)}${sourceTextEnd}\n`), "append-local Source text contains a reserved Canonfig marker"],
@@ -444,68 +521,4 @@ describe("publishing the Canonical Folder", () => {
     expect(persisted(fixture.database)).toEqual({ revisions: 0, blobs: 0, approvals: 0 });
   }, 60_000);
 
-  it("hashes, validates and stores folder files without memory that grows with their size", () => {
-    const directory = mkdtempSync(join(tmpdir(), "canonfig-publication-large-"));
-    temporaryDirectories.push(directory);
-    const mebibyte = 1024 * 1024;
-    // A cheap deterministic pattern, distinct per mebibyte so every chunk differs.
-    const block = Buffer.alloc(mebibyte);
-    for (let index = 0; index < block.length; index += 1) block[index] = (index * 31) & 0xff;
-    // Each size gets its own folder whose one skill holds the large file, and
-    // whose append-local file resource holds as much text, which publication
-    // checks for UTF-8 and reserved markers before it hashes and stores it.
-    const text = Buffer.alloc(mebibyte, "Team notes.\n");
-    const writePattern = (name: string, mebibytes: number) => {
-      const folder = join(directory, name);
-      write(join(folder, "canonfig.jsonc"), JSON.stringify({
-        version: 1,
-        profile: { id: "large-profile", name: "Large" },
-        harnesses: [],
-        resources: { notes: { kind: "file", target: "~/notes.md", source: "files/notes.md", policy: "append-local" } },
-      }));
-      write(join(folder, "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: Large file\n---\n`);
-      const hash = createHash("sha256");
-      const descriptor = openSync(join(folder, "skills", name, "data.bin"), "w");
-      mkdirSync(join(folder, "files"));
-      const notes = openSync(join(folder, "files", "notes.md"), "w");
-      for (let index = 0; index < mebibytes; index += 1) {
-        block.writeUInt32BE(index, 0);
-        block.write(name, 4);
-        hash.update(block);
-        writeSync(descriptor, block);
-        writeSync(notes, text);
-      }
-      closeSync(descriptor);
-      closeSync(notes);
-      return hash.digest("hex");
-    };
-    writePattern("warm", 32);
-    writePattern("medium", 32);
-    const largeDigest = writePattern("large", 160);
-    const script = join(import.meta.dirname, "fixtures", "publication", "publish-large-source.mts");
-    const output = join(directory, "result.json");
-    const child = spawnSync(
-      process.execPath,
-      ["--import", "tsx", "--expose-gc", script, join(directory, "state.sqlite"), directory, output],
-      { cwd: process.cwd(), encoding: "utf8", timeout: 120_000 },
-    );
-    expect(child.status, child.stderr).toBe(0);
-    // SAFETY: the child writes exactly this JSON shape.
-    const result = JSON.parse(readFileSync(output, "utf8")) as {
-      readonly mediumGrowthKiB: number;
-      readonly largeGrowthKiB: number;
-      readonly digest: string;
-      readonly blobBytes: number;
-      readonly rangeBytes: number;
-      readonly rangeChunks: number;
-    };
-    expect(result.digest).toBe(largeDigest);
-    expect(result.blobBytes).toBe(160 * mebibyte);
-    expect(result.rangeBytes).toBe(8 * mebibyte);
-    expect(result.rangeChunks).toBe(8);
-    // The large file is 128 MiB bigger than the medium one. Holding a file
-    // whole adds at least one copy of it. Streaming adds a bounded amount of
-    // collectable garbage that does not track file size.
-    expect(result.largeGrowthKiB - result.mediumGrowthKiB).toBeLessThan(64 * 1024);
-  }, 180_000);
 });

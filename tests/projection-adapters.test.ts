@@ -16,9 +16,8 @@ import type {
 } from "../src/projection/harness.ts";
 import { type CanonicalModel, TARGET_IDS, type TargetId } from "../src/projection/model.ts";
 import { emptyModel } from "../src/projection/detect.ts";
-import { supportedCategories } from "../src/projection/plan.ts";
+import { projectionLayoutMetadata } from "../src/projection/layout-metadata.ts";
 import { ampPluginSource } from "../src/projection/templates/runtime.ts";
-import { HARNESS_NAMES, RESERVED_PATHS, SETTINGS_FILES, SURFACE_SUPPORT } from "../ui/src/shared/data.ts";
 
 // Goldens and invariants for every harness adapter. Adapters are pure, so
 // these tests run them against a fixed model and fixed machine directories.
@@ -93,57 +92,46 @@ function posixContext(environment: Readonly<Record<string, string>>): RootContex
   };
 }
 
-// The harness list offers only categories a harness can take, from a copy in
-// the UI package; it must match what the adapters actually support.
-it("keeps the UI's per-harness categories equal to the adapters'", () => {
-  const context = posixContext({});
-  const derived = Object.fromEntries(BUILTIN_ADAPTERS.map((adapter) =>
-    [adapter.descriptor.id, supportedCategories(adapter, adapter.layout(context, emptyModel(`${HOME}/.canonfig`)))]
-  ));
-  expect(SURFACE_SUPPORT).toEqual(derived);
+it("derives GUI ownership and settings from a nondefault harness root", () => {
+  const context = posixContext({ CODEX_HOME: HOME + "/..configs/codex" });
+  const metadata = projectionLayoutMetadata(context, emptyModel(FOLDER));
+  expect(metadata.caseSensitive).toBe(true);
+  expect(metadata.reservedPaths).toContainEqual({ path: "~/..configs/codex", owner: "OpenAI Codex" });
+  expect(metadata.reservedPaths).not.toContainEqual({ path: "~/.codex", owner: "OpenAI Codex" });
+  expect(metadata.supportedSurfaces["codex"]).toContain("settings");
+  expect(metadata.supportedSurfaces["hermes"]).not.toContain("settings");
+  expect(metadata.settingsFiles["amp"]).toEqual({ owned: ["amp\\.mcpServers"], reserved: [] });
+  expect(metadata.settingsFiles["opencode"]?.reserved).toContain("provider");
 });
 
-// The GUI checks key claims against a copy of each settings file's owned and
-// reserved keys; it must match the adapters' settings surfaces.
-it("keeps the UI's settings-file keys equal to the adapters'", () => {
-  const context = posixContext({});
-  const derived = Object.fromEntries(BUILTIN_ADAPTERS.flatMap((adapter) => {
-    const surface = adapter.layout(context, emptyModel(`${HOME}/.canonfig`)).surfaces
-      .find((candidate) => candidate.kind === "config" && candidate.settings !== undefined);
-    return surface?.kind === "config" && surface.settings !== undefined
-      ? [[adapter.descriptor.id, { owned: [...surface.keys], reserved: [...surface.settings.reserved] }]]
-      : [];
-  }));
-  expect(SETTINGS_FILES).toEqual(derived);
+it("folds protected paths with mixed-case roots on macOS", () => {
+  const home = "/Users/Editor";
+  const context: RootContext = {
+    platform: "macos", home, appData: home + "/.config",
+    environment: (name) => name === "CODEX_HOME" ? "/users/editor/CodexProfile" : undefined, join: path.posix.join,
+  };
+  const metadata = projectionLayoutMetadata(context, emptyModel(home + "/.canonfig"));
+  expect(metadata.caseSensitive).toBe(false);
+  expect(metadata.reservedPaths).toContainEqual({ path: "~/codexprofile", owner: "OpenAI Codex" });
 });
 
-// The GUI refuses authored-resource targets from a condensed copy of the
-// paths the engine reserves (projectResources in src/projection/plan.ts). On
-// Linux, every engine path must sit under a GUI path of the same owner, and
-// every GUI path must be one of that owner's engine paths (its root, a
-// surface, an alternative or a never-touch path). Equality, not overlap: a
-// GUI entry widened to an ancestor such as `~/.config` would refuse targets
-// the engine accepts.
-it("keeps the UI's reserved harness paths covering the adapters' paths", () => {
-  const context = posixContext({});
-  const within = (child: string, parent: string) => child === parent || child.startsWith(`${parent}/`);
-  const ui = RESERVED_PATHS.map(([path, owner]) => ({ path: path.replace(/^~\//u, `${HOME}/`), owner }));
-  const engine = BUILTIN_ADAPTERS.flatMap((adapter) => {
-    const layout = adapter.layout(context, emptyModel(`${HOME}/.canonfig`));
-    return [layout.root, ...layout.surfaces.flatMap((surface) => [surface.target, ...surface.kind === "config" ? surface.alternatives ?? [] : []]), ...layout.neverTouch]
-      .map((path) => ({ path, owner: adapter.descriptor.name }));
-  });
-  expect(engine.filter((entry) => !ui.some((covering) => covering.owner === entry.owner && within(entry.path, covering.path)))).toEqual([]);
-  const harnessNames = new Set<string>(Object.values(HARNESS_NAMES));
-  expect(ui.filter((entry) => harnessNames.has(entry.owner)
-    && !engine.some((reserved) => reserved.owner === entry.owner && reserved.path === entry.path))).toEqual([]);
+it("derives home-relative protected paths for Windows layouts", () => {
+  const home = "C:\\Users\\Follower";
+  const context: RootContext = {
+    platform: "windows", home, appData: path.win32.join(home, "AppData", "Roaming"),
+    environment: () => undefined, join: path.win32.join,
+  };
+  const metadata = projectionLayoutMetadata(context, emptyModel(path.win32.join(home, ".canonfig")));
+  expect(metadata.caseSensitive).toBe(false);
+  expect(metadata.reservedPaths).toContainEqual({ path: "~/appdata/roaming/devin", owner: "Devin CLI" });
+  expect(metadata.reservedPaths).not.toContainEqual({ path: "~/.config/devin", owner: "Devin CLI" });
 });
 
 it("loads distinct Amp agents whose IDs differ by hyphens and underscores", async () => {
   const ids = ["review-fast", "review_fast", "review_hfast"];
   const source = ampPluginSource(runtime.hookRunner, [], ids.map((id) => ({
     agent: { ...model.agents[0]!, id }, tools: [],
-  })), []);
+  })));
   const javascript = stripTypeScriptTypes(source);
   // The generated module exists only at runtime; load it to catch syntax collisions.
   const plugin = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString("base64")}`);
@@ -187,7 +175,7 @@ interface AdapterRun {
 
 function run(adapter: HarnessAdapter, context: RootContext): AdapterRun {
   const layout = adapter.layout(context, model);
-  return { layout, projection: adapter.project(model, layout, runtime) };
+  return { layout, projection: adapter.project({ ...model, mcpPermissionNames: model.mcp.map(([name]) => name) }, layout, runtime) };
 }
 
 const relative = (target: string) => (target.startsWith(`${HOME}/`) ? `~/${target.slice(HOME.length + 1)}` : target);
@@ -208,8 +196,7 @@ function golden(harness: TargetId): string {
   lines.push(`never ${layout.neverTouch.map(relative).join(", ")}`);
   for (const entry of projection.contents) {
     lines.push(`== ${entry.kind} ${entry.surface}`);
-    // OpenCode's generated executable is exercised by runtime tests, not source-text snapshots.
-    if (entry.kind === "file" && !(harness === "opencode" && entry.surface === "plugin")) lines.push(indent(decode(entry.content), "  "));
+    if (entry.kind === "file") lines.push(indent(decode(entry.content), "  "));
     if (entry.kind === "directory") {
       for (const file of entry.files) {
         lines.push(`  -- ${file.path}${file.executable ? " (executable)" : ""}`, indent(decode(file.content), "    "));
@@ -420,7 +407,6 @@ describe("adapter goldens", () => {
           ]
         }
       }
-    ! warning FEATURE_UNSUPPORTED: Codex has no global slash-command directory. Profile commands were not added there.
     ! warning AGENT_OPTION_UNSUPPORTED: Codex custom agents inherit the parent sandbox, so read-only agent reviewer can still write.
     "
   `));
@@ -569,10 +555,12 @@ describe("adapter goldens", () => {
               encoding: "utf8",
               timeout: Math.max(1, timeoutMs + 1000),
               maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              resolve({ blocked: error !== null, reason });
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
             },
           );
           child.stdin?.on("error", () => {});
@@ -599,16 +587,6 @@ describe("adapter goldens", () => {
             return result.text;
           },
         });
-        {
-          const prompt = "Inspect the current release.";
-          amp.registerCommand("release-check", { title: "release-check", description: "Check release readiness" }, async (ctx) => {
-            if (!ctx.thread) { await ctx.ui.notify("Open a thread first, then run this command again."); return; }
-            const input = await ctx.ui.input({ title: "[scope]" });
-            if (input === undefined || input === null) return;
-            const content = input.trim() ? \`\${prompt}\\n\\nArguments: \${input.trim()}\` : prompt;
-            await ctx.thread.append([{ type: "user-message", content }]);
-          });
-        }
       }
     == config settings
       amp\\.mcpServers = {
@@ -714,10 +692,12 @@ describe("adapter goldens", () => {
               encoding: "utf8",
               timeout: Math.max(1, timeoutMs + 1000),
               maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              resolve({ blocked: error !== null, reason });
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
             },
           );
           child.stdin?.on("error", () => {});
@@ -813,10 +793,12 @@ describe("adapter goldens", () => {
               encoding: "utf8",
               timeout: Math.max(1, timeoutMs + 1000),
               maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              resolve({ blocked: error !== null, reason });
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
             },
           );
           child.stdin?.on("error", () => {});
@@ -961,11 +943,15 @@ describe("adapter goldens", () => {
   it("cursor", () => expect(golden("cursor")).toMatchInlineSnapshot(`
     "
     root ~/.cursor (shared skills)
+    directory commands ~/.cursor/commands
     directory agents ~/.cursor/agents
     file hooks ~/.cursor/hooks.json
     config mcp ~/.cursor/mcp.json json [mcpServers]
     config settings ~/.cursor/cli-config.json json [] settings reserved []
     never ~/.cursor/chats, ~/.cursor/worktrees, ~/.cursor/extensions
+    == directory commands
+      -- release-check.md
+        Inspect the current release.
     == directory agents
       -- reviewer.md
         ---
@@ -1019,7 +1005,6 @@ describe("adapter goldens", () => {
       }
     ! warning FEATURE_UNSUPPORTED: Cursor keeps user rules in its settings, outside the filesystem. Profile instructions were not added there.
     ! warning FEATURE_UNSUPPORTED: Cursor keeps user rules in its settings, outside the filesystem. Profile rules were not added there.
-    ! warning FEATURE_UNSUPPORTED: Cursor has no global command directory. Profile commands were not added there.
     "
   `));
   it("devin", () => expect(golden("devin")).toMatchInlineSnapshot(`
@@ -1106,7 +1091,6 @@ describe("adapter goldens", () => {
           }
         }
       }
-    ! warning FEATURE_UNSUPPORTED: Devin has no global command directory. Profile commands were not added there.
     "
   `));
   it("opencode", () => expect(golden("opencode")).toMatchInlineSnapshot(`
@@ -1117,6 +1101,7 @@ describe("adapter goldens", () => {
     directory agents ~/.config/opencode/agents
     directory commands ~/.config/opencode/commands
     file plugin ~/.config/opencode/plugins/canonfig.ts
+    file prompt-plugin ~/.config/opencode/plugins/canonfig-prompt.ts
     config config ~/.config/opencode/opencode.json json [mcp] settings reserved [provider] or ~/.config/opencode/opencode.jsonc
     never ~/.local/share/opencode, ~/.cache/opencode
     == file instructions
@@ -1169,6 +1154,161 @@ describe("adapter goldens", () => {
         ---
         Inspect the current release.
     == file plugin
+      // Generated by Canonfig. Edit hooks in ~/.canonfig/canonfig.jsonc instead.
+      import { execFile } from "node:child_process";
+
+      const runner = "/home/user/.canonfig/.runtime/hook-runner.mjs";
+      function runCanonfig(hookId, event, payload, timeoutMs) {
+        return new Promise((resolve) => {
+          const child = execFile(
+            "node",
+            [runner, "--hook", hookId, "--target", "opencode", "--event", event],
+            {
+              cwd: process.cwd(),
+              encoding: "utf8",
+              timeout: Math.max(1, timeoutMs + 1000),
+              maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
+            },
+            (error, stdout, stderr) => {
+              const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
+            },
+          );
+          child.stdin?.on("error", () => {});
+          child.stdin?.end(JSON.stringify(payload ?? {}));
+        });
+      }
+
+      const sessionAdviceBySession = new Map();
+      export const CanonfigPlugin = async () => ({
+        "tool.execute.before": async (input, output) => {
+          { const payload = { ...input, ...output }; const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) throw new Error(result.reason); }
+        },
+        "experimental.chat.system.transform": async (input, output) => {
+          const sessionAdvice = await sessionAdviceBySession.get(input.sessionID);
+          if (sessionAdvice?.length) output.system.push(...sessionAdvice);
+        },
+        event: async ({ event }) => {
+          const sessionID = event?.properties?.sessionID ?? event?.properties?.info?.id;
+          const parentID = event?.properties?.info?.parentID;
+          if (event?.type === "session.created") {
+            if (!parentID) {
+              let finish;
+              const ready = new Promise((resolve) => { finish = resolve; });
+              if (sessionID) sessionAdviceBySession.set(sessionID, ready);
+              try {
+                const payload = { ...event, session_id: sessionID };
+                const advice = [];
+                for (const hook of [{"id":"greet","timeoutMs":2000}]) {
+                  const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
+                  if (result.blocked) { console.warn(result.reason); continue; }
+                  let output;
+                  try { output = JSON.parse(result.stdout); } catch { continue; }
+                  if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                }
+                finish(advice);
+                if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+              } catch (error) {
+                finish([]);
+                if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+                console.warn(error instanceof Error ? error.message : String(error));
+              }
+            }
+          } else if (event?.type === "session.deleted") {
+            if (sessionID) sessionAdviceBySession.delete(sessionID);
+          }
+        },
+      });
+    == file prompt-plugin
+      // Generated by Canonfig. Edit hooks in ~/.canonfig/canonfig.jsonc instead.
+      import { execFile } from "node:child_process";
+
+      const runner = "/home/user/.canonfig/.runtime/hook-runner.mjs";
+      function runCanonfig(hookId, event, payload, timeoutMs) {
+        return new Promise((resolve) => {
+          const child = execFile(
+            "node",
+            [runner, "--hook", hookId, "--target", "opencode", "--event", event],
+            {
+              cwd: payload.cwd,
+              encoding: "utf8",
+              timeout: Math.max(1, timeoutMs + 1000),
+              maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
+            },
+            (error, stdout, stderr) => {
+              const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
+            },
+          );
+          child.stdin?.on("error", () => {});
+          child.stdin?.end(JSON.stringify(payload ?? {}));
+        });
+      }
+
+      export default {
+        id: "canonfig.prompt-hooks",
+        async setup({ session, tool, event, location }) {
+          const sessionAdviceBySession = new Map();
+          await tool.hook("execute.before", async (item) => {
+            const payload = { ...item, tool_name: item.tool, tool_input: item.input, session_id: item.sessionID, cwd: location.directory };
+            { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) throw new Error(result.reason); }
+          });
+          await session.hook("context", async (item) => {
+            const sessionAdvice = await sessionAdviceBySession.get(item.sessionID);
+            if (sessionAdvice?.length) item.system.push(...sessionAdvice.map((text) => ({ type: "text", text })));
+          });
+          const sessionQueue = new Map();
+          const enqueueSession = (id, fn) => {
+            const prev = id ? sessionQueue.get(id) ?? Promise.resolve() : Promise.resolve();
+            const next = prev.then(fn, fn);
+            if (id) {
+              sessionQueue.set(id, next);
+              void next.finally(() => { if (sessionQueue.get(id) === next) sessionQueue.delete(id); });
+            }
+            void next.catch(() => {});
+          };
+          const controller = new AbortController();
+          void (async () => {
+            for await (const item of event.subscribe({ types: ["session.created","session.deleted"], signal: controller.signal })) {
+              const sessionID = item?.sessionID;
+              const parentID = item?.parentID;
+              if (item?.type === "session.created") {
+                if (!parentID) {
+                  let finish;
+                  const ready = new Promise((resolve) => { finish = resolve; });
+                  if (sessionID) sessionAdviceBySession.set(sessionID, ready);
+                  enqueueSession(sessionID, async () => {
+                    try {
+                      const payload = { ...item, session_id: sessionID, cwd: location.directory };
+                      const advice = [];
+                      for (const hook of [{"id":"greet","timeoutMs":2000}]) {
+                        const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
+                        if (result.blocked) { console.warn(result.reason); continue; }
+                        let output;
+                        try { output = JSON.parse(result.stdout); } catch { continue; }
+                        if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                      }
+                      finish(advice);
+                      if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+                    } catch (error) {
+                      finish([]);
+                      if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+                      console.warn(error instanceof Error ? error.message : String(error));
+                    }
+                  });
+                }
+              } else if (item?.type === "session.deleted") {
+                if (sessionID) sessionAdviceBySession.delete(sessionID);
+              }
+            }
+          })().catch(() => {});
+          return () => controller.abort();
+        },
+      };
     == config config
       mcp = {
         "docs": {
@@ -1191,13 +1331,13 @@ describe("adapter goldens", () => {
           }
         }
       }
-    ! warning HOOK_EVENT_UNSUPPORTED: opencode has no hook event for session_start, so hook greet was skipped.
     "
   `));
   it("grok-build", () => expect(golden("grok-build")).toMatchInlineSnapshot(`
     "
     root ~/.grok (shared skills)
     file instructions ~/.grok/AGENTS.md
+    directory commands ~/.grok/commands
     directory agents ~/.grok/agents
     file hooks ~/.grok/hooks/canonfig.json
     config config ~/.grok/config.toml toml [mcp_servers] settings reserved [model.*.api_key]
@@ -1213,6 +1353,13 @@ describe("adapter goldens", () => {
 
       - \`/home/user/.canonfig/rules/source.md\` (applies to \`src/**\`): Source rules
       - \`/home/user/.canonfig/rules/style.md\` (always applies)
+    == directory commands
+      -- release-check.md
+        ---
+        description: Check release readiness
+        argument-hint: "[scope]"
+        ---
+        Inspect the current release.
     == directory agents
       -- reviewer.md
         ---
@@ -1272,7 +1419,6 @@ describe("adapter goldens", () => {
           }
         }
       }
-    ! warning FEATURE_UNSUPPORTED: Grok has no global command directory. Profile commands were not added there.
     "
   `));
   it("antigravity", () => expect(golden("antigravity")).toMatchInlineSnapshot(`
@@ -1380,7 +1526,6 @@ describe("adapter goldens", () => {
           }
         }
       }
-    ! warning FEATURE_UNSUPPORTED: Antigravity has no global command directory. Profile commands were not added there.
     "
   `));
   it("copilot-cli", () => expect(golden("copilot-cli")).toMatchInlineSnapshot(`
@@ -1490,7 +1635,6 @@ describe("adapter goldens", () => {
           ]
         }
       }
-    ! warning FEATURE_UNSUPPORTED: Copilot CLI has no global command directory. Profile commands were not added there.
     "
   `));
   it("kimi", () => expect(golden("kimi")).toMatchInlineSnapshot(`
@@ -1555,7 +1699,6 @@ describe("adapter goldens", () => {
           }
         }
       }
-    ! warning FEATURE_UNSUPPORTED: Kimi has no global command directory. Profile commands were not added there.
     "
   `));
   it("kilo", () => expect(golden("kilo")).toMatchInlineSnapshot(`
@@ -1613,10 +1756,12 @@ describe("adapter goldens", () => {
               encoding: "utf8",
               timeout: Math.max(1, timeoutMs + 1000),
               maxBuffer: 16 * 1024 * 1024,
+              windowsHide: true,
             },
             (error, stdout, stderr) => {
               const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              resolve({ blocked: error !== null, reason });
+              if (error === null && stderr.trim()) console.warn(stderr.trim());
+              resolve({ blocked: error !== null, reason, stdout });
             },
           );
           child.stdin?.on("error", () => {});
@@ -1624,12 +1769,44 @@ describe("adapter goldens", () => {
         });
       }
 
+      const sessionAdviceBySession = new Map();
       export const CanonfigPlugin = async () => ({
         "tool.execute.before": async (input, output) => {
-            { const payload = { ...input, ...output }; const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) throw new Error(result.reason); }
+          { const payload = { ...input, ...output }; const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) throw new Error(result.reason); }
         },
-        "tool.execute.after": async (input, output) => {
-
+        "experimental.chat.system.transform": async (input, output) => {
+          const sessionAdvice = await sessionAdviceBySession.get(input.sessionID);
+          if (sessionAdvice?.length) output.system.push(...sessionAdvice);
+        },
+        event: async ({ event }) => {
+          const sessionID = event?.properties?.sessionID ?? event?.properties?.info?.id;
+          const parentID = event?.properties?.info?.parentID;
+          if (event?.type === "session.created") {
+            if (!parentID) {
+              let finish;
+              const ready = new Promise((resolve) => { finish = resolve; });
+              if (sessionID) sessionAdviceBySession.set(sessionID, ready);
+              try {
+                const payload = { ...event, session_id: sessionID };
+                const advice = [];
+                for (const hook of [{"id":"greet","timeoutMs":2000}]) {
+                  const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
+                  if (result.blocked) { console.warn(result.reason); continue; }
+                  let output;
+                  try { output = JSON.parse(result.stdout); } catch { continue; }
+                  if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                }
+                finish(advice);
+                if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+              } catch (error) {
+                finish([]);
+                if (sessionID && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
+                console.warn(error instanceof Error ? error.message : String(error));
+              }
+            }
+          } else if (event?.type === "session.deleted") {
+            if (sessionID) sessionAdviceBySession.delete(sessionID);
+          }
         },
       });
     == config config
@@ -1654,7 +1831,6 @@ describe("adapter goldens", () => {
           }
         }
       }
-    ! warning HOOK_EVENT_UNSUPPORTED: kilo has no hook event for session_start, so hook greet was skipped.
     "
   `));
   it("hermes", () => expect(golden("hermes")).toMatchInlineSnapshot(`
@@ -1719,7 +1895,6 @@ describe("adapter goldens", () => {
     ! warning FEATURE_UNSUPPORTED: SOUL.md is an identity, not an instruction file. Profile instructions were not added there.
     ! warning FEATURE_UNSUPPORTED: Hermes has no global rules location. Profile rules were not added there.
     ! warning FEATURE_UNSUPPORTED: Hermes has no subagent definitions. Profile agents were not added there.
-    ! warning FEATURE_UNSUPPORTED: Hermes has no command directory. Profile commands were not added there.
     "
   `));
   it("qwen", () => expect(golden("qwen")).toMatchInlineSnapshot(`

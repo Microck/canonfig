@@ -1,11 +1,11 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { assertRealPathInside } from "./path.ts";
-import { CanonfigError } from "./errors.ts";
+import { CanonfigError, errnoCode } from "./errors.ts";
 
 let temporarySequence = 0;
 
-function relativeInside(root: string, candidate: string): { root: string; relative: string } {
+function relativeInside(root: string, candidate: string) {
   const resolvedRoot = path.resolve(root);
   const resolvedCandidate = path.resolve(candidate);
   const relative = path.relative(resolvedRoot, resolvedCandidate);
@@ -18,7 +18,7 @@ function relativeInside(root: string, candidate: string): { root: string; relati
 async function lstatOptional(filePath: string): Promise<Awaited<ReturnType<typeof fs.lstat>> | undefined> {
   try { return await fs.lstat(filePath); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (errnoCode(error) === "ENOENT") return undefined;
     throw error;
   }
 }
@@ -35,7 +35,7 @@ async function openExclusiveTemporary(
     try {
       return { temporary, handle: await fs.open(temporary, "wx", mode) };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (errnoCode(error) !== "EEXIST") throw error;
     }
   }
 }
@@ -65,7 +65,7 @@ export async function ensureDirectoryNoFollow(root: string, directory: string): 
     if (stats === undefined) {
       try { await fs.mkdir(current); }
       catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if (errnoCode(error) !== "EEXIST") throw error;
       }
       stats = await lstatOptional(current);
     }
@@ -84,7 +84,7 @@ export async function ensureDirectoryNoFollow(root: string, directory: string): 
 export async function readOptionalFile(filePath: string): Promise<Uint8Array | undefined> {
   try { return await fs.readFile(filePath); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (errnoCode(error) === "ENOENT") return undefined;
     throw error;
   }
 }
@@ -154,7 +154,7 @@ export async function atomicWrite(
 export async function removeFileAndEmptyParents(filePath: string, stopAt: string): Promise<void> {
   await assertNoSymlinkPathComponents(stopAt, path.dirname(filePath));
   try { await fs.unlink(filePath); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  catch (error) { if (errnoCode(error) !== "ENOENT") throw error; }
   let current = path.dirname(filePath);
   const stop = path.resolve(stopAt);
   while (current !== stop) {

@@ -30,6 +30,7 @@ export const GuiShieldPlugin = Schema.Struct({
 export type GuiShieldPlugin = typeof GuiShieldPlugin.Type;
 
 export const GuiShield = Schema.Struct({
+  hookHarnesses: Schema.Array(Schema.String),
   status: GuiShieldStatus,
   /** The last 30 days, newest first. */
   log: Schema.Array(ShieldLogEntry),
@@ -43,6 +44,6 @@ export const GuiShieldRequest = Schema.Union([
   Schema.Struct({ action: Schema.Literal("disable") }),
   /** The digest the person saw; the command refuses it if the plugin's files changed since. */
   Schema.Struct({ action: Schema.Literal("review"), id: Schema.String, digest: Schema.String }),
-  Schema.Struct({ action: Schema.Literal("exclude"), id: Schema.String }),
+  Schema.Struct({ action: Schema.Literals(["exclude", "include"]), id: Schema.String }),
 ]);
 export type GuiShieldRequest = typeof GuiShieldRequest.Type;

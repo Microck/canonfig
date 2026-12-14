@@ -3,8 +3,9 @@ import { scheduledDefinitionReadiness } from "../src/runtime/readiness.ts";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Layer } from "effect";
+import { Effect, Schema } from "effect";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
+import { MachineState } from "../src/machine/machine-state.service.ts";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import type { ScheduleDefault } from "../src/domain/profile.ts";
@@ -13,9 +14,13 @@ import type { SchedulerBackend, SchedulerInspection } from "../src/machine/machi
 import { windowsMachineStateLayer } from "../src/machine/windows.layer.ts";
 import { scheduleManagerContract } from "./contract/schedule-manager.contract.ts";
 import { ScheduleHumanActionRequiredError } from "../src/schedule/schedule-manager.errors.ts";
-import { scheduleManagerLayer, validateSchedule } from "../src/schedule/schedule-manager.layer.ts";
-import { ScheduleManager } from "../src/schedule/schedule-manager.service.ts";
 import {
+  makeScheduleManager,
+  validateSchedule,
+  type ScheduleManagerService,
+} from "../src/schedule/schedule-manager.ts";
+import {
+  SyncScheduleSchema,
   desiredScheduleInput,
   syncScheduleFromDefault,
 } from "../src/schedule/schedule-manager.types.ts";
@@ -59,7 +64,7 @@ scheduleManagerContract("Linux", {
   supportsNamedTimezone: true,
   layer: (scheduler: SchedulerBackend) =>
     linuxMachineStateLayer({
-      credentialPolicy: { kind: "local-file", path: "/tmp/credentials" },
+      credentialDirectory: "/tmp/credentials",
       environment: linuxEnvironment,
       schedulerBackend: scheduler,
     }),
@@ -71,7 +76,7 @@ scheduleManagerContract("macOS", {
   supportsNamedTimezone: false,
   layer: (scheduler: SchedulerBackend) =>
     macosMachineStateLayer({
-      credentialPolicy: { kind: "local-file", path: "/tmp/credentials" },
+      credentialDirectory: "/tmp/credentials",
       environment: linuxEnvironment,
       schedulerBackend: scheduler,
     }),
@@ -83,10 +88,7 @@ scheduleManagerContract("Windows", {
   supportsNamedTimezone: false,
   layer: (scheduler: SchedulerBackend) =>
     windowsMachineStateLayer({
-      credentialPolicy: {
-        kind: "local-file",
-        path: "C:\\Users\\Follower\\.canonfig\\credentials",
-      },
+      credentialDirectory: "C:\\Users\\Follower\\.canonfig\\credentials",
       environment: windowsEnvironment,
       schedulerBackend: scheduler,
     }),
@@ -111,6 +113,23 @@ describe("schedule normalization", () => {
       weekdays: ["Mon", "Wed", "Fri"],
       localTime: "09:15",
     });
+  });
+});
+
+describe("weekly schedule input", () => {
+  it("parses one CLI weekday into the same list shape the scheduler decodes", () => {
+    const parsed = evaluateCli(["schedule", "set", "weekly:Mon@12:30"]);
+    expect(parsed).toMatchObject({
+      _tag: "Command",
+      command: { _tag: "ScheduleSet", schedule: { kind: "weekly", weekdays: ["Mon"], localTime: "12:30" } },
+    });
+    expect(() => Schema.decodeUnknownSync(SyncScheduleSchema)({ kind: "weekly", weekday: "Mon", localTime: "12:30" }))
+      .toThrow();
+  });
+
+  it("orders and deduplicates weekdays before native rendering", async () => {
+    const schedule = { kind: "weekly", weekdays: ["Fri", "Mon", "Fri"], localTime: "12:30" } as const;
+    expect(await Effect.runPromise(validateSchedule(schedule))).toEqual({ ...schedule, weekdays: ["Mon", "Fri"] });
   });
 });
 
@@ -182,6 +201,12 @@ describe("schedule calendar semantics", () => {
       .toBe("2027-03-29T00:30:00.000Z");
   });
 
+  it("skips a missing weekly start in both directions across spring forward", () => {
+    const schedule = { kind: "weekly", weekdays: ["Sun"], localTime: "02:00", timezone: "America/New_York" } as const;
+    expect(nextScheduledRun(schedule, Date.parse("2026-03-01T12:00Z"))).toBe("2026-03-15T06:00:00.000Z");
+    expect(previousScheduledRun(schedule, Date.parse("2026-03-15T05:00Z"))).toBe("2026-03-01T07:00:00.000Z");
+  });
+
   it("finds the most recent start already due, across weekly gaps", () => {
     expect(previousScheduledRun({ kind: "daily", localTime: "11:30", timezone: "UTC" }, now))
       .toBe("2026-09-01T11:30:00.000Z");
@@ -221,16 +246,17 @@ describe("Windows logged-on-only task status", () => {
       }),
       snapshot: () => Effect.die("unused"),
       install: () => Effect.void,
+      start: () => Effect.void,
       remove: () => Effect.void,
       restore: () => Effect.void,
     };
     const machine = windowsMachineStateLayer({
-      credentialPolicy: { kind: "local-file", path: "C:\\Users\\Follower\\.canonfig\\credentials" },
+      credentialDirectory: "C:\\Users\\Follower\\.canonfig\\credentials",
       environment: windowsEnvironment,
       schedulerBackend: scheduler,
     });
-    return Effect.runPromise(Effect.flatMap(ScheduleManager, (manager) => manager.status(input)).pipe(
-      Effect.provide(scheduleManagerLayer.pipe(Layer.provide(machine))),
+    return Effect.runPromise(Effect.flatMap(makeScheduleManager(), (manager) => manager.status(input)).pipe(
+      Effect.provide(machine),
     ));
   };
 
@@ -354,7 +380,7 @@ exit 0
     await chmod(systemctl, 0o755);
     await chmod(loginctl, 0o755);
     const machine = linuxMachineStateLayer({
-      credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+      credentialDirectory: join(root, "credentials"),
       environment: [
         { name: "HOME", value: home },
         { name: "PATH", value: "/usr/bin:/bin" },
@@ -362,13 +388,22 @@ exit 0
         { name: "CANONFIG_LOGINCTL", value: loginctl },
       ],
     });
-    const layer = scheduleManagerLayer.pipe(Layer.provide(machine));
     const run = <Value, Error>(
-      effect: (manager: ScheduleManager["Service"]) => Effect.Effect<Value, Error>,
-    ) => Effect.runPromise(Effect.flatMap(ScheduleManager, effect).pipe(Effect.provide(layer)));
-    return { home, state, run };
+      effect: (manager: ScheduleManagerService) => Effect.Effect<Value, Error>,
+    ) => Effect.runPromise(Effect.flatMap(makeScheduleManager(), effect).pipe(Effect.provide(machine)));
+    return { home, state, run, machine };
   };
   const input = { executable: linuxFixture, schedule: { kind: "daily", localTime: "04:00" } } as const;
+
+  it("starts only the installed service without enabling or restarting its timer", async () => {
+    const host = await simulatedHost();
+    const installed = await host.run((manager) => manager.install(input));
+    await writeFile(join(host.state, "calls"), "");
+    await Effect.runPromise(Effect.flatMap(MachineState, (machine) =>
+      machine.startSchedulerJob(installed.status.definition)
+    ).pipe(Effect.provide(host.machine)));
+    expect(await readFile(join(host.state, "calls"), "utf8")).toBe("--user start --no-block canonfig-sync.service\n");
+  });
 
   it("keeps a matching complex wrapper installed but unverified", async () => {
     const host = await simulatedHost();

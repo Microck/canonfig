@@ -19,7 +19,7 @@ import {
 
 /**
  * Shell hook events (plugin hook names) from
- * https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/hooks.md.
+ * https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/hooks.md.
  * `pre_llm_call` runs before each model call, the closest match for `before_agent`.
  */
 const HERMES_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
@@ -27,9 +27,12 @@ const HERMES_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["session_end", "on_session_end"],
   ["before_tool", "pre_tool_call"],
   ["after_tool", "post_tool_call"],
+  // pre_llm_call runs once per turn with the user message and accepts {"context"}.
+  ["prompt_submit", "pre_llm_call"],
   ["before_agent", "pre_llm_call"],
   ["after_agent", "post_llm_call"],
   ["after_compact", "post_compaction"],
+  ["stop", "post_llm_call"],
   ["subagent_start", "subagent_start"],
   ["subagent_stop", "subagent_stop"],
 ]);
@@ -58,17 +61,19 @@ export const hermesAdapter: HarnessAdapter = {
     name: "Hermes Agent",
     executables: ["hermes"],
     docs: [
-      "https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/configuration.md",
-      "https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/mcp.md",
-      "https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/hooks.md",
+      "https://hermes-agent.nousresearch.com/docs/reference/slash-commands",
+      "https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/configuration.mdx",
+      "https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/mcp.md",
+      "https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/hooks.md",
       "https://hermes-agent.nousresearch.com/docs/user-guide/profiles",
     ],
     verifiedAt: VERIFIED_AT,
     capabilities: {
       instructions: "unsupported", rules: "unsupported", skills: "native", mcp: "native",
-      hooks: "native", agents: "unsupported", commands: "unsupported",
+      hooks: "native", agents: "unsupported", commands: "translated",
     },
     notes: [
+      "Commands become Agent Skills in the harness's skill directory.",
       "SOUL.md is Hermes's identity, not instructions, so instructions and rules are not projected.",
       "Each published skill owns one skills/<name> directory; Hermes's own skills stay untouched.",
       "Hermes asks once per new hook command before running it.",
@@ -115,7 +120,6 @@ export const hermesAdapter: HarnessAdapter = {
         ["instructions", "SOUL.md is an identity, not an instruction file."],
         ["rules", "Hermes has no global rules location."],
         ["agents", "Hermes has no subagent definitions."],
-        ["commands", "Hermes has no command directory."],
       ]),
       ...mcpGapDiagnostics("hermes", model.mcp, ["timeoutMs", "enabledTools", "disabledTools"]),
     ];

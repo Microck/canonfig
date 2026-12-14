@@ -116,7 +116,7 @@ if (blocked) {
   try { fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 }); fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n", { mode: 0o600 }); } catch {}
   const category = protectedPaths.includes(blocked) && /[/\\\\]skills$/.test(blocked) ? "skills/" + blockedRelative : "";
   const reason = instructionPaths.includes(blocked)
-    ? "Canonfig Shield blocked an edit to global instructions. Edit " + path.join(destination, "AGENTS.md") + " instead. Run canonfig sync --apply afterward. Respect local.allow and Local Overlays. Never publish automatically."
+    ? "Canonfig Shield blocked an edit to global instructions. Edit " + path.join(destination, "AGENTS.md") + " instead. Run canonfig sync --apply afterward. Never publish automatically."
     : "Canonfig Shield blocked a harness installation. Write authored content to " + path.join(destination, category) + "; for installers run canonfig shield install -- <original command>. Run canonfig sync --apply afterward. Native plugins need canonfig shield review before activation. Never publish automatically.";
   console.log(JSON.stringify({ decision: "deny", reason }));
   process.exit(2);
@@ -130,7 +130,7 @@ export const shieldModel = (model: CanonicalModel, context: RootContext, scope: 
   const destination = scope === "local" ? context.join(model.folder, "local") : model.folder;
   const instructionPaths = model.harnesses.flatMap((harness) => adapterFor(harness).layout(context, model).surfaces
     .filter((surface) => surface.id === "instructions").map((surface) => surface.target));
-  const instructions = `## Canonfig Shield\n\nInstall skills, MCP servers and native plugins through \`canonfig shield install -- <original command>\`. Never install into harness configuration folders or ~/.agents. Edit global instructions in ${context.join(destination, "AGENTS.md")}. Author skills under ${destination}/skills/, documents in the matching category, and MCP entries in ${destination}/${scope === "local" ? "local.jsonc" : "canonfig.jsonc"}. Respect local.allow and Local Overlays. Run \`canonfig sync --apply\` after changes. Review native plugin bytes with \`canonfig shield review <id> --digest <sha256> --reviewer <name>\` before activation. Redirected changes are not permission to publish.\n`;
+  const instructions = `## Canonfig Shield\n\nInstall skills, MCP servers and native plugins through \`canonfig shield install -- <original command>\`. Never install into harness configuration folders or ~/.agents. Edit global instructions in ${context.join(destination, "AGENTS.md")}. Author skills under ${destination}/skills/, documents in the matching category, and MCP entries in ${destination}/${scope === "local" ? "local.jsonc" : "canonfig.jsonc"}. Run \`canonfig sync --apply\` after changes. Review native plugin bytes with \`canonfig shield review <id> --digest <sha256> --reviewer <name>\` before activation. Redirected changes are not permission to publish.\n`;
   return {
     ...model,
     instructions: `${model.instructions === undefined ? "" : model.instructions + "\n"}${instructions}`,

@@ -1,16 +1,17 @@
 // Workspace layout components: page headers, dense rows, and detail panels.
-import { createContext, Fragment, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, Fragment, useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { AnimatePresence, motion, usePresence, useReducedMotion, type Transition } from "motion/react";
 import { Skeleton } from "skullet/react";
-import { Check, Circuitry, Copy, FileCode, FileText, Folder, Key, ListBullets, Plug, Question, Robot, SlidersHorizontal, Sparkle, WarningCircle, Wrench, X, type IconComponent } from "@/components/icons";
+import { Check, Circuitry, Copy, FileCode, FileText, Folder, Key, ListBullets, Plug, Plus, Question, Robot, SlidersHorizontal, Sparkle, WarningCircle, Wrench, X, type IconComponent } from "@/components/icons";
 import { cn, SNAP, SNAP_EASING } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Kbd } from "@/components/ui/kbd";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { AnimatedNumber, DitherBlock, Hint, StateBand, StatusMark, type StatusKind } from "@/shared/shared";
+import { ShortcutHint, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AnimatedNumber, Hint, StateBand, StatusMark, type StatusKind } from "@/shared/shared";
 import { PLAIN, type ItemCategory } from "@/shared/metadata";
 import { useScreenContext, type ScreenGroup } from "./screen-context";
 import { followLink, holdNavigation } from "./routes";
@@ -319,7 +320,7 @@ export function ListRow({
  * the same mark down the page; touch screens, which can't hover, always show it.
  */
 /** `minWidth` should match the list's rows so the band spans the sideways-scrolled list. */
-export function GroupRow({ icon: Icon, label, count, hint, minWidth }: { icon?: IconComponent; label: string; count?: number; hint?: ReactNode; minWidth?: number }) {
+export function GroupRow({ icon: Icon, label, count, hint, minWidth, action }: { icon?: IconComponent; label: string; count?: number; hint?: ReactNode; minWidth?: number; action?: ReactNode }) {
   return (
     <div className={cn("group/band flex h-[36px] items-center gap-2 rounded-lg bg-raised/50 text-base", LIST_INSET)} style={{ minWidth }}>
       {Icon && <Icon className="size-[14px] text-muted-foreground" />}
@@ -330,6 +331,7 @@ export function GroupRow({ icon: Icon, label, count, hint, minWidth }: { icon?: 
           {hint}
         </Hint>
       )}
+      {action && <div className="ml-auto flex items-center gap-1">{action}</div>}
     </div>
   );
 }
@@ -483,25 +485,22 @@ export function DetailPanel({
       fallback?.focus();
     };
   }, []);
-  // Escape closes the panel wherever focus is (the row that opened it, the bare page, the panel),
-  // except in a text field outside the panel, where Escape belongs to the field. Below md the panel
-  // is a full-screen overlay, so it closes from anywhere. Handlers that consume Escape (dialogs,
-  // menus, tooltips) prevent default first.
-  const closeRef = useRef(onClose);
-  useEffect(() => {
-    closeRef.current = onClose;
+  // Interactive overlays and controls handle Escape first. On desktop, fields outside the panel keep it.
+  const dismissOnEscape = useEffectEvent((event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    const active = document.activeElement;
+    const overlay = window.matchMedia("(max-width: 767.98px)").matches;
+    const outsideField = active instanceof HTMLElement && active.matches("input, textarea, select, [contenteditable]") && !panel.current?.contains(active);
+    if (!overlay && outsideField) return;
+    event.preventDefault();
+    onClose();
   });
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      const active = document.activeElement;
-      const overlay = window.matchMedia("(max-width: 767.98px)").matches;
-      const field = active instanceof HTMLElement && active.matches("input, textarea, select, [contenteditable]") && !panel.current?.contains(active);
-      if (overlay || !field) closeRef.current();
-    };
+    if (!isPresent) return;
+    const onKey = (event: KeyboardEvent) => dismissOnEscape(event);
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  }, [isPresent]);
   // Written straight to the elements so resizing doesn't re-render the panel's contents.
   const resize = (w: number) => {
     const width = Math.round(Math.min(PANEL_MAX, Math.max(PANEL_MIN, w)));
@@ -572,17 +571,11 @@ export function DetailPanel({
       <div data-panel-part className="flex h-[44px] shrink-0 items-center gap-2 border-b border-border pr-2 pl-4">
         <h2 className="min-w-0 truncate text-base font-medium">{title}</h2>
         {subtitle && <div className="shrink-0 truncate text-sm text-muted-foreground">{subtitle}</div>}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button data-panel-close variant="ghost" size="icon-sm" className="relative ml-auto text-muted-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-2" onClick={onClose} aria-label="Close details">
-              <X />
-            </Button>
-          </TooltipTrigger>
-          {/* Radix consumes (and prevents) Escape while this tooltip is open, so the document listener above skips it; keep the advertised shortcut working here. */}
-          <TooltipContent onEscapeKeyDown={onClose}>
-            Close <Kbd>Esc</Kbd>
-          </TooltipContent>
-        </Tooltip>
+        <ShortcutHint className="ml-auto" hint={<>Close <Kbd>Esc</Kbd></>}>
+          <Button data-panel-close variant="ghost" size="icon-sm" className="relative text-muted-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-2" onClick={onClose} aria-label="Close details" aria-keyshortcuts="Escape">
+            <X />
+          </Button>
+        </ShortcutHint>
       </div>
       {/* Header stays: the title comes from the row the person picked. Body and footer are page data, so they
           load with the page (Body). Each Skeleton sits inside its part so swapPanel still finds the parts. */}
@@ -625,10 +618,8 @@ export function useDialogReturnFocus(fallback: () => void) {
 }
 
 /**
- * Asks before in-app navigation discards an unsaved draft. While `dirty`, every in-app link, row, sidebar
- * entry, palette command and Demo switcher change goes through the guard in routes.ts and opens `dialog`
- * instead; Discard changes completes the navigation, Keep editing stays. Browser Back/Forward and reloads
- * are not intercepted. Every form with a saveable draft uses this, so they all ask the same way.
+ * Registers a dirty draft with the workspace router. In-app navigation and same-document
+ * Back and Forward open the discard dialog. The browser confirms reloads and document exits.
  *
  * Render `dialog` inside the form. `label` finishes "Your edits to … aren't saved". Exits that settle the
  * draft themselves (save, remove, Cancel on a new record) navigate inside `leaveWithoutAsking`.
@@ -786,15 +777,12 @@ export function CommandBox({ children }: { children: string }) {
  * action) used to leave the 96px strip climbing over the title, and a parent taller than the message left
  * the strip's dense edge floating mid-card.
  */
-export function EmptyState({ title, body, action, tone = "muted" }: { title: string; body: ReactNode; action?: ReactNode; tone?: "muted" | "ok" }) {
+export function EmptyState({ title, body, action }: { title: string; body: ReactNode; action?: ReactNode }) {
   return (
-    <div className="flex grow flex-col">
-      <div className="flex grow flex-col items-center justify-center px-6 pt-16 pb-4 text-center">
-        <h3 className="text-base font-medium">{title}</h3>
-        <p className="mt-1 max-w-xs text-sm text-pretty text-muted-foreground">{body}</p>
-        {action && <div className="mt-4">{action}</div>}
-      </div>
-      <DitherBlock tone={tone} edge="bottom" className="h-24 shrink-0 opacity-60" />
+    <div className="flex grow flex-col items-center justify-center px-6 py-16 text-center">
+      <h3 className="text-base font-medium">{title}</h3>
+      <p className="mt-1 max-w-xs text-sm text-pretty text-muted-foreground">{body}</p>
+      {action && <div className="mt-4">{action}</div>}
     </div>
   );
 }
@@ -893,7 +881,7 @@ export function StatusRow({ status, label, value, title, onClick }: { status?: S
  * A filled settings card with a hairline between its rows, like Linear's preferences. A class, not a
  * component, so a RadioGroup or an <ol> can be the card itself and keep its own role and children.
  */
-export const settingsGroup = "grid gap-0 divide-y divide-border/70 overflow-hidden rounded-xl bg-raised/40";
+export const settingsGroup = "settings-group";
 
 /** One scalar setting inside `settingsGroup`: title, an optional helper line, and the control or value on the right. */
 export function SettingRow({
@@ -933,6 +921,85 @@ export function SettingRow({
   );
 }
 
+/**
+ * A row of `settingsGroup` that lists named entries as chips: a label on the left, the chips and an
+ * in-place add on the right. Used where a list of short names (overlays, kept skills, key claims)
+ * would otherwise need a paragraph, a list and a form each.
+ */
+export function ChipRow({ label, children }: { label: ReactNode; children: ReactNode }) {
+  return (
+    <div className="grid min-h-[48px] items-center gap-x-4 gap-y-2 px-[16px] py-2 sm:grid-cols-[150px_minmax(0,1fr)]">
+      <span className="text-sm">{label}</span>
+      <span className="flex min-w-0 flex-wrap items-center gap-1.5">{children}</span>
+    </div>
+  );
+}
+
+/** One removable entry: status mark, mono name, remove icon. `note` explains its state on hover. */
+export function Chip({ name, label, kind, note, removeLabel, busy, onRemove }: {
+  name: string;
+  label?: ReactNode;
+  kind: StatusKind;
+  note: string;
+  removeLabel: string;
+  busy?: boolean;
+  onRemove: () => void;
+}) {
+  return (
+    <span title={note} className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-md border border-border/80 bg-background/40 pr-0.5 pl-2 text-sm">
+      <StatusMark kind={kind} />
+      <span className="truncate font-mono">{label ?? name}</span>
+      <button type="button" aria-label={removeLabel} disabled={busy} onClick={onRemove}
+        className="grid size-6 shrink-0 place-items-center rounded text-faint hover:bg-raised hover:text-foreground disabled:opacity-50">
+        <X className="size-3" />
+      </button>
+    </span>
+  );
+}
+
+/**
+ * The add control at the end of a chip list: an "Add" button that opens a small field in place.
+ * `validate` runs as the value changes (an error disables submit); `onAdd` may still refuse with a
+ * message, which stays under the field. Escape, or leaving the field empty, closes it.
+ */
+export function ChipAdd({ label, placeholder, busy, validate, onAdd }: {
+  label: string;
+  placeholder: string;
+  busy?: boolean;
+  validate?: (value: string) => string | null;
+  onAdd: (value: string) => string | null | Promise<string | null>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState("");
+  const [refused, setRefused] = useState<string | null>(null);
+  const trimmed = value.trim();
+  const error = (trimmed && validate?.(trimmed)) || refused;
+  if (!open) {
+    return (
+      <button type="button" aria-label={label} disabled={busy} onClick={() => setOpen(true)}
+        className="inline-flex h-7 items-center gap-1 rounded-md border border-dashed border-border px-2 text-sm text-muted-foreground hover:text-foreground disabled:opacity-50">
+        <Plus className="size-3" />Add
+      </button>
+    );
+  }
+  return (
+    <form className="inline-flex flex-wrap items-center gap-1.5" onSubmit={async (event) => {
+      event.preventDefault();
+      if (!trimmed || error || busy) return;
+      const problem = await onAdd(trimmed);
+      setRefused(problem);
+      if (!problem) { setValue(""); setOpen(false); }
+    }}>
+      <Input autoFocus aria-label={label} aria-invalid={!!error} className="h-7 w-[170px] font-mono text-sm" value={value} placeholder={placeholder} spellCheck={false}
+        onChange={(event) => { setValue(event.target.value); setRefused(null); }}
+        onKeyDown={(event) => { if (event.key === "Escape") setOpen(false); }}
+        onBlur={() => { if (!value) setOpen(false); }} />
+      <Button type="submit" size="xs" variant="outline" disabled={busy || !trimmed || !!error}>Add</Button>
+      {error && <span role="alert" className="w-full text-xs text-bad">{error}</span>}
+    </form>
+  );
+}
+
 /** Whether the page around a component is loading its data; Body provides it, DetailPanel reads it. */
 const PageLoading = createContext(false);
 
@@ -951,9 +1018,8 @@ function Unwalked({ content }: { content: ReactNode }) {
 /**
  * Page body: a scrolling main column and an optional detail panel.
  * The column is a size container, so page layouts follow its width (narrowed by the panel), not the window's.
- * It is a flex column so a child can `grow` into the leftover height (EmptyState anchors its dither to the
- * bottom that way); `*:shrink-0` keeps every child at its content height, as block flow did, so a tall page
- * scrolls instead of squeezing overflow-hidden children. Skullet's wrappers carry that column on
+ * It is a flex column so a child can `grow` into the leftover height (EmptyState centres itself in it that
+ * way); `*:shrink-0` keeps every child at its content height, as block flow did, so a tall page scrolls instead of squeezing overflow-hidden children. Skullet's wrappers carry that column on
  * (`.skeleton-column` in index.css).
  * The detail panel sits in one AnimatePresence slot with a fixed key, so it can play a closing animation
  * when `detail` goes empty, while a row change (pages key their panel by row) stays a plain remount.

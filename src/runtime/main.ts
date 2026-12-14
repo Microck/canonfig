@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 
 import { fileURLToPath } from "node:url";
-import { managedCommandLease, type ManagedCommandLease } from "./self-update/coordination.ts";
 
 import type * as EffectModule from "effect";
 
@@ -12,11 +11,11 @@ import { installCommandLog, observedSignalExitCode } from "../logging/command-lo
 import { supportedNodeVersions, nodeRuntimeIsSupported } from "./build-identity.ts";
 import {
   isSkillsCommand,
+  isReportIssueCommand,
   skillsArguments,
-  installerArguments,
   groupHelpRequested,
+  noninteractiveArguments,
   secretsArguments,
-  isInstallerCommand,
   isSecretsCommand,
 } from "./command-routing.ts";
 import {
@@ -26,26 +25,6 @@ import {
   privateEnrollmentArguments,
   readEnrollmentInput,
 } from "./enrollment-input.ts";
-
-/**
- * Silences the `node:sqlite` experimental warning.
- *
- * This only works because nothing in this module's static import graph reaches
- * `@canonfig/effect-sql-sqlite-node`. Node emits that warning while it translates the
- * module, which happens before any module body runs, so a warning filter
- * cannot suppress a statically imported sqlite. Every command graph is
- * therefore loaded with a dynamic import, which happens after this filter is
- * installed.
- */
-const warningListeners = process.listeners("warning");
-process.removeAllListeners("warning");
-process.on("warning", (warning) => {
-  if (
-    warning.name === "ExperimentalWarning"
-    && warning.message === "SQLite is an experimental feature and might change at any time"
-  ) return;
-  for (const listener of warningListeners) listener.call(process, warning);
-});
 
 /**
  * Until runMain hands SIGINT and SIGTERM to the Effect runtime, a signal exits
@@ -69,25 +48,16 @@ if (process.platform === "win32") {
   process.on("SIGHUP", () => process.emit("SIGTERM", "SIGTERM"));
 }
 
-const arguments_ = process.argv.slice(2);
-const selfUpdateCommand = arguments_.filter((arg) => arg !== "--json")[0] === "self-update";
+const originalArguments = process.argv.slice(2);
+const { args: arguments_, noInput } = noninteractiveArguments(originalArguments);
+const toolCommand = arguments_[0] === "tool";
+const separator = arguments_.indexOf("--");
+const canonfigArguments = separator < 0 ? arguments_ : arguments_.slice(0, separator);
+const format = canonfigArguments.includes("--json") ? "json" : "human";
+const updateCommand = arguments_.filter((arg) => arg !== "--json")[0] === "update";
 const installedRoot = fileURLToPath(new URL("../../", import.meta.url));
-let lease: ManagedCommandLease | undefined;
-// Supported installed commands hold a lease before loading a command graph,
-// even with standalone updates off. Long-lived workers defer fleet activation.
-if (!selfUpdateCommand) {
-  try {
-    lease = managedCommandLease(installedRoot);
-    process.once("exit", lease.close);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const {renderCliResult}=await import("../cli/render.ts");
-    process.stderr.write(renderCliResult({command:"runtime",message,exitCode:2},arguments_.includes("--json")?"json":"human"));
-    process.exit(2);
-  }
-}
 // Capture only the original non-secret command line, before reading stdin.
-installCommandLog(arguments_);
+installCommandLog(canonfigArguments);
 
 const nodeCliIo: CliIo = {
   writeStdout: (text) => process.stdout.write(text),
@@ -97,7 +67,6 @@ const nodeCliIo: CliIo = {
   },
 };
 
-const format = arguments_.includes("--json") ? "json" : "human";
 
 /**
  * Runs one program under the Effect runtime, which is loaded only here.
@@ -152,13 +121,13 @@ const writeUsageFailure = async (message: string): Promise<void> => {
 // Help and --version are answered here, before any command graph loads. The
 // groups with their own dispatchers answer their own help, and a positional
 // invitation is refused below even when --help accompanies it.
-const explicitHelp = groupHelpRequested(arguments_);
-const globalVersion = !explicitHelp && (arguments_.includes("--version") || arguments_.includes("-V"));
-const separateDispatcher = selfUpdateCommand || isSecretsCommand(arguments_)
-  || isInstallerCommand(arguments_) || isSkillsCommand(arguments_);
-const early = isPublicEnrollmentCommand(arguments_) || (separateDispatcher && !globalVersion)
+const explicitHelp = groupHelpRequested(canonfigArguments);
+const globalVersion = !explicitHelp && (canonfigArguments.includes("--version") || canonfigArguments.includes("-V"));
+const separateDispatcher = updateCommand || isSecretsCommand(arguments_)
+  || isSkillsCommand(arguments_);
+const early = isPublicEnrollmentCommand(arguments_) || (separateDispatcher && !globalVersion && !(explicitHelp && format === "json"))
   ? undefined
-  : helpOrVersion(arguments_);
+  : helpOrVersion(canonfigArguments);
 
 if (early !== undefined) {
   // Help lists every command group, including the private enrollment pipe and
@@ -167,8 +136,8 @@ if (early !== undefined) {
   nodeCliIo.setExitCode(early.exitCode);
 } else if (
   !nodeRuntimeIsSupported(process.versions.node)
-  && !arguments_.includes("--help")
-  && !arguments_.includes("-h")
+  && !canonfigArguments.includes("--help")
+  && !canonfigArguments.includes("-h")
   && !(isSecretsCommand(arguments_) && arguments_.length === 1)
   && !isPublicEnrollmentCommand(arguments_)
 ) {
@@ -181,12 +150,19 @@ if (early !== undefined) {
     exitCode: CliExitCode.humanActionRequired,
   }, format));
   nodeCliIo.setExitCode(CliExitCode.humanActionRequired);
-} else if (selfUpdateCommand) {
-  const [{ runSelfUpdateCli }, { runCancellablePromise }] = await Promise.all([
-    import("./self-update/cli.ts"), import("./cancellable-promise.ts"),
+} else if (isReportIssueCommand(arguments_)) {
+  const [{ runReportIssueCli }, { runCancellablePromise }] = await Promise.all([
+    import("../cli/report-issue.ts"), import("./cancellable-promise.ts"),
   ]);
-  const index = arguments_.indexOf("self-update");
-  await runMain(() => runCancellablePromise((signal) => runSelfUpdateCli(arguments_.filter((_, i) => i !== index), installedRoot, nodeCliIo, signal)), "self-update");
+  await runMain(() => runCancellablePromise((signal) =>
+    runReportIssueCli(arguments_, nodeCliIo, process.stdin, format, signal)
+  ), "report-issue");
+} else if (updateCommand) {
+  const [{ runUpdateCli }, { runCancellablePromise }] = await Promise.all([
+    import("./update/cli.ts"), import("./cancellable-promise.ts"),
+  ]);
+  const index = arguments_.indexOf("update");
+  await runMain(() => runCancellablePromise((signal) => runUpdateCli(arguments_.filter((_, i) => i !== index), installedRoot, nodeCliIo, signal)), "update");
 } else if (isSecretsCommand(arguments_)) {
   const secretsArgv = secretsArguments(arguments_);
   const secrets = await import("../secrets/cli.ts");
@@ -198,7 +174,7 @@ if (early !== undefined) {
     // static graph.
     const { secretRuntimeLayer } = await import("../secrets/runtime-layer.ts");
     await runMain((effect) =>
-      secrets.runSecretsCli(secretsArgv, nodeCliIo).pipe(
+      secrets.runSecretsCli(secretsArgv, nodeCliIo, process.stdin, noInput).pipe(
         effect.Effect.provide(secretRuntimeLayer()),
       ),
       `secrets.${secretsArgv.filter((value) => value !== "--json")[0] ?? "help"}`,
@@ -208,22 +184,30 @@ if (early !== undefined) {
   const argv = skillsArguments(arguments_);
   const { runSkillsCli } = await import("../skills/cli.ts");
   await runMain((effect) => effect.Effect.promise((signal) => runSkillsCli(argv, nodeCliIo, signal)), `skills.${argv.filter((value) => value !== "--json")[0] ?? "help"}`);
-} else if (isInstallerCommand(arguments_)) {
-  const installer = await import("./installer-cli.ts");
-  const installerArgv = installerArguments(arguments_);
-  if (installer.installerHelpRequested(installerArgv)) {
-    // Building the machine layer reads the enrolled credential policy from
-    // state.sqlite, and help needs neither.
-    installer.writeInstallerHelp(nodeCliIo);
-  } else {
-    const { runtimeMachineLayer } = await import("./layers.ts");
-    await runMain((effect) =>
-      installer.runInstallerCli(installerArgv, nodeCliIo).pipe(
-        effect.Effect.provide(runtimeMachineLayer()),
-      ),
-      `installer.${installerArgv.filter((value) => value !== "--json")[0] ?? "help"}`,
-    );
-  }
+} else if (arguments_[0] === "mcp" && arguments_[1] === "proxy") {
+  const [{ runMcpProxy }, { runtimeMachineLayer }] = await Promise.all([
+    import("./mcp-proxy.ts"), import("./layers.ts"),
+  ]);
+  await runMain(({ Effect }) => runMcpProxy(arguments_.slice(1), (message) => {
+    nodeCliIo.writeStdout(message);
+  }).pipe(
+    Effect.provide(runtimeMachineLayer()),
+    Effect.catch((error) => Effect.sync(() => {
+      nodeCliIo.writeStderr(`${error.message}\n`);
+      nodeCliIo.setExitCode(error.exitCode);
+    })),
+  ), "mcp.proxy");
+} else if (arguments_[0] === "mcp") {
+  // This protocol worker owns signal forwarding, not the Effect CLI runtime.
+  const { runMcpCli } = await import("./mcp-run.ts");
+  process.removeListener("SIGINT", exitBeforeRuntime);
+  process.removeListener("SIGTERM", exitBeforeRuntime);
+  nodeCliIo.setExitCode(await runMcpCli(arguments_.slice(1)));
+} else if (toolCommand) {
+  const { runToolCli } = await import("./tool-run.ts");
+  process.removeListener("SIGINT", exitBeforeRuntime);
+  process.removeListener("SIGTERM", exitBeforeRuntime);
+  nodeCliIo.setExitCode(await runToolCli(arguments_.slice(1)));
 // Exposure refusal precedes private dispatch: a positional token is already
 // exposed through argv even when `--stdin` or `--help` accompany it.
 } else if (isPublicEnrollmentCommand(arguments_)) {
@@ -271,8 +255,11 @@ if (early !== undefined) {
           });
         }
         return Effect.promise(() => import("./layers.ts")).pipe(
-          Effect.flatMap(({ runtimeLayer }) =>
-            runCli(invocation, nodeCliIo).pipe(Effect.provide(runtimeLayer()))
+          Effect.flatMap(({ createRuntimeCommands, runtimeLayer }) =>
+            createRuntimeCommands().pipe(
+              Effect.flatMap((commands) => runCli(invocation, nodeCliIo, commands)),
+              Effect.provide(runtimeLayer()),
+            )
           ),
           Effect.asVoid,
         );
@@ -282,13 +269,16 @@ if (early !== undefined) {
   );
 } else {
   const { evaluateCli, runCli, commandName } = await import("../cli/cli.ts");
-  const outcome = evaluateCli(arguments_);
+  const outcome = evaluateCli(originalArguments);
 
   if (outcome._tag === "Command") {
     await runMain((effect) =>
       effect.Effect.promise(() => import("./layers.ts")).pipe(
-        effect.Effect.flatMap(({ runtimeLayer }) =>
-          runCli(arguments_, nodeCliIo, lease).pipe(
+        effect.Effect.flatMap(({ createRuntimeCommands, runtimeLayer }) =>
+          createRuntimeCommands().pipe(
+            effect.Effect.flatMap((commands) =>
+              runCli(originalArguments, nodeCliIo, commands, { fleetUpdate: true })
+            ),
             // `source serve` is the one command that outlives its own effect:
             // it returns once the loopback server is listening and the process
             // must then stay up to serve. Waiting on the exit code rather than

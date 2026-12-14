@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Schema } from "effect";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
-import { CATEGORY_LABEL, type LocalCategory, type LocalItem } from "../shared/metadata";
+import { CATEGORY_LABEL, LOCAL_CATEGORIES, type LocalCategory, type LocalItem } from "../shared/metadata";
 import type { FollowerLive } from "./follower-types";
 import { DetailPanel, Field, useLeaveGuard } from "./kit";
 import { ConfirmDialog } from "./settings";
@@ -74,7 +74,7 @@ function draftSignature(draft: LocalDraft) {
 function localBaseline(live: FollowerLive, item: LocalItem | null): DraftBaseline {
   const original = live.local?.items.find((entry) => entry.path === item?.path);
   const configDigest = live.local?.items.find((entry) => entry.path === "local.jsonc")?.digest ?? null;
-  let draft = newDraft(item?.category ?? live.allowed[0] ?? "instructions");
+  let draft = newDraft(item?.category ?? "instructions");
   if (draft.kind === "config-entry" && item) draft = { ...draft, name: item.id.slice(item.category.length + 1), json: JSON.stringify(record(live.local?.config[item.category])[item.id.slice(item.category.length + 1)] ?? {}, null, 2) };
   if (draft.kind === "file-item" && original) draft = { ...draft, path: original.path, files: original.files.map(draftFile) };
   return { draft, original, configDigest, revision: !item || draft.kind === "config-entry" ? configDigest : original?.digest ?? null, signature: draftSignature(draft) };
@@ -153,6 +153,7 @@ export function LocalAuthoringEditor({ live, item, onClose }: { live: FollowerLi
   const baseline = flow.baseline;
   // Event handlers and async completions consult the same synchronous transition owner, including before React renders.
   const current = useRef(flow);
+  useLayoutEffect(() => { current.current = flow; }, [flow]);
   const send = (event: DraftEvent) => {
     const next = transition(current.current, event);
     current.current = next;
@@ -160,7 +161,9 @@ export function LocalAuthoringEditor({ live, item, onClose }: { live: FollowerLi
   };
   const revision = live.local?.items.find((entry) => entry.path === (!item || item.category === "mcp" || item.category === "settings" ? "local.jsonc" : item.path))?.digest ?? null;
   // A refreshed disk revision resets an editable generation, never an in-flight submission.
-  if ((flow.tag === "editing" || flow.tag === "failed") && revision !== baseline.revision) send({ type: "refresh", baseline: localBaseline(live, item) });
+  if ((flow.tag === "editing" || flow.tag === "failed") && revision !== baseline.revision) {
+    setFlow(transition(flow, { type: "refresh", baseline: localBaseline(live, item) }));
+  }
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const submitting = flow.tag === "submitting";
@@ -243,8 +246,13 @@ export function LocalAuthoringEditor({ live, item, onClose }: { live: FollowerLi
     <fieldset disabled={submitting} className="min-w-0 space-y-5 p-4">
       {live.action.error && <ErrorNotice error={live.action.error} />}
       {flow.tag === "failed" && <p role="alert" className="text-sm text-bad">{flow.error}</p>}
-      {!item && <Field label="Kind" htmlFor="local-kind"><select id="local-kind" className="min-h-10 w-full rounded border border-border bg-background px-3" value={draft.category} onChange={(event) => { const selected = live.allowed.find((entry) => entry === event.target.value); if (selected) send({ type: "category", category: selected }); }}>{live.allowed.map((entry) => <option key={entry} value={entry}>{CATEGORY_LABEL[entry].label}</option>)}</select></Field>}
-      {draft.kind === "config-entry" ? <><Field label={draft.category === "mcp" ? "Server name" : "Harness"} htmlFor="local-name"><Input id="local-name" value={draft.name} onChange={(event) => send({ type: "name", value: event.target.value })} /></Field><Field label={draft.category === "mcp" ? "Server configuration" : "Settings keys"} htmlFor="local-value"><Textarea id="local-value" className="min-h-48 font-mono" value={draft.json} onChange={(event) => send({ type: "json", value: event.target.value })} /></Field><p className="text-sm text-muted-foreground">Enter JSON. Canonfig preserves other keys and comments in local.jsonc.</p></> : <>
+      {!item && <Field label="Kind" htmlFor="local-kind"><select id="local-kind" className="min-h-10 w-full rounded border border-border bg-background px-3" value={draft.category} onChange={(event) => { const selected = LOCAL_CATEGORIES.find((entry) => entry === event.target.value); if (selected) send({ type: "category", category: selected }); }}>{LOCAL_CATEGORIES.map((entry) => <option key={entry} value={entry}>{CATEGORY_LABEL[entry].label}</option>)}</select></Field>}
+      {draft.kind === "config-entry" ? <>
+        <Field label={draft.category === "mcp" ? "Server name" : "Harness"} htmlFor="local-name"><Input id="local-name" value={draft.name} onChange={(event) => send({ type: "name", value: event.target.value })} /></Field>
+        <Field label={draft.category === "mcp" ? "Server configuration" : "Settings keys"} htmlFor="local-value"><Textarea id="local-value" className="min-h-48 font-mono" value={draft.json} onChange={(event) => send({ type: "json", value: event.target.value })} /></Field>
+        <p className="text-sm text-muted-foreground">Enter JSON. Canonfig preserves other keys and comments in local.jsonc.</p>
+        {draft.category === "mcp" && <p className="text-sm text-muted-foreground">To limit this server, add a harness list such as <code className="font-mono">"harnesses": ["codex"]</code>.</p>}
+      </> : <>
         <Field label="Item path" htmlFor="local-path"><Input id="local-path" value={draft.path} onChange={(event) => send({ type: "path", value: event.target.value })} /></Field>
         {draft.files.map((file, index) => <div key={file.id} className="space-y-3 border-t border-border pt-4">
           {(draft.category === "skills" || draft.category === "plugins") && <Field label="File path" htmlFor={`local-file-${index}`}><Input id={`local-file-${index}`} value={file.path} onChange={(event) => send({ type: "file-path", id: file.id, value: event.target.value })} /></Field>}

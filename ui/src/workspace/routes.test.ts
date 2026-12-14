@@ -9,11 +9,12 @@ const pages: [WorkspaceRole, View, string][] = [
   ["source", "profile", "profile"],
   ["source", "machines", "machines"],
   ["source", "revisions", "revisions"],
+  ["source", "sync", "sync"],
+  ["source", "local", "local-settings"],
   ["source", "backups", "backups"],
   ["source", "shield", "shield"],
   ["source", "secrets", "secrets"],
   ["source", "service", "settings/service"],
-  ["source", "installers", "settings/installers"],
   ["source", "setup", "settings/setup"],
   ["source", "doctor", "settings/health"],
   ["source", "version", "settings/version"],
@@ -30,7 +31,6 @@ const pages: [WorkspaceRole, View, string][] = [
   ["follower", "doctor", "settings/health"],
   ["follower", "machine", "settings/enrollment"],
   ["follower", "version", "settings/version"],
-  ["follower", "installers", "settings/installers"],
   ["follower", "setup", "settings/setup"],
 ];
 
@@ -87,8 +87,8 @@ describe("canonical workspace routes", () => {
 
   it("rejects unknown pages and pages belonging to the other role", () => {
     for (const href of [
-      "/source/sync", "/source/settings/tunnel", "/source/settings/enrollment", "/source/settings/agent", "/source/profile/items",
-      "/source/machines/map", "/source/doctor", "/source/profile/", "/source", "/source/no-such-page", "/source/local-settings",
+      "/source/settings/tunnel", "/source/settings/enrollment", "/source/settings/agent", "/source/profile/items",
+      "/source/machines/map", "/source/doctor", "/source/profile/", "/source", "/source/no-such-page",
       "/follower/profile", "/follower/profile/groups", "/follower/profile/harnesses", "/follower/revisions", "/follower/settings/service",
       "/follower/local", "/follower/machine",
     ]) {
@@ -101,8 +101,17 @@ describe("canonical workspace routes", () => {
       assert.deepEqual(parseRoute(href), { kind: "not-found" }, href);
     }
     assert.throws(() => workspaceHref("follower", "profile"), /No follower route/);
-    assert.throws(() => workspaceHref("source", "sync"), /No source route/);
     assert.throws(() => workspaceHref("source", "agent"), /No source route/);
+  });
+
+  it("keeps local-only navigation separate from enrollment and authoring", () => {
+    for (const view of ["sync", "backups"] as const) {
+      assert.equal(workspaceHref("unconfigured", view), `/local/${view}`);
+      assert.deepEqual(parseRoute(`/local/${view}`), {
+        kind: "workspace", role: "unconfigured", view, profileTab: "items", machinesMode: "map", focus: null,
+      });
+    }
+    assert.throws(() => workspaceHref("unconfigured", "profile"), /No unconfigured route/);
   });
 
   it("gives the demo switcher canonical role entry points", () => {

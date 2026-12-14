@@ -17,7 +17,6 @@ import {
   secretTable,
   skillDirectoryFiles,
   under,
-  unsupportedFeatures,
   VERIFIED_AT,
 } from "./shared.ts";
 import { nativeTools } from "./tools.ts";
@@ -26,7 +25,9 @@ import { nativeTools } from "./tools.ts";
 const COPILOT_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["session_start", "sessionStart"],
   ["session_end", "sessionEnd"],
-  ["prompt_submit", "userPromptSubmitted"],
+  // Config-file userPromptSubmitted hooks have their output dropped; userPromptTransformed
+  // can rewrite the model-facing prompt. Neither can block.
+  ["prompt_submit", "userPromptTransformed"],
   ["before_tool", "preToolUse"],
   ["after_tool", "postToolUse"],
   ["stop", "agentStop"],
@@ -60,6 +61,7 @@ export const copilotAdapter: HarnessAdapter = {
     name: "GitHub Copilot CLI",
     executables: ["copilot"],
     docs: [
+      "https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills",
       "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference",
       "https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/use-hooks",
       "https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers",
@@ -67,8 +69,9 @@ export const copilotAdapter: HarnessAdapter = {
     verifiedAt: VERIFIED_AT,
     capabilities: {
       instructions: "native", rules: "native", skills: "native", mcp: "native",
-      hooks: "native", agents: "native", commands: "unsupported",
+      hooks: "native", agents: "native", commands: "translated",
     },
+    notes: ["Commands become Agent Skills in the harness's skill directory.", "Prompt hooks can add context but cannot block a prompt."],
   },
   layout(context) {
     const root = context.environment("COPILOT_HOME") ?? context.join(context.home, ".copilot");
@@ -99,10 +102,7 @@ export const copilotAdapter: HarnessAdapter = {
   },
   project(model, _layout, runtime) {
     const contents: Array<SurfaceContent> = [];
-    const diagnostics = [
-      ...unsupportedFeatures("copilot-cli", model, [["commands", "Copilot CLI has no global command directory."]]),
-      ...mcpGapDiagnostics("copilot-cli", model.mcp, ["timeoutMs", "disabledTools", "cwd"]),
-    ];
+    const diagnostics = mcpGapDiagnostics("copilot-cli", model.mcp, ["timeoutMs", "disabledTools", "cwd"]);
 
     const instructions = instructionsText(model, false);
     if (instructions) contents.push({ kind: "file", surface: "instructions", content: instructions });

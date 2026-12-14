@@ -10,7 +10,6 @@ import { detectHarnesses } from "../src/projection/detect.ts";
 import { rootContext } from "../src/projection/plan.ts";
 import { harnessesLocal, synchronizeLocal } from "../src/projection/sync.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
-import { SynchronizationLive } from "../src/synchronization/synchronization.layer.ts";
 
 /**
  * Harness detection and selection with a real temporary HOME, real SQLite and
@@ -41,13 +40,10 @@ const fixture = () => {
   const environment = new Map([["HOME", home], ["PATH", bin], ["XDG_CACHE_HOME", join(home, ".cache")]]);
   const machine = linuxMachineStateLayer({
     environment: [...environment].map(([name, value]) => ({ name, value })),
-    credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+    credentialDirectory: join(home, "credentials"),
   });
   const statePath = join(folder, "state.sqlite");
-  const layer = SynchronizationLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(statePath)),
-    Layer.provideMerge(machine),
-  );
+  const layer = Layer.merge(stateRepositoryLayer(statePath), machine);
   const lookup = (name: string) => environment.get(name);
   return {
     home,
@@ -65,6 +61,24 @@ const fixture = () => {
 };
 
 describe("harness detection", () => {
+  it("projects skills for T3's active Antigravity CLI even when agy is off PATH", async () => {
+    const value = fixture();
+    const tools = join(value.home, ".t3", "tools", "antigravity-acp", `linux-${process.arch}`);
+    const releaseId = "a".repeat(64);
+    write(join(tools, "active.json"), JSON.stringify({ releaseId }));
+    const release = join(tools, "versions", releaseId);
+    install(release, "agy");
+    write(join(value.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["antigravity"] }));
+    const skill = "---\nname: prototype\ndescription: Build a prototype\n---\nBuild it.\n";
+    write(join(value.folder, "skills", "prototype", "SKILL.md"), skill);
+
+    expect((await value.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(value.home, ".gemini", "config", "skills", "prototype", "SKILL.md"), "utf8")).toBe(skill);
+
+    write(join(tools, "active.json"), JSON.stringify({ releaseId: "b".repeat(64) }));
+    expect((await value.detect()).find((entry) => entry.harness === "antigravity")?.installed).toBe(false);
+  });
+
   it("finds executables through install directories and PATH without running them; roots are evidence only", async () => {
     const value = fixture();
     install(value.bin, "claude");

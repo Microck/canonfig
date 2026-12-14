@@ -1,42 +1,46 @@
-import type { CSSProperties, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { FillPattern } from '../dither';
 import { IconTile, type MachineIcon } from './machine';
 import { Offscreen } from './offscreen';
-import { revealDelay } from '../reveal';
 import './safety.css';
 
 /**
- * Four properties of a sync, each drawn as the piece of the canonfig GUI that
+ * Four properties of a sync, each drawn as the piece of the Canonfig GUI that
  * shows it: the Backups list, the machine map, and the item-by-machine matrix.
- * The pictures are SVG so they scale as one, and their textures are the GUI's
+ * The pictures are SVG so they scale cleanly, and their textures are the GUI's
  * dither fills. Each plays its story on a loop (safety.css), paused while off
- * screen. Names and states follow the interactive demo
- * (ui/src/shared/data.ts); the behaviour is canonfig 7.1.9's.
+ * screen. Names and states follow the interactive demo (ui/src/shared/data.ts).
  */
 export default function SafetyCards() {
   return (
     <Offscreen className="sf-films">
       <ul className="sf">
-        <Card index={0} title="Back up existing files" caption="Canonfig backs up each agent's files before its first write." href="/docs/how-to/restore-from-a-backup/">
+        <Card
+          title="Back up existing files"
+          caption="Canonfig snapshots each harness's existing files before its first write, so you can restore them anytime."
+          href="/docs/how-to/restore-from-a-backup/"
+        >
           <BackupsPicture />
         </Card>
         <Card
-          index={1}
-          title="Keep your edits"
-          caption="Canonfig pauses updates to files you edit by hand."
+          title="Keep your hand edits"
+          caption="If you edit a managed file on a follower, Canonfig pauses updates to that file and shows a diff."
           href="/docs/how-to/recover/#resolve-follower-drift"
         >
           <DriftPicture />
         </Card>
         <Card
-          index={2}
           title="Choose what each machine gets"
-          caption="Assign items to groups of machines."
+          caption="Assign skills, tools, and shared secrets to machine groups, and keep per-machine overrides in local/."
           href="/docs/reference/canonfig-folder/#groups"
         >
           <MatrixPicture />
         </Card>
-        <Card index={3} title="Sync in one direction" caption="Follower machines pull changes from your source machine." href="/docs/explanation/architecture/">
+        <Card
+          title="Sync in one direction"
+          caption="Followers pull signed revisions on a native OS schedule, over an on-demand SSH tunnel or your tailnet."
+          href="/docs/explanation/architecture/"
+        >
           <OneWayPicture />
         </Card>
       </ul>
@@ -44,10 +48,9 @@ export default function SafetyCards() {
   );
 }
 
-/** One card; `index` staggers its rise when the section scrolls into view (page.css). */
-function Card({ index, title, caption, href, children }: { index: number; title: string; caption: string; href: string; children: ReactNode }) {
+function Card({ title, caption, href, children }: { title: string; caption: string; href: string; children: ReactNode }) {
   return (
-    <li className="rv" style={revealDelay(80 + index * 60)}>
+    <li>
       <a className="sf-card" href={href}>
         <span className="sf-art">{children}</span>
         <span className="sf-title">{title}</span>
@@ -100,9 +103,8 @@ function BackupsPicture() {
               <text className="sf-td" x="140" y="24">
                 {snapshot.harnesses}
               </text>
-              {/* The two newest rows trade places on hover: the restore the
-                  card describes runs on the second one. */}
-              <RestoreButton restored={snapshot.restored} swaps={index < 2} />
+              {/* Row 0 stays Restored while row 1 demonstrates a restore cycle. */}
+              <RestoreButton restored={snapshot.restored} swaps={index === 1} />
               <line className="sf-rule" x1="0" x2="360" y1="40" y2="40" />
             </g>
           );
@@ -110,16 +112,6 @@ function BackupsPicture() {
       </g>
     </svg>
   );
-}
-
-/**
- * The delay a hover demo waits before this piece moves, as `--sweep`.
- * safety.css reads it only in the hovered state, so the demo staggers in and
- * every piece resets at once when the pointer leaves.
- */
-function sweep(ms: number): CSSProperties {
-  // SAFETY: a custom property; React passes unknown style keys through as-is.
-  return { '--sweep': `${ms}ms` } as CSSProperties;
 }
 
 // ---------------------------------------------------------------- the map --
@@ -160,9 +152,9 @@ function MachineNode({
   return (
     <g transform={`translate(${x} ${y})`}>
       <rect className="sf-node" width={width} height={height} rx="6" />
-      {ring ? <rect className={`sf-ring sf-ring-${ring.tone}`} x="-1" y="-1" width={width + 2} height={height + 2} rx="7" style={sweep(ring.delay)} /> : null}
+      {ring ? <rect className={`sf-ring sf-ring-${ring.tone}`} x="-1" y="-1" width={width + 2} height={height + 2} rx="7" style={{ '--sweep': `${ring.delay}ms` }} /> : null}
       <g transform="translate(10 10)">
-        <IconTile id={`${id}-tile`} accent={accent} icon={icon} />
+        <IconTile id={`${id}-tile`} accent={accent} icon={icon} source={status.label === 'Source'} />
       </g>
       <text className={role ? 'sf-node-name' : 'sf-node-name sf-node-name-compact'} x="44" y={role ? 21 : 27}>
         {name}
@@ -209,9 +201,8 @@ function StatusMark({ tone }: { tone: 'ok' | 'warn' }) {
 
 /**
  * A map edge: a soft curve from one node's bottom to another's top, with an
- * arrowhead, plus a pulse that runs down it when its card is hovered or
- * focused (safety.css). `pathLength` makes the pulse's dash a share of the
- * curve, whatever its length.
+ * arrowhead, plus a pulse that runs down it on a loop (safety.css).
+ * `pathLength` makes the pulse's dash a share of the curve, whatever its length.
  */
 function Edge({ from, to, tone, pulseDelay = 0 }: { from: [number, number]; to: [number, number]; tone: 'ok' | 'warn'; pulseDelay?: number }) {
   const [x1, y1] = from;
@@ -222,14 +213,14 @@ function Edge({ from, to, tone, pulseDelay = 0 }: { from: [number, number]; to: 
     <g className={`sf-edge sf-edge-${tone}`}>
       <path d={curve} />
       <path d={`M${x2 - 3.5} ${y2 - 5} L${x2} ${y2 - 1} L${x2 + 3.5} ${y2 - 5}`} />
-      <path className="sf-pulse" d={curve} pathLength={100} style={sweep(pulseDelay)} />
+      <path className="sf-pulse" d={curve} pathLength={100} style={{ '--sweep': `${pulseDelay}ms` }} />
     </g>
   );
 }
 
 /**
  * Restore… and Restored drawn on top of each other. `restored` is the resting
- * state; `swaps` cross-fades to the other state while the card is hovered.
+ * state; `swaps` cycles to the restored state and resets cleanly.
  */
 function RestoreButton({ restored, swaps }: { restored: boolean; swaps: boolean }) {
   const states = [
@@ -361,8 +352,8 @@ function MatrixPicture() {
                   height="14"
                   rx="3"
                   fill={CELL_FILL[cell]}
-                  // A sweep across the grid on hover: down the rows, along the machines.
-                  style={sweep(rowIndex * 45 + index * 70)}
+                  // Staggered sweep down the rows and across the machines.
+                  style={{ '--sweep': `${rowIndex * 45 + index * 70}ms` }}
                 />
               ))}
             </g>

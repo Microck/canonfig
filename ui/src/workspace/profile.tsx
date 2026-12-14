@@ -21,25 +21,26 @@ import {
   CATEGORY_LABEL,
   DEMO,
   HARNESS_NAMES,
-  LOCAL_CATEGORIES,
+
   PLAIN,
-  RESERVED_PATHS,
   SECRETS_GROUP,
   itemPath,
   type AppendLocalCategory,
   type HarnessId,
   type ItemCategory,
-  type LocalCategory,
+
   type Resource,
 } from "@/shared/metadata";
-import { useSharedState, useWorkspace } from "./store";
-import { authoredItems, draftFiles, type ExactDraft } from "./profile-authoring";
+import { sharedKey, useSharedState, useWorkspace } from "./store";
+import { authoredItems, authoredTarget, draftFiles, fieldValue, hasPlatformTargets, MCP_HARNESSES_LABEL, RESOURCE_TARGET_PLATFORMS, type ExactDraft } from "./profile-authoring";
 import type { GuiProfileSnapshot } from "../../../src/gui/contract/profile";
+import { TARGET_IDS } from "../../../src/projection/model";
 import { GuiRequestError } from "../gui-client";
 import { ExactItemFields, ProfileActionNotice } from "./profile-authoring-controls";
+import { ArchiveExportButton, ArchiveImportButton } from "./archive-transfer";
 import { ScheduleFields, WEEK, scheduleError, scheduleSummary, type Schedule } from "./schedule";
 import { HarnessTable } from "./harnesses";
-import { SkillSummary, SkillUpstream, useMoveSkillTracking, useSkillLocked } from "./skills";
+import { SkillUpdatesDialog, SkillSummary, SkillUpstream, useMoveSkillTracking, useSkillLocked } from "./skills";
 import {
   AnimatedRow,
   Body,
@@ -147,7 +148,11 @@ const FIELDS: Record<ItemCategory, FieldSpec[]> = {
       options: ["file", "directory", "config"],
       hint: "file: one file from ~/.canonfig/files/.\ndirectory: every file under a folder there.\nconfig: only the keys below, merged into a JSON, TOML or YAML file. Every other key stays.",
     },
-    { label: "Target", key: "target", required: true, placeholder: "~/.gitconfig", hint: "Where it goes on each machine, written ~/...\nNot inside ~/.canonfig, ~/.agents or any harness's folder." },
+    { label: "Target", key: "target", required: true, placeholder: "~/.gitconfig", hint: "Where it goes on each machine, written ~/...\nNot inside ~/.canonfig, ~/.agents or any harness's folder.", shown: (detail) => !hasPlatformTargets(detail) },
+    ...RESOURCE_TARGET_PLATFORMS.map(([platform, label]) => ({
+      label, key: platform, placeholder: "~/.gitconfig", shown: hasPlatformTargets,
+      hint: "Leave blank to skip this platform.",
+    })),
     { label: "Source", key: "source", required: true, placeholder: "files/gitconfig", hint: "Its content, under ~/.canonfig/files/.", shown: (d) => !isConfig(d) },
     {
       label: "Policy",
@@ -218,9 +223,11 @@ function summaryOf(r: Resource): string {
     case "credentials":
       return "local reference";
     case "resources": {
-      if (!isConfig(d)) return `${d.Target}, ${d.Policy ?? "replace"}`;
+      const target = authoredTarget(d);
+      const paths = typeof target === "object" ? Object.keys(target).join(", ") : target ?? "";
+      if (!isConfig(d)) return `${paths}, ${d.Policy ?? "replace"}`;
       const n = Object.keys(r.keys ?? {}).length;
-      return `${d.Target}, merges ${n} ${n === 1 ? "key" : "keys"}`;
+      return `${paths}, merges ${n} ${n === 1 ? "key" : "keys"}`;
     }
   }
 }
@@ -268,7 +275,8 @@ function preview(r: Resource): { where: string; text: string } | null {
     const server = stdio(d)
       ? { transport: "stdio", command: d.Command, ...(d.Args?.trim() ? { args: d.Args.trim().split(/\s+/) } : {}) }
       : { transport: d.Transport, url: d.URL };
-    return { where, text: `${key}: ${JSON.stringify(server, null, 2)}` };
+    const harnesses = listOf(d[MCP_HARNESSES_LABEL]);
+    return { where, text: `${key}: ${JSON.stringify(harnesses.length ? { ...server, harnesses } : server, null, 2)}` };
   }
   if (r.category === "hooks") {
     const hook = {
@@ -282,11 +290,7 @@ function preview(r: Resource): { where: string; text: string } | null {
   }
   if (r.category === "credentials") return { where, text: `${key}: ${JSON.stringify({ reference: d.Reference ?? "" })}` };
   if (r.category === "resources") {
-    // The authored entry as the how-to writes it: `policy` only when it isn't the default replace.
-    const entry = isConfig(d)
-      ? { kind: "config", target: d.Target, format: d.Format, keys: Object.fromEntries(Object.entries(r.keys ?? {}).map(([k, v]) => [k, JSON.parse(jsonValue(v))])) }
-      : { kind: d.Type, target: d.Target, source: d.Source, ...(d.Policy === "append-local" ? { policy: "append-local" } : {}) };
-    return { where, text: `${key}: ${JSON.stringify(entry, null, 2)}` };
+    return { where, text: `${key}: ${JSON.stringify(fieldValue(r), null, 2)}` };
   }
   return null;
 }
@@ -341,16 +345,43 @@ function GroupPicker({ idPrefix, value, onChange }: { idPrefix: string; value: s
   );
 }
 
+function McpHarnessPicker({ value, onChange }: { value: string[]; onChange: (harnesses: string[]) => void }) {
+  return (
+    <Collapsible className="grid gap-2">
+      <CollapsibleTrigger type="button" className="flex min-h-10 items-center gap-2 text-left text-sm pointer-coarse:min-h-11">
+        <CaretRight />
+        <span>{MCP_HARNESSES_LABEL}</span>
+        <span className="text-muted-foreground">{value.length === 0 ? "All eligible" : `${value.length} selected`}</span>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <fieldset className="grid gap-1 sm:grid-cols-2">
+          <legend className="pb-2 text-sm text-muted-foreground">Select the harnesses that receive this server. Clear the selection to include all eligible harnesses.</legend>
+          {TARGET_IDS.map((id) => (
+            <Label key={id} className="flex min-h-10 cursor-pointer items-center gap-2 text-sm font-normal pointer-coarse:min-h-11">
+              <Checkbox checked={value.includes(id)} onCheckedChange={(checked) => onChange(checked ? [...value, id] : value.filter((harness) => harness !== id))} />
+              {HARNESS_NAMES[id]}
+            </Label>
+          ))}
+        </fieldset>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
 /**
- * What Profile → Defaults has saved: canonfig.jsonc `profile.name`, `scheduleDefault`, `local.allow` and
+ * What Profile → Defaults has saved: canonfig.jsonc `profile.name`, `scheduleDefault`, and
  * `local.appendLocal`. The page header reads the name from here too.
  */
 interface ProfileDefaults {
   name: string;
   schedule: Schedule | null;
-  localAllow: LocalCategory[];
   appendLocal: AppendLocalCategory[];
 }
+
+const profileDefaultsKeys = {
+  saved: sharedKey<ProfileDefaults | null>(null),
+  published: sharedKey<ProfileDefaults | null>(null),
+};
 
 /**
  * "saved" is what Profile → Defaults last saved. "published" is what the latest revision holds; it is
@@ -359,12 +390,12 @@ interface ProfileDefaults {
  */
 function useProfileDefaults(which: "saved" | "published" = "saved") {
   const ws = useWorkspace();
-  return useSharedState<ProfileDefaults>(which === "saved" ? "profile-defaults" : "profile-defaults-published", {
+  const [value, set] = useSharedState(profileDefaultsKeys[which]);
+  return [value ?? {
     name: ws.profileName,
     schedule: ws.profileSchedule,
-    localAllow: ws.profile.localAllow,
     appendLocal: ws.profile.appendLocal,
-  });
+  }, set] as const;
 }
 
 /** Whether two defaults write the same canonfig.jsonc values. Compares the written schedule, so days kept from a weekly choice don't count under daily. */
@@ -372,7 +403,6 @@ function sameDefaults(a: ProfileDefaults, b: ProfileDefaults) {
   return (
     a.name === b.name &&
     scheduleDefaultOf(a.schedule) === scheduleDefaultOf(b.schedule) &&
-    LOCAL_CATEGORIES.every((c) => a.localAllow.includes(c) === b.localAllow.includes(c)) &&
     APPEND_LOCAL_CATEGORIES.every((c) => a.appendLocal.includes(c) === b.appendLocal.includes(c))
   );
 }
@@ -397,6 +427,8 @@ export function ProfileView() {
   const selected = ws.focus;
   const creating = selected === "new";
   const [discoverOpen, setDiscoverOpen] = useState(false);
+  const [skillUpdatesOpen, setSkillUpdatesOpen] = useState(false);
+  const skillUpdatesTrigger = useRef<HTMLButtonElement>(null);
 
   const proposed = ws.proposed.filter((id) => ws.resources.some((r) => r.id === id));
   const grouped = useMemo(() => CATEGORIES.map((c) => ({ category: c, items: ws.resources.filter((r) => r.category === c) })).filter((g) => g.items.length), [ws.resources]);
@@ -426,10 +458,9 @@ export function ProfileView() {
         crumbs={(ws.profileLive ? ws.profileName : defaults.name) ? ["Profile", ws.profileLive ? ws.profileName : defaults.name] : ["Profile"]}
         actions={
           <>
-            {/* `canonfig export`: the whole folder, not just the profile items listed here, signed with the Source key. */}
-            <Button variant="outline" size="sm" onClick={ws.exportArchive} title="Download ~/.canonfig/ as a .tar.gz with a checksum manifest signed by this Source">
-              Export
-            </Button>
+            {/* Import writes authored entries only. Publication remains an explicit, separate review. */}
+            {ws.enrollmentBackend && <ArchiveImportButton backend={ws.enrollmentBackend} onImported={ws.reload} />}
+            <ArchiveExportButton onExport={ws.exportArchive} disabled={ws.profileLive?.busy} />
             <Button variant="outline" size="sm" disabled={!ws.capabilities.profileWrite || ws.profileLive?.busy} onClick={() => { setDiscoverOpen(true); if (ws.profileLive) void ws.profileLive.scan(); }} data-tour="profile-add">
               Discover tools
             </Button>
@@ -445,7 +476,7 @@ export function ProfileView() {
           </>
         }
       />
-      {!detail && !discoverOpen && !ws.publishOpen && <ProfileActionNotice />}
+      {!detail && !discoverOpen && !skillUpdatesOpen && !ws.publishOpen && <ProfileActionNotice />}
       {ws.profileLive?.archive && <div className="border-b border-border px-4 py-3"><SectionLabel>Export verification</SectionLabel><Prop label="Archive">{ws.profileLive.archive.filename}</Prop><Prop label="Archive fingerprint"><Mono>{ws.profileLive.archive.sha256}</Mono></Prop><Prop label="Manifest fingerprint"><Mono>{ws.profileLive.archive.manifestSha256}</Mono></Prop><Prop label="Signer"><Mono>{ws.profileLive.archive.signer}</Mono></Prop></div>}
       <Toolbar
         right={
@@ -526,6 +557,7 @@ export function ProfileView() {
                     count={g.items.length}
                     hint={`${CATEGORY_LABEL[g.category].where}\n${CATEGORY_LABEL[g.category].hint}`}
                     minWidth={COLS_MIN}
+                    action={g.category === "skills" && ws.profileLive && ws.skillSources.length > 0 && <Button ref={skillUpdatesTrigger} type="button" variant="outline" size="xs" disabled={!ws.capabilities.profileWrite || ws.profileLive.busy && !ws.profileLive.skillObservationLost} onClick={() => setSkillUpdatesOpen(true)}>Skill updates</Button>}
                   />
                   <RowPresence>
                     {g.items.map((r) => (
@@ -569,6 +601,7 @@ export function ProfileView() {
       {tab === "groups" && <GroupsTab />}
       {tab === "defaults" && (ws.capabilities.profileWrite ? <DefaultsTab key={ws.profileLive?.snapshot?.items.find((item) => item.path === "canonfig.jsonc")?.digest} /> : <Body><EmptyState title="Defaults form is not available yet" body="Use the Canonfig CLI to edit defaults." /></Body>)}
       <DiscoverDialog open={discoverOpen} onOpenChange={setDiscoverOpen} />
+      <SkillUpdatesDialog open={skillUpdatesOpen} onOpenChange={setSkillUpdatesOpen} onReturnFocus={() => skillUpdatesTrigger.current?.focus()} />
     </>
   );
 }
@@ -648,10 +681,14 @@ const RESOURCE_SOURCE = /^files\/(?:[^/\\\0]+\/)*[^/\\\0]+$/;
 /**
  * The checks Canonfig runs on `resources.<id>.target` and `.source`, with its own messages: the loader's shape,
  * `.`/`..` and overlap rules (loadResources in src/projection/folder.ts) and projection's refusal of any place the
- * Canonfig folder, ~/.agents or a harness owns (projectResources in src/projection/plan.ts). Overlap ignores case,
- * as the loader does, because a folder reaches machines whose file systems do.
+ * Canonfig folder, ~/.agents or a harness owns. Authored sibling targets fold case across machines.
+ * Adapter paths use the local machine’s case rules.
  */
-function resourcePathError(field: "Target" | "Source", value: string, name: string, others: Resource[]): string | null {
+function resourcePathError(
+  field: "Target" | "Source", value: string, name: string, others: Resource[],
+  layout?: Pick<GuiProfileSnapshot, "reservedPaths" | "caseSensitive">,
+  platform?: (typeof RESOURCE_TARGET_PLATFORMS)[number][0],
+): string | null {
   const label = `resources.${name || "new"}`;
   const dotted = (segments: string[]) => segments.some((s) => s === "." || s === "..");
   if (field === "Source") {
@@ -660,16 +697,22 @@ function resourcePathError(field: "Target" | "Source", value: string, name: stri
   }
   if (!RESOURCE_TARGET.test(value)) return "Write a path in the home folder, starting with ~/, for example ~/.gitconfig.";
   if (dotted(value.slice(2).split("/"))) return `Remove the . or .. part: “${label}.target ${value} has a . or .. segment”.`;
-  const fold = value.toLowerCase();
-  const overlaps = (path: string) => {
-    const other = path.toLowerCase();
-    return fold === other || fold.startsWith(`${other}/`) || other.startsWith(`${fold}/`);
-  };
-  const sibling = others.find((r) => r.category === "resources" && r.change !== "removed" && overlaps(r.detail.Target ?? ""));
-  if (sibling) return `${sibling.id} already writes there: “${label}.target ${value} overlaps ${sibling.id.replace("/", ".")}.target ${sibling.detail.Target}”.`;
-  const reserved = RESERVED_PATHS.find(([path]) => overlaps(path));
+  const overlaps = (left: string, right: string) =>
+    left === right || left.startsWith(right + "/") || right.startsWith(left + "/");
+  const foldedTarget = value.toLowerCase();
+  for (const resource of others) {
+    if (resource.category !== "resources" || resource.change === "removed") continue;
+    const target = authoredTarget(resource.detail);
+    const candidates = typeof target === "object"
+      ? platform === undefined ? Object.values(target) : [target[platform]]
+      : [target];
+    const clash = candidates.find((candidate) => candidate && overlaps(foldedTarget, candidate.toLowerCase()));
+    if (clash !== undefined) return `${resource.id} already writes there: “${label}.target ${value} overlaps ${resource.id.replace("/", ".")}.target ${clash}”.`;
+  }
+  const target = layout?.caseSensitive ? value : foldedTarget;
+  const reserved = layout?.reservedPaths.find(({ path }) => overlaps(target, path));
   return reserved
-    ? `That place belongs to ${reserved[1]}: “${label}.target ${value} overlaps ${reserved[0]}, which belongs to ${reserved[1]}; author harness configuration through the folder instead”.`
+    ? `That place belongs to ${reserved.owner}: “${label}.target ${value} overlaps ${reserved.path}, which belongs to ${reserved.owner}; author harness configuration through the folder instead”.`
     : null;
 }
 
@@ -687,10 +730,28 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
   const setDraft = (update: Resource | ((current: Resource) => Resource)) => send({ kind: "Change", update: (draft) => ({ ...draft, resource: typeof update === "function" ? update(draft.resource) : update }) });
   const setName = (name: string) => send({ kind: "Change", update: (draft) => ({ ...draft, name }) });
   const setExact = (exact: ExactDraft) => send({ kind: "Change", update: (draft) => ({ ...draft, content: exact.json !== undefined ? { kind: "ExactConfig", json: exact.json, files: exact.files } : draft.resource.category === "hooks" ? { kind: "Structured", rows: [], supporting: exact.files } : { kind: "ExactFiles", files: exact.files } }) });
+  const editItemJson = () => setExact({ json: JSON.stringify(fieldValue(draft), null, 2), files: [] });
   const [confirmRemove, setConfirmRemove] = useState(false);
   const returnFocus = useRef<HTMLElement | null>(null);
   const [tried, setTried] = useState(false);
   const setDetail = (k: string, v: string) => setDraft((d) => ({ ...d, detail: { ...d.detail, [k]: v } }));
+  const setPlatformTargets = (enabled: boolean) => setDraft((resource) => {
+    const detail = { ...resource.detail };
+    if (enabled) {
+      for (const [, label] of RESOURCE_TARGET_PLATFORMS) detail[label] = detail.Target ?? "";
+      delete detail.Target;
+    } else {
+      detail.Target = RESOURCE_TARGET_PLATFORMS.map(([, label]) => detail[label]).find((path) => path?.trim()) ?? "";
+      for (const [, label] of RESOURCE_TARGET_PLATFORMS) delete detail[label];
+    }
+    return { ...resource, detail };
+  });
+  const setMcpHarnesses = (harnesses: string[]) => setDraft((resource) => {
+    const detail = { ...resource.detail };
+    if (harnesses.length === 0) delete detail[MCP_HARNESSES_LABEL];
+    else detail[MCP_HARNESSES_LABEL] = harnesses.join(", ");
+    return { ...resource, detail };
+  });
   const category = draft.category;
   const exactContent = exact && (exact.json !== undefined || category !== "hooks" || authored?.itemPath);
   const isSettings = category === "settings";
@@ -760,7 +821,15 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
   const fieldError = (f: FieldSpec) => {
     const value = draft.detail[f.label]?.trim() ?? "";
     if (f.required && !value) return `Enter ${f.label === "URL" ? "the URL" : `a ${f.label.toLowerCase()}`}.`;
-    return category === "resources" && (f.label === "Target" || f.label === "Source") ? resourcePathError(f.label, value, trimmed, others) : null;
+    if (category !== "resources") return null;
+    const layout = ws.profileLive?.snapshot ?? ws.demoProjection;
+    if (f.label === "Target" || f.label === "Source") return resourcePathError(f.label, value, trimmed, others, layout);
+    const platform = RESOURCE_TARGET_PLATFORMS.find(([, label]) => label === f.label)?.[0];
+    if (platform === undefined) return null;
+    if (value) return resourcePathError("Target", value, trimmed, others, ws.demoProjection && platform === "linux" ? layout : undefined, platform);
+    return platform === "linux" && RESOURCE_TARGET_PLATFORMS.every(([, label]) => !draft.detail[label]?.trim())
+      ? "Enter a target for at least one platform."
+      : null;
   };
   const asWritten: Resource = { ...draft, id, path: itemPath(category, trimmed) };
 
@@ -962,6 +1031,18 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
             </Field>
           );
         })}
+        {category === "mcp" && (exactContent
+          ? <p className="text-sm text-muted-foreground">To limit this server, add a harness list such as <code className="font-mono">"harnesses": ["codex"]</code>.</p>
+          : <McpHarnessPicker value={listOf(draft.detail[MCP_HARNESSES_LABEL])} onChange={setMcpHarnesses} />)}
+        {ws.profileLive && category === "mcp" && draft.detail.Transport === "streamable-http" && !exactContent && (
+          <Button type="button" variant="outline" size="sm" onClick={editItemJson}>Edit MCP JSON</Button>
+        )}
+        {category === "resources" && !exactContent && (
+          <Label htmlFor="resource-platform-targets" className="flex items-center gap-2">
+            <Checkbox id="resource-platform-targets" checked={hasPlatformTargets(draft.detail)} onCheckedChange={(checked) => setPlatformTargets(checked === true)} />
+            Use different paths by platform
+          </Label>
+        )}
         {ws.profileLive && category === "hooks" && !exactContent && (exact ? <ExactItemFields value={exact} onChange={setExact} path={`hooks/${trimmed}.sh`} /> : <Button type="button" variant="outline" size="sm" onClick={() => setExact({ files: [] })}>Add supporting files</Button>)}
         {ws.profileLive && category === "skills" && !isNew && !exact && <Button type="button" variant="outline" size="sm" disabled={dirty} onClick={() => setExact({ files: draftFiles(snapshot?.items.find((item) => item.path === authored?.itemPath)?.files ?? []) })}>Edit full file tree</Button>}
 
@@ -1062,6 +1143,7 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
             <p className="text-xs text-pretty text-faint">
               Values are JSON: put text in quotes, like "high"; numbers and true/false without. Canonfig translates them into{" "}
               {isSettings ? "the harness's own file format" : (draft.detail.Format ?? "json").toUpperCase()} and leaves every other key in that file as it is.
+              {!isSettings && ' For a credential, store it under Secrets and write {"fromSecret": "name"}: each machine fills in its own copy and keeps the file private to its user.'}
             </p>
           </div>
         )}
@@ -1267,7 +1349,7 @@ function GroupsTab() {
           >
             <DialogHeader>
               <DialogTitle>New group</DialogTitle>
-              <DialogDescription className="text-base text-pretty">Machines join a group through their invitation. After you add it, open the group to add machines.</DialogDescription>
+              <DialogDescription className="text-base text-pretty">To add a machine to this group, open Machines and select the group when you create an invitation.</DialogDescription>
             </DialogHeader>
             <div className="grid gap-3">
               <Field label="Name" htmlFor="g-name" error={nameError}>
@@ -1370,22 +1452,20 @@ function GroupDetail({ group: g, onClose }: { group: Group; onClose: () => void 
 function DefaultsTab() {
   const ws = useWorkspace();
   const [demoSaved, setSaved] = useProfileDefaults();
-  const saved = ws.profileLive ? { name: ws.profileName, schedule: ws.profileSchedule, localAllow: ws.profile.localAllow, appendLocal: ws.profile.appendLocal } : demoSaved;
+  const saved = ws.profileLive ? { name: ws.profileName, schedule: ws.profileSchedule, appendLocal: ws.profile.appendLocal } : demoSaved;
   const [profileId, setProfileId] = useState(ws.profile.id);
   const [published, setPublished] = useProfileDefaults("published");
   const [name, setName] = useState(saved.name);
   const [schedule, setSchedule] = useState<Schedule>(saved.schedule ?? { cadence: "daily", days: [], time: "" });
   const [scheduleEnabled, setScheduleEnabled] = useState(!ws.profileLive || saved.schedule !== null);
-  const [localAllow, setLocalAllow] = useState<LocalCategory[]>(saved.localAllow);
   const [appendLocal, setAppendLocal] = useState<AppendLocalCategory[]>(saved.appendLocal);
   const [tried, setTried] = useState(false);
   const trimmed = name.trim();
   const nameError = tried && !trimmed ? "Enter a display name." : null;
   const scheduleProblem = scheduleEnabled ? scheduleError(schedule) : null;
   // Compares what Save would write, so day picks hidden under a daily cadence don't count as edits.
-  const dirty = profileId !== ws.profile.id || !sameDefaults({ name, schedule: scheduleEnabled ? schedule : null, localAllow, appendLocal }, saved);
+  const dirty = profileId !== ws.profile.id || !sameDefaults({ name, schedule: scheduleEnabled ? schedule : null, appendLocal }, saved);
   const { dialog: leaveDialog } = useLeaveGuard(dirty, "the profile defaults");
-  const allowed = LOCAL_CATEGORIES.filter((c) => localAllow.includes(c));
   const shared = APPEND_LOCAL_CATEGORIES.filter((c) => appendLocal.includes(c));
   return (
     <Body>
@@ -1395,9 +1475,9 @@ function DefaultsTab() {
           e.preventDefault();
           setTried(true);
           if (!trimmed || scheduleProblem) return;
-          const next = { name: trimmed, schedule, localAllow: allowed, appendLocal: shared };
+          const next = { name: trimmed, schedule, appendLocal: shared };
           if (ws.profileLive?.snapshot) {
-            const edits = [{ path: ["profile", "name"], value: trimmed }, ...(!ws.profile.id ? [{ path: ["profile", "id"], value: profileId }] : []), { path: ["scheduleDefault"], ...(scheduleEnabled ? { value: scheduleDefaultOf(schedule) } : {}) }, { path: ["local", "allow"], value: allowed }, { path: ["local", "appendLocal"], value: shared }];
+            const edits = [{ path: ["profile", "name"], value: trimmed }, ...(!ws.profile.id ? [{ path: ["profile", "id"], value: profileId }] : []), { path: ["scheduleDefault"], ...(scheduleEnabled ? { value: scheduleDefaultOf(schedule) } : {}) }, { path: ["local", "appendLocal"], value: shared }];
             if (await ws.profileLive.saveConfig(ws.profileLive.snapshot, edits)) toast.success("Defaults saved");
             return;
           }
@@ -1439,20 +1519,6 @@ function DefaultsTab() {
         {scheduleEnabled && <ScheduleFields idPrefix="def" value={schedule} onChange={setSchedule} />}
 
         <SectionLabel className="mt-6">
-          <Term label term="Local folder">What machines may add locally</Term>
-        </SectionLabel>
-        <p className="mb-3 text-sm text-pretty text-muted-foreground">Kinds a machine may add in <Mono>~/.canonfig/local</Mono>.</p>
-        <div className="grid gap-0.5 sm:grid-cols-2">
-          {LOCAL_CATEGORIES.map((c) => (
-            <Label key={c} htmlFor={`allow-${c}`} className="flex h-7 cursor-pointer items-center gap-2 text-base font-normal">
-              <Checkbox id={`allow-${c}`} checked={localAllow.includes(c)} onCheckedChange={(on) => setLocalAllow((prev) => (on ? [...prev, c] : prev.filter((x) => x !== c)))} />
-              {CATEGORY_LABEL[c].label}
-              <span className="font-mono text-xs text-faint">{c}</span>
-            </Label>
-          ))}
-        </div>
-
-        <SectionLabel className="mt-6">
           <Term label term="Append-local">What machines keep of their own</Term>
         </SectionLabel>
         <p className="mb-3 text-sm text-pretty text-muted-foreground">
@@ -1483,7 +1549,6 @@ function DefaultsTab() {
               setSchedule(saved.schedule ?? { cadence: "daily", days: [], time: "" });
               setScheduleEnabled(!ws.profileLive || saved.schedule !== null);
               setProfileId(ws.profile.id);
-              setLocalAllow(saved.localAllow);
               setAppendLocal(saved.appendLocal);
               setTried(false);
             }}
@@ -1503,23 +1568,36 @@ function DiscoverDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
   const [picked, setPicked] = useState<string[]>(ws.scannedTools.filter((tool) => tool.id === "node" || tool.id === "prettier").map((tool) => tool.id));
   const returnFocus = useRef<HTMLElement | null>(null);
 
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open && ws.capabilities.simulatedTelemetry) setProgress(0);
+  }
+
   useEffect(() => {
     if (!open || !ws.capabilities.simulatedTelemetry) return;
-    setProgress(0);
     const t = window.setInterval(() => setProgress((p) => (p >= 100 ? 100 : p + 10)), 110);
     return () => window.clearInterval(t);
   }, [open, ws.capabilities.simulatedTelemetry]);
 
   const done = ws.profileLive ? ws.profileLive.discovery.kind === "Results" : progress >= 100;
-  const inFolder = (id: string) => ws.resources.some((r) => r.id === `tools/${id}`);
+  const inFolder = (id: string) => ws.profileLive
+    ? ws.profileLive.discovery.kind === "Results" && ws.profileLive.discovery.declared.includes(id)
+    : ws.resources.some((r) => r.id === `tools/${id}`);
   // Picked tools the folder already has stay as they are, so the button counts and adds only the new ones.
   const pickedTools = ws.scannedTools.filter((f) => picked.includes(f.id));
   const fresh = pickedTools.filter((f) => !inFolder(f.id));
   const present = pickedTools.filter((f) => inFolder(f.id)).map((f) => f.id);
   const presentNote = present.length ? `${present.join(", ")} ${present.length === 1 ? "is" : "are"} already in the folder.` : "";
   const noneNew = picked.length === 0 ? "Tick the tools to add." : presentNote;
+  const accepted = ws.scannedTools.filter((tool) => tool.where === "accepted" && !inFolder(tool.id));
+  const busy = ws.profileLive?.busy ?? false;
+  function changeOpen(next: boolean) {
+    if (busy) return;
+    onOpenChange(next);
+  }
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent
         className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-lg"
         onOpenAutoFocus={() => {
@@ -1534,8 +1612,7 @@ function DiscoverDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
         <DialogHeader>
           <DialogTitle>Discover tools</DialogTitle>
           <DialogDescription className="text-base text-pretty">
-            Canonfig reads the instructions, skills, hook scripts and MCP commands in <span className="font-mono text-sm text-foreground">{ws.sourceMachine.folder}</span> and proposes a
-            tool for each program they run. It runs nothing. Tools you add go into canonfig.jsonc, which keeps its comments.
+            Tools found in <span className="font-mono text-sm text-foreground">{ws.sourceMachine.folder}</span>.
             {DEMO && " This demo reads no files and shows example results."}
           </DialogDescription>
         </DialogHeader>
@@ -1550,11 +1627,12 @@ function DiscoverDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
             {/* A large folder can propose many tools; the list scrolls so the title and buttons stay on screen. */}
             <div className="-mx-4 max-h-[min(50vh,440px)] overflow-y-auto overscroll-contain border-y border-border">
               {ws.scannedTools.map((f) => (
-                <label key={f.id} className="flex h-11 cursor-pointer items-center gap-3 border-b border-border/70 px-4 last:border-b-0 hover:bg-raised/50">
+                <label key={f.id} className="flex min-h-11 cursor-pointer items-center gap-3 border-b border-border/70 px-4 py-2 last:border-b-0 hover:bg-raised/50">
                   {ws.capabilities.selectiveScanWrite && <Checkbox checked={picked.includes(f.id)} onCheckedChange={(c) => setPicked((p) => (c ? [...p, f.id] : p.filter((x) => x !== f.id)))} />}
                   <span className="grid min-w-0">
                     <span className="text-base font-medium">{f.id}</span>
                     <Mono className="truncate text-faint">{f.command}</Mono>
+                    {ws.profileLive && <span className="text-sm text-muted-foreground">{f.where === "accepted" ? "Accepted" : "Needs review"}</span>}
                   </span>
                   <span className="ml-auto shrink-0 text-sm whitespace-nowrap text-muted-foreground" title={`${f.file}, ${f.where}`}>
                     {inFolder(f.id) ? "In the folder" : f.file.split("/").pop()}
@@ -1567,28 +1645,35 @@ function DiscoverDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
                 {noneNew}
               </p>
             )}
+            {ws.profileLive && accepted.length === 0 && <p className="text-sm text-muted-foreground">No new accepted tools.</p>}
           </>
         )}
-        <DialogFooter className="items-center sm:justify-between">
-          <div className="flex shrink-0 gap-2">
-            <Button variant="ghost" onClick={() => onOpenChange(false)}>
-              {ws.profileLive ? "Close" : "Cancel"}
-            </Button>
-            {ws.capabilities.selectiveScanWrite && <Button
-              variant="primary"
-              disabled={!done || fresh.length === 0}
-              aria-describedby={done && fresh.length === 0 ? "discover-none" : undefined}
-              onClick={() => {
-                ws.setResources((prev) => [...prev, ...fresh.map(ws.toolFromScan)]);
-                onOpenChange(false);
-                toast.success(`Added ${fresh.length} ${fresh.length === 1 ? "tool" : "tools"}`, {
-                  description: `${presentNote ? `${presentNote}\n` : ""}Publish to send ${fresh.length === 1 ? "it" : "them"} to your machines.`,
-                });
-              }}
-            >
-              {fresh.length === 0 ? "Add tools" : `Add ${fresh.length} ${fresh.length === 1 ? "tool" : "tools"}`}
-            </Button>}
-          </div>
+        <DialogFooter>
+          <Button variant="ghost" disabled={busy} onClick={() => changeOpen(false)}>
+            {ws.profileLive ? "Close" : "Cancel"}
+          </Button>
+          {ws.capabilities.selectiveScanWrite && <Button
+            variant="primary"
+            disabled={!done || fresh.length === 0}
+            aria-describedby={done && fresh.length === 0 ? "discover-none" : undefined}
+            onClick={() => {
+              ws.setResources((prev) => [...prev, ...fresh.map(ws.toolFromScan)]);
+              onOpenChange(false);
+              toast.success(`Added ${fresh.length} ${fresh.length === 1 ? "tool" : "tools"}`, {
+                description: `${presentNote ? `${presentNote}\n` : ""}Publish to send ${fresh.length === 1 ? "it" : "them"} to your machines.`,
+              });
+            }}
+          >
+            {fresh.length === 0 ? "Add tools" : `Add ${fresh.length} ${fresh.length === 1 ? "tool" : "tools"}`}
+          </Button>}
+          {ws.profileLive && <>
+            <Button variant="outline" disabled={busy} onClick={() => void ws.profileLive?.scan()}>Scan again</Button>
+            <Button variant="primary" disabled={!done || busy || accepted.length === 0} onClick={async () => {
+              if (!await ws.profileLive?.acceptScan()) return;
+              onOpenChange(false);
+              toast.success(`Added ${accepted.length} ${accepted.length === 1 ? "tool" : "tools"}`);
+            }}>{busy && done ? "Adding tools…" : `Add ${accepted.length} accepted ${accepted.length === 1 ? "tool" : "tools"}`}</Button>
+          </>}
         </DialogFooter>
       </DialogContent>
     </Dialog>

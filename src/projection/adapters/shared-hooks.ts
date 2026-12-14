@@ -110,8 +110,14 @@ export const CLAUDE_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["subagent_stop", "SubagentStop"],
 ]);
 
-/** Codex and Grok document the same event set as Claude Code. */
-export const CODEX_EVENTS = CLAUDE_EVENTS;
+/** https://github.com/openai/codex/blob/main/codex-rs/hooks/src/lib.rs */
+export const CODEX_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
+  ...CLAUDE_EVENTS,
+  ["before_agent", "PreModelRequest"],
+  ["after_agent", "PostModelRequest"],
+]);
+
+/** Grok Build documents the same event set as Claude Code. */
 export const GROK_EVENTS = CLAUDE_EVENTS;
 
 /** Factory documents a smaller event set than Claude Code. */

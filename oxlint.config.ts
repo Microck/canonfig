@@ -14,9 +14,13 @@ export default defineConfig({
     ".roo/**",
     ".windsurf/**",
     "tools/oxlint/anti-slop/**",
+    "tools/oxlint/canonfig-ui/**",
+    "website/.next/**",
+    "website/.source/**",
   ],
   jsPlugins: [
     { name: "anti-slop", specifier: "./tools/oxlint/anti-slop/index.ts" },
+    "@shadcn/lint",
   ],
   rules: {
     // Enforce the current repository ceiling without forcing unrelated rewrites.
@@ -38,4 +42,23 @@ export default defineConfig({
     "anti-slop/no-widen-then-assert": "error",
     "anti-slop/require-safety-comment-for-type-assertion": "error",
   },
+  overrides: [
+    {
+      files: ["tests/**", "**/*.test.{ts,tsx}", "vitest.config.ts"],
+      jsPlugins: [{ name: "landmines-testing", specifier: "@interfere/landmines/testing" }],
+      rules: {
+        "landmines-testing/no-test-doubles": "error",
+        "landmines-testing/no-unsignaled-poll": "error",
+        "landmines-testing/strict-msw": "error",
+      },
+    },
+    {
+      files: ["website/**/*.{jsx,tsx}"],
+      rules: {
+        "shadcn/no-inline-styles": ["error", {
+          message: "Move fixed styling to the website stylesheet. Pass computed values as CSS custom properties.",
+        }],
+      },
+    },
+  ],
 });

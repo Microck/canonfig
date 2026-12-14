@@ -66,7 +66,18 @@
 
   /* Machine state, the GUI's values: up to date, and Follower Drift. */
   --sa-ok: oklch(0.74 0.093 144.5);
+  --sa-ok-dim: #193023;
+  --sa-ok-bright: #a9dca7;
+  /* StateBand midtones, matching --dither-*-mid in the GUI. */
+  --sa-ok-mid: #5e9460;
+  --sa-warn-mid: #c79c24;
+  --sa-running-dim: #1a3526;
+  --sa-running-mid: #6ca86c;
+  --sa-running-bright: #ccf5c6;
+  --sa-track-dot: #263a3b;
   --sa-warn: #f1c332;
+  --sa-warn-dim: #3c3012;
+  --sa-warn-bright: #f6d667;
 
   --font-sans: var(--cf-font-sans), ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: var(--cf-font-mono), ui-monospace, 'SF Mono', 'Menlo', 'Consolas', monospace;
@@ -140,6 +151,10 @@
 .sa *::before,
 .sa *::after {
   box-sizing: border-box;
+}
+
+.sa-mark {
+  image-rendering: pixelated;
 }
 
 .sa {
