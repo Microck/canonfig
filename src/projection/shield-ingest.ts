@@ -54,9 +54,10 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
   // rather than moving them into the folder and deleting the native copy.
   const keptLocal = (candidate: ImportCandidate) => (candidate.category === "skills" && loaded.local.excludeSkills.includes(candidate.name))
     || (candidate.category === "mcp" && candidate.harnesses.some((id) => loaded.local.preserveMcp.has(id)));
-  const warnings = [...native.warnings, ...scan.skipped.map((entry) => `${entry.path}: ${entry.reason}`)];
+  const insidePlugin = (path: string) => native.roots.some(root => path === root || path.startsWith(root + sep));
+  const warnings = [...native.warnings, ...scan.skipped.filter(entry => !insidePlugin(entry.path)).map((entry) => `${entry.path}: ${entry.reason}`)];
   const candidates = [...new Map(scan.candidates.filter((candidate) =>
-    !native.roots.some((root) => candidate.path === root || candidate.path.startsWith(root + sep))
+    !insidePlugin(candidate.path)
     && (!wasManaged(candidate, input.applied, loaded) || input.installer)
     && !keptLocal(candidate)
     && !(input.unchanged?.has(candidate.digest) && candidate.category === "mcp" && loaded.model.mcp.some(([name]) => name === candidate.name)))

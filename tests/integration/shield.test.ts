@@ -110,6 +110,12 @@ describe("Shield admission and projection", () => {
     expect(existsSync(join(f.folder, "local", "skills", "sample"))).toBe(false);
   });
 
+  it("recognizes a plugin in the skills folder without requesting a skill manifest", async () => {
+    const f = fixture();
+    write(join(f.home, ".claude", "skills", "fixture", ".claude-plugin", "plugin.json"), '{"name":"fixture"}');
+    expect(await f.ingest()).toMatchObject({ imported: ["plugins/claude-code-fixture"], warnings: [] });
+  });
+
   it("preserves native permissions when an agent needs manual conversion", async () => {
     const f = fixture();
     const path = join(f.home, ".claude", "agents", "limited.md");
