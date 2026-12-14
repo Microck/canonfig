@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, createWriteStream } from "node:fs";
+import { constants, createWriteStream, type BigIntStats } from "node:fs";
 import { access, copyFile, lstat, mkdir, open, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { devNull } from "node:os";
@@ -263,16 +263,24 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
     ? anchor === undefined ? [] : await readdir(join(root, directory))
     : (await tool("rclone", ["lsf", "--files-only", "--max-depth", "1", `${root}/${directory}`])).split("\n").filter(name => name !== ""))
     .filter(name => !name.includes(".partial-"));
+  const openObject = async (path: string, info: BigIntStats, maximumBytes: number) => {
+    if (!info.isFile() || info.size > maximumBytes) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Invalid backup object type or size");
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = await file.stat({ bigint: true });
+      if (!opened.isFile() || !sameIdentity(info, opened) || opened.size !== info.size) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Backup object changed while opening");
+      return file;
+    } catch (error) {
+      await file.close();
+      throw error;
+    }
+  };
   /** Never stage more than the record says: a stored object larger than expected is refused while it streams. */
   const get = async (name: string, output: string, maximumBytes: number): Promise<void> => {
     if (destination.kind === "local") {
       const path = join(root, name);
-      const info = await lstat(path, { bigint: true });
-      if (!info.isFile() || info.size > maximumBytes) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Invalid backup object type or size");
-      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const file = await openObject(path, await lstat(path, { bigint: true }), maximumBytes);
       try {
-        const opened = await file.stat({ bigint: true });
-        if (!opened.isFile() || !sameIdentity(info, opened) || opened.size !== info.size) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Backup object changed during download");
         await pipeline(file.createReadStream({ autoClose: false, end: maximumBytes - 1 }), createWriteStream(output, { flags: "wx", mode: 0o600 }), { signal: input.signal });
       } finally { await file.close(); }
     } else await tool("rclone", ["cat", `${root}/${name}`], { output, maximumOutputBytes: maximumBytes });
@@ -284,19 +292,31 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
       // replace an existing file, so an existing name is compared first. Nothing else writes this namespace
       // meanwhile: the owner is per installation, and this policy's run lock is held for the whole operation.
       const final = join(root, name);
-      const existing = await lstat(final).catch((error) => {
+      const existing = await lstat(final, { bigint: true }).catch((error) => {
         if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
         throw error;
       });
       if (existing !== undefined) {
-        const [stored, intended] = await Promise.all([hashBackupFile(final), hashBackupFile(source)]);
-        if (stored.sha256 !== intended.sha256) throw new BackupIoError("BACKUP_VERIFY_FAILED", "An immutable backup object already exists with different content");
+        const intended = await hashBackupFile(source);
+        const file = await openObject(final, existing, intended.bytes);
+        try {
+          const hash = createHash("sha256");
+          for await (const chunk of file.createReadStream({ autoClose: false, end: intended.bytes - 1, signal: input.signal })) hash.update(chunk);
+          if (hash.digest("hex") !== intended.sha256) throw new BackupIoError("BACKUP_VERIFY_FAILED", "An immutable backup object already exists with different content");
+        } finally { await file.close(); }
         return;
       }
       const partial = join(root, `${name}.partial-${randomUUID()}`);
       try {
         await copyFile(source, partial, constants.COPYFILE_EXCL);
+        const staged = await open(partial, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try { await staged.sync(); } finally { await staged.close(); }
         await rename(partial, final);
+        // POSIX requires syncing the directory entry separately. Windows has no directory fsync in Node.
+        if (process.platform !== "win32") {
+          const directory = await open(dirname(final), "r");
+          try { await directory.sync(); } finally { await directory.close(); }
+        }
       } finally { await rm(partial, { force: true }); }
     } else await tool("rclone", ["copyto", "--immutable", source, `${root}/${name}`]);
   };

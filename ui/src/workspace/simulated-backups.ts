@@ -23,7 +23,7 @@ const POLICIES = {
 } as const;
 
 /** A hex id unique to (policy, index), standing in for the archive SHA-256. */
-const hexId = (policy: string, index: number) => [...`${policy}:${index}`].map((character) => character.charCodeAt(0).toString(16)).join("").padEnd(64, "0").slice(0, 64);
+const hexId = (policy: string, index: number) => [...`${index}:${policy}`].map((character) => character.charCodeAt(0).toString(16)).join("").padEnd(64, "0").slice(0, 64);
 
 /** One copy a day for daily policies, one a week for weekly ones, counting back from when the demo opened. */
 function copies(policy: string, owner: string, count: number, everyDays: number, hour: number, bytes: number, files: number, encrypted: boolean, skipFirst = false): Snapshot[] {

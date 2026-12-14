@@ -50,7 +50,11 @@ export const SnapshotId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u
 export const BackupSnapshot = Schema.Struct({
   version: Schema.Literal(1),
   id: SnapshotId,
-  createdAt: Schema.String.check(Schema.isPattern(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u)),
+  createdAt: Schema.String.check(Schema.makeFilter(value => {
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) && date.toISOString() === value && value.length === 24
+      ? undefined : "Expected a valid UTC timestamp with milliseconds";
+  })),
   policy: BackupName,
   owner: BackupName,
   compression: BackupCompression,

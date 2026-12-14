@@ -475,13 +475,15 @@ const lstatIfPresent = async (path: string) => {
  * remains, so the limit holds before a file is loaded, not after.
  */
 interface ContentBudget {
+  readonly maximumBytes?: number;
   remaining: number;
 }
 
-const overBudget = (path: string) =>
+const overBudget = (path: string, maximumBytes?: number) =>
   new ArchiveRequestError({
     path,
-    message: `would take the export past ${MAXIMUM_CONTENT_BYTES} bytes of content, the most an archive holds; move large files out of the folder, then export again`,
+    message: maximumBytes !== undefined ? `would take the backup past ${maximumBytes} bytes of content. Review maximumBytes or exclude the file.`
+      : `would take the export past ${MAXIMUM_CONTENT_BYTES} bytes of content, the most an archive holds; move large files out of the folder, then export again`,
   });
 
 /**
@@ -501,7 +503,7 @@ const readBudgeted = (_anchor: string, path: string, budget: ContentBudget, limi
       Effect.catchTag("FileSizeLimitError", () =>
         limit < budget.remaining
           ? Effect.fail(new ArchiveRequestError({ path, message: `is larger than ${limit} bytes, the most export reads from one harness file` }))
-          : Effect.fail(overBudget(path))
+          : Effect.fail(overBudget(path, budget.maximumBytes))
       ),
       Effect.catchTag("MachineFilesystemError", (error) =>
         /\b(?:ENOENT|ENOTDIR)\b/u.test(error.message)
@@ -787,6 +789,7 @@ const collectHarnesses = (records: ReadonlyArray<AppliedResourceRecord>, budget:
 
 /** Backups and export capture the same safe authoring and unchanged managed surfaces. */
 export const collectArchiveConfiguration = (input: {
+  readonly maximumBytes?: number;
   readonly folder: string;
   readonly includeFolder: boolean;
   readonly includeHarnesses: boolean;
@@ -800,7 +803,7 @@ export const collectArchiveConfiguration = (input: {
 }) => Effect.gen(function*() {
   const repository = yield* StateRepository;
   const identity = yield* machineIdentity;
-  const budget: ContentBudget = { remaining: MAXIMUM_CONTENT_BYTES };
+  const budget: ContentBudget = { maximumBytes: input.maximumBytes, remaining: input.maximumBytes ?? MAXIMUM_CONTENT_BYTES };
   const folderFiles: ReadonlyArray<ArchiveFile> = input.includeFolder ? yield* Effect.gen(function*() {
     const collected = yield* collectFolder(input.folder, budget, input.skip);
     // A harness may spell an environment reference as a bare variable name.

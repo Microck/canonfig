@@ -1044,17 +1044,6 @@ const makeRepository = Effect.gen(function*() {
               ${follower.enrolledAt}
             )
           `;
-          yield* sql`
-            INSERT INTO follower_credentials (
-              follower_id,
-              credential_digest,
-              credential_reference
-            ) VALUES (
-              ${follower.id},
-              ${input.credentialDigest},
-              ${input.credentialReference}
-            )
-          `;
         } else {
           yield* sql`
             INSERT OR IGNORE INTO enrollment_credential_retirements (reference, state)
@@ -1071,30 +1060,15 @@ const makeRepository = Effect.gen(function*() {
               enrolled_at = ${follower.enrolledAt}
             WHERE id = ${follower.id}
           `;
-          yield* sql`
-            UPDATE follower_credentials
-            SET
-              credential_digest = ${input.credentialDigest},
-              credential_reference = ${input.credentialReference}
-            WHERE follower_id = ${follower.id}
-          `;
-          const credentialUpdated = yield* statusCount(
-            sql,
-            sql`
-              SELECT count(*) AS count
-              FROM follower_credentials
-              WHERE follower_id = ${follower.id}
-            `,
-            "follower credential",
-            follower.id,
-          );
-          if (credentialUpdated !== 1) {
-            return yield* new EnrollmentStateConflictError({
-              reason: "follower-identity-conflict",
-              message: "the revoked follower credential is unavailable",
-            });
-          }
         }
+        // A recovered Source has no credential row for revoked followers.
+        yield* sql`
+          INSERT INTO follower_credentials (follower_id, credential_digest, credential_reference)
+          VALUES (${follower.id}, ${input.credentialDigest}, ${input.credentialReference})
+          ON CONFLICT(follower_id) DO UPDATE SET
+            credential_digest = excluded.credential_digest,
+            credential_reference = excluded.credential_reference
+        `;
         yield* sql`
           UPDATE enrollment_invitations
           SET used_at = ${new Date().toISOString()}

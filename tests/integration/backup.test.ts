@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Effect, Layer, Redacted, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
+import { openBackupStorage } from "../../src/backup/backup-storage.ts";
 import { backupCommand } from "../../src/backup/backup.ts";
-import { defaultBackupPolicy, LocalBackups, retainedSnapshots, type BackupPolicy, type BackupRequest, type BackupSnapshot } from "../../src/backup/backup.types.ts";
+import { defaultBackupPolicy, LocalBackups, retainedSnapshots, type BackupPolicy, type BackupRequest, BackupSnapshot } from "../../src/backup/backup.types.ts";
 import { GuiBackupList } from "../../src/gui/contract/backup.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
@@ -130,9 +131,29 @@ describe("portable backup recovery", () => {
     // Sparse, so the test writes nothing close to 130 MiB.
     writeFileSync(join(machine.folder, "skills", "big", "data.bin"), "");
     truncateSync(join(machine.folder, "skills", "big", "data.bin"), 130 * 1024 * 1024);
-    await machine.configure({ exclude: ["folder/skills/big/**"] });
+    await machine.configure({ maximumBytes: 1024 });
+    expect(await machine.fail({ action: "run", name: "daily" })).toMatchObject({ message: expect.stringContaining("1024 bytes") });
+    await machine.configure({ maximumBytes: 1024, exclude: ["folder/skills/big/**"] });
     expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { files: 2 } });
   }, 60_000);
+
+  it("refuses a named pipe at a deduplicated object path without waiting for a writer", async () => {
+    const machine = fixture();
+    const scratch = join(machine.root, "scratch");
+    mkdirSync(scratch);
+    const archive = join(machine.root, "archive");
+    writeFileSync(archive, machine.original);
+    const id = createHash("sha256").update(machine.original).digest("hex");
+    const storage = await openBackupStorage({ destination: machine.policy.destination, owner: "fixture", policy: "daily", scratch, signal: new AbortController().signal, write: true });
+    try {
+      const object = join(machine.root, "destination", "canonfig-backup", "daily", "fixture", "objects", id);
+      expect(spawnSync("mkfifo", [object]).status).toBe(0);
+      await expect(storage.save({ version: 1, id, createdAt: new Date().toISOString(), policy: "daily", owner: "fixture",
+        compression: "fast", codec: "zstd", encrypted: false, archiveSha256: id, bytes: Buffer.byteLength(machine.original), files: 1 }, archive))
+        .rejects.toMatchObject({ code: "BACKUP_VERIFY_FAILED" });
+      expect(await storage.list()).toEqual([]);
+    } finally { await storage.close(); }
+  });
 
   it("fails closed for a wrong password and a corrupted stored object", async () => {
     const machine = fixture();
@@ -375,6 +396,8 @@ it("retains the union of latest, UTC days and Monday-based weeks across a year b
       archiveSha256: id, parts: [{ sha256: id, bytes: 1 }], bytes: 1, files: 1 };
   };
   const dates = ["2027-01-04T12:00:00.000Z", "2027-01-04T09:00:00.000Z", "2027-01-03T12:00:00.000Z", "2026-12-28T12:00:00.000Z", "2026-12-27T12:00:00.000Z"];
+  expect(Schema.is(BackupSnapshot)(snapshot("2026-02-29T12:00:00.000Z"))).toBe(false);
+  expect(Schema.is(BackupSnapshot)(snapshot("2026-99-99T12:00:00.000Z"))).toBe(false);
   const snapshots = dates.map(snapshot);
   const kept = retainedSnapshots(snapshots, { last: 2, daily: 2, weekly: 3 });
   expect(snapshots.filter(item => kept.has(item.id)).map(item => item.createdAt)).toEqual([dates[0], dates[1], dates[2], dates[4]]);

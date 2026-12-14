@@ -621,7 +621,7 @@ export function BackupsView() {
                         ? <span className="flex items-center gap-1.5"><StatusMark kind="ok" />Restore tested {whenAt(drill.at, true)}</span>
                         : <span className="flex items-center gap-1.5"><StatusMark kind="warn" />{drill === undefined ? "Never test-restored" : "Last restore test failed"}<Button size="xs" variant="ghost" className="-my-1" disabled={backup.action.loading || copies.length === 0} onClick={() => void testRestore()}>Test now</Button></span>}
                       {policy.passwordReference !== undefined && <span>Encrypted</span>}
-                      {!(current in status.local.policies) && <span>Set by your Source</span>}
+                      {!Object.hasOwn(status.local.policies, current) && <span>Set by your Source</span>}
                     </p>
                   </div>
                   <div className="flex gap-2">

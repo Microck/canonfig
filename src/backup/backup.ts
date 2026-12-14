@@ -184,7 +184,7 @@ const capture = (context: BackupContext, opened: OpenBackup) => Effect.gen(funct
     const filtered = (path: string) => (opened.policy.include.length > 0 && !opened.policy.include.some(pattern => matchesGlob(path, pattern)))
       || opened.policy.exclude.some(pattern => matchesGlob(path, pattern));
     const configuration = opened.policy.folder || opened.policy.harnesses.mode === "managed"
-      ? yield* collectArchiveConfiguration({ folder, includeFolder: opened.policy.folder, includeHarnesses: opened.policy.harnesses.mode === "managed", skip: filtered, harnessOwners: owners })
+      ? yield* collectArchiveConfiguration({ folder, maximumBytes: opened.policy.maximumBytes, includeFolder: opened.policy.folder, includeHarnesses: opened.policy.harnesses.mode === "managed", skip: filtered, harnessOwners: owners })
       : { folderFiles: [], harnesses: { files: [], skipped: [] } };
     const recovery = yield* captureRecovery({ folder, statePath: context.statePath, policy: opened.policy, scratch: opened.scratch });
     // A full capture takes the harness root plus what the adapter keeps outside it: state folders (OpenCode keeps
