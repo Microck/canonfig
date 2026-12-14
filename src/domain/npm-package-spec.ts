@@ -91,7 +91,7 @@ const remoteOrigin = (value: string): string | undefined => {
 
 export const isNpmRegistryPackageName = (value: string): boolean =>
   /^[A-Za-z0-9][A-Za-z0-9._~-]*$/u.test(value)
-  || /^@[A-Za-z0-9._~-]+\/[A-Za-z0-9._~-]+$/u.test(value);
+  || /^@[A-Za-z0-9~-][A-Za-z0-9._~-]*\/[A-Za-z0-9~-][A-Za-z0-9._~-]*$/u.test(value);
 
 const isRegistryVersion = (value: string): boolean =>
   value.length > 0

@@ -24,6 +24,14 @@ import { TARGET_IDS } from "../../src/projection/model.ts";
  */
 
 const project = resolve(import.meta.dirname, "../..");
+// Cross-platform acceptance already built the exact CLI in the packed E2E step.
+// Developers and the regular source suite can still run without building first.
+const cliEntry = process.env.CANONFIG_ACCEPTANCE_PREBUILT_LOCAL_MODES === "1"
+  ? ["dist/runtime/main.js"]
+  : ["--import", "tsx", "src/runtime/main.ts"];
+if (cliEntry.length === 1 && !existsSync(join(project, "dist/runtime/main.js"))) {
+  throw new Error("Local-modes acceptance requires the prebuilt CLI from the packed E2E step");
+}
 const roots: Array<string> = [];
 const servers: Array<ChildProcess> = [];
 
@@ -84,7 +92,7 @@ const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine
     NODE_NO_WARNINGS: "1",
   };
   const run = (arguments_: ReadonlyArray<string>, input?: string): CliResult => {
-    const result = spawnSync(process.execPath, ["--import", "tsx", "src/runtime/main.ts", ...arguments_, "--json"], {
+    const result = spawnSync(process.execPath, [...cliEntry, ...arguments_, "--json"], {
       cwd: project,
       env: environment,
       encoding: "utf8",
@@ -128,7 +136,7 @@ const unusedPort = (): Promise<number> =>
 const serve = async (source: Machine): Promise<string> => {
   const port = await unusedPort();
   const child = spawn(process.execPath, [
-    "--import", "tsx", "src/runtime/main.ts", "source", "serve", "--host", "127.0.0.1", "--port", `${port}`, "--json",
+    ...cliEntry, "source", "serve", "--host", "127.0.0.1", "--port", `${port}`, "--json",
   ], { cwd: project, env: source.environment, stdio: ["ignore", "pipe", "pipe"] });
   servers.push(child);
   return new Promise((resolveEndpoint, rejectEndpoint) => {

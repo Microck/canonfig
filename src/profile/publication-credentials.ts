@@ -7,6 +7,7 @@ import { redactText } from "../cli/redaction.ts";
 import {
   containsLiteralCredential,
   isEnvironmentReference,
+  commandFlag,
   isSecretField,
 } from "../secrets/credential-policy.ts";
 import { jsonPathText } from "./profile-codec.ts";
@@ -32,7 +33,7 @@ const literalCredentialPath = (
     for (let index = 0; index < value.length; index += 1) {
       const entry = value[index]!;
       if (isString(entry)) {
-        const flag = /^--([A-Za-z][A-Za-z0-9_-]*)(?:=(.*))?$/u.exec(entry);
+        const flag = commandFlag.exec(entry);
         if (flag !== null && isSecretField(flag[1]!)) {
           if (flag[2] !== undefined) {
             credentialArgument = false;

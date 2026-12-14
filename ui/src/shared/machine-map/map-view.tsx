@@ -41,9 +41,18 @@ import { cn, SNAP } from "@/lib/utils";
 import { usePrefersReducedMotion } from "@/lib/dither";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { StatusMark, Term } from "@/shared/shared";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Mono, StatusMark, Term } from "@/shared/shared";
+import {
+  HARNESS_NAMES,
   STATE_META,
   SURFACE_CATEGORIES,
   type Follower,
@@ -144,6 +153,8 @@ export interface MachineMapProps {
   onSourceLookSave?: (look: PublishedLook | undefined) => void;
   /** Harness inventory per machine id (`SOURCE_ID` or follower id). Omitted machines show a waiting skeleton inside. */
   harnessesByMachine?: Readonly<Record<string, MachineHarnessSet>>;
+  /** Whether the active session has Source profile surface routing metadata (false on live Followers). */
+  routingAvailable?: boolean;
   /** Source profile surface overrides: omitted key means every surface that harness supports. */
   surfaces?: Partial<Record<HarnessId, SurfaceCategory[]>>;
   /** Supported surface categories per harness id from projection metadata. */
@@ -601,7 +612,14 @@ function ControlButton({
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Button type="button" variant="ghost" size="icon-sm" onClick={onClick} aria-label={label}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={onClick}
+          aria-label={label}
+          className="size-10 pointer-coarse:size-11"
+        >
           {children}
         </Button>
       </TooltipTrigger>
@@ -637,6 +655,7 @@ function MapCanvas({
   onCustomizeChange,
   onSourceLookSave,
   harnessesByMachine,
+  routingAvailable = true,
   surfaces = EMPTY_SURFACES,
   supportedSurfaces,
   surfaceSummaries = EMPTY_SUMMARIES,
@@ -747,6 +766,8 @@ function MapCanvas({
   const focusedIdRef = useRef<string | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const isFlyingRef = useRef(false);
+  const activeFlightLayersRef = useRef<FlightLayerCache | null>(null);
+  const [pendingRestore, setPendingRestore] = useState<{ machineId: string; snapshotId: string } | null>(null);
   const interiorDraggedRef = useRef(false);
   const panHintDismissedRef = useRef(false);
   const downWheelHitsRef = useRef<number[]>([]);
@@ -782,11 +803,30 @@ function MapCanvas({
     return clamp01(Math.log(Math.max(0.05, zoom) / fleetZoom) / Math.log(interiorZoom / fleetZoom));
   }, []);
 
-  const syncRestingOpacities = useCallback((dive: number) => {
+  const clearTrackedFlightLayers = useCallback((settledDive?: number) => {
+    if (activeFlightLayersRef.current) {
+      clearFlightLayerOpacities(activeFlightLayersRef.current, settledDive ?? 0);
+      activeFlightLayersRef.current = null;
+    }
     const stage = stageRef.current;
     if (!stage) return;
-    clearFlightLayerOpacities(captureFlightLayers(stage), dive);
+    // Sweep every room face, shell, and sibling wrapper so departing cards never keep stale inline opacity.
+    for (const el of stage.querySelectorAll<HTMLElement>(
+      "[data-room-face], [data-room-shell], [data-fleet-sibling], [data-fleet-edge], .cf-fleet-edge, [data-interior]",
+    )) {
+      el.style.opacity = "";
+    }
+    if (settledDive !== undefined) {
+      clearFlightLayerOpacities(captureFlightLayers(stage), settledDive);
+    }
   }, []);
+
+  const syncRestingOpacities = useCallback(
+    (dive: number) => {
+      clearTrackedFlightLayers(dive);
+    },
+    [clearTrackedFlightLayers],
+  );
 
   const cancelFlight = useCallback(() => {
     if (prepRafRef.current !== null) {
@@ -800,9 +840,10 @@ function MapCanvas({
         void setViewport(liveVpRef.current, { duration: 0 });
       }
     }
+    clearTrackedFlightLayers();
     isFlyingRef.current = false;
     setIsFlying(false);
-  }, [setViewport]);
+  }, [clearTrackedFlightLayers, setViewport]);
 
   const { zoomBy, stop: stopZoom } = useSmoothZoom(stageRef, isFlyingRef);
 
@@ -853,6 +894,7 @@ function MapCanvas({
       const viewH = stage.clientHeight || window.innerHeight;
       const from = opts.fromOverride ?? liveVpRef.current ?? getViewport();
       let layers = captureFlightLayers(stage);
+      activeFlightLayersRef.current = layers;
 
       const showFleetEdges = Boolean(opts.forceFleetEdgesVisible);
       if (reduced || opts.durationMs <= 16) {
@@ -871,6 +913,7 @@ function MapCanvas({
       const tick = (now: number) => {
         if (focusedIdRef.current !== null && layers.interiorMains.length <= 1) {
           layers = captureFlightLayers(stage);
+          activeFlightLayersRef.current = layers;
         }
         const raw = Math.min(1, (now - startTime) / opts.durationMs);
         const u = PORTAL_EASE(raw);
@@ -915,6 +958,7 @@ function MapCanvas({
       position: fleetPositions[SOURCE_ID] ?? { x: -NODE_W / 2, y: 0 },
       draggable: fleetDraggable,
       selectable: activeId === null,
+      deletable: false,
       zIndex: focusedId === SOURCE_ID ? 2 : 1,
       ariaLabel: `${looks[SOURCE_ID].name}, the Source${role === "source" ? ", this machine" : ""}${latest === undefined ? "" : `, revision ${latest}`}${publishing ? ", publishing" : ""}`,
       data: {
@@ -944,6 +988,7 @@ function MapCanvas({
         position: fleetPositions[f.id] ?? { x: 0, y: NODE_H },
         draggable: fleetDraggable,
         selectable: activeId === null,
+        deletable: false,
         zIndex: focusedId === f.id ? 2 : 1,
         ariaLabel: `${look.name}${f.state === undefined ? "" : `, ${STATE_META[f.state].label}`}${f.revision === undefined ? "" : `, revision ${f.revision ?? "none"}`}${behind ? `, revision ${latest} waiting` : ""}${role === "follower" ? ", this machine" : ""}`,
         data: {
@@ -970,6 +1015,7 @@ function MapCanvas({
         position: fleetPositions[ADD_ID] ?? { x: 0, y: NODE_H },
         draggable: false,
         selectable: false,
+        deletable: false,
         zIndex: 1,
         data: {},
       });
@@ -987,6 +1033,7 @@ function MapCanvas({
         position: { x: origin.x + ROOM_PAD_X, y: origin.y + metrics.hubOffsetY },
         draggable: true,
         selectable: false,
+        deletable: false,
         zIndex: 20,
         data: {
           machineId: focusedMeta.id,
@@ -1062,8 +1109,10 @@ function MapCanvas({
 
   const handleNodesChange = useCallback(
     (changes: NodeChange<UnifiedMapNode>[]) => {
-      onNodesChange(changes);
-      for (const c of changes) {
+      const safe = changes.filter((c) => c.type !== "remove");
+      if (safe.length === 0) return;
+      onNodesChange(safe);
+      for (const c of safe) {
         if (c.type === "position" && !c.dragging && c.position && c.id !== ADD_ID) {
           if (c.id.startsWith("interior-")) {
             interiorDraggedRef.current = true;
@@ -1186,7 +1235,6 @@ function MapCanvas({
     const patchEdges: PatchEdgeType[] = [];
     harnesses.forEach((h, index) => {
       const managed = isHarnessManaged(h);
-      const receiving = effectiveSurfacesFor(h.id, surfaces, supportedSurfaces);
       const tone: PatchEdgeData["tone"] = !managed
         ? "muted"
         : h.state === "failed"
@@ -1195,9 +1243,35 @@ function MapCanvas({
             ? "act"
             : h.state === "drift"
               ? "warn"
-              : "ok";
+              : h.state === "converged"
+                ? "ok"
+                : "neutral";
       const targetId = `interior-h-${focusedMeta.id}-${h.id}`;
       const overflow = index >= 4;
+
+      if (!routingAvailable) {
+        patchEdges.push({
+          id: `wire-${focusedMeta.id}-bus-${h.id}`,
+          source: hubId,
+          sourceHandle: "bus",
+          target: targetId,
+          targetHandle: "in",
+          type: "patch",
+          selectable: false,
+          focusable: false,
+          zIndex: 10,
+          data: {
+            category: null,
+            harnessId: h.id,
+            active: managed,
+            tone,
+            overflow,
+          },
+        });
+        return;
+      }
+
+      const receiving = effectiveSurfacesFor(h.id, surfaces, supportedSurfaces);
       for (const cat of SURFACE_CATEGORIES) {
         if (!receiving.includes(cat)) continue;
         const bypassedLocalMcp = cat === "mcp" && h.preserveMcp;
@@ -1222,7 +1296,7 @@ function MapCanvas({
       }
     });
     return [...fleetEdges, ...patchEdges];
-  }, [fleetEdges, focusedMeta, focusedSet?.harnesses, supportedSurfaces, surfaces]);
+  }, [fleetEdges, focusedMeta, focusedSet?.harnesses, routingAvailable, supportedSurfaces, surfaces]);
 
   /* ---------- Camera Flight Actions ---------- */
   const enterRoom = useCallback(
@@ -1349,6 +1423,7 @@ function MapCanvas({
       flyTo(midVp, {
         durationMs: HOP_LEG1_MS,
         onComplete: () => {
+          clearTrackedFlightLayers();
           setFlightDir("in");
           focusedIdRef.current = nextId;
           setFocusedId(nextId);
@@ -1370,7 +1445,7 @@ function MapCanvas({
         },
       });
     },
-    [cancelFlight, computeFleetViewport, computeInteriorViewport, fleetPositions, flyTo, reduced, setActiveIdSynced, setViewport, syncRestingOpacities],
+    [cancelFlight, clearTrackedFlightLayers, computeFleetViewport, computeInteriorViewport, fleetPositions, flyTo, reduced, setActiveIdSynced, setViewport, syncRestingOpacities],
   );
 
   // Sync controlled activeMachineId changes from parent breadcrumbs (e.g. clicking "Machines" in PageHeader).
@@ -1587,6 +1662,10 @@ function MapCanvas({
           }
         : null,
       openIssue,
+      routingAvailable,
+      requestRestoreSnapshot: harnessActions?.onRestoreSnapshot
+        ? (machineId, snapshotId) => setPendingRestore({ machineId, snapshotId })
+        : undefined,
       surfaces,
       supportedSurfaces,
       surfaceSummaries,
@@ -1606,6 +1685,7 @@ function MapCanvas({
       openDetails,
       openIssue,
       role,
+      routingAvailable,
       sheetId,
       supportedSurfaces,
       surfaceSummaries,
@@ -1762,6 +1842,7 @@ function MapCanvas({
             preventScrolling
             nodesConnectable={false}
             elementsSelectable={activeId === null}
+            deleteKeyCode={null}
             attributionPosition="top-right"
             proOptions={{ hideAttribution: false }}
           >
@@ -1865,6 +1946,49 @@ function MapCanvas({
             />
           )}
         </AnimatePresence>
+
+        {/* Snapshot-level restore confirmation disclosing all affected harnesses and exclusion side effects */}
+        {(() => {
+          if (!pendingRestore) return null;
+          const set = harnessesByMachine?.[pendingRestore.machineId];
+          const affected = (set?.harnesses ?? []).filter((h) => h.snapshot === pendingRestore.snapshotId);
+          const affectedNames = affected.map((h) => HARNESS_NAMES[h.id]).join(", ");
+          const firstAffected = affected[0]?.id ?? "codex";
+          const restoreBusy = Boolean(set?.busy);
+          return (
+            <Dialog open onOpenChange={(open) => { if (!open) setPendingRestore(null); }}>
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle>
+                    Restore takeover snapshot <Mono>{pendingRestore.snapshotId}</Mono>?
+                  </DialogTitle>
+                  <DialogDescription>
+                    {affected.length > 0
+                      ? `This snapshot covers ${affectedNames} (plus any other harness files captured in this snapshot). Restoring writes back every entry in the snapshot and excludes those harnesses and resources from future Canonfig sync until you include them again.`
+                      : "Restoring writes back every entry captured in this takeover snapshot and excludes its harnesses and resources from future Canonfig sync until you include them again."}
+                  </DialogDescription>
+                </DialogHeader>
+                <DialogFooter>
+                  <Button type="button" variant="outline" onClick={() => setPendingRestore(null)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    disabled={restoreBusy}
+                    onClick={() => {
+                      const target = pendingRestore;
+                      setPendingRestore(null);
+                      harnessActions?.onRestoreSnapshot?.(target.machineId, firstAffected, target.snapshotId);
+                    }}
+                  >
+                    Restore snapshot
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          );
+        })()}
       </div>
     </MapActionsContext>
   );

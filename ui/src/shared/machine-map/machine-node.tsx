@@ -105,10 +105,10 @@ export type EmptyInteriorNodeData = {
 export type EmptyInteriorNodeType = Node<EmptyInteriorNodeData, "empty-interior">;
 
 export type PatchEdgeData = {
-  category: SurfaceCategory;
+  category: SurfaceCategory | null;
   harnessId: HarnessId;
   active: boolean;
-  tone: "ok" | "warn" | "act" | "bad" | "muted";
+  tone: "ok" | "warn" | "act" | "bad" | "neutral" | "muted";
   overflow: boolean;
 };
 export type PatchEdgeType = Edge<PatchEdgeData, "patch">;
@@ -486,7 +486,7 @@ export const MachineNode = memo(function MachineNode({ id, data, selected }: Nod
               actions.toggleCustomize(id);
             }}
             className={cn(
-              "nodrag nopan absolute top-2 right-2 z-20 grid size-6 cursor-pointer place-items-center rounded-md border border-transparent text-muted-foreground hover:border-border hover:bg-panel hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              "nodrag nopan absolute top-2 right-2 z-20 grid size-6 cursor-pointer place-items-center rounded-md border border-transparent text-muted-foreground after:absolute after:-inset-2 pointer-coarse:after:-inset-2.5 hover:border-border hover:bg-panel hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
               isCustomizing && "border-border bg-panel text-foreground opacity-100",
             )}
           >
@@ -564,6 +564,26 @@ export const CanonfigHubNode = memo(function CanonfigHubNode({ data }: NodeProps
         </span>
       </div>
 
+      {!actions.routingAvailable ? (
+        <div className="relative rounded-lg border border-border bg-raised/60 px-3 py-3">
+          <div className="text-sm font-medium text-foreground">Profile routing</div>
+          <p className="mt-1 text-xs leading-relaxed text-pretty text-muted-foreground">
+            Surface routing and shared items are authored on the Source Machine. This room shows the harnesses reported here.
+          </p>
+          {keptSkills.length > 0 && (
+            <div className="mt-2 inline-flex rounded bg-background/80 px-2 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
+              {NUM_FMT.format(keptSkills.length)} local {keptSkills.length === 1 ? "skill" : "skills"} kept
+            </div>
+          )}
+          <Handle
+            type="source"
+            id="bus"
+            position={Position.Right}
+            isConnectable={false}
+            style={{ right: 17, top: "50%" }}
+          />
+        </div>
+      ) : (
       <div className="grid gap-1.5">
         {SURFACE_CATEGORIES.map((cat) => {
           const managedReceiving = harnesses.filter(
@@ -586,7 +606,7 @@ export const CanonfigHubNode = memo(function CanonfigHubNode({ data }: NodeProps
                 className={cn(
                   "nodrag flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-[color,background-color,border-color,transform] duration-150 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                   isLit
-                    ? "border-primary/60 bg-accent/70 text-foreground"
+                    ? "border-ring/75 bg-raised text-foreground"
                     : "border-border bg-raised/70 text-foreground hover:border-border-strong",
                 )}
               >
@@ -629,6 +649,7 @@ export const CanonfigHubNode = memo(function CanonfigHubNode({ data }: NodeProps
           );
         })}
       </div>
+      )}
     </div>
   );
 });
@@ -636,7 +657,6 @@ export const CanonfigHubNode = memo(function CanonfigHubNode({ data }: NodeProps
 export const HarnessRackNode = memo(function HarnessRackNode({ data }: NodeProps<HarnessRackNodeType>) {
   const actions = use(MapActionsContext);
   const { machineId, machineName, isSelf, localEditable, busy, harness: h, overflow } = data;
-  const [confirmRestore, setConfirmRestore] = useState(false);
 
   const canEditProfile = actions.role === "source" && Boolean(actions.harnessActions?.onToggleSurface);
   const canEditListed = actions.role === "source" && Boolean(actions.harnessActions?.onToggleListed);
@@ -657,7 +677,9 @@ export const HarnessRackNode = memo(function HarnessRackNode({ data }: NodeProps
         ? "border-act bg-act"
         : h.state === "drift"
           ? "border-warn bg-warn"
-          : "border-ok bg-ok";
+          : h.state === "converged"
+            ? "border-ok bg-ok"
+            : "border-border-strong bg-muted-foreground";
 
   return (
     <div
@@ -700,14 +722,14 @@ export const HarnessRackNode = memo(function HarnessRackNode({ data }: NodeProps
           </div>
 
           <div className="nodrag flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-            {canEditProfile && h.listed && actions.harnessActions?.onSetAllSurfaces && (
+            {canEditProfile && actions.routingAvailable && h.listed && actions.harnessActions?.onSetAllSurfaces && (
               <Button
                 type="button"
                 size="xs"
                 variant="ghost"
                 disabled={busy}
                 onClick={() => actions.harnessActions?.onSetAllSurfaces?.(h.id, allWired ? "none" : "all")}
-                className="min-h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                className="relative min-h-7 px-2 text-xs text-muted-foreground after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2 hover:text-foreground"
               >
                 {allWired ? "Clear all" : "Include all"}
               </Button>
@@ -731,7 +753,7 @@ export const HarnessRackNode = memo(function HarnessRackNode({ data }: NodeProps
                     : `Native MCP is kept on ${machineName} in local/local.jsonc. Open machine details to inspect.`
                 }
                 className={cn(
-                  "min-h-7 shrink-0 cursor-pointer rounded-md border px-2 text-xs transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                  "relative min-h-7 shrink-0 cursor-pointer rounded-md border px-2 text-xs transition-colors duration-150 after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                   h.preserveMcp
                     ? "border-warn/40 bg-warn/10 text-foreground hover:border-warn/65"
                     : "border-border bg-background/60 text-muted-foreground hover:border-border-strong hover:text-foreground",
@@ -741,42 +763,24 @@ export const HarnessRackNode = memo(function HarnessRackNode({ data }: NodeProps
               </button>
             )}
 
-            {canEditLocal && h.snapshot && !h.excluded && actions.harnessActions?.onRestoreSnapshot && (
-              confirmRestore ? (
-                <div className="flex items-center gap-1 rounded-md border border-bad/40 bg-bad/10 px-1.5 py-0.5">
-                  <Button type="button" size="xs" variant="ghost" onClick={() => setConfirmRestore(false)}>
-                    Cancel
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="destructive"
-                    disabled={busy}
-                    onClick={() => {
-                      if (h.snapshot) actions.harnessActions?.onRestoreSnapshot?.(machineId, h.id, h.snapshot);
-                      setConfirmRestore(false);
-                    }}
-                  >
-                    Restore
-                  </Button>
-                </div>
-              ) : (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => setConfirmRestore(true)}
-                  className="min-h-7 shrink-0 text-xs"
-                >
-                  Restore backup…
-                </Button>
-              )
+            {canEditLocal && h.snapshot && !h.excluded && actions.requestRestoreSnapshot && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={busy}
+                onClick={() => {
+                  if (h.snapshot) actions.requestRestoreSnapshot?.(machineId, h.snapshot);
+                }}
+                className="relative min-h-7 shrink-0 text-xs after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2"
+              >
+                Restore snapshot…
+              </Button>
             )}
 
             {canEditLocal && actions.harnessActions?.onToggleExcluded ? (
               <label
-                className="flex min-h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 text-xs text-muted-foreground"
+                className="relative flex min-h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 text-xs text-muted-foreground after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2"
                 title="Include or exclude this harness on this machine (local/local.jsonc)"
               >
                 <span>Included</span>
@@ -789,7 +793,7 @@ export const HarnessRackNode = memo(function HarnessRackNode({ data }: NodeProps
               </label>
             ) : canEditListed ? (
               <label
-                className="flex min-h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 text-xs text-muted-foreground"
+                className="relative flex min-h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 text-xs text-muted-foreground after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2"
                 title="Include or remove this harness in the shared profile (canonfig.jsonc)"
               >
                 <span>In profile</span>
@@ -804,8 +808,8 @@ export const HarnessRackNode = memo(function HarnessRackNode({ data }: NodeProps
           </div>
         </div>
 
-        {/* Surface routing chips: interactive on Source when listed, clear read-only status otherwise */}
-        {h.listed && (
+        {/* Surface routing chips: shown only when profile routing metadata is available */}
+        {actions.routingAvailable && h.listed && (
           <div className="nodrag mt-2.5 flex flex-wrap gap-1.5">
             {supported.map((cat) => {
               const on = receiving.includes(cat);
@@ -815,7 +819,7 @@ export const HarnessRackNode = memo(function HarnessRackNode({ data }: NodeProps
                 ? "border-warn/40 bg-warn/10 text-warn"
                 : on && managed
                   ? isCatFocused
-                    ? "border-ok/70 bg-ok/15 text-foreground"
+                    ? "border-ring/75 bg-raised text-foreground"
                     : "border-border-strong bg-raised/90 text-foreground"
                   : "border-border bg-background/50 text-faint";
 
@@ -830,7 +834,7 @@ export const HarnessRackNode = memo(function HarnessRackNode({ data }: NodeProps
                     onMouseLeave={() => actions.setHoveredCat(null)}
                     onClick={() => actions.harnessActions?.onToggleSurface?.(h.id, cat)}
                     className={cn(
-                      "inline-flex min-h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-xs transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                      "relative inline-flex min-h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-xs transition-colors duration-150 after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                       chipTone,
                       "hover:border-border-strong",
                     )}
@@ -1112,10 +1116,10 @@ export const PatchEdge = memo(function PatchEdge({
     !manualFocus &&
     actions.inspectedIssue !== null &&
     actions.inspectedIssue.harnessId === data?.harnessId &&
-    actions.inspectedIssue.category === data?.category;
+    (data?.category === null || actions.inspectedIssue.category === data?.category);
   const highlighted =
     issueMatch ||
-    (actions.focusCat !== null && actions.focusCat === data?.category) ||
+    (actions.focusCat !== null && data?.category !== null && actions.focusCat === data?.category) ||
     (actions.hoveredHarness !== null && actions.hoveredHarness === data?.harnessId);
   const dimmed = (manualFocus || actions.inspectedIssue !== null) && !highlighted;
 
@@ -1128,7 +1132,9 @@ export const PatchEdge = memo(function PatchEdge({
           ? "var(--warn)"
           : tone === "ok"
             ? "var(--ok)"
-            : "var(--border-strong)";
+            : tone === "neutral"
+              ? "var(--muted-foreground)"
+              : "var(--border-strong)";
 
   const opacity = highlighted ? 0.96 : dimmed ? 0.08 : active ? 0.36 : 0.2;
   const strokeWidth = highlighted ? 2.1 : active ? 1.35 : 1.05;

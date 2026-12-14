@@ -159,6 +159,36 @@ describe("in-place config edits", () => {
   const sets = (entries: Record<string, ConfigValue>) =>
     Object.entries(entries).map(([path, value]) => ({ path, value }));
 
+  it.each(["child = { key = 1 }", "child.key = 1"])("prunes empty TOML tables after removing %s", (entry) => {
+    const edited = editConfigText("toml", '[parent]\n' + entry + '\n[other]\nkeep = true\n', {
+      removes: ["parent.child.key"], sets: [],
+    });
+    expect(parseConfigDocument("toml", edited)).toEqual({ other: { keep: true } });
+  });
+
+  it("removes shadowed JSONC keys when pruning their last visible parent", () => {
+    const edited = editConfigText("json", '{"a":0,"keep":true,"a":{"b":1,"b":2}}', {
+      removes: ["a.b"], sets: [],
+    });
+    expect(parseConfigDocument("json", edited)).toEqual({ keep: true });
+  });
+
+  it("edits and prunes YAML mappings through boolean, numeric and null keys", () => {
+    const edited = editConfigText("yaml", "true:\n  1: old\n  null: remove\nfalse: remove\n", {
+      removes: ["false"], sets: sets({ true: { "1": "new" } }),
+    });
+    expect(edited).toBe("true:\n  1: new\n");
+  });
+
+  it.each(["1", "true"])("edits the visible YAML key and removes shadowed forms of %s", (key) => {
+    const text = `group:\n  ${key}: hidden\n  "${key}": old\nkeep: 1\n`;
+    const path = "group." + key;
+    const updated = editConfigText("yaml", text, { sets: sets({ [path]: "new" }) });
+    expect(parseConfigDocument("yaml", updated)).toEqual({ group: { [key]: "new" }, keep: 1 });
+    expect(parseConfigDocument("yaml", editConfigText("yaml", updated, { removes: [path], sets: [] })))
+      .toEqual({ keep: 1 });
+  });
+
   it("reads a commented JSON file as JSONC and keeps its comments when merging", () => {
     const text = [
       "{",

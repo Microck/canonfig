@@ -20,6 +20,7 @@ import { fromPublishedLook, resolveLook, SOURCE_ID, useMapStore } from "@/shared
 import { shq } from "@/shared/shell";
 import { useWorkspace, type Invitation } from "./store";
 import { ErrorNotice } from "../live/session";
+import { FollowerOperationEvidence } from "./follower-evidence";
 import { requestError } from "./live/resource";
 import type { GuiRequestError } from "../gui-client";
 import type { GuiInvitationDownload } from "../../../src/gui/contract/enrollment";
@@ -181,7 +182,7 @@ function SourceMachinesView() {
                   key="machines-root"
                   type="button"
                   onClick={() => setActiveMachineId(null)}
-                  className="cursor-pointer underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  className="-my-2 inline-flex min-h-10 cursor-pointer items-center px-1 underline-offset-4 pointer-coarse:min-h-11 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 >
                   Machines
                 </button>,
@@ -214,6 +215,16 @@ function SourceMachinesView() {
       <Body page={ws.machinesMode} detail={detail}>
         {map ? (
           <div data-tour="machine-map" className="flex h-full flex-col">
+            {ws.profileLive?.error && (
+              <div className="shrink-0 border-b border-border px-[18px] py-3">
+                <ErrorNotice error={ws.profileLive.error} />
+              </div>
+            )}
+            {(ws.followerLive?.operationName === "Restore backup" || ws.followerLive?.command.kind === "ObservationLost") && (
+              <div className="shrink-0 border-b border-border">
+                <FollowerOperationEvidence />
+              </div>
+            )}
             <MachineMap
               role="source"
               followers={ws.followers}
@@ -380,7 +391,7 @@ function FollowerMachinesView() {
                   key="machines-root"
                   type="button"
                   onClick={() => setActiveMachineId(null)}
-                  className="cursor-pointer underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  className="-my-2 inline-flex min-h-10 cursor-pointer items-center px-1 underline-offset-4 pointer-coarse:min-h-11 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 >
                   Machines
                 </button>,
@@ -403,6 +414,11 @@ function FollowerMachinesView() {
         ws.navigate(workspaceHref("follower", "machines", { focus: ws.focus }));
       }} /> : undefined}>
         {!self ? <EmptyState title="Enrollment unavailable" body="Reload to read this machine's enrollment." /> : map ? <div data-tour="machine-map" className="flex h-full flex-col">
+          {(ws.followerLive?.operationName === "Restore backup" || ws.followerLive?.command.kind === "ObservationLost") && (
+            <div className="shrink-0 border-b border-border">
+              <FollowerOperationEvidence />
+            </div>
+          )}
           <MachineMap
             role="follower"
             followers={[self]}

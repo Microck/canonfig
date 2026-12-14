@@ -142,7 +142,7 @@ export const DiffViewer = memo(function DiffViewer({
                   className={cn(
                     "my-0.5 flex w-full items-center justify-between gap-3 border-y border-border/70 bg-raised/65 px-3 py-1 text-left font-mono text-xs text-muted-foreground transition-colors",
                     expandable &&
-                      "cursor-pointer hover:bg-raised hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
+                      "min-h-10 cursor-pointer pointer-coarse:min-h-11 hover:bg-raised hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
                   )}
                 >
                   <span className="min-w-0 truncate">{item.text}</span>
@@ -211,7 +211,7 @@ export const DiffViewer = memo(function DiffViewer({
                     className={cn(
                       "col-span-2 flex w-full items-center justify-between gap-3 border-y border-border/70 bg-raised/65 px-3 py-1 text-left font-mono text-xs text-muted-foreground transition-colors",
                       expandable &&
-                        "cursor-pointer hover:bg-raised hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
+                        "min-h-10 cursor-pointer pointer-coarse:min-h-11 hover:bg-raised hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
                     )}
                   >
                     <span className="min-w-0 truncate">{row.text}</span>
@@ -361,7 +361,7 @@ export function IssueInspectorPanel({
               title={file.fullPath}
               onClick={() => setSelectedFileIdx(idx)}
               className={cn(
-                "inline-flex min-h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-2 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                "relative inline-flex min-h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-2 font-mono text-xs transition-colors after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                 active
                   ? "border-warn/55 bg-warn/12 text-foreground"
                   : "border-border bg-background/60 text-muted-foreground hover:border-border-strong hover:text-foreground",
@@ -417,7 +417,7 @@ export function IssueInspectorPanel({
             variant="ghost"
             onClick={onClose}
             aria-label="Close issue inspector"
-            className="relative size-7 shrink-0 pointer-coarse:after:absolute pointer-coarse:after:-inset-2"
+            className="size-10 shrink-0 pointer-coarse:size-11"
           >
             <X className="size-4" />
           </Button>
@@ -447,7 +447,7 @@ export function IssueInspectorPanel({
                 aria-label="Copy path"
                 title="Copy path"
                 onClick={() => copyPath(displayPath)}
-                className="relative size-6 shrink-0 text-muted-foreground hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-2"
+                className="relative size-7 shrink-0 text-muted-foreground after:absolute after:-inset-1.5 pointer-coarse:after:-inset-2 hover:text-foreground"
               >
                 <Copy className="size-3.5" />
               </Button>
@@ -471,7 +471,7 @@ export function IssueInspectorPanel({
                         aria-pressed={diffMode === "unified"}
                         onClick={() => setDiffMode("unified")}
                         className={cn(
-                          "cursor-pointer rounded px-2.5 py-1 font-medium transition-colors",
+                          "relative min-h-7 cursor-pointer rounded px-2.5 py-1 font-medium transition-colors after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                           diffMode === "unified"
                             ? "bg-raised text-foreground"
                             : "text-muted-foreground hover:text-foreground",
@@ -484,7 +484,7 @@ export function IssueInspectorPanel({
                         aria-pressed={diffMode === "split"}
                         onClick={() => setDiffMode("split")}
                         className={cn(
-                          "cursor-pointer rounded px-2.5 py-1 font-medium transition-colors",
+                          "relative min-h-7 cursor-pointer rounded px-2.5 py-1 font-medium transition-colors after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                           diffMode === "split"
                             ? "bg-raised text-foreground"
                             : "text-muted-foreground hover:text-foreground",
@@ -501,7 +501,7 @@ export function IssueInspectorPanel({
                     aria-label="Expand diff view"
                     title="Open full-width diff"
                     onClick={() => setModalOpen(true)}
-                    className="min-h-7 shrink-0"
+                    className="relative min-h-7 shrink-0 after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2"
                   >
                     <CornersOut className="size-3.5" />
                     Expand
@@ -623,7 +623,7 @@ export function IssueInspectorPanel({
                         aria-pressed={diffMode === "unified"}
                         onClick={() => setDiffMode("unified")}
                         className={cn(
-                          "cursor-pointer rounded px-2.5 py-1 font-medium transition-colors",
+                          "relative min-h-7 cursor-pointer rounded px-2.5 py-1 font-medium transition-colors after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                           diffMode === "unified"
                             ? "bg-raised text-foreground"
                             : "text-muted-foreground hover:text-foreground",
@@ -636,7 +636,7 @@ export function IssueInspectorPanel({
                         aria-pressed={diffMode === "split"}
                         onClick={() => setDiffMode("split")}
                         className={cn(
-                          "cursor-pointer rounded px-2.5 py-1 font-medium transition-colors",
+                          "relative min-h-7 cursor-pointer rounded px-2.5 py-1 font-medium transition-colors after:absolute after:-inset-y-1.5 after:inset-x-0 pointer-coarse:after:-inset-y-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
                           diffMode === "split"
                             ? "bg-raised text-foreground"
                             : "text-muted-foreground hover:text-foreground",
@@ -652,7 +652,7 @@ export function IssueInspectorPanel({
                     variant="ghost"
                     aria-label="Close expanded diff"
                     onClick={() => setModalOpen(false)}
-                    className="size-8"
+                    className="size-10 pointer-coarse:size-11"
                   >
                     <X className="size-4" />
                   </Button>

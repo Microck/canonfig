@@ -5,7 +5,7 @@ import { createServer } from "node:https";
 import { isIP, Socket, type AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 
-import { Effect, Exit, Redacted, Schema, Scope } from "effect";
+import { Effect, Exit, Redacted, Schema, Scope, Semaphore } from "effect";
 import { detectTailnet, isTailnetAddress, tailnetBinding } from "./tailnet.ts";
 
 import { MachineState } from "../machine/machine-state.service.ts";
@@ -277,10 +277,13 @@ const startSourceServerScoped = (
     let revisionRequests = 0;
     const connections = new Set<Duplex>();
     let closing = false;
+    // Queue requests sharing a file lock before they reach the fail-fast CLI lock.
+    const fleet = yield* Semaphore.make(1);
+    const secretsLock = yield* Semaphore.make(1);
     const requestEffects = new Set<Promise<unknown>>();
-    const runRequestEffect = async <Value>(effect: Effect.Effect<Value, EnrollmentError>): Promise<Value> => {
+    const runRequestEffect = async <Value>(effect: Effect.Effect<Value, EnrollmentError>, signal?: AbortSignal): Promise<Value> => {
       if (closing) throw new EnrollmentConfigurationError({ operation: "serve enrollment request", message: "the Source server is shutting down" });
-      const pending = Effect.runPromise(Effect.result(effect));
+      const pending = Effect.runPromise(Effect.result(effect), { signal });
       requestEffects.add(pending);
       try {
         const result = await pending;
@@ -295,6 +298,29 @@ const startSourceServerScoped = (
         minVersion: "TLSv1.2",
       },
       (request, response) => {
+        const runQueued = async <Value>(lock: Semaphore.Semaphore, effect: Effect.Effect<Value, EnrollmentError>) => {
+          const waiting = new AbortController();
+          const cancel = () => waiting.abort();
+          const deadline = setTimeout(cancel, server.requestTimeout);
+          response.once("close", cancel);
+          if (response.destroyed) cancel();
+          const stopWaiting = () => {
+            clearTimeout(deadline);
+            response.off("close", cancel);
+          };
+          try {
+            return await runRequestEffect(lock.withPermit(Effect.suspend(() => {
+              // Once admitted, the operation must finish even if the peer disconnects.
+              stopWaiting();
+              return effect;
+            })), waiting.signal);
+          } catch (cause) {
+            if (waiting.signal.aborted) throw waiting.signal.reason;
+            throw cause;
+          } finally {
+            stopWaiting();
+          }
+        };
         const route = async (): Promise<void> => {
           const requestUrl = new URL(request.url ?? "/", "https://loopback.invalid");
           if (request.method === "GET" && request.url === "/v1/enrollment/source") {
@@ -308,14 +334,18 @@ const startSourceServerScoped = (
           // transport to incompatible builds. It still requires pinned TLS,
           // an active follower credential and a separately signed directive.
           if (request.url === "/v1/fleet-update" && request.method === "GET") {
-            sendJson(response, 200, await runRequestEffect(enrollment.pollFleetUpdate(bearerCredential(request.headers.authorization))));
+            sendJson(response, 200, await runQueued(fleet,
+              enrollment.pollFleetUpdate(bearerCredential(request.headers.authorization)),
+            ));
             return;
           }
           if (request.url === "/v1/fleet-update/report" && request.method === "POST") {
             const report = await readBody(request, FleetReport).catch(() => {
               throw new MalformedEnrollmentRequestError({ message: "the Fleet Update report is malformed" });
             });
-            await runRequestEffect(enrollment.reportFleetUpdate(bearerCredential(request.headers.authorization), report));
+            await runQueued(fleet,
+              enrollment.reportFleetUpdate(bearerCredential(request.headers.authorization), report),
+            );
             sendJson(response, 200, { ok: true });
             return;
           }
@@ -435,7 +465,7 @@ const startSourceServerScoped = (
               });
               return;
             }
-            const secrets = await runRequestEffect(
+            const secrets = await runQueued(secretsLock,
               loadSharedSecrets().pipe(
                 Effect.provideService(MachineState, machine),
                 Effect.mapError(() =>
@@ -477,11 +507,18 @@ const startSourceServerScoped = (
             requestUrl.pathname,
           );
           if (request.method === "GET" && revisionMatch !== null) {
+            const credential = bearerCredential(request.headers.authorization);
+            let revision: string;
+            try {
+              revision = decodeURIComponent(revisionMatch[1]!);
+            } catch {
+              throw new MalformedEnrollmentRequestError({ message: "Invalid revision path encoding" });
+            }
             revisionRequests += 1;
             const bundle: RevisionBundle = await runRequestEffect(
               enrollment.getAuthorizedRevision(
-                bearerCredential(request.headers.authorization),
-                decodeURIComponent(revisionMatch[1]!),
+                credential,
+                revision,
                 { maximumMetadataBytes, maximumBundleBytes },
               ),
             );
@@ -506,6 +543,11 @@ const startSourceServerScoped = (
           });
         };
         route().catch((cause: unknown) => {
+          if (response.destroyed) return;
+          if (cause instanceof DOMException && cause.name === "AbortError") {
+            sendJson(response, 503, { error: "SourceBusy", message: "The Source is busy. Retry the request." });
+            return;
+          }
           const error = cause instanceof Error
             ? cause
             : new EnrollmentConfigurationError({
@@ -513,9 +555,10 @@ const startSourceServerScoped = (
               message: "the enrollment request failed",
             });
           const enrollmentError = asEnrollmentError(error);
-          sendJson(response, errorStatus(enrollmentError), {
+          const status = errorStatus(enrollmentError);
+          sendJson(response, status, {
             error: enrollmentError._tag ?? "EnrollmentConfigurationError",
-            message: "message" in enrollmentError
+            message: status !== 500 && "message" in enrollmentError
               && String(enrollmentError.message).length > 0
               ? String(enrollmentError.message)
               : "the transport request failed",
@@ -571,7 +614,7 @@ const startSourceServerScoped = (
           server.closeIdleConnections();
         });
       } finally {
-        // Socket closure does not cancel detached effects or credential writes.
+        // Socket closure cancels waiters but leaves active credential writes running.
         // Keep the exclusive Source lease until every admitted effect settles.
         await Promise.allSettled(requestEffects);
       }

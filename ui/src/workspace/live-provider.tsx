@@ -80,7 +80,12 @@ function LiveWorkspace({ backend, session, route, cache, paths, onInstalled, chi
     profile: resourceState([profile.profileState, follower.followerStates.harnesses, machines.machineStates.inventory]), revisions: profile.profileStates.revisions,
     secrets: session.role === "follower" ? follower.followerState : resourceState([profile.profileStates.secrets, machines.machineStates.inventory]),
     // The service resource is not part of Machines: its state and request failures show once, in ServiceNotice.
-    machines: resourceState([machines.machinesState, profile.profileStates.items]),
+    // Map mode reads local harnesses/preferences and runs local mutations, so include those error states.
+    machines: resourceState([
+      machines.machinesState,
+      profile.profileStates.items,
+      ...(route.machinesMode === "map" ? [follower.followerStates.local] : []),
+    ]),
     sync: follower.followerState, schedule: follower.followerStates.schedule,
     local: follower.followerStates.local,
     backups: session.role === "follower" ? resourceState([follower.followerStates.backups, follower.followerStates.local]) : follower.followerStates.backups,

@@ -87,7 +87,6 @@ export interface AdministrationSlice {
   fleet: (AdministrationResource<FleetUpdate> & { start: () => void; stop: () => void }) | null;
   service: AdministrationResource<typeof GuiSourceServiceStatus.Type> & {
     since?: string;
-    lingerMarked?: boolean;
     action: "install" | "remove" | "restart" | null;
     install: (hostname: "127.0.0.1" | "::1" | "tailnet", port: number) => void;
     remove: () => void;
@@ -126,7 +125,6 @@ export interface AdministrationSlice {
     journal: SetupJournal;
     steps: readonly { id: string; label: string; detail: string }[];
     journalLabel: string;
-    lingerCommand: string;
     apply: () => void;
     resume: () => void;
   } | null;

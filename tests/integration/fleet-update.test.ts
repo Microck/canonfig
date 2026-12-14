@@ -1,4 +1,6 @@
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, unlinkSync } from "node:fs";
+import { request } from "node:https";
+import { canonfigVersionHeader } from "../../src/enrollment/version-handshake.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, ManagedRuntime, Schema } from "effect";
@@ -74,14 +76,6 @@ it("admits all active enrolled followers immediately, binds directives to each i
     expect(firstDirective.directive.follower).toBe(first.follower.id);
     expect(secondDirective.directive.follower).toBe(second.follower.id);
 
-    // Signature and follower identity binding are enforced
-    const fingerprint = first.source.publicKeyFingerprint;
-    expect(verifyFleetDirective(firstDirective, fingerprint, first.follower.id).version).toBe(buildIdentity.packageVersion);
-    expect(() => verifyFleetDirective({ ...firstDirective, directive: { ...firstDirective.directive, version: "99.0.0" } }, fingerprint, first.follower.id)).toThrow("signature");
-    expect(() => verifyFleetDirective(firstDirective, fingerprint, second.follower.id)).toThrow("identity");
-    expect(() => Schema.decodeUnknownSync(SignedFleetDirective)({ directive: firstDirective.directive, publicKey: firstDirective.publicKey })).toThrow();
-
-    // Stale health receipt is rejected; fresh health receipt marks follower healthy
     const healthy: FleetReport = {
       rollout: started.id,
       attempt: firstDirective.directive.attempt,
@@ -96,23 +90,53 @@ it("admits all active enrolled followers immediately, binds directives to each i
         recordedAt: new Date().toISOString(),
       },
     };
-    const stale = { ...healthy, health: { ...healthy.health!, recordedAt: "2000-01-01T00:00:00.000Z" } };
-    expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(first.credential, stale))))._tag).toBe("Failure");
-    await runtime.runPromise(controller.reportFleetUpdate(first.credential, healthy));
-    // Re-delivering the exact same healthy report (e.g. lost HTTP response) is acknowledged idempotently.
-    await runtime.runPromise(controller.reportFleetUpdate(first.credential, healthy));
+    const server = await runtime.runPromise(startSourceServer({ hostname: "127.0.0.1" }, { ...enrollment, ...controller }));
+    const send = (credential: string, path: string, report?: FleetReport) => new Promise<number>((resolve, reject) => {
+      const req = request(new URL(path, server.endpoint), {
+        method: report === undefined ? "GET" : "POST",
+        rejectUnauthorized: false,
+        headers: { authorization: `Bearer ${credential}`, [canonfigVersionHeader]: buildIdentity.packageVersion, "content-type": "application/json" },
+      }, (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode!));
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify(report));
+    });
+    try {
+      expect(await send(first.credential, "/v1/transport/revisions/%E0%A4%A")).toBe(400);
+      expect(await Promise.all([first, second].map(({ credential }) => send(credential, "/v1/fleet-update")))).toEqual([200, 200]);
+      const fingerprint = first.source.publicKeyFingerprint;
+      expect(verifyFleetDirective(firstDirective, fingerprint, first.follower.id).version).toBe(buildIdentity.packageVersion);
+      expect(() => verifyFleetDirective({ ...firstDirective, directive: { ...firstDirective.directive, version: "99.0.0" } }, fingerprint, first.follower.id)).toThrow("signature");
+      expect(() => verifyFleetDirective(firstDirective, fingerprint, second.follower.id)).toThrow("identity");
+      expect(() => Schema.decodeUnknownSync(SignedFleetDirective)({ directive: firstDirective.directive, publicKey: firstDirective.publicKey })).toThrow();
+
+      const invalid = { ...healthy, health: { ...healthy.health!, recordedAt: "invalid" } };
+      expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(first.credential, invalid))))._tag).toBe("Failure");
+      const stale = { ...healthy, health: { ...healthy.health!, recordedAt: "2000-01-01T00:00:00.000Z" } };
+      expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(first.credential, stale))))._tag).toBe("Failure");
+      const report = () => send(first.credential, "/v1/fleet-update/report", healthy);
+      expect(await Promise.all([report(), report()])).toEqual([200, 200]);
+    } finally {
+      await server.close();
+    }
     // A conflicting report for an already-healthy attempt is still rejected.
     expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(first.credential, { ...healthy, status: "failed", health: null }))))._tag).toBe("Failure");
 
     // A failure from the second follower halts the rollout
-    await runtime.runPromise(controller.reportFleetUpdate(second.credential, {
+    const failure: FleetReport = {
       rollout: started.id,
       attempt: secondDirective.directive.attempt,
       version: started.version,
       status: "failed",
       detail: "Verification failed",
       health: null,
-    }));
+    };
+    await runtime.runPromise(controller.reportFleetUpdate(second.credential, failure));
+    await runtime.runPromise(controller.reportFleetUpdate(second.credential, failure));
+    const conflict = { ...healthy, attempt: failure.attempt };
+    expect((await runtime.runPromise(Effect.result(controller.reportFleetUpdate(second.credential, conflict))))._tag).toBe("Failure");
     expect((await runtime.runPromise(controller.fleetStatus()))?.status).toBe("halted");
     expect((await runtime.runPromise(controller.pollFleetUpdate(first.credential))).directive).toBeNull();
 

@@ -34,7 +34,11 @@ it("classifies harness status across local exclusion, profile listing, and sync 
     snapshot: "2026-09-02T08-14-02-117Z",
   };
   assert.equal(harnessDisplayStatus(base, true).label, "Managed here");
-  assert.equal(harnessDisplayStatus(base, false).label, "Up to date");
+  assert.equal(harnessDisplayStatus(base, true).kind, "off");
+  assert.equal(harnessDisplayStatus(base, false).label, "Managed there");
+  assert.equal(harnessDisplayStatus(base, false).kind, "off");
+  assert.equal(harnessDisplayStatus({ ...base, state: "converged" }, false).label, "Up to date");
+  assert.equal(harnessDisplayStatus({ ...base, state: "converged" }, false).kind, "ok");
   assert.equal(harnessDisplayStatus({ ...base, excluded: true }, true).label, "Excluded here");
   assert.equal(harnessDisplayStatus({ ...base, listed: false }, true).label, "Installed, not listed");
   assert.equal(harnessDisplayStatus({ ...base, installed: false }, false).label, "Listed, not installed");

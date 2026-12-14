@@ -11,7 +11,7 @@ import { agentHarnessOriginProblem, isAgentModelToken, parseAgentSecretBinding }
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { CliText, DitherProgress, Hint, Mono, StatusMark, Term } from "@/shared/shared";
+import { CliText, DitherProgress, Hint, Mono, StatusMark } from "@/shared/shared";
 import { ErrorNotice } from "@/live/session";
 import { SetupJournal } from "@/onboarding/enrollment-controller";
 import { sharedKey, useSharedState, useWorkspace, type Workspace } from "./store";
@@ -123,8 +123,7 @@ export function ServiceView() {
               <span className={cn("inline-flex items-center gap-1.5 text-base", !report.linger && "text-warn")}>
                 <StatusMark kind={report.linger ? "ok" : "warn"} />
                 {report.linger ? "Also after you log out" : "Only while you're logged in"}
-                {service.lingerMarked && <Hint label="Keeps running">{"You marked linger as turned on when you resumed setup.\nCanonfig didn't check it."}</Hint>}
-                {!report.linger && admin.setup && <Hint label="Keeps running">{`Linger is off, so systemd stops the service when you log out. Canonfig never turns linger on.\nTo keep it running, run ${admin.setup.lingerCommand} yourself.`}</Hint>}
+                {!report.linger && admin.setup && <Hint label="Keeps running">Simulate setup to keep this demo service running after logout.</Hint>}
               </span>
             </SettingRow>}
           </div>
@@ -672,7 +671,7 @@ export function SetupView() {
   const primary =
     phase === "planned" ? (
       <Button size="sm" variant="primary" onClick={setup.apply}>
-        Apply
+        Simulate setup
       </Button>
     ) : null;
   return (
@@ -690,15 +689,13 @@ export function SetupView() {
               const blocked = phase === "paused" && i === last;
               // A finished install step can't stay ticked once the service is removed elsewhere.
               const removed = done && s.id === "service" && !installed;
-              // Canonfig can't check linger; Resume records the person's word for it, and the row says so.
-              const marked = done && s.id === "linger";
               return (
                 <li key={s.id} className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-base">
                   <span className="flex size-4 shrink-0 items-center justify-center">
                     {removed ? (
                       <Warning className="size-3.5 text-warn" aria-label="Removed since setup" />
                     ) : done ? (
-                      <Check className="size-3.5 text-ok" aria-label={marked ? "Marked done by you" : "Done"} />
+                      <Check className="size-3.5 text-ok" aria-label="Done" />
                     ) : running ? (
                       <HourglassMedium className="size-3.5 text-muted-foreground" aria-label="Running" />
                     ) : blocked ? (
@@ -710,8 +707,6 @@ export function SetupView() {
                   <span>{s.label}</span>
                   {removed ? (
                     <span className="ml-auto truncate text-sm text-warn">Removed since setup</span>
-                  ) : marked ? (
-                    <span className="ml-auto truncate text-sm text-muted-foreground">Marked done by you</span>
                   ) : (
                     <Mono className="ml-auto truncate text-faint">{s.detail}</Mono>
                   )}
@@ -723,16 +718,15 @@ export function SetupView() {
           {phase === "paused" && (
             <div className="mt-5 grid gap-2">
               <p className="text-base">
-                <Term term="Human Action Required">This step needs you.</Term> Canonfig never changes linger itself, so run this in a terminal, then resume.
+                Keeping the Source service running lets other machines get updates after you log out. This demo only simulates that setting. Nothing changes on your computer.
               </p>
-              <CommandBox>{setup.lingerCommand}</CommandBox>
               <div>
                 <Button
                   variant="outline"
                   size="sm"
                   onClick={setup.resume}
                 >
-                  I ran it, resume setup
+                  Simulate and finish setup
                 </Button>
               </div>
             </div>

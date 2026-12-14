@@ -122,9 +122,14 @@ export function MachineMap(
     ws.profileLive?.busy,
   ]);
 
+  // Live Followers cannot call /api/profile/items; avoid fabricating enabled surfaces or empty item counts.
+  const routingAvailable =
+    props.routingAvailable ??
+    (props.role === "source" ? !ws.profileLive || ws.profileLive.snapshot !== null : !ws.followerLive);
+
   const surfaceSummaries = useMemo(
-    () => props.surfaceSummaries ?? summarizeResources(ws.resources),
-    [props.surfaceSummaries, ws.resources],
+    () => props.surfaceSummaries ?? (routingAvailable ? summarizeResources(ws.resources) : {}),
+    [props.surfaceSummaries, routingAvailable, ws.resources],
   );
 
   const onToggleListed = useCallback(
@@ -236,6 +241,7 @@ export function MachineMap(
       selfId={selfId}
       onSourceLookSave={onSourceLookSave}
       harnessesByMachine={harnessesByMachine}
+      routingAvailable={routingAvailable}
       surfaces={props.surfaces ?? ws.surfaces}
       supportedSurfaces={supportedSurfaces}
       surfaceSummaries={surfaceSummaries}

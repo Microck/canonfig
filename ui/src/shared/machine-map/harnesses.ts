@@ -200,17 +200,24 @@ export function harnessDisplayStatus(
       detail: "Waiting for this machine to reconnect.",
     };
   }
-  if (h.root === null) {
+  if (h.state === "converged") {
     return {
       kind: "ok",
+      label: isSelf ? "Managed here" : "Up to date",
+      detail: "Listed, installed, and converged.",
+    };
+  }
+  if (h.root === null) {
+    return {
+      kind: "off",
       label: "Ready for first sync",
-      detail: "Will be backed up and synced on the next update.",
+      detail: "Listed and installed. Will be backed up and synced on the next update.",
     };
   }
   return {
-    kind: "ok",
-    label: isSelf ? "Managed here" : "Up to date",
-    detail: "Listed, installed, and not excluded.",
+    kind: "off",
+    label: isSelf ? "Managed here" : "Managed there",
+    detail: "Listed, installed, and not excluded. Sync state is not reported per harness.",
   };
 }
 

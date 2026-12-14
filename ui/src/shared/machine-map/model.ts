@@ -389,6 +389,10 @@ export interface MapActions {
   setHoveredHarness: (id: import("@/shared/metadata").HarnessId | null) => void;
   inspectedIssue: { machineId: string; harnessId: import("@/shared/metadata").HarnessId; category: import("@/shared/metadata").SurfaceCategory } | null;
   openIssue: (machineId: string, harnessId: import("@/shared/metadata").HarnessId) => void;
+  /** False when the current session cannot read the Source profile's surface routing table (live Follower). */
+  routingAvailable: boolean;
+  /** Open the snapshot-level confirmation dialog before invoking a whole-snapshot restore. */
+  requestRestoreSnapshot?: (machineId: string, snapshotId: string) => void;
   surfaces: Partial<Record<import("@/shared/metadata").HarnessId, import("@/shared/metadata").SurfaceCategory[]>>;
   supportedSurfaces?: Readonly<Record<string, readonly string[]>>;
   surfaceSummaries: Partial<Record<import("@/shared/metadata").SurfaceCategory, import("./harnesses").SurfaceHubSummary>>;
@@ -413,6 +417,7 @@ export const MapActionsContext = createContext<MapActions>({
   setHoveredHarness: () => {},
   inspectedIssue: null,
   openIssue: () => {},
+  routingAvailable: true,
   surfaces: {},
   surfaceSummaries: {},
 });

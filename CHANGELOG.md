@@ -10,6 +10,35 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Added a docked conflict and issue inspector with unified and split diff views, clickable hunk expansion, binary file metadata, and a wide dialog for reviewing held local edits directly in the GUI.
 - Machines without a reported harness check now display a waiting card and static rack placeholders instead of an empty room.
 
+### Browser interface
+
+- The quick tour now offers only available chapters and finishes on Overview without starting a task, even when Get started is hidden.
+- Tour steps now describe the controls you can use after the tour and show what is available on each machine.
+- Follower guidance now explains how to review updates and why editing a shared file can block an update.
+- The Follower demo labels the shortcut to Sync separately from the button that checks for updates.
+- The publish dialog now explains that you can enter your own name when you review changes yourself.
+- The setup demo now simulates keeping the Source running after logout without asking you to run a terminal command.
+
+### Synchronization
+
+- Removing the last inline or dotted TOML key now also removes empty enclosing tables.
+- Removing a JSONC key now removes duplicate entries so an older value cannot reappear.
+- YAML edits now preserve the types of boolean and numeric mapping keys.
+- When the clocks move forward and skip a weekly run, Canonfig now shows the previous and next valid runs.
+
+### Fleet Update and transport
+
+- Fleet Update rejects invalid health timestamps and keeps a failed attempt closed until the Source issues a new attempt.
+- The Source queues simultaneous fleet polls, reports and shared secret reads and keeps internal error details private.
+- The Source and browser interface return HTTP 400 for malformed URL path encoding.
+
+### Configuration safety
+
+- Canonfig redacts multiline secret arguments and blocks publication of literal credentials in those arguments or under escaped JSON keys.
+- Configuration Agents now check the destinations of package aliases and Python direct references.
+- Skill and agent path checks follow dangling links and allow names such as `..tool` inside an allowed directory.
+- Installation Recipes reject scoped npm names that start either segment with a dot or underscore.
+
 ## v8.0.0 - 2026-12-12
 
 ### Upgrading from v7.x
