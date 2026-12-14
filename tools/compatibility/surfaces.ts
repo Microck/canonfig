@@ -23,20 +23,32 @@ const markers = {
   settings: "check-model",
 } satisfies Record<SurfaceCategory, string>;
 
+const nativeSettings = new Map<string, Record<string, string | boolean>>([
+  ["pi", { defaultModel: "check-model" }],
+  ["opencode", { model: "openai/check-model" }],
+  ["kilo", { model: "openai/check-model" }],
+  ["oh-my-pi", { hideThinkingBlock: true }],
+  ["grok-build", { "compat.claude.skills": false }],
+  ["copilot-cli", { banner: "never" }],
+]);
+
 export function sampleFiles(adapter: HarnessAdapter) {
   const id = adapter.descriptor.id;
+  const settings = nativeSettings.get(id);
+  const base = {
+    version: 1, harnesses: [id],
+    hooks: [{ id: "check-hook", event: "after_tool", run: ["hooks/check.sh"], timeoutMs: 5000 }],
+    mcp: { "check-server": { transport: "stdio", command: "node", args: ["check-server.mjs"], env: { SAMPLE: "fixture" } } },
+  };
+  const config = settings ? { ...base, settings: { [id]: settings } } : base;
   return {
-    "canonfig.jsonc": JSON.stringify({
-      version: 1, harnesses: [id],
-      hooks: [{ id: "check-hook", event: "after_tool", run: ["hooks/check.sh"], timeoutMs: 5000 }],
-      mcp: { "check-server": { transport: "stdio", command: "node", args: ["check-server.mjs"], env: { SAMPLE: "fixture" } } },
-    }),
+    "canonfig.jsonc": JSON.stringify(config),
     "AGENTS.md": "Follow check-instructions.\n",
     "rules/check-rule.md": '---\ndescription: check-rule\npaths: ["**/*.ts"]\n---\nUse check-rule.\n',
     "skills/check-skill/SKILL.md": "---\nname: check-skill\ndescription: Check skill discovery\n---\nApply check-skill.\n",
     "agents/check-agent.md": "---\ndescription: check-agent agent-discovered\ntools: [read, search]\n---\nRun check-agent.\n",
     "commands/check-command.md": "---\ndescription: check-command\n---\nUse check-command command-triggered.\n",
-    "hooks/check.sh": "#!/bin/sh\ntouch /tmp/canonfig-hook-ran\n",
+    "hooks/check.sh": '#!/bin/sh\nprintf "%s" "${CANONFIG_PRESERVED:-ran}" > /tmp/canonfig-hook-ran\n',
   };
 }
 
@@ -64,14 +76,16 @@ export async function checkSurfaces(adapter: HarnessAdapter, independent = false
     const loaded = await sample(home, adapter);
     const layout = adapter.layout(context, loaded.model);
     let mcpPath: string | undefined;
+    let settingsPath: string | undefined;
     let configs = 0;
     let repeated = 0;
-    const setting = id === "grok-build" ? "default_model" : id === "qwen" ? "model.name" : "model";
+    const setting = id === "grok-build" ? "model.check-model.base_url" : id === "qwen" ? "model.name" : "model";
+    const settingValue = id === "grok-build" ? "http://127.0.0.1:3111" : id === "opencode" ? "openai/check-model" : "check-model";
     for (const feature of supportedCategories(adapter, layout)) {
       const model = {
         ...loaded.model,
         surfaces: { [id]: [feature] },
-        settings: { [id]: [{ path: setting, value: id === "opencode" ? "openai/check-model" : "check-model" }] },
+        settings: { [id]: [{ path: setting, value: settingValue }] },
       };
       const row: Evidence = { feature, local: "verified", upstream: "unverifiable", detail: "" };
       rows.push(row);
@@ -82,6 +96,7 @@ export async function checkSurfaces(adapter: HarnessAdapter, independent = false
         for (const { surface, content } of plan.surfaces) {
           if (content.kind === "config" && surface.kind === "config") {
             if (feature === "mcp") mcpPath = posix.relative(home, surface.target);
+            if (feature === "settings") settingsPath = posix.relative(home, surface.target);
             configs++;
             const original = serializeConfigDocument(surface.format, { local_key: "keep" });
             const edit = { sets: content.keys };
@@ -119,7 +134,7 @@ export async function checkSurfaces(adapter: HarnessAdapter, independent = false
     }
     rows.push({ feature: "paths", local: layout.root.startsWith(home + "/") ? "verified" : "failed", upstream: "unverifiable", detail: layout.root.replace(home, "~") });
     rows.push({ feature: "preservation", local: configs > 0 && repeated === configs ? "verified" : "failed", upstream: "unverifiable", detail: repeated + "/" + configs + " shared config edits repeated" });
-    return { rows, mcpPath };
+    return { rows, mcpPath, settingsPath };
   } finally {
     await rmdir(home);
   }

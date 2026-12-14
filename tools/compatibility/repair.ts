@@ -7,12 +7,15 @@ const api = (path: string, body: string, token = process.env.GH_TOKEN) => execFi
   { encoding: "utf8", input: body, env: { ...process.env, GH_TOKEN: token } });
 
 export const controlled = {
-  opencode: ["agents", "commands", "skills", "paths", "mcp"],
-  kilo: ["agents", "commands", "skills", "paths", "mcp"],
-  pi: ["paths", "instructions", "skills", "commands"],
-  qwen: ["mcp"],
-  codex: ["mcp", "instructions", "agents"],
-  "claude-code": ["mcp", "instructions", "rules", "agents", "commands", "skills", "hooks"],
+  opencode: ["agents", "commands", "skills", "paths", "mcp", "settings", "preservation"],
+  kilo: ["agents", "commands", "skills", "paths", "mcp", "settings", "preservation"],
+  pi: ["paths", "instructions", "rules", "skills", "commands", "hooks", "mcp", "settings", "preservation"],
+  qwen: ["mcp", "instructions", "rules", "commands", "hooks", "paths", "preservation"],
+  codex: ["mcp", "instructions", "rules", "agents", "paths", "preservation"],
+  "claude-code": ["mcp", "instructions", "rules", "agents", "commands", "skills", "hooks", "paths", "preservation"],
+  "oh-my-pi": ["paths", "instructions", "rules", "skills", "agents", "commands", "hooks", "mcp", "settings", "preservation"],
+  "grok-build": ["paths", "instructions", "rules", "skills", "agents", "commands", "hooks", "mcp", "settings", "preservation"],
+  "copilot-cli": ["paths", "instructions", "rules", "skills", "commands", "mcp", "settings", "preservation"],
 };
 
 export function hasControl(id: string): id is keyof typeof controlled {
