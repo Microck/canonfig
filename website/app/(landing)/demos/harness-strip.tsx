@@ -13,11 +13,11 @@ import './harness-strip.css';
 export function HarnessStrip() {
   const [stripRef, offscreen] = useOffscreen<HTMLDivElement>();
   return (
-    <section className="sa-grid band" aria-labelledby="band-title" data-reveal>
-      <p className="band-title rv" id="band-title">
-        Works with {HARNESSES.length} harnesses
+    <section className="sa-grid band" aria-labelledby="band-title">
+      <p className="band-title" id="band-title">
+        Works with {HARNESSES.length} AI coding harnesses
       </p>
-      <div ref={stripRef} className="strip rv" style={{ '--rv': '80ms' }} data-offscreen={offscreen || undefined}>
+      <div ref={stripRef} className="strip" data-offscreen={offscreen || undefined}>
         <Track />
         <Track copy />
       </div>
