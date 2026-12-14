@@ -27,7 +27,7 @@ import { HARNESS_NAMES, type HarnessId, type Snapshot as TakeoverSnapshot } from
 import { Mono, StatusMark } from "@/shared/shared";
 import { usePrefersReducedMotion } from "@/lib/dither";
 import { cn, SNAP } from "@/lib/utils";
-import { capturesCredentials, defaultBackupPolicy, requiresEncryption, type BackupCompression, type BackupDestination, type BackupOutcome, type BackupPolicy, type BackupSnapshot } from "../../../src/backup/backup.types";
+import { capturesCredentials, defaultBackupPolicy, requiresEncryption, sessionStores, type BackupCompression, type BackupDestination, type BackupOutcome, type BackupPolicy, type BackupSnapshot } from "../../../src/backup/backup.types";
 import { TARGET_IDS } from "../../../src/projection/model";
 import { ErrorNotice } from "../live/session";
 import { Body, PageHeader, useLeaveGuard } from "./kit";
@@ -72,6 +72,7 @@ function whatLabel(policy: BackupPolicy) {
   const parts = [
     policy.folder && "Canonfig folder",
     policy.harnesses.mode === "managed" && "harness settings",
+    policy.harnesses.mode === "sessions" && "sessions",
     policy.harnesses.mode === "full" && "entire harness folders",
     policy.sourceIdentity && "Source identity",
     policy.sharedSecrets && "shared secrets",
@@ -109,10 +110,10 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 }
 
 /** One choice in a list of radio cards: the whole row is the label, so there is no dead zone. */
-function Option({ name, checked, onChange, title, children }: { name: string; checked: boolean; onChange: () => void; title: ReactNode; children?: ReactNode }) {
+function Option({ name, checked, onChange, title, children, disabled }: { disabled?: boolean; name: string; checked: boolean; onChange: () => void; title: ReactNode; children?: ReactNode }) {
   return (
     <label className={cn("flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors duration-150", checked ? "border-foreground/40 bg-raised" : "border-border hover:border-border-strong")}>
-      <input type="radio" name={name} checked={checked} onChange={onChange} className="mt-1 size-4 accent-[var(--foreground)]" />
+      <input type="radio" name={name} disabled={disabled} checked={checked} onChange={onChange} className="mt-1 size-4 accent-[var(--foreground)]" />
       <span className="grid min-w-0 flex-1 gap-0.5">
         <span className="text-base font-medium text-foreground">{title}</span>
         {children && <span className="text-sm text-pretty text-muted-foreground">{children}</span>}
@@ -190,6 +191,7 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
   const destination = policy.destination;
   const listed = ws.harnesses.filter((harness) => harness.listed).map((harness) => harness.id);
   const targetChoices = [...new Set([...(listed.length > 0 ? listed : TARGET_IDS.filter((id): id is HarnessId => id in HARNESS_NAMES)), ...initial.harnesses.targets])];
+  const sessionChoices = targetChoices.filter(id => sessionStores[id].length > 0);
   const declaredOnly = !isNew && status !== null && !Object.hasOwn(status.local.policies, initialName);
   // Names are unique ignoring case, as on case-insensitive machines; saving a taken one would replace that backup.
   const taken = isNew && status !== null && Object.keys(status.policies).some((existing) => existing.toLowerCase() === name.toLowerCase());
@@ -250,12 +252,16 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
               <span className="text-sm font-medium text-muted-foreground">Harness files</span>
               <Option name="harness-mode" checked={policy.harnesses.mode === "none"} onChange={() => set({ harnesses: { ...policy.harnesses, mode: "none" } })} title="None" />
               <Option name="harness-mode" checked={policy.harnesses.mode === "managed"} onChange={() => set({ harnesses: { mode: "managed", targets: policy.harnesses.targets.length ? policy.harnesses.targets : targetChoices.slice(0, 2) } })} title="Settings Canonfig manages">Only the files Canonfig writes into each harness. No sign-in data.</Option>
+              <Option name="harness-mode" checked={policy.harnesses.mode === "sessions"} disabled={sessionChoices.length === 0} onChange={() => {
+                const targets = policy.harnesses.targets.length ? policy.harnesses.targets.filter(id => sessionChoices.includes(id)) : sessionChoices.slice(0, 2);
+                set({ includeCredentials: false, harnesses: { mode: "sessions", targets } });
+              }} title="Sessions">Local conversations and indexes can contain secrets. A password is required. Qwen and Antigravity need entire folders.</Option>
               <Option name="harness-mode" checked={policy.harnesses.mode === "full"} onChange={() => set({ harnesses: { mode: "full", targets: policy.harnesses.targets.length ? policy.harnesses.targets : targetChoices.slice(0, 2) } })} title="Entire harness folders">Everything, including sessions and history. Needs a password.</Option>
             </div>
             {policy.harnesses.mode !== "none" && (
               <fieldset className="flex flex-wrap gap-2">
                 <legend className="sr-only">Harnesses</legend>
-                {targetChoices.map((id) => {
+                {(policy.harnesses.mode === "sessions" ? sessionChoices : targetChoices).map((id) => {
                   const on = policy.harnesses.targets.includes(id);
                   return (
                     <label key={id} className={cn("flex min-h-11 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-sm", on ? "border-foreground/40 bg-raised" : "border-border")}>

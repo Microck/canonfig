@@ -6,6 +6,8 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ### Backup
 
+- You can back up local harness sessions with a password and restore them to a new folder without copying entire harness directories.
+
 - You can schedule portable backups to a local folder, Git or rclone, verify each copy and rehearse a restore. Save a paused policy with `backup configure --paused` to recover from a read-only destination. Export and import now use archive version 2. Create a fresh export on the original machine before upgrading a recovery machine.
 
 ### Shared secrets

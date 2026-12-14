@@ -106,6 +106,25 @@ Backups use the standard age password format. Encryption does not hide archive s
 
 Use `"harnesses": {"mode":"managed","targets":["codex","claude-code"]}` for the unchanged configuration that Canonfig manages. Changed managed surfaces are reported as skipped, not silently captured as canonical configuration.
 
+### Back up conversations
+
+On **Backups**, open **Settings** and choose **Sessions** under **Harness files**. Select the harnesses and set a password. Leave **Your Canonfig folder** checked to include your configuration too. Both Source and Follower Machines can use this option. In a CLI policy, set these fields:
+
+```json
+{
+  "harnesses": { "mode": "sessions", "targets": ["codex", "claude-code", "opencode"] },
+  "passwordReference": "recovery"
+}
+```
+
+This saves local conversations and their indexes, including archived Codex sessions, Claude Code project transcripts and OpenCode's SQLite database. Some harnesses keep other state in the same database. Conversations may contain private messages, tool output and pasted secrets, so encryption is required. Sign-in files stay excluded. If no session files match, the run stops before saving a copy or pruning earlier backups.
+
+Sessions also supports Amp, Oh My Pi, Pi, Factory Droid, Cursor CLI, Devin, Grok Build, Copilot CLI, Kimi, Kilo and Hermes. Qwen and Antigravity do not have a separate session selection. Files outside your home and conversations stored only by a remote service are outside the backup.
+
+Restore to a new folder with **Restore into a new folder** or `backup restore --to`. Close the harness before moving recovered files into place. Keep your existing session data separately. Canonfig does not merge conversations into a running harness.
+
+### Back up entire harness folders
+
 Use `"mode":"full"` to capture the regular files under each selected harness root, including history and caches. Configure a password first. Stop writers before capturing changing databases; a file that changes during capture causes an error rather than an inconsistent snapshot.
 
 Set `sourceIdentity`, `sharedSecrets` or `includeCredentials` to `true` only when needed. These options require encryption and consent on the capturing machine:

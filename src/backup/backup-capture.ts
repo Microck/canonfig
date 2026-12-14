@@ -100,7 +100,7 @@ export const captureBackupFiles = async (input: {
     const only = info.isFile() ? basename(root.root) : undefined;
     if (root.root === input.home || !below(input.home, root.root) || below(root.root, input.scratch)
       || (input.policy.destination.kind === "local" && below(root.root, input.policy.destination.path))) {
-      throw new BackupIoError("BACKUP_INVALID", "A full harness root must be below HOME and cannot contain the backup destination or staging directory");
+      throw new BackupIoError("BACKUP_INVALID", "A harness backup path must be below HOME and cannot contain the backup destination or staging directory");
     }
     const walk = async (path: string, name?: string): Promise<void> => {
       input.signal.throwIfAborted();
@@ -126,8 +126,10 @@ export const captureBackupFiles = async (input: {
             if (!input.policy.exclude.some(pattern => matchesGlob(archivePath, pattern))) await walk(absolute);
             continue;
           }
+          // Claude stores unrelated project files alongside its JSONL conversations.
+          if (input.policy.harnesses.mode === "sessions" && root.harness === "claude-code" && basename(root.root) === "projects" && !entry.name.endsWith(".jsonl")) continue;
           if (!selected(archivePath)) continue;
-          if (!info.isFile()) throw new BackupIoError("BACKUP_INVALID", `Full harness capture found a socket, pipe or device at ${archivePath}. Add it to exclude, then back up again.`);
+          if (!info.isFile()) throw new BackupIoError("BACKUP_INVALID", `Harness capture found a socket, pipe or device at ${archivePath}. Add it to exclude, then back up again.`);
           if (await isSqliteDatabase(source)) {
             // Copying a live database and its WAL file by file can lose committed rows to a checkpoint between the
             // two reads. SQLite's online backup gives one consistent copy with the WAL folded in, as Source
@@ -200,6 +202,9 @@ export const captureBackupFiles = async (input: {
       } finally { await anchor.close(); }
     };
     await (only === undefined ? walk(root.root) : walk(dirname(root.root), only));
+  }
+  if (input.policy.harnesses.mode === "sessions" && captured.size === 0) {
+    throw new BackupIoError("BACKUP_INVALID", "Found no session files. Check the selected harnesses and file filters.");
   }
   if (files.length === 0) throw new BackupIoError("BACKUP_INVALID", "This policy selected no regular files");
   // Directories count too: `projects/Foo/a.json` and `projects/foo/b.json` differ as paths but would merge into one
