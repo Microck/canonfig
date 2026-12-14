@@ -10,7 +10,7 @@ Canonfig already reports Human Action Required for unreadable configuration duri
 
 ## Operations
 
-**Harness compatibility** runs daily at 04:36 UTC on main. Run it manually from Actions to refresh the report. The job summary lists changes and unavailable sources. Download the `harness-report` artifact for the fingerprints, report and repair queue. The first run establishes the baseline. Cursor, Antigravity and Devin use documentation alone. Other adapters also track npm, PyPI or GitHub releases.
+**Harness compatibility** runs daily at 04:36 UTC on main. Run it manually from Actions to refresh the report. The job summary lists changes and unavailable sources. Download the `harness-report` artifact for the fingerprints, report and repair queue. The first run establishes the baseline. If the previous report expires or disappears, the next run warns and establishes a new baseline while still testing the native CLIs. Cursor, Antigravity and Devin use documentation alone. Other adapters also track npm, PyPI or GitHub releases.
 
 To reproduce locally with Docker and Node 24, run `npm ci --ignore-scripts` and `node --import tsx tools/compatibility/monitor.ts` in a disposable checkout. Save the resulting `state.json` as `previous/state.json` before comparing again. Use the command in a regression issue to check just its two versions. The probe checks the CLI's interpretation of the command argument. The fixture has no running server.
 

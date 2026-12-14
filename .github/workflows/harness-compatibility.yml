@@ -30,7 +30,13 @@ jobs:
         run: |
           prior=$(gh run list --workflow harness-compatibility.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
           if [ -n "$prior" ]; then
-            gh run download "$prior" -n harness-report -D previous
+            if gh run download "$prior" -n harness-report -D "$RUNNER_TEMP/baseline" &&
+              jq -e 'type == "object" and all(.[]; type == "string")' "$RUNNER_TEMP/baseline/state.json" >/dev/null; then
+              mkdir previous
+              mv "$RUNNER_TEMP/baseline/state.json" previous/
+            else
+              echo "::warning::Previous harness report unavailable. Establishing a fresh baseline."
+            fi
           fi
       - name: Inspect upstream sources and native MCP support
         run: node --import tsx tools/compatibility/monitor.ts
