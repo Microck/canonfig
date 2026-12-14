@@ -1,0 +1,71 @@
+name: Harness compatibility
+on:
+  schedule:
+    - cron: "36 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency: harness-compatibility
+
+jobs:
+  monitor:
+    if: github.repository == 'Microck/canonfig' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Load the last observations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prior=$(gh run list --workflow harness-compatibility.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$prior" ]; then
+            gh run download "$prior" -n harness-report -D previous
+          fi
+      - name: Inspect upstream sources and native MCP support
+        run: node --import tsx tools/compatibility/monitor.ts
+      - if: always() && hashFiles('report.md') != ''
+        run: cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: harness-report
+          path: |
+            report.md
+            state.json
+            regressions.json
+          if-no-files-found: error
+  repair:
+    needs: monitor
+    if: always() && needs.monitor.result != 'skipped' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - run: gh run download "$GITHUB_RUN_ID" -n harness-report
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Assign confirmed regressions to Copilot Auto
+        run: node tools/compatibility/repair.ts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPAIR_TOKEN: ${{ secrets.CANONFIG_REPAIR_TOKEN }}

@@ -1,0 +1,85 @@
+name: Prepare compatibility patch
+on:
+  workflow_dispatch:
+    inputs:
+      repair:
+        description: Reviewed and merged compatibility PR number
+        required: true
+        type: number
+      auto_merge:
+        description: Request GitHub auto-merge and publication after required reviews and checks
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: read
+
+concurrency: compatibility-patch
+
+jobs:
+  prepare:
+    if: github.repository == 'Microck/canonfig' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - name: Require an isolated reviewed repair at the tip of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.repair }}
+        run: |
+          gh pr view "$PR" --json state,baseRefName,mergeCommit,reviewDecision,headRefOid,latestReviews > "$RUNNER_TEMP/repair.json"
+          jq -e --arg sha "$GITHUB_SHA" '
+            .state == "MERGED" and .baseRefName == "main" and .mergeCommit.oid == $sha and
+            .reviewDecision != "CHANGES_REQUESTED" and
+            (.headRefOid as $head | any(.latestReviews[]; .state == "APPROVED" and .commit.oid == $head)) and
+            all(.latestReviews[]; .state != "CHANGES_REQUESTED")
+          ' "$RUNNER_TEMP/repair.json"
+          gh pr checks "$PR"
+          version=$(node -p "require('./package.json').version")
+          test "$(git rev-parse HEAD^)" = "$(git rev-parse "v$version^{commit}")"
+          files=$(git diff --name-only HEAD^ HEAD)
+          test "$(grep -Ec '^src/projection/adapters/(claude|codex)\.ts$' <<< "$files")" = 1
+          grep -qx 'CHANGELOG.md' <<< "$files"
+          grep -q '^tests/.*\.test\.ts$' <<< "$files"
+          if grep -Ev '^(src/projection/adapters/(claude|codex)\.ts|tests/.*\.test\.ts|CHANGELOG\.md)$' <<< "$files"; then exit 1; fi
+      - run: npm ci --ignore-scripts
+      - name: Verify native compatibility before preparing a release
+        run: |
+          node --import tsx tools/compatibility/monitor.ts
+          jq -e 'length == 0' regressions.json
+      - name: Prepare the patch
+        run: |
+          version=$(node tools/compatibility/patch.ts)
+          git switch -c "release/v$version"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am "chore(release): prepare v$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Open release PR
+        env:
+          GH_TOKEN: ${{ secrets.CANONFIG_REPAIR_TOKEN }}
+          AUTO_MERGE: ${{ inputs.auto_merge }}
+        run: |
+          gh auth setup-git
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          git push origin HEAD
+          title="chore(release): prepare v$VERSION"
+          url=$(gh pr create --base main --head "release/v$VERSION" --title "$title" --body "prepare the verified harness compatibility fix for publication.")
+          if [ "$AUTO_MERGE" = true ]; then
+            gh api "repos/$GITHUB_REPOSITORY" --jq .allow_auto_merge | grep -qx true
+            gh api "repos/$GITHUB_REPOSITORY/rules/branches/main" | jq -e '
+              any(.[]; .type == "pull_request" and .parameters.required_approving_review_count > 0) and
+              any(.[]; .type == "required_status_checks" and .parameters.strict_required_status_checks_policy and
+                any(.parameters.required_status_checks[]; .context == "Repository validation"))'
+            gh pr merge "$url" --auto --squash --subject "$title" --match-head-commit "$(git rev-parse HEAD)"
+          fi

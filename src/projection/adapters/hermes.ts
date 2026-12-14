@@ -19,7 +19,7 @@ import {
 
 /**
  * Shell hook events (plugin hook names) from
- * https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/hooks.md.
+ * https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/hooks.md.
  * `pre_llm_call` runs before each model call, the closest match for `before_agent`.
  */
 const HERMES_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
@@ -62,9 +62,9 @@ export const hermesAdapter: HarnessAdapter = {
     executables: ["hermes"],
     docs: [
       "https://hermes-agent.nousresearch.com/docs/reference/slash-commands",
-      "https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/configuration.md",
-      "https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/mcp.md",
-      "https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/hooks.md",
+      "https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/configuration.mdx",
+      "https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/mcp.md",
+      "https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/hooks.md",
       "https://hermes-agent.nousresearch.com/docs/user-guide/profiles",
     ],
     verifiedAt: VERIFIED_AT,

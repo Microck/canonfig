@@ -38,7 +38,7 @@
     "build:cli": "npm --prefix ui run build && tsc -p tsconfig.json && tsx tools/release/build-ui.ts && tsx tools/release/minify-cli.ts",
     "prepack": "npm run build:cli 1>&2",
     "typecheck": "tsc -p tsconfig.json --noEmit && npm run website:typecheck",
-    "lint": "oxlint oxlint.config.ts vitest.config.ts tools/release src tests && npm run website:lint && npm run docs:validate && npm run skills:validate",
+    "lint": "oxlint oxlint.config.ts vitest.config.ts tools/release tools/compatibility src tests && npm run website:lint && npm run docs:validate && npm run skills:validate",
     "test": "vitest run",
     "test:acceptance": "vitest run tests/acceptance",
     "dev": "tsx src/runtime/main.ts",

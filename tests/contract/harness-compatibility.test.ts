@@ -1,0 +1,31 @@
+import { patchVersion } from "../../tools/compatibility/patch.ts";
+import { expect, it } from "vitest";
+import { confirmed, stablePair } from "../../tools/compatibility/monitor.ts";
+import { fixture } from "../../tools/compatibility/probe.ts";
+import { repairRequest } from "../../tools/compatibility/repair.ts";
+
+it("compares the stable predecessor with the release tagged latest", () => {
+  expect(stablePair(["1.10.0", "1.9.9", "1.10.0-beta", "1.12.0", "1.8.0"], "1.10.0"))
+    .toEqual(["1.9.9", "1.10.0"]);
+  expect(() => stablePair(["1.0.0"], "1.0.0")).toThrow("Missing stable release pair");
+});
+
+it("only submits a reproducible new rejection for repair", () => {
+  expect(confirmed("pass", "rejected")).toBe(true);
+  expect(confirmed("inconclusive", "rejected")).toBe(false);
+  expect(confirmed("rejected", "rejected")).toBe(false);
+  expect(confirmed("pass", "inconclusive")).toBe(false);
+  expect(confirmed("pass", "pass")).toBe(false);
+  expect(() => repairRequest("unknown", "1.0.0", "1.0.1")).toThrow("Invalid regression evidence");
+});
+
+it.each(["codex", "claude-code"] as const)("projects the marker into the native %s config", id => {
+  const { bytes, path } = fixture(id);
+  expect(path).toBe(id === "codex" ? "/home/node/.codex/config.toml" : "/home/node/.claude.json");
+  expect(new TextDecoder().decode(bytes)).toContain("canonfig-fixture.mjs");
+});
+
+it("requires release notes before incrementing the patch version", () => {
+  expect(patchVersion("8.1.9", "\n## Unreleased\n\n- Fix.\n\n## v8.1.9 - 2026-12-01")).toBe("8.1.10");
+  expect(() => patchVersion("8.1.9", "\n## v8.1.9 - 2026-12-01")).toThrow("Expected an unreleased fix");
+});
