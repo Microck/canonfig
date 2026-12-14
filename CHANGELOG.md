@@ -2,6 +2,640 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Backup
+
+- You can schedule portable backups to a local folder, Git or rclone, verify each copy and rehearse a restore. Export and import now use archive version 2. Create a fresh export on the original machine before upgrading a recovery machine.
+
+### Machine map
+
+- Exiting or entering a machine room on the Machines map no longer leaves surface routing cables briefly visible over the machine card.
+
+## v8.1.0 - 2026-12-14
+
+### Machine map
+
+- Clicking a machine on the Machines map now zooms into its harness patchboard on the same canvas to show reported harnesses, surface routing from `~/.canonfig`, local exclusions, native MCP preservation, and takeover backup restores.
+- Added a docked conflict and issue inspector with unified and split diff views, clickable hunk expansion, binary file metadata, and a wide dialog for reviewing held local edits directly in the GUI.
+- Machines without a reported harness check now display a waiting card and static rack placeholders instead of an empty room.
+
+### Browser interface
+
+- The quick tour now offers only available chapters and finishes on Overview without starting a task, even when Get started is hidden.
+- Tour steps now describe the controls you can use after the tour and show what is available on each machine.
+- Follower guidance now explains how to review updates and why editing a shared file can block an update.
+- The Follower demo labels the shortcut to Sync separately from the button that checks for updates.
+- The publish dialog now explains that you can enter your own name when you review changes yourself.
+- The setup demo now simulates keeping the Source running after logout without asking you to run a terminal command.
+
+### Antigravity CLI
+
+- Canonfig now detects the Antigravity CLI bundled with T3 Code, so selected skills sync even when `agy` is missing from `PATH`.
+
+### Synchronization
+
+- Removing the last inline or dotted TOML key now also removes empty enclosing tables.
+- Removing a JSONC key now removes duplicate entries so an older value cannot reappear.
+- YAML edits now preserve the types of boolean and numeric mapping keys.
+- When the clocks move forward and skip a weekly run, Canonfig now shows the previous and next valid runs.
+
+### Fleet Update and transport
+
+- Fleet Update rejects invalid health timestamps and keeps a failed attempt closed until the Source issues a new attempt.
+- The Source queues simultaneous fleet polls, reports and shared secret reads and keeps internal error details private.
+- The Source and browser interface return HTTP 400 for malformed URL path encoding.
+
+### Configuration safety
+
+- Canonfig redacts multiline secret arguments and blocks publication of literal credentials in those arguments or under escaped JSON keys.
+- Configuration Agents now check the destinations of package aliases and Python direct references.
+- Skill and agent path checks follow dangling links and allow names such as `..tool` inside an allowed directory.
+- Installation Recipes reject scoped npm names that start either segment with a dot or underscore.
+
+## v8.0.0 - 2026-12-12
+
+### Upgrading from v7.x
+
+- Canonfig now uses local SQLite state format 10 alongside v2 fleet sidecars (`state.sqlite.fleet-update.v2.json`, `state.sqlite.fleet-follower.v2.json`) and v3 on-demand tunnel configuration, refusing earlier state databases at startup until users finish or recover any unfinished runs on v7.11.0, move `~/.canonfig/state.sqlite` aside, and run `canonfig setup plan` (or enroll the Follower again with a new invitation).
+
+### Two-Phase Setup and Simplified Local Overrides
+
+- Collapsed the seven-stage `setup` journal and separate approval gate into a two-phase `canonfig setup plan` -> `canonfig setup apply` workflow backed by `canonfig.setup/v4`, removing `canonfig setup approve`, `--mode`, `--approver`, and `POST /api/setup/approve`.
+- Simplified machine-local configuration to three rules: items in `~/.canonfig/local/` always apply and automatically override published items of the same name with a `LOCAL_SHADOWS_PUBLISHED` diagnostic, local exclusions live under `local/local.jsonc` `exclusions` (`harnesses`, `resources`, `skills`, `mcp`), and `local.appendLocal` continues to preserve native instructions and skills alongside shared ones.
+- Removed `canonfig.jsonc` `local.allow`, `local/local.jsonc` `overlays` and key claims, `canonfig overlay`, and `/api/local/overlays`.
+
+### On-Demand SSH Tunnel and Unified Updates
+
+- Replaced the persistent supervised SSH tunnel daemon (`canonfig tunnel start|stop`) with an ephemeral on-demand SSH tunnel (`canonfig tunnel configure|status|remove`) that allocates a free loopback port per command and tears down cleanly when finished.
+- Unified standalone updates under `canonfig update` (`status|check|apply|preflight`) with automatic npm discovery and a single updater lock, removing `canonfig self-update`, `enable|disable|auto`, `--npm-cli`, `--confirm-idle`, reader leases, and Sigstore verification.
+- Simplified `canonfig source update` so all active enrolled followers update on their next `sync --apply` without a canary queue or 1-hour admission deadline.
+
+### Credentials and Platform Runtime
+
+- Credentials now live in autonomous owner-only files outside `~/.canonfig/` (`0700`/`0600` on Linux and macOS, owner-only inheriting NTFS ACLs via `icacls.exe` on Windows), removing OS keychain daemon dependencies, `CANONFIG_LOCAL_CREDENTIAL_ROOT`, and `canonfig secrets bootstrap`.
+- Removed native `koffi` FFI and adversarial filesystem lease/anchor machinery in favor of standard atomic writes and path containment checks.
+
+### Synchronization and Revision Transport
+
+- Synchronization now relies on atomic writes, per-action Applied Resource Record commits, and Takeover Snapshots instead of a crash-recoverable rollback journal, removing `canonfig recover`, `canonfig abandon`, `/api/recovery`, and rollback staging caches.
+- Follower revision fetches now download signed revision bundles directly from `GET /v1/transport/revisions/:id` bounded by `maximumBundleBytes`, removing the chunked binary `/blobs/:id` HTTP range protocol, blob transfer checkpoints, and transfer progress reporting.
+
+### Tool Installation, Agent Policy, and MCP Check
+
+- Tool installation now delegates directly to `npm`, `pnpm`, `bun`, `uv`, `cargo`, `brew`, `winget`, and `apt` on `PATH` and resolves Windows `npm.cmd`/`pnpm.cmd` shims to `node.exe` automatically, removing `canonfig installer`, the browser Installers view, custom npm tarball downloading, `uv` staging venvs, and `mcp-qualification` receipts.
+- Configuration Agent execution now enforces coarse executable, path, origin, and capability bounds alongside non-interactive, script-safe package-manager environment flags and independent verification, replacing per-CLI flag-grammar parsers and `requirements.txt` parsers.
+- `canonfig mcp check` now inherits the current session environment for stdio MCP servers instead of filtering against a hardcoded Codex environment variable list.
+
+### Hooks
+
+- OpenCode (v1 and v2 plugins) and Kilo now project all 12 canonical hook events, including session, compaction, stop, agent, and subagent lifecycle hooks, and inject `session_start` `additionalContext` into the system prompt.
+- Codex now maps `before_agent` and `after_agent` to `PreModelRequest` and `PostModelRequest`, Qwen maps `after_compact` to `PostCompact`, Kimi maps `before_agent` to `TurnStarted`, Cursor maps `after_agent` to `afterAgentResponse`, Hermes maps `stop` to `post_llm_call`, Amp maps `stop` to `agent.end`, Pi maps `after_agent` and `after_compact` to `agent_end` and `session_compact`, and Oh My Pi maps `after_agent`, `after_compact`, `stop`, and `subagent_start` to `agent_end`, `session_compact`, `session_stop`, and `before_subagent_spawn`.
+- `session_start` hooks can now return `additionalContext` natively across Codex, Claude Code, Factory Droid, Devin, Kimi, Qwen, Antigravity, Copilot CLI, OpenCode, and Kilo.
+
+## v7.11.0 - 2026-12-03
+
+### Hooks
+
+- Prompt hooks can add model guidance by returning `additionalContext` in Codex, Claude Code, Factory Droid, Devin, Kimi, Qwen, Hermes, Antigravity, OpenCode v2, Kilo, Amp, Pi, Oh My Pi, and Copilot CLI.
+- A blocking prompt or `before_agent` hook now stops the turn in Antigravity and Hermes, which ignore exit code 2 on those events.
+- Plugin-based harnesses now show the warning from a failed hook whose `onFailure` is `warn`.
+
+### CLI
+
+- JSON failures include a category and give the error code when available. Skills report recoverable path and filesystem failures with the appropriate exit codes.
+- Use `--help --json` to read command groups, global options, and exit categories from your installed version.
+- Every command accepts `--no-input`.
+- When reporting an issue with `--stdin`, close the pipe within 10 seconds.
+- New JSON fields use terms such as Profile Revision and Synchronization Run. Existing field names continue to work in `canonfig.cli/v1`.
+- Review a sync or setup plan and pass its digest with `--expect-plan` to refuse changed plans before applying or approving them.
+
+### Synchronization
+
+- Status reports the last completed run and any open recovery on every machine. It also shows the authorized revision on a Follower Machine and watcher state on a Source Machine or before setup.
+- Status, sync, recovery, abandonment and setup report the next steps they can identify. An apply command in this output includes the plan digest it applies.
+- A resource can use different target paths on Linux, macOS, and Windows. Leaving a platform out skips the resource and keeps any output already applied there.
+- Config resources can set nested keys under a null value in YAML or JSON while keeping unrelated settings.
+
+### Shared secrets
+
+- Run a tool with `canonfig tool run` to pass shared secrets to that tool as environment variables.
+
+### Security
+
+- Updated the `ws` dependency to 8.23.1, which fixes a memory exhaustion advisory (GHSA-37g9-w4hg-h9qr).
+
+## v7.10.2 - 2026-12-01
+
+### MCP servers
+
+- MCP launchers skip unrelated skills at startup and read Windows credentials through a cached helper.
+- On Windows, MCP servers configured with `npx` or a globally installed npm CLI such as `semrush` start through Node in projected harness configurations, `canonfig mcp run`, and MCP checks.
+
+### Agent skills
+
+- `setup-canonfig` now lists the logins of installed command-line tools, and
+  `setup-canonfig` and `operate-canonfig` sync each one through a `config`
+  resource holding a `fromSecret` reference. A Follower Machine that holds the
+  secret, through `canonfig:secrets` enrollment or a local
+  `canonfig secrets set`, gets those tools signed in instead of only installed.
+
+## v7.10.1 - 2026-11-28
+
+### Tool recipes
+
+- Raised the verified binary artifact download, archive expansion, and
+  installed-binary verification limit from 128 MiB to 512 MiB so larger static
+  CLI archives (such as `codebase-memory-mcp`) can be installed through
+  `binary` recipes.
+
+### Linux
+
+- `canonfig schedule`, `canonfig watch`, `canonfig source service`, and the
+  managed enrollment tunnel now find `systemctl`, `loginctl`, and `systemd-run`
+  outside `/usr/bin`, such as in `/run/current-system/sw/bin` on NixOS or
+  elsewhere on `PATH`, so scheduled sync and supervised services can be
+  installed there.
+
+## v7.10.0 - 2026-11-28
+
+### Windows
+
+- A sync and its rollback now read and restore file permissions through one
+  PowerShell process per run instead of starting a new one for every file, so
+  runs that mirror many skills finish much sooner.
+
+### Tool recipes
+
+- Binary tool recipes can install a named executable from a verified `.tar.gz`,
+  `.tgz`, or `.zip` archive.
+
+### Agent skills
+
+- Added the `debug-canonfig` skill (`skills/debug-canonfig/SKILL.md`) with a
+  Source-and-Follower inspection checklist and a Category A (operator/config) vs
+  Category B (Canonfig product bug) triage workflow covering `preserveMcp`
+  locks, stale overlays, credential references, non-portable tool recipes,
+  forced tool downgrades, skill directory drift, unauthenticated CLIs,
+  duplicate tunnels, and Windows Task Scheduler runs.
+- Updated `setup-canonfig` and `operate-canonfig` with upfront guardrails to
+  prevent those profile, overlay, tool-recipe, skill-drift, and Windows
+  scheduler mistakes.
+
+### Tools
+
+- A tool recipe's `version` is now a minimum: a Follower Machine that already
+  has a newer version keeps it instead of downgrading, and `canonfig sync
+  --plan` and the Sync page say which version was kept. Add
+  `"versionPolicy": "exact"` to a recipe to install exactly the pinned version
+  as before.
+
+### Synchronization
+
+- Python caches, bytecode, and Finder metadata no longer block skill updates
+  or removals. Canonfig skips these artifacts when publishing and checking
+  managed skill, agent, and authored file trees for drift.
+
+### Diagnostics
+
+- `canonfig sync --plan` and `canonfig doctor` now emit non-blocking warnings
+  for active `preserveMcp` locks, local overlays in `local/local.jsonc` that
+  disable published cross-platform MCP servers or reference another OS's paths,
+  overlays that drop `fromSecret` bindings or embed plaintext tokens (without
+  printing token values), and enabled stdio MCP commands missing on disk or on
+  `PATH` without a matching `tools` recipe.
+
+### Automatic local sync
+
+- The Linux and macOS watcher now finds Codex and other harnesses in the
+  directories on your shell's `PATH`. After upgrading, run `canonfig watch enable`
+  again from the shell that finds those harnesses to refresh an existing watcher.
+
+### Secrets
+
+- Scheduled Follower syncs retry shared-secret transfer once if Canonfig
+  recovers a dropped managed tunnel. If secret sync still fails, Canonfig
+  keeps the file synchronization receipt and reports the transport failure.
+- `canonfig sync --apply` on a Follower now fetches the Source's shared secrets
+  before it writes files, so a rotated secret reaches config files in the same
+  sync.
+
+### Files outside the harnesses
+
+- A `config` resource's key values can hold `{ "fromSecret": "<name>" }`. Each
+  machine writes the value from its own secret store into the target file,
+  which stays readable by its owner alone (`0600`, or a user-only ACL on
+  Windows). The published revision, plans, logs and state keep only the name.
+- A sync stops before it changes any file when a referenced secret is missing,
+  and names the secret and the command that supplies it.
+
+## v7.9.1 - 2026-11-26
+
+### Synchronization
+
+- Generated Python bytecode caches inside projected skills no longer block skill updates or automatic local sync.
+
+## v7.9.0 - 2026-11-24
+
+### Automatic local sync
+
+- `canonfig watch` applies the Canonfig folder to this machine's harnesses
+  about a second after each change to `canonfig.jsonc`, `AGENTS.md`,
+  `rules/`, `skills/`, `agents/`, `commands/`, `hooks/`, `files/` or
+  `local/`. It runs on a Source or unenrolled machine; a Follower refuses it.
+- `canonfig watch enable` runs the watcher as a user service (systemd user
+  unit, LaunchAgent or Task Scheduler logon task), `watch status` reports it
+  and its latest run, and `watch disable` removes it.
+- The Local sync page has an Apply changes automatically switch, and the
+  Source Overview shows whether automatic apply is on. A Follower that kept a
+  watcher from before it enrolled can remove it from its Sync page.
+
+### MCP servers
+
+- `mcp.<name>.harnesses` limits a server to the listed harnesses, and sync
+  removes it from harnesses dropped from the list. The Source editor has a
+  Target harnesses picker.
+- With `proxy: true`, Streamable HTTP servers that take a `fromSecret`
+  header share one local listener, `canonfig mcp proxy`, instead of starting
+  a launcher for each harness session. Upstream credentials stay out of
+  harness configuration.
+
+### Diagnostics
+
+- `doctor` verifies legacy HTTP+SSE MCP servers through initialization and
+  tool listing, and does not follow redirects on that connection, so their
+  configured headers stay on the configured origin.
+- `doctor` reports MCP servers that reject or never acknowledge ping replies,
+  and reports a failed session cleanup separately from the handshake result.
+- `doctor` checks Codex MCP servers on Windows with the environment Codex
+  gives them.
+- Setup and installer checks find Rustup-managed Cargo without starting the
+  Rustup proxy, and give recovery steps for a missing or ambiguous toolchain.
+
+### Fleet Update
+
+- A rollout halts when an admitted canary misses its one-hour health deadline,
+  even if that follower stays offline.
+- A scheduled sync repairs a managed tunnel before checking for a Fleet
+  Update. If the check still fails, the sync continues and reports the check
+  as deferred.
+- The browser refreshes the canary list, and the Source checks it again
+  before a rollout starts.
+
+### Synchronization, archives and recovery
+
+- An interrupted profile download resumes from its verified part instead of
+  starting over.
+- File operations for authored resources stay anchored under your home folder.
+- Archive import and restore keep the original error when cleanup also fails,
+  and recovery cleans up only the failed run's files.
+- `recover` says so when no local run needs recovery.
+- Linux checks that stored credentials survive a credential provider restart,
+  and Windows keeps credential generations consistent during rotation.
+
+### Browser interface
+
+- Publishing sends exactly the profile content you reviewed.
+- Unsaved drafts survive browser back and forward navigation.
+- A lost archive preview can be retried.
+- Expired invitations leave the waiting list.
+- Dithered status bands, machine tiles and progress bars match the approved
+  designs again, empty states no longer draw cut-off art, and the tour route
+  meets each step at its centre.
+
+### Agent skills
+
+- The `setup-canonfig` and `operate-canonfig` skills now start from local
+  setup and load detail only when a branch needs it.
+
+## v7.8.2 - 2026-11-20
+
+### Self-update
+
+- An idle Source service, `canonfig ui` or `skills auto --apply` no longer
+  holds off updates. Each holds its lease only while it handles a request,
+  operation or pass. When its next request finds that an update replaced
+  Canonfig, it exits with status 75 before running new code, and its service
+  manager starts it again on the new release. A foreground `canonfig ui`
+  prints why it stopped; run it again.
+- Canonfig commands, MCP servers included, keep starting while an update
+  downloads and stages its release. Only the final package swap makes a
+  starting command wait, and a command still working at that point defers
+  the update instead of failing it.
+
+### Source
+
+- Every Source state directory must use its own credential namespace. Legacy
+  state is refused with recovery steps instead of being migrated, and setup
+  and `source service status` no longer probe the keyring for it.
+
+### Synchronization and recovery
+
+- Observation records the final kind of every filesystem path, so an unknown
+  path is never treated as a file, directory or symlink.
+- `recover` and `abandon` name the build that created an unfinished run from
+  another release before reading its journal, and clean up only the staging
+  names the current build creates.
+- Incomplete authored resource IDs fail before preparation or rollback.
+
+### Browser interface
+
+- Health checks start through one flow, keep their timeout across pages and
+  cannot be started twice.
+- Custom map icons are rejected when the browser cannot check transparency,
+  with browser-specific guidance; the saved icon is kept.
+- Focused machine cards and their toolbars are scrolled into view on the map.
+- Tours preview and navigate to the page each step names.
+- The setup approval control cannot be submitted while it fades out.
+- Installer and agent model settings use the same validation as the CLI.
+
+### CLI
+
+- Node's SQLite warning is no longer filtered, and `self-update` help works
+  on unsupported Node versions.
+
+## v7.8.1 - 2026-11-19
+
+### Synchronization
+
+- A follower no longer stops on a tool that has no install recipe for its
+  platform. When every recipe for a missing tool names other platforms (for
+  example a Linux and macOS only tool on Windows), the follower plans nothing
+  for it instead of asking for an action no one can take. Tools without
+  recipes, or with `agentInstall` bounds, still ask, and installed tools are
+  still verified everywhere.
+
+### MCP launcher
+
+- `canonfig mcp run` releases its self-update lease once the server starts, so
+  long-running MCP servers no longer hold off Canonfig updates.
+
+## v7.8.0 - 2026-11-18
+
+### MCP health check
+
+- `canonfig doctor` and the browser Health check now start every MCP server each
+  installed harness declares, the way that harness starts it, and require it to
+  answer `initialize` and list its tools. Entries Canonfig did not write, and
+  harnesses whose MCP is preserved, are checked too. Each failing server is
+  listed with its reason, such as a missing command, a timeout, or an HTTP
+  error, with credentials redacted.
+- Codex servers get only the environment Codex passes them, and each harness's
+  servers start together, so failures that only happen at session start show
+  up in the check.
+
+### Machine health on the Source
+
+- After `canonfig doctor` or the Health check, an enrolled Follower sends its
+  report to the Source, and the Source records its own. Machines shows each
+  machine's latest report under **Health**, with the checks and MCP servers
+  that need attention. The report notes when sharing it failed.
+
+### Fixes
+
+- MCP servers started through `canonfig mcp run` no longer fail at random with
+  "Self-update coordination is busy" when a harness starts many of them at
+  once. Starting commands now wait briefly for the coordination gate; a running
+  self-update still blocks them.
+
+### Upgrading
+
+Use Node.js 24.15+ or 26+. Source and Followers must all use the 7.8 release line
+before resuming synchronization; 7.7.x and 7.8.x do not synchronize with each other.
+A 7.8.0 Source can roll followers on 7.7.x forward with a Fleet Update.
+
+## v7.7.0 - 2026-11-17
+
+### Machine-local MCP
+
+- Keep native MCP maps for chosen harnesses only, with `"preserveMcp": ["codex"]`
+  in `local/local.jsonc` or `canonfig local mcp preserve --harness codex`, while
+  the other harnesses keep receiving Source MCP. `true` and `false` work as
+  before. Sources and Followers can choose the same policy in Local settings,
+  and `canonfig local mcp status` lists the preserved harnesses.
+
+### Security
+
+The audit findings and the approved exception are unchanged from 7.6.0: five
+moderate findings under `sigstore`, and the website-only `picomatch` advisory
+GHSA-fc5q-39xc-vjpf, which still has no fixed release.
+
+### Upgrading
+
+Use Node.js 24.15+ or 26+. Source and Followers must all use the 7.7 release line
+before resuming synchronization; 7.6.x and 7.7.x do not synchronize with each other.
+A 7.7.0 Source can roll followers on 7.6.x forward with a Fleet Update.
+
+## v7.6.0 - 2026-11-17
+
+### Browser interface
+
+- Manage a Source's own harness exclusions, item overlays and settings key claims
+  from Local settings, the same screen Followers use. Nothing is published or
+  applied until you run those steps.
+- Choose **Skip reading existing tool configuration** on the first Source setup
+  step, before Canonfig reads anything.
+- Setup's technical details stay after a reload, with stage completion times,
+  approval history and copyable digests.
+- Replace a Follower's enrollment from Settings, with an explicit reset
+  confirmation for the new identity.
+
+### Shared MCP credentials
+
+- MCP environment variables and headers accept `{ "fromSecret": "name" }`, naming
+  a shared secret from `canonfig secrets`. Canonfig projects an installed stdio
+  launcher for these servers and resolves the secret only when the server starts,
+  so no value lands in harness configs, publications, exports or plans.
+- `canonfig mcp run <name>` starts a server that way, passes stdio through
+  untouched and exits with the server's code. Remote servers are bridged through
+  a pinned `mcp-remote`, with headers passed in environment variables.
+- Launchers keep the server's `fromEnv` names and the Linux credential-store
+  session variables when a harness filters MCP environments, find npm across
+  Node layouts including Homebrew, and replace environment names
+  case-insensitively on Windows. Windows `.cmd` and `.bat` servers fail with
+  instructions to configure the native executable, instead of running server
+  arguments through a shell.
+
+### Fixes
+
+- Run the Windows scheduled sync without a console window. It used to show an
+  empty window for the whole run, titled after the current command, such as
+  `npm ls suno-api-cli`. The task keeps the sync's exit code. This needs Windows
+  Script Host, which is on by default.
+
+### Security
+
+The five moderate findings from 7.5.0 remain in the TUF/minimatch chain under
+`sigstore`. A new high-severity advisory in `picomatch` (GHSA-fc5q-39xc-vjpf,
+ReDoS) reaches `fdir`, `tinyglobby` and `fumadocs-core`, `fumadocs-mdx` and
+`fumadocs-ui`. These are used only by the documentation website and development
+tools, not by the published package, and no fixed `picomatch` is released yet.
+This release uses an approved exception to the clean-audit gate for both. The
+website's `next` moves to 16.4.6, which fixes its moderate advisory.
+
+### Upgrading
+
+Use Node.js 24.15+ or 26+. Source and Followers must all use the 7.6 release line
+before resuming synchronization; 7.5.x and 7.6.x do not synchronize with each other.
+A 7.6.0 Source can roll followers on 7.5.x forward with a Fleet Update. Publish
+`fromSecret` references only after every follower runs 7.6.0. On Windows, the
+first sync that converges after updating re-registers the scheduled task with
+the new launcher. If the follower's runs end in Human Action Required, run
+`canonfig schedule set <calendar>` once instead.
+
+## v7.5.0 - 2026-11-17
+
+### Browser interface
+
+- Plan and apply a Source's own files, or an unenrolled folder's, from Local sync,
+  and recover or restore from Backups, without enrolling. Publishing stays a
+  separate step.
+
+### Fixes
+
+- Find a tool on Windows right after its installer added it to the saved PATH.
+  A tool such as ImageMagick, installed by winget earlier in the same run,
+  failed its verification because the run kept the PATH it started with.
+- Keep a self-updated package directory free of group and other write access.
+  Under a 0002 umask the update left it group-writable, and the next update then
+  refused to run.
+
+### Security
+
+The same five moderate audit findings as 7.4.0 remain in the upstream
+TUF/minimatch dependency chain under `sigstore`. This release uses an explicitly
+approved exception to the clean-audit gate; these denial-of-service advisories
+are not fixed.
+
+### Upgrading
+
+Use Node.js 24.15+ or 26+. Source and Followers must all use the 7.5 release line
+before resuming synchronization; 7.4.x and 7.5.x do not synchronize with each other.
+A 7.5.0 Source can roll followers on 7.4.x forward with a Fleet Update.
+
+On Linux or macOS under a 0002 umask, the 7.4.x updater that installs 7.5.0 still
+leaves the package directory group-writable. Once 7.5.0 is installed, run
+`chmod g-w,o-w <prefix>/lib/node_modules/@microck/canonfig` once; later
+updates keep it closed.
+
+## v7.4.0 - 2026-11-17
+
+### Browser interface
+
+- Browse all stored Source profile histories in Revisions, with recorded reviewers
+  and resource-change counts. Look up an exact revision ID and inspect its complete
+  stored record, approval metadata and canonical bytes.
+- Edit agent harness bounds, HTTPS origins, leaf executables and secret bindings
+  on a follower under any agent policy. Saving them never runs an agent.
+- See stored receipt and recovery evidence on the overview after a fresh browser
+  session, enrollment details for a selected follower, and a per-probe health
+  check timeout.
+- Change a schedule's time zone from a picker, and stop automation with a
+  confirmed removal, as `canonfig schedule remove` does.
+- Check and apply upstream skill updates for all tracked skills, or a selected
+  set, in one reviewed batch. Publishing stays a separate step.
+- Set, replace and remove follower-local secrets in the browser. Source secrets
+  show where they came from.
+- Accept the tools a Source scan discovers after reviewing them, as
+  `canonfig source scan --write` does, without publishing.
+
+### Remote shells
+
+- Add `canonfig schedule run` to start this machine's installed synchronization
+  job now and wait for its result. Use it over SSH, where Windows Credential
+  Manager and the macOS login Keychain are unavailable and `canonfig sync`
+  cannot read the follower credential: the job runs in your signed-in session.
+  It reports the run's outcome and id, supports `--timeout-ms` and `--json`,
+  and refuses a missing, disabled or changed job. A timeout leaves a job that
+  is still running alone.
+
+### Synchronization
+
+- Keep applying a run past a resource that needs a person, such as a tool with
+  no installation recipe for this platform. Resources that depend on it wait,
+  the run still ends Human Action Required, and it lists every resource that
+  needs attention. Before, one such tool stopped everything after it.
+- Record the resources a Human Action Required run applied and verified, so the
+  next run does not report Canonfig's own writes as Follower Drift.
+
+### Fixes
+
+- Accept Fleet Update directives on a follower whose clock is up to five minutes
+  behind the Source. Any follower even slightly behind refused every directive
+  as expired, so rollouts never reached it.
+- Put back skills or other items that are missing entirely from a directory
+  Canonfig manages, such as a harness skills folder, when nothing else there
+  changed. Before, this was reported as Follower Drift and stopped every later
+  run. A file missing from inside a skill is still Follower Drift.
+
+### Security
+
+The same five moderate audit findings as 7.3.0 remain in the upstream
+TUF/minimatch dependency chain under `sigstore`, whose latest release still
+depends on the affected range. This release uses an explicitly approved
+exception to the clean-audit gate; these denial-of-service advisories are not
+fixed.
+
+### Upgrading
+
+Use Node.js 24.15+ or 26+. Source and Followers must all use the 7.4 release line
+before resuming synchronization; 7.3.x and 7.4.x do not synchronize with each other.
+Finish or recover any unfinished run with the CLI build that created it before
+installing 7.4.0.
+
+A Fleet Update from a 7.4.0 Source reaches 7.3.x followers, but a 7.3.x follower
+whose clock is behind the Source's still refuses its directive as expired; the
+fix applies once the follower runs 7.4.0. Correct that machine's clock, or stop
+its browser interface and run `npm install --global @microck/canonfig@7.4.0`
+there. On a Source, stop the service and browser interface, update, then start
+them again with their original address and port.
+
+## v7.3.0 - 2026-11-16
+
+### Machine-local controls
+
+- Manage kept-local skill names and native MCP preservation from `canonfig local`
+  and the machine-local settings page. Both preserve concurrent edits and keep
+  these choices on this machine.
+
+### Fixes
+
+- Verify Windows npm packages whose command shims launch native executables
+  directly, without invoking a shell or changing their arguments.
+- Restore captured Windows permissions without reassigning an unchanged owner,
+  while preserving inheritance flags and leaving child permissions unchanged.
+
+- Reset the Publish dialog's reviewer to the workspace default after Cancel or
+  Escape, without losing the draft when validation fails.
+- Load Source revision details by their unique ID so profile histories with the
+  same revision number cannot show each other's published resources.
+
+### Security
+
+Five moderate audit findings remain in the upstream TUF/minimatch dependency
+chain. This release uses an explicitly approved exception to the clean-audit
+gate; these denial-of-service advisories are not fixed.
+
+### Upgrading
+
+Use Node.js 24.15+ or 26+. Source and Followers must all use the 7.3 release line
+before resuming synchronization; 7.2.x and 7.3.x do not synchronize with each other.
+Before installing 7.3.0, finish or recover any unfinished run with the CLI build
+that created it. If recovery fails, retain its journals and rollback snapshots,
+follow the reported recovery instructions, and do not switch packages.
+
+Stop the browser interface before installing
+`npm install --global @microck/canonfig@7.3.0`. On a Source, record and remove
+the service first, prepare credential access and required native overrides,
+then reinstall the service with its original address and port.
+
+### Known limitation
+
+Import assumes trusted local processes and source folders that stay unchanged.
+A concurrent parent-folder swap can bypass path checks and cause private
+configuration to be read. Keep other programs from changing source folders
+during import.
+
 ## v7.2.0 - 2026-11-16
 
 ### Security
@@ -23,18 +657,6 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Verify the Source signature, official npm publisher provenance, and package
   integrity before activation. Active commands and unfinished runs defer updates.
   Downgrades and state-format changes require manual recovery.
-
-### Fixes
-
-- Reset the Publish dialog's reviewer to the workspace default after Cancel or Escape, without losing the draft when validation fails.
-
-### Fixes
-
-- Load Source revision details by their unique ID so profile histories with the same revision number cannot show each other's published resources.
-
-### Features
-
-- Manage kept-local skill names and native MCP preservation from `canonfig local` and the machine-local settings page. Both preserve concurrent edits and keep these choices on this machine.
 
 ### Tailnet
 

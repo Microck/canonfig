@@ -10,7 +10,7 @@ import { Effect, Option, Redacted, Schema } from "effect";
 import { ContentDigest, CredentialReference, Timestamp } from "../domain/brand.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { adapterFor, BUILTIN_ADAPTERS } from "../projection/adapters/index.ts";
-import { ArchiveIntegrityError, collectArchiveConfiguration, machineIdentity, MANIFEST_PATH, manifestSigningPayload, MAXIMUM_MANIFEST_BYTES, SIGNATURE_PATH, verifyArchiveStream, type ArchiveSigner, type ArchiveSignerError, type ExportManifest, type ManifestFile } from "../projection/archive.ts";
+import { caseCollision, ArchiveIntegrityError, collectArchiveConfiguration, machineIdentity, MANIFEST_PATH, manifestSigningPayload, MAXIMUM_MANIFEST_BYTES, SIGNATURE_PATH, verifyArchiveStream, type ArchiveSigner, type ArchiveSignerError, type ExportManifest, type ManifestFile } from "../projection/archive.ts";
 import { encodeTar, type TarSource } from "../projection/archive-tar.ts";
 import { emptyModel } from "../projection/detect.ts";
 import { rootContext, sharedSkillsOwner } from "../projection/plan.ts";
@@ -91,7 +91,10 @@ const configure = (folder: string, request: Extract<BackupRequest, { readonly ac
   // A policy that can't run is refused before it is saved or scheduled.
   const checked = yield* checkBackup(folder, request.name, policy, yield* readLocalBackups(folder), request.allowCredentials === true);
   yield* withRunLock(localBackupPath(folder), "configure backup", Effect.gen(function*() {
-    const local = yield* readLocalBackups(folder);
+    const { local, policies } = yield* readBackupPolicies(folder);
+    if (caseCollision(Object.keys({ ...policies, [request.name]: policy })) !== undefined) {
+      return yield* new BackupError({ code: "BACKUP_INVALID", message: "Backup policy names must be unique on case-insensitive machines" });
+    }
     yield* writeLocalBackups(folder, { ...local, policies: { ...local.policies, [request.name]: policy },
       disabled: request.paused === true ? [...new Set([...local.disabled, request.name])] : local.disabled.filter(name => name !== request.name),
       allowCredentials: request.allowCredentials === undefined ? local.allowCredentials
@@ -137,12 +140,14 @@ const check = (folder: string, request: Extract<BackupRequest, { readonly action
  * minutes) holds a lock for this policy alone, so other policies, configuration changes and schedule reconciliation
  * are not refused meanwhile, while two operations on one policy's copies still are.
  */
-const withStorage = <A, E, R>(folder: string, name: string, owner: string | undefined, use: (opened: OpenBackup) => Effect.Effect<A, E, R>) =>
+const withStorage = <A, E, R>(folder: string, name: string, owner: string | undefined, scheduled: boolean, use: (opened: OpenBackup) => Effect.Effect<A, E, R>) =>
   Effect.gen(function*() {
     const { local, policy, identity } = yield* withRunLock(localBackupPath(folder), "read backup policy", Effect.gen(function*() {
       const { local, policies } = yield* readBackupPolicies(folder);
       const policy = policies[name];
       if (policy === undefined) return yield* new BackupError({ code: "BACKUP_INVALID", message: "No backup policy has that name" });
+      // Pausing stops scheduled runs and drills. Manual operations remain available.
+      if (scheduled && local.disabled.includes(name)) return yield* new BackupError({ code: "BACKUP_INVALID", message: "This backup policy is paused on this machine" });
       return { local, policy, identity: owner ?? (yield* backupOwner(folder)) };
     }));
     return yield* withRunLock(join(folder, `backup-${name}`), "access backup repository", Effect.acquireUseRelease(
@@ -161,10 +166,8 @@ const withStorage = <A, E, R>(folder: string, name: string, owner: string | unde
     ));
   });
 
-const capture = (context: BackupContext, opened: OpenBackup, scheduled: boolean) => Effect.gen(function*() {
+const capture = (context: BackupContext, opened: OpenBackup) => Effect.gen(function*() {
   yield* requireCapturePermission(opened.name, opened.policy, opened.local);
-  // Pausing stops the schedule; "Back up now" and `backup run` still work, as the GUI says.
-  if (scheduled && opened.local.disabled.includes(opened.name)) return yield* new BackupError({ code: "BACKUP_INVALID", message: "This backup policy is paused on this machine" });
   const password = yield* backupPassword(opened.policy, opened.local);
   const captured = yield* withRunLock(context.statePath, "capture backup", Effect.gen(function*() {
     const folder = dirname(context.statePath);
@@ -399,11 +402,11 @@ export const backupCommand = Effect.fn("Backup.command")(function*(context: Back
   // diagnostics are kept; other failures may carry tool output, so they are recorded as a generic failure.
   const record = (kind: "run" | "drill", outcome: Omit<BackupOutcome, "at">) => withRunLock(localBackupPath(folder), "record backup outcome",
     recordBackupOutcome(folder, request.name, kind, { at: new Date().toISOString(), ...outcome })).pipe(Effect.ignore);
-  return yield* withStorage(folder, request.name, owner, opened => Effect.gen(function*() {
+  return yield* withStorage(folder, request.name, owner, "scheduled" in request && request.scheduled === true, opened => Effect.gen(function*() {
     if (request.action === "owners") return { owners: yield* backupWork("List backup owners", signal => listBackupOwners({ destination: opened.policy.destination, policy: opened.name, scratch: opened.scratch, signal })) };
     if (request.action === "list") return { owner: opened.owner, snapshots: newestFirst(yield* backupWork("List backup snapshots", () => opened.storage.list())) };
     if (request.action === "run") {
-      const captured = yield* capture(context, opened, request.scheduled === true);
+      const captured = yield* capture(context, opened);
       yield* record("run", { ok: true, bytes: captured.snapshot.bytes, files: captured.snapshot.files });
       return captured;
     }

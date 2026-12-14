@@ -28,11 +28,6 @@ import {
   RecipeSourceMetadata,
   recipeValidationIssue,
 } from "./recipe-versions.ts";
-import {
-  InstallerRecipeProvenance,
-  McpQualificationInput,
-  type InstallerRecipeProvenance as InstallerRecipeProvenanceType,
-} from "./mcp-qualification.ts";
 import { PublishedResourceSchema, VerificationInputSchema } from "./profile.ts";
 import type { DesiredResource } from "../synchronization/synchronization.types.ts";
 /**
@@ -167,7 +162,6 @@ export interface PlannedAction {
 
 export type PlannedActionKind =
   | "no-op"
-  | "transfer-blob"
   | "write-file"
   | "write-config"
   | "mirror-directory"
@@ -179,8 +173,15 @@ export type PlannedActionKind =
   | "drift-conflict";
 
 export type ActionDetail =
-  | { readonly kind: "no-op"; readonly provenance?: InstallerRecipeProvenanceType | undefined }
-  | { readonly kind: "transfer-blob"; readonly blob: string; readonly bytes: number }
+  | {
+    readonly kind: "no-op";
+    /**
+     * Set when a tool stays at an installed version other than its pin
+     * because the recipe's `at-least` policy accepts it, so the plan says
+     * which version it kept instead of reading as an exact match.
+     */
+    readonly versionNotice?: string | undefined;
+  }
   | {
     readonly kind: "write-file";
     readonly target: string;
@@ -221,7 +222,7 @@ export type ActionDetail =
   }
   | { readonly kind: "mirror-directory"; readonly target: string; readonly adds: ReadonlyArray<string>; readonly removes: ReadonlyArray<string> }
   | { readonly kind: "remove-resource"; readonly target: string; readonly paths: ReadonlyArray<string>; readonly keys: ReadonlyArray<string> }
-  | { readonly kind: "install-tool"; readonly toolId: string; readonly method: AutomaticRecipeMethod; readonly package: string; readonly version?: string | undefined; readonly replaces?: string | undefined; readonly indexPolicy?: RecipeIndexPolicy | undefined; readonly source?: RecipeSource | undefined; readonly buildPolicy?: BuildPolicy | undefined; readonly provenance?: InstallerRecipeProvenanceType | undefined; readonly platform?: "linux" | "macos" | "windows" | undefined; readonly architecture?: string | undefined; readonly entrypoint?: string | undefined }
+  | { readonly kind: "install-tool"; readonly toolId: string; readonly method: AutomaticRecipeMethod; readonly package: string; readonly version?: string | undefined; readonly replaces?: string | undefined; readonly indexPolicy?: RecipeIndexPolicy | undefined; readonly source?: RecipeSource | undefined; readonly buildPolicy?: BuildPolicy | undefined; readonly platform?: "linux" | "macos" | "windows" | undefined; readonly architecture?: string | undefined; readonly entrypoint?: string | undefined }
   | { readonly kind: "verify-only"; readonly method: string }
   | { readonly kind: "human-action"; readonly reason: string; readonly instructions: string }
   | { readonly kind: "agent-task"; readonly taskId: AgentTaskId; readonly summary: string }
@@ -294,8 +295,6 @@ export type SynchronizationOutcome =
     readonly outcome: "Failed";
     readonly run: RunId;
     readonly reason: string;
-    readonly rollbackIncomplete?: boolean;
-    readonly failedRollbackResources?: ReadonlyArray<ResourceId>;
     /**
      * A no-replace write found this target taken by a file that appeared
      * after planning; that write published nothing and left the file alone.
@@ -336,7 +335,7 @@ export type ObservedDirectoryFile =
     readonly digest: string;
     readonly executable?: boolean | undefined;
     readonly mode?: number | undefined;
-    readonly objectKind?: ObservedObjectKind | undefined;
+    readonly objectKind: ObservedObjectKind;
     readonly symlinkTo?: string | undefined;
   };
 
@@ -349,16 +348,9 @@ export type ObservedResourceState =
     readonly textComposition?: ObservedTextComposition | undefined;
     readonly executable: boolean;
     readonly mode?: number | undefined;
-    /**
-     * Actual final path kind. Optional for compatibility with observations
-     * produced before no-follow object inspection was introduced.
-     */
-    readonly objectKind?: ObservedObjectKind | undefined;
+    readonly objectKind: ObservedObjectKind;
     readonly symlinkTo?: string | undefined;
-    /**
-     * Tools: the version the selected recipe's installer reports as
-     * installed, when it lists the package. Undefined when it cannot say.
-     */
+    /** Version verified at the destination of an artifact-backed tool. */
     readonly installedVersion?: string | undefined;
     /**
      * Configs: the current values at the Applied Resource Record's keys,
@@ -370,10 +362,14 @@ export type ObservedResourceState =
   }
   | {
     readonly state: "directory";
-    readonly objectKind?: ObservedObjectKind | undefined;
+    readonly objectKind: "directory";
     readonly mode: number;
     readonly files: ReadonlyArray<ObservedDirectoryFile>;
+    /** Generated entries excluded from comparisons but available for cleanup. */
+    readonly runtimeArtifacts?: ReadonlyArray<string> | undefined;
   }
+  | { readonly state: "tool"; readonly installedVersion?: string | undefined }
+  | { readonly state: "credential" }
   | { readonly state: "unverifiable"; readonly reason: string };
 
 /** Applied Resource Records have exactly one ownership interpretation. */
@@ -390,7 +386,6 @@ export interface AppliedDirectoryEntry {
 
 export const PlannedActionKindSchema = Schema.Literals([
   "no-op",
-  "transfer-blob",
   "write-file",
   "write-config",
   "mirror-directory",
@@ -418,8 +413,7 @@ const InstallToolActionDetailSchema = Schema.Struct({
     RecipeSourceMetadata,
   ])),
   buildPolicy: Schema.optional(BuildPolicySchema),
-  provenance: Schema.optional(InstallerRecipeProvenance),
-}).check(
+  }).check(
   Schema.makeFilter((detail) => {
     const issue = recipeValidationIssue(detail);
     if (issue !== undefined) return issue;
@@ -440,12 +434,7 @@ const InstallToolActionDetailSchema = Schema.Struct({
 export const ActionDetailSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("no-op"),
-    provenance: Schema.optional(InstallerRecipeProvenance),
-  }),
-  Schema.Struct({
-    kind: Schema.Literal("transfer-blob"),
-    blob: BlobId,
-    bytes: Schema.Natural,
+        versionNotice: Schema.optional(Schema.NonEmptyString),
   }),
   Schema.Struct({
     kind: Schema.Literal("write-file"),
@@ -593,8 +582,6 @@ export const SynchronizationOutcomeSchema = Schema.Union([
     outcome: Schema.Literal("Failed"),
     run: RunId,
     reason: Schema.NonEmptyString,
-    rollbackIncomplete: Schema.optional(Schema.Boolean),
-    failedRollbackResources: Schema.optional(Schema.Array(ResourceIdSchema)),
     occupiedTarget: Schema.optional(Schema.NonEmptyString),
   }),
   Schema.Struct({
@@ -614,15 +601,18 @@ export const ObservedResourceStateSchema = Schema.Union([
     managedLocalText: Schema.optionalKey(Schema.Never),
     executable: Schema.Boolean,
     mode: Schema.optional(Schema.Int),
-    objectKind: Schema.optional(ObservedObjectKind),
+    objectKind: ObservedObjectKind,
     symlinkTo: Schema.optional(Schema.NonEmptyString),
+    // An artifact-backed tool records the version verified at its destination.
     installedVersion: Schema.optional(Schema.NonEmptyString),
+    // The keys from the Applied Resource Record may differ from the desired keys.
     appliedKeysDigest: Schema.optional(ContentDigest),
   }),
   Schema.Struct({
     state: Schema.Literal("directory"),
-    objectKind: Schema.optional(ObservedObjectKind),
+    objectKind: Schema.Literal("directory"),
     mode: Schema.Int,
+    runtimeArtifacts: Schema.optional(Schema.Array(Schema.NonEmptyString)),
     files: Schema.Array(Schema.Union([
       Schema.Struct({
         path: Schema.NonEmptyString,
@@ -633,11 +623,16 @@ export const ObservedResourceStateSchema = Schema.Union([
         digest: ContentDigest,
         executable: Schema.optional(Schema.Boolean),
         mode: Schema.optional(Schema.Int),
-        objectKind: Schema.optional(ObservedObjectKind),
+        objectKind: ObservedObjectKind,
         symlinkTo: Schema.optional(Schema.NonEmptyString),
       }),
     ])),
   }),
+  Schema.Struct({
+    state: Schema.Literal("tool"),
+    installedVersion: Schema.optional(Schema.NonEmptyString),
+  }),
+  Schema.Struct({ state: Schema.Literal("credential") }),
   Schema.Struct({
     state: Schema.Literal("unverifiable"),
     reason: Schema.NonEmptyString,
@@ -697,6 +692,29 @@ export const AppliedResourceRecordSchema = Schema.Union([
         ? { path: ["symlinkTo"], issue: "only a symlink entry must name its target" }
         : undefined
     ))),
+    /** Single in-flight directory mutation persisted before disk publication so a crash before commit reconciles without weakening drift checks. */
+    pendingEntry: Schema.optional(Schema.Union([
+      Schema.Struct({
+        kind: Schema.Literal("entry"),
+        path: Schema.NonEmptyString,
+        next: Schema.optional(Schema.Struct({
+          path: Schema.NonEmptyString,
+          digest: ContentDigest,
+          executable: Schema.Boolean,
+          mode: Schema.Int,
+          objectKind: Schema.Literals(["regular", "directory", "symlink"]),
+          symlinkTo: Schema.optional(Schema.NonEmptyString),
+        }).check(Schema.makeFilter((entry) =>
+          (entry.objectKind === "symlink") !== (entry.symlinkTo !== undefined)
+            ? { path: ["symlinkTo"], issue: "only a symlink entry must name its target" }
+            : undefined
+        ))),
+      }),
+      Schema.Struct({
+        kind: Schema.Literal("root-mode"),
+        mode: Schema.Int,
+      }),
+    ])),
   }).check(Schema.makeFilter((record) =>
     record.kind === "skill" && record.policy !== "replace" && record.policy !== "replace-if-unmodified"
       ? { path: ["policy"], issue: "skill ownership requires replace or replace-if-unmodified" }
@@ -709,14 +727,8 @@ export const AppliedResourceRecordSchema = Schema.Union([
     policy: Schema.Literals(["merge", "replace", "replace-if-unmodified"]),
     ownedKeys: Schema.Array(Schema.NonEmptyString),
     configFormat: Schema.Literals(["toml", "json", "yaml"]),
-  }).annotate({ parseOptions: { onExcessProperty: "error" } }),
-  Schema.Struct({
-    ...appliedResourceFields,
-    ownership: Schema.Literal("QualifiedTool"),
-    kind: Schema.Literal("tool"),
-    policy: Schema.Literal("ensure"),
-    /** Exact qualified recipe prevents PATH discovery from impersonating it. */
-    installerRecipe: InstallerRecipeProvenance,
+    /** The keys held values resolved from the secret store; retirement withholds parser text too. */
+    holdsSecrets: Schema.optional(Schema.Boolean),
   }).annotate({ parseOptions: { onExcessProperty: "error" } }),
 ]);
 
@@ -734,8 +746,11 @@ export const createAppliedResourceRecord = (input: {
   readonly appliedAt: string;
   readonly desired: DesiredResource;
   readonly ownedFiles?: ReadonlyArray<AppliedDirectoryEntry> | undefined;
+  readonly pendingEntry?:
+    | { readonly kind: "entry"; readonly path: string; readonly next?: AppliedDirectoryEntry | undefined }
+    | { readonly kind: "root-mode"; readonly mode: number }
+    | undefined;
   readonly ownedKeys?: ReadonlyArray<string> | undefined;
-  readonly installerRecipe?: InstallerRecipeProvenanceType | undefined;
 }): AppliedResourceRecord | undefined => {
   const { desired, resource } = input;
   if (desired.kind !== resource.kind) {
@@ -762,17 +777,23 @@ export const createAppliedResourceRecord = (input: {
           mode: desired.mode,
         });
     case "directory":
-    case "skill":
-      return decodeAppliedResourceRecord({ ...common, ownership: "DirectoryEntries", mode: desired.mode, ownedFiles: input.ownedFiles });
-    case "config":
-      return decodeAppliedResourceRecord({ ...common, ownership: "ConfigKeys", ownedKeys: input.ownedKeys, configFormat: desired.format });
-    case "tool":
-      return input.installerRecipe === undefined ? undefined : decodeAppliedResourceRecord({
+    case "skill": {
+      const base = {
         ...common,
-        ownership: "QualifiedTool",
-        digest: input.installerRecipe.fingerprint,
-        installerRecipe: input.installerRecipe,
+        ownership: "DirectoryEntries" as const,
+        mode: desired.mode,
+        ownedFiles: input.ownedFiles,
+      };
+      return decodeAppliedResourceRecord(
+        input.pendingEntry === undefined ? base : { ...base, pendingEntry: input.pendingEntry },
+      );
+    }
+    case "config":
+      return decodeAppliedResourceRecord({
+        ...common, ownership: "ConfigKeys", ownedKeys: input.ownedKeys, configFormat: desired.format, holdsSecrets: desired.holdsSecrets,
       });
+    case "tool":
+      return undefined;
     case "credential":
       return undefined;
   }
@@ -874,17 +895,6 @@ export const findActionCycle = (
   return null;
 };
 
-/** Exit codes for the CLI, mapped from outcomes. */
-export const ExitCode = {
-  success: 0,
-  invalidInput: 2,
-  drift: 3,
-  humanAction: 4,
-  interrupted: 5,
-  operationalFailure: 1,
-} as const;
-export type ExitCode = (typeof ExitCode)[keyof typeof ExitCode];
-
 /** Agent policy schema re-exported for the profile authoring boundary. */
 export { AgentPolicy } from "./identity.ts";
 
@@ -935,6 +945,7 @@ export const PlanningLocalRevisionSchema = Schema.Struct({
         format: Schema.Literals(["toml", "json", "yaml"]),
         keys: Schema.Array(Schema.String),
         releases: Schema.optional(Schema.Array(Schema.String)),
+        holdsSecrets: Schema.optional(Schema.Boolean),
       }),
       Schema.Struct({
         kind: Schema.Literal("skill"),
@@ -949,7 +960,6 @@ export const PlanningLocalRevisionSchema = Schema.Struct({
         recipes: Schema.Array(ToolRecipeRef),
         loginRequired: Schema.Boolean,
         loginInstructions: Schema.optional(Schema.String),
-        qualification: Schema.optional(McpQualificationInput),
         agentInstall: Schema.optional(AgentInstallBounds),
       }),
       Schema.Struct({

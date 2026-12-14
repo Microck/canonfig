@@ -181,7 +181,7 @@ Copy an owner identifier from `owners`, not the example above. In the app, open 
 
 All files and encrypted input are checked before the recovery directory is created. An occupied destination is refused. Files start private; executable intent is retained. If publication fails, Canonfig removes the new recovery directory and any credentials created by that attempt.
 
-Snapshots containing Source identity or shared secrets also require `--recover-credentials`. Canonfig imports them into the recovery machine's native secure credential store under new references. It never replaces existing credentials or writes plaintext credential files. A locked or unavailable store fails with Human Action Required; unlock it and retry. Stop the old Source before putting its recovered identity into service. Offline recovery does not change the running Source or its existing credentials.
+Snapshots containing Source identity or shared secrets also require `--recover-credentials`. Canonfig imports them into the recovery machine's private local credential store under new references. Canonfig stores the values in files restricted to your account, outside the restored folder. It leaves existing credentials in place. If the store is unavailable, check its permissions and retry. Stop the old Source before putting its recovered identity into service. Offline recovery does not change the running Source or its existing credentials.
 
 On a Source or unenrolled machine, restore only the Canonical Folder by previewing first. An enrolled Follower receives that folder from its Source and must use offline recovery instead:
 

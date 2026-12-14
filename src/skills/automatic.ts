@@ -57,9 +57,9 @@ export async function automaticSkillUpdates(
   const selectedNames = selected.map((skill) => skill.name);
   let passes = 0;
   while (!options.signal?.aborted) {
-    const checks = options.apply
-      ? await run.update(location, selectedNames, skillUpdateOperations, (config) => assertAutomaticSelection(config.skills, selected))
-      : await run.check(location, selectedNames);
+    const checks = await (options.apply
+      ? run.update(location, selectedNames, skillUpdateOperations, (config) => assertAutomaticSelection(config.skills, selected))
+      : run.check(location, selectedNames));
     options.onPass(checks, ++passes);
     // Preview is always one read-only pass, even without --once.
     if (!options.apply || options.once) return passes;

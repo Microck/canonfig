@@ -43,13 +43,34 @@ to date without a resident follower daemon.
 requires Node.js 24.15+ or 26+ and npm. install the same release on the source and every follower:
 
 ```sh
-npm install --global @microck/canonfig@7.2.0
+npm install --global @microck/canonfig@8.1.0
 canonfig --version
 canonfig doctor --no-input
 ```
 
-check the `credentials` result before continuing. canonfig uses Secret Service
-on linux, Keychain on macos, and Credential Manager on windows.
+check the `credentials` result before continuing. canonfig stores credentials
+in private owner-only files outside `~/.canonfig/` (`$XDG_DATA_HOME/canonfig/credentials`
+on linux, `~/Library/Application Support/canonfig/credentials` on macos, and
+`%LOCALAPPDATA%\canonfig\credentials` on windows).
+
+## set up with an agent
+
+paste this into Claude Code, Codex, or any agent that runs shell commands:
+
+```text
+Set up Canonfig on this computer.
+1. Install it: npm install --global @microck/canonfig@latest
+2. Install its agent skills: npx skills add https://github.com/Microck/canonfig.git --skill '*' --global --yes
+3. Follow the skill named setup-canonfig. If new skills only load after a restart, read ~/.agents/skills/setup-canonfig/SKILL.md.
+```
+
+the setup skill inspects first, explains what will change, and waits for your
+approval before writing. it defaults to sharing skills, MCP servers, and global
+instructions across harnesses on one computer, or routes to Source/Follower
+setup for multiple machines. after setup, use the
+[operate](skills/operate-canonfig/SKILL.md) skill for edits, syncs, and
+recovery, or the [debug](skills/debug-canonfig/SKILL.md) skill to triage
+cross-machine issues into local fixes vs Canonfig bugs.
 
 ## browser interface
 
@@ -68,16 +89,16 @@ single-use URL yourself. stop it with Ctrl-C.
 
 on a Source, author the profile, choose harnesses and groups, validate and publish
 revisions, manage secrets, export the profile, and invite followers. on a Follower,
-inspect and apply sync plans, recover or abandon interrupted runs, edit allowed
-local items and overlays, manage harness exclusions, restore backups, refresh
-secrets, and set the schedule. both roles show real status and settings.
+inspect and apply sync plans, edit local items, manage harness exclusions,
+restore backups, refresh secrets, and set the schedule. click any machine on the
+machines map to zoom into its harness patchboard and review held local edits in a
+docked diff inspector. both roles show real status and settings.
 errors keep the CLI's diagnostics. map names and appearance stay in this browser.
 the Source card on a Follower shows "Source" and its endpoint because enrollment
 does not store the Source machine's name.
 
-self-update status, checks, enable, disable and apply are available on the
-Version page in Settings. stop other Canonfig processes before updating; after
-activation, restart with `canonfig ui`. unenrollment leaves applied files,
+update status, checks, and apply are available on the Version page in Settings.
+after activation, restart with `canonfig ui`. unenrollment leaves applied files,
 the native schedule and tunnel configuration in place, as the CLI does.
 
 the [interactive demo](https://canonfig.micr.dev/demo/) and images below use made-up
@@ -101,12 +122,13 @@ start with the [first sync tutorial](https://canonfig.micr.dev/docs/tutorials/fi
 it covers setup, the folder, the source service, the pinned connection, and
 follower enrollment.
 
-on the source, setup detects your harnesses, offers to import what they
-already hold, and scaffolds `~/.canonfig/`:
+on the source, setup detects your harnesses and scaffolds `~/.canonfig/`.
+the plan lists content available for one-time import. add
+`--import <harness|item-id>` or `--import-all` to the planning command to include
+that content.
 
 ```sh
 canonfig setup plan --role source
-canonfig setup approve --approver "$USER"
 canonfig setup apply
 ```
 
@@ -169,12 +191,18 @@ see [restore from a backup](https://canonfig.micr.dev/docs/how-to/restore-from-a
 export writes the folder (plus `local/`) to one private `.tar.gz` with a
 `manifest.json` of every file's size, sha-256 and mode, signed with the source
 key when you export on the source. state, backups and credentials never go in.
-import checks the signature and every checksum and writes the folder back as a
-journaled run on a machine that isn't an enrolled follower. `--expect-key`
-refuses anything your source didn't sign.
+import verifies any signature and every checksum, then writes the folder in a
+journaled run. `--expect-key` requires a signature from the key you specify.
 
 ```sh
 canonfig export --output ~/canonfig-setup.tar.gz
+```
+
+transfer the archive to a destination machine that isn't an enrolled follower.
+if it already has folder entries the archive would replace, preview and apply
+with `--replace`.
+
+```sh
 canonfig import ~/canonfig-setup.tar.gz --dry-run
 canonfig import ~/canonfig-setup.tar.gz
 ```
@@ -213,12 +241,12 @@ canonfig skills update --apply
 local edits block an update rather than being discarded. see
 [tracking, local edits and recovery](docs/skill-updates.md).
 
-## self-updates
+## updates
 
-opt-in `canonfig self-update` installs stable releases for user-owned global npm
-installs. manual updates stay in the current major; automatic updates take
-current-line patches or newer majors, never an in-major minor. read
-[setup, automation and recovery](docs/self-update.md) before enabling it.
+`canonfig update` installs stable same-major releases for user-owned global npm
+installs, and `canonfig source update --apply` rolls out the Source's release to
+enrolled followers on their next sync. read
+[updates and fleet rollouts](docs/self-update.md) for details.
 
 ## what gets applied
 
@@ -247,9 +275,11 @@ see [security and credentials](https://canonfig.micr.dev/docs/reference/security
 
 ## agent skills
 
-let an AI agent install, set up or operate canonfig for you with the
-[install](skills/install-canonfig/SKILL.md), [setup](skills/setup-canonfig/SKILL.md)
-and [operate](skills/operate-canonfig/SKILL.md) skills.
+the [setup](skills/setup-canonfig/SKILL.md),
+[operate](skills/operate-canonfig/SKILL.md), and
+[debug](skills/debug-canonfig/SKILL.md) skills let an AI agent set up, operate,
+or debug canonfig for you. see [set up with an agent](#set-up-with-an-agent) to
+install them.
 
 ## development
 

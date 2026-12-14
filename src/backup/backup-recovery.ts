@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { Effect, Exit, Redacted, Schema } from "effect";
 import { CredentialReference } from "../domain/brand.ts";
+import { SecretManifestSchema } from "../secrets/secret-store.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { ArchiveFile } from "../projection/archive.ts";
-import { SecretNameSchema } from "../secrets/secret-store.ts";
 import { stateFormatVersion } from "../state/state-schema.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { BackupError, backupWork, missingBackupFile } from "./backup-config.ts";
@@ -15,11 +15,9 @@ import { BackupIoError, readBackupMetadata } from "./backup-io.ts";
 import type { BackupPolicy } from "./backup.types.ts";
 
 const Credential = Schema.Struct({ reference: CredentialReference, value: Schema.String });
-const SecretEntry = Schema.Struct({ name: SecretNameSchema, reference: CredentialReference, origin: Schema.Literals(["local", "source"]) });
-const SecretManifest = Schema.Struct({ schemaVersion: Schema.Literal(1), secrets: Schema.Array(SecretEntry), retiredReferences: Schema.Array(CredentialReference) });
 const Recovery = Schema.Struct({
   version: Schema.Literal(1), stateFormat: Schema.Literal(stateFormatVersion),
-  source: Schema.Boolean, credentials: Schema.Array(Credential), secrets: Schema.optional(SecretManifest),
+  source: Schema.Boolean, credentials: Schema.Array(Credential), secrets: Schema.optional(SecretManifestSchema),
 });
 export type Recovery = typeof Recovery.Type;
 const SourceReferences = Schema.Struct({ signing_key_reference: CredentialReference, tls_key_reference: CredentialReference, tls_certificate_reference: CredentialReference });
@@ -72,12 +70,12 @@ export const captureRecovery = (input: { readonly policy: BackupPolicy; readonly
         await lstat(join(input.folder, "secrets-transaction.json"));
         throw new BackupIoError("BACKUP_CONFLICT", "A shared-secret transaction needs recovery before it can be backed up. Run canonfig secrets list first.");
       } catch (cause) { if (!missingBackupFile(cause)) throw cause; }
-      try { return await readBackupMetadata(join(input.folder, "secrets.json"), SecretManifest); }
+      try { return await readBackupMetadata(join(input.folder, "secrets.json"), SecretManifestSchema); }
       catch (cause) { if (missingBackupFile(cause)) return { schemaVersion: 1 as const, secrets: [], retiredReferences: [] }; throw cause; }
     });
     const credentials = yield* Effect.forEach(secrets.secrets, secret => machine.loadCredential({ reference: secret.reference }).pipe(
       Effect.map(value => ({ reference: secret.reference, value: Redacted.value(value) })),
-      Effect.mapError(() => new BackupError({ code: "BACKUP_CREDENTIAL_REQUIRED", message: "A selected shared secret could not be read. Unlock the local credential store before backing up." })),
+      Effect.mapError(() => new BackupError({ code: "BACKUP_CREDENTIAL_REQUIRED", message: "A selected shared secret could not be read. Check access to the private credential store before backing up." })),
     ));
     return { secrets: { ...secrets, retiredReferences: [] }, credentials };
   });
@@ -86,7 +84,7 @@ export const captureRecovery = (input: { readonly policy: BackupPolicy; readonly
     : undefined;
   const credentials = yield* Effect.forEach(references, reference => machine.loadCredential({ reference }).pipe(
     Effect.map(value => ({ reference, value: Redacted.value(value) })),
-    Effect.mapError(() => new BackupError({ code: "BACKUP_CREDENTIAL_REQUIRED", message: "A Source identity credential could not be read. Unlock the local credential store before backing up." })),
+    Effect.mapError(() => new BackupError({ code: "BACKUP_CREDENTIAL_REQUIRED", message: "A Source identity credential could not be read. Check access to the private credential store before backing up." })),
   ));
   const recovery: Recovery = { version: 1, stateFormat: stateFormatVersion, source: input.policy.sourceIdentity,
     credentials: [...credentials, ...shared?.credentials ?? []], secrets: shared?.secrets };
@@ -110,23 +108,23 @@ export const readRecovery = async (content: AsyncIterable<Uint8Array>): Promise<
   return Schema.decodeUnknownSync(Recovery)(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))));
 };
 
-/** Own only newly generated native references; rollback and drills remove them, never an existing credential. */
+/** Own only newly generated references; rollback and drills remove them, never an existing credential. */
 export const withRecoveryCredentials = <A, E, R>(
   input: { readonly recovery: Recovery | undefined; readonly recoverCredentials: boolean; readonly keep: boolean },
   use: (references: ReadonlyMap<string, CredentialReference>) => Effect.Effect<A, E, R>,
 ) => Effect.gen(function*() {
   const recovery = input.recovery;
   if (recovery === undefined) return yield* use(new Map());
-  if (!input.recoverCredentials) return yield* new BackupError({ code: "BACKUP_INVALID", message: "This snapshot contains recovery credentials. Use --recover-credentials to import them into the native secure store." });
+  if (!input.recoverCredentials) return yield* new BackupError({ code: "BACKUP_INVALID", message: "This snapshot contains recovery credentials. Use --recover-credentials to import them into the private local credential store." });
   const machine = yield* MachineState;
-  const unavailable = () => new BackupError({ code: "BACKUP_CREDENTIAL_REQUIRED", message: "Recovery requires an unlocked native secure credential store. Unlock or configure it, then run restore again; no credentials were written to files." });
+  const unavailable = () => new BackupError({ code: "BACKUP_CREDENTIAL_REQUIRED", message: "Recovery requires a writable private credential store. Check its permissions and try again." });
   const capability = yield* machine.credentialCapability().pipe(Effect.mapError(unavailable));
-  if (capability.kind !== "secure-noninteractive") return yield* unavailable();
+  if (capability.kind !== "local-file") return yield* unavailable();
   if (new Set(recovery.credentials.map(credential => credential.reference)).size !== recovery.credentials.length) {
     return yield* new BackupError({ code: "BACKUP_VERIFY_FAILED", message: "Recovery contains a duplicate credential reference" });
   }
-  // The whole sequence is uninterruptible. Each native store is bounded by its own command timeout, and an
-  // interrupted store or restore could still finish after cleanup: a keyring write applied after removeCredential
+  // The whole sequence is uninterruptible. An
+  // interrupted store or restore could still finish after cleanup: a write applied after removeCredential
   // leaves an unreported credential, and files published after it point at nothing.
   return yield* Effect.uninterruptible(Effect.gen(function*() {
     const created: Array<CredentialReference> = [];
@@ -134,8 +132,6 @@ export const withRecoveryCredentials = <A, E, R>(
     const references = new Map<string, CredentialReference>();
     const outcome = yield* Effect.exit(Effect.gen(function*() {
       for (const credential of recovery.credentials) {
-        // beforeStore runs on stores that name the reference first (Secret Service); the macOS and Windows command
-        // stores only return it, so the returned reference is tracked too.
         const reference = yield* machine.storeCredential({ name: `canonfig-recovery-${randomUUID()}`, value: Redacted.make(credential.value),
           beforeStore: reference => Effect.sync(() => track(reference)),
         }).pipe(Effect.mapError(unavailable));
@@ -146,14 +142,14 @@ export const withRecoveryCredentials = <A, E, R>(
     }));
     if (!input.keep || Exit.isFailure(outcome)) {
       const removed = yield* Effect.forEach(created, reference => Effect.exit(machine.removeCredential(reference)));
-      if (removed.some(Exit.isFailure)) return yield* new BackupError({ code: "BACKUP_CREDENTIAL_REQUIRED", message: `Recovery could not remove its new native credentials. Unlock the secure store and remove these references before trying again: ${created.join(", ")}` });
+      if (removed.some(Exit.isFailure)) return yield* new BackupError({ code: "BACKUP_CREDENTIAL_REQUIRED", message: `Recovery could not remove its new credentials. Check the private store permissions and remove these references before trying again: ${created.join(", ")}` });
     }
     if (Exit.isFailure(outcome)) return yield* Effect.failCause(outcome.cause);
     return outcome.value;
   }));
 });
 
-/** Publish only remapped native references alongside the recovered Source state and secret manifest. */
+/** Publish only remapped references alongside the recovered Source state and secret manifest. */
 export const restoreRecovery = async (input: {
   readonly extracted: string; readonly home: string; readonly recovery: Recovery | undefined;
   readonly references: ReadonlyMap<string, CredentialReference>;

@@ -1,6 +1,6 @@
 import { join } from "node:path";
 
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { InstallDestinationHint, MachinePlatform } from "../machine/machine-state.types.ts";
@@ -18,7 +18,8 @@ import { listSnapshots } from "./takeover.ts";
  * Installed means one of the adapter's executables resolves through the same
  * search a tool verifier uses (Canonfig's install destinations, including the
  * npm folder of the Node running Canonfig, ~/.local/bin, then PATH), without
- * running it. A scheduled run has a narrower PATH than a shell, so it can see
+ * running it. T3 also installs Antigravity in a private versioned directory.
+ * A scheduled run has a narrower PATH than a shell, so it can see
  * fewer harnesses than setup did; projection holds such a harness instead of
  * retiring it (`plan.ts`). A config root alone is only
  * evidence: `~/.gemini` is shared by the Antigravity CLI, App and IDE.
@@ -79,6 +80,23 @@ const findExecutable = (name: string, methods: ReadonlyArray<InstallDestinationH
     );
   });
 
+const activeRelease = Schema.fromJsonString(Schema.Struct({
+  releaseId: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+}));
+
+const findT3Antigravity = (context: RootContext) =>
+  Effect.gen(function*() {
+    const machine = yield* MachineState;
+    const platform = { linux: "linux", macos: "darwin", windows: "win32" }[context.platform];
+    const root = context.join(context.home, ".t3", "tools", "antigravity-acp", `${platform}-${process.arch}`);
+    const path = yield* machine.normalizePath({ path: context.join(root, "active.json") });
+    const bytes = yield* machine.readFile({ path, maximumBytes: 4096 });
+    const active = yield* Schema.decodeUnknownEffect(activeRelease)(new TextDecoder().decode(bytes));
+    const directory = yield* machine.normalizePath({ path: context.join(root, "versions", active.releaseId) });
+    const executable = yield* machine.findExecutable({ name: "agy", searchPath: [directory] });
+    return executable.path.absolute;
+  }).pipe(Effect.catch(() => Effect.succeed(undefined)));
+
 const detectOne = (adapter: HarnessAdapter, context: RootContext, folder: string) =>
   Effect.gen(function*() {
     const methods = DETECTION_METHODS[context.platform].map((method) => ({ method }));
@@ -93,6 +111,10 @@ const detectOne = (adapter: HarnessAdapter, context: RootContext, folder: string
       if (executable !== undefined) {
         return { harness: adapter.descriptor.id, installed: true, executable, root, rootExists };
       }
+    }
+    if (adapter.descriptor.id === "antigravity") {
+      const executable = yield* findT3Antigravity(context);
+      if (executable !== undefined) return { harness: adapter.descriptor.id, installed: true, executable, root, rootExists };
     }
     return { harness: adapter.descriptor.id, installed: false, root, rootExists };
   });

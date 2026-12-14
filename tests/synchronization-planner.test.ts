@@ -46,6 +46,25 @@ const blobB = decode(BlobId)("e".repeat(64));
 const follower = decode(FollowerId)("follower-1");
 
 describe("observed resource state schema", () => {
+  it("requires final object kind for present paths, including directory members", () => {
+    const isObservation = Schema.is(ObservedResourceStateSchema);
+    const regular = { state: "present", digest: digestA, executable: false };
+    const directory = { state: "directory", mode: 0o700, files: [] };
+    expect(isObservation(regular)).toBe(false);
+    expect(isObservation({ ...regular, objectKind: "regular" })).toBe(true);
+    expect(isObservation(directory)).toBe(false);
+    expect(isObservation({ ...directory, objectKind: "symlink" })).toBe(false);
+    expect(isObservation({
+      ...directory, objectKind: "directory", files: [{ path: "file", digest: digestA }],
+    })).toBe(false);
+    expect(isObservation({
+      ...directory, objectKind: "directory", files: [{ path: "file", digest: digestA, objectKind: "regular" }],
+    })).toBe(true);
+    expect(isObservation({ state: "tool", installedVersion: "1.2.3" })).toBe(true);
+    expect(isObservation({ state: "credential" })).toBe(true);
+    expect(isObservation({ state: "unverifiable", reason: "unreadable target" })).toBe(true);
+  });
+
   it("preserves exact regular-file modes", () => {
     expect(decode(ObservedResourceStateSchema)({
       state: "present",
@@ -292,7 +311,7 @@ describe("resource and Apply Policy coverage", () => {
   it("produces an explicit no-op when desired state is already present", () => {
     const plan = runPlan(plannerInput(
       [resource("file", "file", "replace")],
-      { observed: [{ state: "present", digest: digestA, executable: false }] },
+      { observed: [{ state: "present", objectKind: "regular", digest: digestA, executable: false }] },
     ));
     expect(plan.actions[0]?.detail).toEqual({ kind: "no-op" });
   });
@@ -335,6 +354,7 @@ describe("resource and Apply Policy coverage", () => {
       desired: [desired],
       observed: [{
         state: "directory",
+        objectKind: "directory",
         mode: 0o700,
         files: [{ path: "new.txt", state: "absent" }],
       }],
@@ -355,6 +375,7 @@ describe("resource and Apply Policy coverage", () => {
       desired: [{ kind: "directory", mode: 0o700, directories: [], files: [] }],
       observed: [{
         state: "directory",
+        objectKind: "directory",
         mode: 0o700,
         files: [{ path: "owned.txt", state: "absent" }],
       }],
@@ -404,7 +425,7 @@ describe("resource and Apply Policy coverage", () => {
         desired: [{ kind, mode: 0o700,
           directories: [{ path: "d", mode: 0o700 }],
           files: [{ path: "d/f", digest: digestA }, { path: "e/g", digest: digestA }] }],
-        observed: [{ state: "directory", files: [
+        observed: [{ state: "directory", objectKind: "directory", mode: 0o700, files: [
           { path: "d", digest: digestB, objectKind: "symlink", symlinkTo: "../outside-d" },
           { path: "e", digest: digestB, objectKind: "regular" },
         ] }],
@@ -446,11 +467,14 @@ describe("resource and Apply Policy coverage", () => {
         desired: [{
           kind,
           digest: digestA,
+          mode: 0o700,
           directories: [],
           files: [{ path: "references/nested/keep.md", digest: digestA }],
         }],
         observed: [{
           state: "directory",
+          objectKind: "directory",
+          mode: 0o700,
           files: [
             { path: "references", digest: sha256Hex("canonfig:directory"), objectKind: "directory" },
             { path: "references/nested", digest: sha256Hex("canonfig:directory"), objectKind: "directory" },
@@ -474,6 +498,8 @@ describe("resource and Apply Policy coverage", () => {
             resource: subject.id,
             observed: {
               state: "directory",
+              objectKind: "directory",
+              mode: 0o700,
               files: [
                 { path: "references", digest: sha256Hex("canonfig:directory"), objectKind: "directory" },
                 { path: "references/nested", digest: sha256Hex("canonfig:directory"), objectKind: "directory" },
@@ -505,6 +531,7 @@ describe("resource and Apply Policy coverage", () => {
       desired: [desired],
       observed: [{
         state: "directory",
+        objectKind: "directory",
         mode: 0o700,
         files: [{
           path: "link",
@@ -536,6 +563,7 @@ describe("resource and Apply Policy coverage", () => {
       desired: [desired],
       observed: [{
         state: "directory",
+        objectKind: "directory",
         mode: desired.mode,
         files: [{
           path: "settings.json",
@@ -556,6 +584,7 @@ describe("resource and Apply Policy coverage", () => {
       desired: [desired],
       observed: [{
         state: "directory",
+        objectKind: "directory",
         mode: 0o700,
         files: [{
           path: "settings.json",
@@ -620,6 +649,7 @@ describe("resource and Apply Policy coverage", () => {
       desired: [desired],
       observed: [{
         state: "present",
+        objectKind: "regular",
         digest: digestA,
         executable: observedExecutable,
         mode: observedExecutable ? 0o700 : 0o600,
@@ -821,6 +851,50 @@ describe("resource and Apply Policy coverage", () => {
     },
   );
 
+  describe("an owned directory that lost some of its items", () => {
+    // Two skills Canonfig wrote into one harness skills directory; "two" holds two files.
+    const entry = (path: string, digest: typeof digestA) => ({ path, digest, executable: false, mode: 0o600 });
+    const ownedFiles = [entry("one/SKILL.md", digestA), entry("two/SKILL.md", digestB), entry("two/README.md", digestC)]
+      .map((file) => ({ ...file, objectKind: "regular" as const }));
+    const planWith = (present: ReadonlyArray<{ readonly path: string; readonly digest: typeof digestA }>, mode = 0o700, directories: ReadonlyArray<string> = []) => {
+      const subject = resource("skills", "directory", "replace-if-unmodified");
+      return runPlan(plannerInput([subject], {
+        desired: [{ kind: "directory", mode: 0o700, directories: [], files: ownedFiles.map(({ objectKind: _kind, ...file }) => file) }],
+        observed: [{
+          state: "directory", mode, objectKind: "directory",
+          files: [
+            ...["one", ...directories].map((path) => ({ path, digest: digestC, executable: true, mode: 0o700, objectKind: "directory" as const })),
+            ...present.map((file) => ({ ...entry(file.path, file.digest), objectKind: "regular" as const })),
+          ],
+        }],
+        applied: [{
+          resource: subject.id, revision: "previous", digest: directoryEntriesDigest(ownedFiles), appliedAt: "2026-08-15T00:00:00Z",
+          ownership: "DirectoryEntries", kind: "directory", policy: "replace-if-unmodified", target: subject.target, mode: 0o700, ownedFiles,
+        }],
+      }));
+    };
+
+    it("puts a whole missing item back when everything still there is unchanged", () => {
+      const plan = planWith([{ path: "one/SKILL.md", digest: digestA }]);
+      expect(plan.actions.map((action) => action.kind)).toEqual(["mirror-directory"]);
+      expect(plan.actions[0]?.detail).toMatchObject({ kind: "mirror-directory", adds: ["two/README.md", "two/SKILL.md"], removes: [] });
+    });
+
+    it.each([
+      ["an edited owned entry", [{ path: "one/SKILL.md", digest: digestC }], 0o700],
+      ["an added entry", [{ path: "one/SKILL.md", digest: digestA }, { path: "one/notes.md", digest: digestC }], 0o700],
+      ["a file missing from an item still there", [{ path: "one/SKILL.md", digest: digestA }, { path: "two/SKILL.md", digest: digestB }], 0o700],
+      ["a changed root mode", [{ path: "one/SKILL.md", digest: digestA }], 0o755],
+    ] as const)("still reports Follower Drift for %s", (_name, present, mode) => {
+      expect(planWith(present, mode).actions.map((action) => action.kind)).toEqual(["drift-conflict"]);
+    });
+
+    it("still reports Follower Drift when an item is reduced to its empty directory", () => {
+      expect(planWith([{ path: "one/SKILL.md", digest: digestA }], 0o700, ["two"]).actions.map((action) => action.kind))
+        .toEqual(["drift-conflict"]);
+    });
+  });
+
   it.each([
     ["file", "file"],
     ["skill", "skill"],
@@ -867,7 +941,7 @@ describe("resource and Apply Policy coverage", () => {
     };
     const plan = runPlan(plannerInput([subject], {
       desired: [desired],
-      observed: [{ state: "directory", mode: 0o700, files: [] }],
+      observed: [{ state: "directory", objectKind: "directory", mode: 0o700, files: [] }],
       applied: [{
         resource: subject.id,
         revision: "previous",
@@ -931,8 +1005,8 @@ describe("resource and Apply Policy coverage", () => {
       files: [{ path: "kept.txt", digest: digestA, executable: false, mode: 0o600 }],
     };
     const previouslyOwned = [
-      { path: "kept.txt", digest: digestA, executable: false, mode: 0o600 },
-      { path: "removed.txt", digest: digestB, executable: false, mode: 0o600 },
+      { path: "kept.txt", digest: digestA, executable: false, mode: 0o600, objectKind: "regular" as const },
+      { path: "removed.txt", digest: digestB, executable: false, mode: 0o600, objectKind: "regular" as const },
     ];
     const previousDigest = decode(ContentDigest)(sha256Hex(
       previouslyOwned
@@ -941,7 +1015,7 @@ describe("resource and Apply Policy coverage", () => {
     ));
     const input = plannerInput([subject], {
       desired: [desired],
-      observed: [{ state: "directory", mode: 0o700, files: previouslyOwned }],
+      observed: [{ state: "directory", objectKind: "directory", mode: 0o700, files: previouslyOwned }],
       applied: [{
         resource: subject.id,
         revision: "revision-previous",
@@ -992,17 +1066,19 @@ describe("resource and Apply Policy coverage", () => {
         digest: digestA,
         executable: false,
         mode: 0o600,
+        objectKind: "regular" as const,
       },
       {
         path: "locked/obsolete.txt",
         digest: digestB,
         executable: false,
         mode: 0o600,
+        objectKind: "regular" as const,
       },
     ];
     const input = plannerInput([subject], {
       desired: [desired],
-      observed: [{ state: "directory", mode: 0o700, files: previouslyOwned }],
+      observed: [{ state: "directory", objectKind: "directory", mode: 0o700, files: previouslyOwned }],
       applied: [{
         resource: subject.id,
         revision: "revision-previous",
@@ -1043,7 +1119,7 @@ describe("resource and Apply Policy coverage", () => {
     };
     const input = plannerInput([subject], {
       desired: [desired],
-      observed: [{ state: "directory", mode: 0o700, files: [blockingFile] }],
+      observed: [{ state: "directory", objectKind: "directory", mode: 0o700, files: [blockingFile] }],
       applied: [{
         resource: subject.id,
         revision: "revision-previous",
@@ -1071,14 +1147,14 @@ describe("resource and Apply Policy coverage", () => {
       files: [{ path: "kept.txt", digest: digestA, executable: false, mode: 0o600 }],
     };
     const observed = [
-      { path: "kept.txt", digest: digestA, executable: false, mode: 0o600 },
-      { path: "clean.txt", digest: digestB, executable: false, mode: 0o600 },
-      { path: "modified.txt", digest: digestC, executable: false, mode: 0o600 },
-      { path: "unowned.txt", digest: digestC, executable: false, mode: 0o600 },
+      { path: "kept.txt", digest: digestA, executable: false, mode: 0o600, objectKind: "regular" as const },
+      { path: "clean.txt", digest: digestB, executable: false, mode: 0o600, objectKind: "regular" as const },
+      { path: "modified.txt", digest: digestC, executable: false, mode: 0o600, objectKind: "regular" as const },
+      { path: "unowned.txt", digest: digestC, executable: false, mode: 0o600, objectKind: "regular" as const },
     ];
     const input = plannerInput([subject], {
       desired: [desired],
-      observed: [{ state: "directory", mode: 0o700, files: observed }],
+      observed: [{ state: "directory", objectKind: "directory", mode: 0o700, files: observed }],
       applied: [{
         resource: subject.id,
         revision: "revision-previous",
@@ -1110,7 +1186,6 @@ describe("transfer and apply separation", () => {
     ];
     const plan = runPlan(plannerInput(resources));
     expect(plan.requiredBlobs).toEqual([blobA, blobB]);
-    expect(plan.actions.filter((action) => action.kind === "transfer-blob")).toHaveLength(2);
     expect(plan.actions.filter((action) => action.kind === "write-file")).toHaveLength(2);
   });
 
@@ -1124,6 +1199,7 @@ describe("transfer and apply separation", () => {
       desired: [desired],
       observed: [{
         state: "present",
+        objectKind: "regular",
         digest: digestB,
         executable: false,
       }],
@@ -1169,10 +1245,9 @@ describe("transfer and apply separation", () => {
       },
     }));
 
-    // The shared blob transfers once and both files are written from it, which
-    // is the point of addressing a blob by its content.
+    // Both files share one required blob and write directly from the revision bundle.
+    expect(planned.requiredBlobs).toEqual([blobA]);
     expect(planned.actions.map((action) => `${action.resource}:${action.kind}`)).toEqual([
-      "a-file:transfer-blob",
       "a-file:write-file",
       "c-file:write-file",
     ]);
@@ -1201,7 +1276,7 @@ describe("transfer and apply separation", () => {
     const plan = runPlan(plannerInput(
       [subject],
       {
-        observed: [{ state: "present", digest: digestA, executable: false }],
+        observed: [{ state: "present", objectKind: "regular", digest: digestA, executable: false }],
         availableBlobs: [blobA],
       },
     ));
@@ -1209,17 +1284,14 @@ describe("transfer and apply separation", () => {
     expect(plan.actions.map((action) => action.kind)).toEqual(["no-op"]);
   });
 
-  it("still transfers a missing blob when apply is a no-op", () => {
+  it("lists a missing blob in requiredBlobs even when apply is a no-op", () => {
     const subject = resource("file", "file", "replace", [], [blobA]);
     const plan = runPlan(plannerInput(
       [subject],
-      { observed: [{ state: "present", digest: digestA, executable: false }] },
+      { observed: [{ state: "present", objectKind: "regular", digest: digestA, executable: false }] },
     ));
-    expect(plan.actions.map((action) => action.kind)).toEqual([
-      "transfer-blob",
-      "no-op",
-    ]);
-    expect(plan.actions[1]?.before).toEqual([`transfer:${blobA}`]);
+    expect(plan.requiredBlobs).toEqual([blobA]);
+    expect(plan.actions.map((action) => action.kind)).toEqual(["no-op"]);
   });
 
   it.each([
@@ -1273,7 +1345,7 @@ describe("transfer and apply separation", () => {
     };
     const linuxInput = plannerInput([subject], { desired: [desired] });
     expect(runPlan(linuxInput).actions.map((action) => action.kind))
-      .toEqual(["transfer-blob", "mirror-directory"]);
+      .toEqual(["mirror-directory"]);
     const windowsInput = {
       ...linuxInput,
       observedState: { ...linuxInput.observedState, platform: "windows" as const },
@@ -1530,6 +1602,26 @@ describe("stable planning and bounded resolution", () => {
     });
   });
 
+  it("leaves an absent tool alone on a platform none of its recipes target", () => {
+    const subject: PublishedResource = { ...resource("unix-only", "tool", "ensure"), target: "unix-only" };
+    const desired = {
+      kind: "tool" as const,
+      toolId: "unix-only",
+      recipes: [{ platform: "linux" as const, method: "npm" as const, package: "unix-only", version: "1.0.0" }],
+      loginRequired: false,
+    };
+    const onWindows = (observed: ObservedResourceState) => {
+      const input = plannerInput([subject], { desired: [desired], observed: [observed] });
+      return runPlan({ ...input, observedState: { ...input.observedState, platform: "windows" } });
+    };
+
+    expect(onWindows({ state: "absent" }).actions).toEqual([]);
+    // Present tools are still checked, and the recipe platform still installs.
+    expect(onWindows({ state: "tool" }).actions.map((action) => action.kind)).toEqual(["no-op"]);
+    expect(runPlan(plannerInput([subject], { desired: [desired], observed: [{ state: "absent" }] }))
+      .actions.map((action) => action.kind)).toEqual(["install-tool"]);
+  });
+
   it("creates a stable bounded Agent Task only when deterministic installation is unavailable", () => {
     const subject = resource("tool", "tool", "ensure");
     const input = plannerInput(
@@ -1627,28 +1719,24 @@ describe("stable planning and bounded resolution", () => {
     const subject = resource("tool", "tool", "ensure");
     const desired: DesiredResource = {
       kind: "tool", toolId: "tool", loginRequired: false,
-      recipes: [{ platform: "macos", method: "binary", package: "tool", version: "1.0.0", architecture: "arm64", entrypoint: "tool", source: "https://example.com/tool", integrity: `sha256-${Buffer.alloc(32).toString("base64")}` }],
+      // Same platform, other architecture: a platform no recipe names is not this follower's tool at all.
+      recipes: [{ platform: "linux", method: "binary", package: "tool", version: "1.0.0", architecture: process.arch === "arm64" ? "x64" : "arm64", entrypoint: "tool", source: "https://example.com/tool", integrity: `sha256-${Buffer.alloc(32).toString("base64")}` }],
     };
     const planFor = (observed: ObservedResourceState) =>
       runPlan(plannerInput([subject], { desired: [desired], observed: [observed] }));
-    expect(planFor({ state: "present", digest: sha256Hex("tool"), executable: true }).actions.map((action) => action.kind)).toEqual(["no-op"]);
+    expect(planFor({ state: "tool" }).actions.map((action) => action.kind)).toEqual(["no-op"]);
     expect(planFor({ state: "absent" }).actions.map((action) => action.kind)).toEqual(["human-action"]);
   });
 
-  it("reinstalls a present tool whose installer reports a version other than the pin", () => {
+  it("reinstalls a present tool whose installer reports a version other than an exact pin", () => {
     const subject = resource("isort", "tool", "ensure");
     const desired: DesiredResource = {
       kind: "tool",
       toolId: "isort",
-      recipes: [{ platform: "linux", method: "uv", package: "isort", version: "5.13.2" }],
+      recipes: [{ platform: "linux", method: "uv", package: "isort", version: "5.13.2", versionPolicy: "exact" }],
       loginRequired: false,
     };
-    const present = (installedVersion?: string): ObservedResourceState => ({
-      state: "present",
-      digest: sha256Hex("isort"),
-      executable: true,
-      installedVersion,
-    });
+    const present = (installedVersion?: string): ObservedResourceState => ({ state: "tool", installedVersion });
     const planFor = (observed: ObservedResourceState) =>
       runPlan(plannerInput([subject], { desired: [desired], observed: [observed] }));
 
@@ -1671,6 +1759,88 @@ describe("stable planning and bounded resolution", () => {
       observed: [present("6.0.0rc1")],
     }));
     expect(prerelease.actions.map((action) => action.kind)).toEqual(["no-op"]);
+  });
+
+  describe("tool version policy", () => {
+    const subject = resource("codex", "tool", "ensure");
+    const codex = (versionPolicy?: "at-least" | "exact"): DesiredResource => ({
+      kind: "tool",
+      toolId: "codex",
+      recipes: [{
+        platform: "linux",
+        method: "npm",
+        package: "@openai/codex",
+        version: "0.167.1",
+        versionPolicy,
+      }],
+      loginRequired: false,
+    });
+    const planFor = (desired: DesiredResource, observed: ObservedResourceState) =>
+      runPlan(plannerInput([subject], { desired: [desired], observed: [observed] }));
+    // toEqual ignores an undefined `replaces`, so a fresh install compares without one.
+    const install = (replaces?: string) => ({
+      kind: "install-tool",
+      toolId: "codex",
+      method: "npm",
+      package: "@openai/codex",
+      version: "0.167.1",
+      replaces,
+    });
+
+    it.each([undefined, "at-least"] as const)("keeps a newer installed version and says so (versionPolicy %s)", (versionPolicy) => {
+      const plan = planFor(codex(versionPolicy), { state: "tool", installedVersion: "0.172.0" });
+      const notice = 'Keeps @openai/codex 0.172.0, which is newer than the pinned 0.167.1 (versionPolicy "at-least"). Set versionPolicy to "exact" to install 0.167.1 instead.';
+      expect(plan.actions.map((action) => action.detail)).toEqual([{ kind: "no-op", versionNotice: notice }]);
+      expect(JSON.parse(plan.encoded).actions[0].detail.versionNotice).toBe(notice);
+    });
+
+    it("leaves an exactly matching installation alone without a notice", () => {
+      expect(planFor(codex(), { state: "tool", installedVersion: "0.167.1" }).actions.map((action) => action.detail))
+        .toEqual([{ kind: "no-op" }]);
+    });
+
+    it("upgrades an older installed version to the pin", () => {
+      expect(planFor(codex(), { state: "tool", installedVersion: "0.160.0" }).actions.map((action) => action.detail))
+        .toEqual([install("0.160.0")]);
+    });
+
+    it("installs a missing tool at the pin", () => {
+      expect(planFor(codex(), { state: "absent" }).actions.map((action) => action.detail)).toEqual([install()]);
+    });
+
+    it("downgrades a newer installed version when the pin is exact", () => {
+      expect(planFor(codex("exact"), { state: "tool", installedVersion: "0.172.0" }).actions.map((action) => action.detail))
+        .toEqual([install("0.172.0")]);
+    });
+
+    it("installs the pin over a pre-release of the pinned version", () => {
+      expect(planFor(codex(), { state: "tool", installedVersion: "0.167.1-alpha.3" }).actions.map((action) => action.detail))
+        .toEqual([install("0.167.1-alpha.3")]);
+    });
+
+    it("keeps a pre-release of a newer version", () => {
+      expect(planFor(codex(), { state: "tool", installedVersion: "0.173.0-alpha.1" }).actions.map((action) => action.kind))
+        .toEqual(["no-op"]);
+    });
+
+    it("says an equivalent version is kept rather than newer", () => {
+      const plan = planFor(codex(), { state: "tool", installedVersion: "0.167.1+build.7" });
+      expect(plan.actions[0]?.detail).toMatchObject({ kind: "no-op", versionNotice: expect.stringContaining("equivalent to the pinned 0.167.1") });
+    });
+
+    it("installs the pin when the installed version cannot be ordered", () => {
+      const isort: DesiredResource = {
+        kind: "tool",
+        toolId: "isort",
+        recipes: [{ platform: "linux", method: "uv", package: "isort", version: "5.13.2" }],
+        loginRequired: false,
+      };
+      const plan = runPlan(plannerInput([resource("isort", "tool", "ensure")], {
+        desired: [isort],
+        observed: [{ state: "tool", installedVersion: "6.0.0rc1" }],
+      }));
+      expect(plan.actions[0]?.detail).toMatchObject({ kind: "install-tool", version: "5.13.2", replaces: "6.0.0rc1" });
+    });
   });
 
   it("routes remote npm-family artifacts without integrity to Human Action Required", () => {
@@ -1762,43 +1932,43 @@ describe("stable planning and bounded resolution", () => {
     ))).toThrow();
   });
 
-  it("routes a bun tarball recipe to Human Action Required at planning", () => {
-    // The executor always refuses this recipe, because bun has no guaranteed
-    // offline mode. Planning it as install-tool meant the refusal failed the
-    // whole run and rolled back every action before it, unlike every other
-    // unrunnable recipe, which becomes a human action at planning.
-    const subject = resource("tool", "tool", "ensure");
-    const plan = runPlan(plannerInput(
-      [subject],
-      {
-        desired: [{
-          kind: "tool",
-          toolId: "bun-tool",
-          recipes: [{
-            platform: "linux",
-            method: "bun",
-            package: "bun-tool",
-            version: "1.2.3",
-            source: {
-              source: "https://registry.npmjs.org/bun-tool/-/bun-tool-1.2.3.tgz",
-              integrity: "sha512-c2FtcGxl",
-            },
+  it.each(["npm", "pnpm", "bun"] as const)(
+    "routes a %s custom tarball recipe to Human Action Required at planning",
+    (method) => {
+      const subject = resource("tool", "tool", "ensure");
+      const toolId = `${method}-tool`;
+      const plan = runPlan(plannerInput(
+        [subject],
+        {
+          desired: [{
+            kind: "tool",
+            toolId,
+            recipes: [{
+              platform: "linux",
+              method,
+              package: toolId,
+              version: "1.2.3",
+              source: {
+                source: `https://registry.npmjs.org/${toolId}/-/${toolId}-1.2.3.tgz`,
+                integrity: "sha512-c2FtcGxl",
+              },
+            }],
+            loginRequired: false,
           }],
-          loginRequired: false,
-        }],
-      },
-    ));
-    expect(plan.actions).toEqual([
-      expect.objectContaining({
-        kind: "human-action",
-        detail: expect.objectContaining({
+        },
+      ));
+      expect(plan.actions).toEqual([
+        expect.objectContaining({
           kind: "human-action",
-          reason: "Installing bun-tool with bun requires Human Action Required",
+          detail: expect.objectContaining({
+            kind: "human-action",
+            reason: `Installing ${toolId} with ${method} requires Human Action Required`,
+          }),
         }),
-      }),
-    ]);
-    expect(plan.actions.some((action) => action.kind === "install-tool")).toBe(false);
-  });
+      ]);
+      expect(plan.actions.some((action) => action.kind === "install-tool")).toBe(false);
+    },
+  );
 
   it("routes Cargo scripts-disabled recipes to Human Action Required", () => {
     const subject = resource("tool", "tool", "ensure");

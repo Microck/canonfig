@@ -3,7 +3,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { AnimatePresence, cubicBezier, LayoutGroup, motion, useIsPresent, usePresenceData, useReducedMotion, type Variants } from "motion/react";
-import { ArrowLeft, ArrowRight, Check, Circle, FileArrowUp, RadioButton } from "@/components/icons";
+import { ArrowLeft, ArrowRight, Check, Circle, FileArrowUp, Folder, RadioButton } from "@/components/icons";
 import { cn, riseIn, SNAP, SNAP_EASING } from "@/lib/utils";
 import { DitherShader, fillStyle } from "@/lib/dither";
 import { Button } from "@/components/ui/button";
@@ -16,41 +16,79 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { DEMO, type Harness, type HarnessId } from "@/shared/metadata";
 import { DitherProgress, Hint, Mono, Term } from "@/shared/shared";
-import { DisclosureTrigger, Facts, Field, FieldError, OnboardingShell, PROGRESS_MARK, RadioRow, STEP_ITEMS, STEP_MS, StepTransition, Stepper, simulate, useFocusOnMount } from "./kit";
+import { DisclosureTrigger, Facts, Field, FieldError, HeaderAction, OnboardingShell, PROGRESS_MARK, RadioRow, STEP_ITEMS, STEP_MS, StepTransition, Stepper, simulate, useFocusOnMount } from "./kit";
 import { ErrorNotice } from "@/live/session";
 import { SetupEvidence, type EnrollmentController } from "./enrollment-controller";
 import { TransitionError, useStateMachine } from "@/lib/state-machine";
 import type { SetupImportOffer, SetupImportReview } from "../../../src/setup/setup.types";
 import { ImportReview } from "./import-review";
+import { TunnelAdvancedFields, tunnelPortError, tunnelTimeoutError } from "@/shared/tunnel-fields";
 
-// Rings drifting inward toward the centre: many machines converging on one.
-// At speed 1 a ring takes about 20 seconds to move one ring inward.
-// The setup job (SetupBackdrop) drives four uniforms, all 0 while nothing runs:
-//   progress: the job's share done. The rings travel two rings inward over the whole job,
-//     so they close in on the card in step with its progress bar, and stop when it stops.
-//     Two whole rings, so the pattern after a job matches the one before.
-//   energy: 1 while the job runs. The clear space around the card shrinks so the rings come
-//     closer, and they gain green as progress grows.
+// Ender convergence field: curved radial filaments, orbital contour rings, and
+// inward traveling sync packets converging on the setup card.
+// The setup job (SetupBackdrop) drives five uniforms, all 0 while nothing runs:
+//   progress: the job's share done. Orbital rings travel two rings inward over the whole job,
+//     so they close in on the card in step with its progress bar and stop when it stops.
+//   energy: 1 while the job runs. The clear pocket around the card tightens, filaments
+//     brighten, and inward packets accelerate.
 //   ripple: 1 the moment a step completes, falling to 0. One lit ring runs out from the card,
 //     fading as it goes, so each tick of the list shows in the room around it.
-//   settled: 1 once the job succeeded. Rings turn fully green and wobble half as much.
-// Inspection has no measurable percentage. A travelling band uses the shader's existing
-// clock while the request is pending, without inventing progress or another frame loop.
+//   settled: 1 once the job succeeded. Filaments straighten, rings brighten, and the palette
+//     shifts to the settled Ender green ramp.
+//   inspecting: 1 while any live operation is loading (inspection, approval, apply), since
+//     those report no progress. A rotating angular sweep uses the shader's clock without
+//     inventing progress or a second frame loop.
 const CONVERGE_FIELD = /* glsl */ `
 float field(vec2 uv, vec2 res, float t) {
   vec2 p = (uv - vec2(0.5, 0.48)) * vec2(res.x / res.y, 1.0);
   float r = length(p);
-  float wobble = (fbm(p * 1.3 + vec2(t * 0.02, -t * 0.015)) - 0.5) * 0.16 * (1.0 - 0.5 * settled);
-  float band = abs(fract((r + wobble) * 5.0 + t * 0.05 + progress * 2.0) - 0.5) * 2.0;
-  float ring = smoothstep(0.78, 1.0, band);
-  float halo = smoothstep(0.34 - 0.1 * energy, 0.95, r);
-  float level = 0.7 + 0.2 * energy * progress + 0.3 * settled;
-  float front = (0.3 + 0.9 * (1.0 - ripple) - r) / 0.05;
-  float wave = 0.6 * ripple * ripple * exp(-front * front);
-  float scan = inspecting * (1.0 - smoothstep(0.0, 0.18, abs(fract(r * 1.4 + t * 0.12) - 0.5)));
-  return clamp(ring * halo * level + halo * 0.05 + wave + scan * halo * 0.35, 0.0, 1.0);
+  float ang = atan(p.y, p.x);
+  float halo = smoothstep(0.30 - 0.08 * energy, 0.80, r);
+
+  // Twelve gently curved radial convergence filaments.
+  float twist = 1.35 * (1.0 - 0.45 * settled);
+  float spokeWave = cos(ang * 12.0 + r * twist - t * 0.14);
+  float spokeFactor = clamp(spokeWave * 0.5 + 0.5, 0.0, 1.0);
+  float spokes = pow(max(spokeFactor, 0.0), 5.0) * (0.44 + 0.14 * energy);
+
+  // Orbital contour rings pulling inward in lockstep with progress.
+  float ringPhase = abs(fract(r * 3.5 + t * 0.08 + progress * 2.0) - 0.5) * 2.0;
+  float rings = smoothstep(0.76, 0.99, ringPhase) * (0.50 + 0.16 * settled);
+
+  // Inward traveling packets staggered along each filament.
+  float spokeIdx = floor((ang + 3.14159265) / 6.2831853 * 12.0);
+  float pShift = hash21(vec2(spokeIdx, 3.7));
+  float pPos = fract(r * 1.8 + t * (0.20 + 0.35 * energy) + pShift);
+  float packet = smoothstep(0.85, 0.99, pPos) * pow(max(spokeFactor, 0.0), 7.0) * (0.85 + 0.15 * energy);
+
+  // Step-completion ripple radiating outward from the card.
+  float front = (0.28 + 0.95 * (1.0 - ripple) - r) / 0.055;
+  float wave = 0.72 * ripple * ripple * exp(-front * front);
+
+  // Rotating angular sweep while inspecting.
+  float sweepAng = fract(t * 0.16) * 6.2831853 - 3.14159265;
+  float da = abs(ang - sweepAng);
+  da = min(da, 6.2831853 - da);
+  float scan = inspecting * exp(-da * 4.5) * 0.55;
+
+  float depth = smoothstep(0.36, 1.3, r) * 0.2;
+  return clamp((depth + spokes + rings + packet + scan) * halo + wave, 0.0, 1.0);
 }
 `;
+
+const CONVERGE_IDLE_PALETTE = [
+  "--dither-paper",
+  "--dither-converge-dim",
+  "--dither-converge-mid",
+  "--dither-converge-bright",
+] as const;
+
+const CONVERGE_SETTLED_PALETTE = [
+  "--dither-paper",
+  "--dither-converge-settled-dim",
+  "--dither-converge-settled-mid",
+  "--dither-converge-settled-bright",
+] as const;
 
 /** The simulated setup job: the wizard shows it as a progress bar and a list, the backdrop as motion. */
 interface Job {
@@ -86,24 +124,30 @@ const snap = cubicBezier(...SNAP);
 function SetupBackdrop({ job, busy }: { job: Job | null; busy: boolean }) {
   const reduced = useReducedMotion();
   const [live, setLive] = useState(JOB_IDLE);
-  // When the job started, its latest step completed and it finished (performance.now() ms), and how many steps are done.
-  const marks = useRef({ start: 0, step: 0, done: 0, completed: 0 });
+  // When the job started, the latest ripple began and the job finished (performance.now() ms), how many steps
+  // are done, and the latest ripple's strength: a softer 0.85 as the job starts, full for each completed step.
+  const marks = useRef({ start: 0, step: 0, done: 0, completed: 0, strength: 1 });
   useEffect(() => {
     if (!job || reduced) return;
     const m = marks.current;
     const now = performance.now();
-    m.start ||= now;
+    if (!m.start) {
+      m.start = now;
+      m.step = now;
+      m.strength = 0.85;
+    }
     const completed = Math.floor((job.progress / 100) * job.steps);
     if (completed > m.completed) {
       m.completed = completed;
       m.step = now;
+      m.strength = 1;
     }
     if (job.done) m.done ||= now;
     let frame = 0;
     let drawn = -Infinity;
     const tick = (t: number) => {
       const settle = m.done ? Math.min(1, (t - m.done) / SETTLE_MS) : 0;
-      const ripple = m.step ? Math.max(0, 1 - (t - m.step) / RIPPLE_MS) : 0;
+      const ripple = m.step ? m.strength * Math.max(0, 1 - (t - m.step) / RIPPLE_MS) : 0;
       const moving = !job.done || settle < 1 || ripple > 0;
       // Throttled to the shader's frame rate, but the last frame always lands, so the rings rest exactly settled.
       if (t - drawn >= 1000 / BACKDROP_FPS || !moving) {
@@ -129,13 +173,14 @@ function SetupBackdrop({ job, busy }: { job: Job | null; busy: boolean }) {
         field={CONVERGE_FIELD}
         data-activity={busy ? "working" : "idle"}
         uniforms={uniforms}
-        palette={["--dither-paper", "--dither-color-grey", "--dither-color-green"]}
+        matrix="bayer8"
+        palette={uniforms.settled > 0.5 ? CONVERGE_SETTLED_PALETTE : CONVERGE_IDLE_PALETTE}
         cell={3}
         fps={BACKDROP_FPS}
         // Livelier while the job runs, slower once it settled.
         speed={(1 + 2 * uniforms.energy) * (1 - 0.5 * uniforms.settled)}
         stillTime={6}
-        className="absolute inset-0 opacity-60"
+        className="absolute inset-0 opacity-70"
       />
       <div className="absolute inset-0 bg-[radial-gradient(ellipse_48%_52%_at_50%_48%,var(--background)_45%,transparent_100%)]" />
     </>
@@ -147,20 +192,13 @@ type Stage = "choose" | Role;
 
 type OnboardingStage =
   | { kind: "choosing"; returnedFrom: Role | null }
-  | { kind: "inspecting-source"; returnedFrom: Role | null }
   | { kind: Role };
-type StageEvent = { kind: "choose"; role: Role; live: boolean } | { kind: "source-ready" } | { kind: "inspection-failed" } | { kind: "back"; from: Role };
+type StageEvent = { kind: "choose"; role: Role } | { kind: "back"; from: Role };
 function transitionStage(state: OnboardingStage, event: StageEvent): OnboardingStage {
   switch (event.kind) {
     case "choose":
       if (state.kind !== "choosing") break;
-      return event.role === "source" && event.live ? { kind: "inspecting-source", returnedFrom: state.returnedFrom } : { kind: event.role };
-    case "source-ready":
-      if (state.kind === "inspecting-source") return { kind: "source" };
-      break;
-    case "inspection-failed":
-      if (state.kind === "inspecting-source") return { kind: "choosing", returnedFrom: state.returnedFrom };
-      break;
+      return { kind: event.role };
     case "back":
       if (state.kind === event.from) return { kind: "choosing", returnedFrom: event.from };
       break;
@@ -196,7 +234,7 @@ export interface FollowerSetup {
   tunnel: boolean;
   /** Whether the profile's default schedule was set. False leaves the machine without a schedule. */
   schedule: boolean;
-  /** Harnesses the Source lists that this machine excludes (local/local.jsonc `excludeHarnesses`). */
+  /** Harnesses the Source lists that this machine excludes (local/local.jsonc `exclusions.harnesses`). */
   excluded: HarnessId[];
 }
 
@@ -218,9 +256,9 @@ const DEFAULT_PORT = 17342;
 export type ImportOffer = SetupImportOffer;
 
 
-export function Onboarding({ onDone, data, live, onCancel }: { onDone: (setup: Setup) => void; data: OnboardingData; live?: EnrollmentController; onCancel?: () => void }) {
+export function Onboarding({ onDone, data, live, onCancel, archiveImport, embedded = false }: { onDone: (setup: Setup) => void; data: OnboardingData; live?: EnrollmentController; onCancel?: () => void; archiveImport?: ReactNode; embedded?: boolean }) {
   const stageFlow = useStateMachine<OnboardingStage, StageEvent>(live?.session.role === "follower" ? { kind: "follower" } : { kind: "choosing", returnedFrom: null }, transitionStage);
-  const stage: Stage = stageFlow.state.kind === "inspecting-source" || stageFlow.state.kind === "choosing" ? "choose" : stageFlow.state.kind;
+  const stage: Stage = stageFlow.state.kind === "choosing" ? "choose" : stageFlow.state.kind;
   const back = (from: Role) => {
     if (onCancel) { onCancel(); return; }
     stageFlow.send({ kind: "back", from });
@@ -237,34 +275,27 @@ export function Onboarding({ onDone, data, live, onCancel }: { onDone: (setup: S
     );
   };
 
-  return (
-    <OnboardingShell hostname={data.hostname} backdrop={<SetupBackdrop busy={!!live?.state.loading} job={live ? live.applied ? { progress: 100, steps: 1, done: true } : null : job} />}>
-      {/* In the demo, md:pb-40 clears the fixed demo panel (220px wide and about 122px tall, 12px
+  /* In the demo, md:pb-40 clears the fixed demo panel (220px wide and about 122px tall, 12px
           from the left and from the bottom, App.tsx) at the end of the scroll, where the cards can
           reach under it. From xl the cards start right of it, so normal padding returns and a
           card that fits the window doesn't scroll. Below md the panel is a button in the header
           (kit.tsx), so only normal padding remains, as in production. Every screen is centred vertically, where the
           backdrop's rings meet; a step that changes height grows the card evenly up and down
-          (the height tween keeps that smooth). A card taller than the window just scrolls. */}
-      <div className={cn("relative isolate flex min-h-full flex-col items-center overflow-hidden px-4 pt-8 pb-12 xl:pb-16 [overflow-wrap:anywhere] justify-center sm:px-6 sm:pt-16", DEMO && "md:pb-40")}>
+          (the height tween keeps that smooth). A card taller than the window just scrolls. */
+  const content = (
+      <div className={cn("relative isolate flex min-h-full flex-col items-center [overflow-wrap:anywhere]", !embedded && "overflow-hidden px-4 pt-8 pb-12 xl:pb-16 justify-center sm:px-6 sm:pt-16", !embedded && DEMO && "md:pb-40")}>
         {/* popLayout takes the leaving screen out of flow, so the next one lays out at once and
             the picked card's shell (CardShell) can grow straight into the wizard card's place.
             `custom` tells the leaving choice which card was picked. */}
         <AnimatePresence mode="popLayout" custom={stage}>
-          {stage === "choose" && <Choose key="choose" busy={stageFlow.state.kind === "inspecting-source"} returnedFrom={"returnedFrom" in stageFlow.state ? stageFlow.state.returnedFrom : null} onPick={(role) => {
-            stageFlow.send({ kind: "choose", role, live: !!live });
-            if (live && role === "source") void live.planSetup(undefined, undefined, () => stageFlow.send({ kind: "source-ready" })).then(() => {
-              if (stageFlow.current.current.kind === "inspecting-source") stageFlow.send({ kind: "inspection-failed" });
-            });
-          }} />}
+          {stage === "choose" && <Choose key="choose" returnedFrom={"returnedFrom" in stageFlow.state ? stageFlow.state.returnedFrom : null} onPick={(role) => stageFlow.send({ kind: "choose", role })} />}
           {stage === "source" && <SourceWizard key="source" data={data} live={live} job={job} onRun={run} onBack={() => back("source")} onDone={onDone} />}
-          {stage === "follower" && <FollowerWizard key="follower" data={data} live={live} job={job} onRun={run} onBack={() => back("follower")} onDone={onDone} />}
+          {stage === "follower" && <FollowerWizard key="follower" data={data} live={live} embedded={embedded} job={job} onRun={run} onBack={() => back("follower")} onDone={onDone} />}
         </AnimatePresence>
-        {stage === "choose" && live?.state.loading && <p role="status">Checking this machine…</p>}
-        {stage === "choose" && live?.state.error && <ErrorNotice error={live.state.error} title="This machine could not be checked" recovery="Follow the instructions above, then choose a role again to retry. If you need to restart the browser session, run canonfig ui in a terminal and open its new sign-in link." />}
       </div>
-    </OnboardingShell>
   );
+  // Secondary ways to start sit in the header only while the role is still being chosen.
+  return embedded ? content : <OnboardingShell hostname={data.hostname} actions={stage === "choose" && !live?.state.loading ? <>{archiveImport}{live?.session.role === "unconfigured" && <HeaderAction icon={Folder} label="Use locally" href="/local/sync" />}</> : undefined} backdrop={<SetupBackdrop busy={!!live?.state.loading} job={live ? live.applied ? { progress: 100, steps: 1, done: true } : null : job} />}>{content}</OnboardingShell>;
 }
 
 // The shared card's grow and shrink between choice and wizard. A spring with a little bounce
@@ -358,7 +389,7 @@ function choiceVariants(role: Role, returning: boolean): { card: Variants; conte
 }
 
 // popLayout finds a leaving screen through its outermost motion element, so screens need no ref.
-function Choose({ returnedFrom, onPick, busy }: { returnedFrom: Role | null; onPick: (role: Role) => void; busy: boolean }) {
+function Choose({ returnedFrom, onPick }: { returnedFrom: Role | null; onPick: (role: Role) => void }) {
   const heading = useFocusOnMount<HTMLHeadingElement>();
   const present = useIsPresent();
   const reduced = useReducedMotion();
@@ -366,7 +397,7 @@ function Choose({ returnedFrom, onPick, busy }: { returnedFrom: Role | null; onP
   const item = reduced ? undefined : CHOOSE_ITEM;
   return (
     // Leaving, it sits above the wizard so the picked card's text clears over the growing shell; inert, so it can't be picked twice.
-    <motion.div inert={!present || busy} variants={screen} initial="hidden" animate="shown" exit="exit" className={cn("w-full max-w-[680px] pb-10 text-center", !present && "z-10")}>
+    <motion.div inert={!present} variants={screen} initial="hidden" animate="shown" exit="exit" className={cn("w-full max-w-[680px] pb-10 text-center", !present && "z-10")}>
       <motion.div variants={item}>
         <h1 ref={heading} tabIndex={-1} className="text-[28px] leading-tight font-semibold tracking-[-0.025em] outline-none">
           What should this machine do?
@@ -522,11 +553,11 @@ function Wizard({
   onFinish,
   blocked = false,
   onBlocked,
-  awaitingApproval = false,
   busy = false,
   done,
   wide = false,
   children,
+  embedded = false,
 }: {
   role: Role;
   title: string;
@@ -539,11 +570,11 @@ function Wizard({
   onFinish: () => void;
   blocked?: boolean;
   onBlocked?: () => void;
-  awaitingApproval?: boolean;
   busy?: boolean;
   done?: ReactNode;
   wide?: boolean;
   children: ReactNode;
+  embedded?: boolean;
 }) {
   const heading = useFocusOnMount<HTMLHeadingElement>();
   const stepHeading = useRef<HTMLHeadingElement>(null);
@@ -560,16 +591,18 @@ function Wizard({
   const body = useHeightTween<HTMLDivElement>(step, STEP_MS);
   const last = step === steps.length - 1;
 
-  // Arrival from the choice: while the shell is still growing (CARD_MORPH), the wizard's parts
-  // rise in top to bottom, 35ms apart from 200ms in, so they land as the card does: the
-  // back link, the header with the stepper, the first step's items, the footer. The header
-  // and footer carry their dividers, so no rule shows before its card.
+  // The opening step rises with the wizard shell. Leaving the wizard or advancing
+  // cancels the remaining entrance and a reversal keeps the content already built.
+  const arrivalStep = useRef<number | null>(step);
   useLayoutEffect(() => {
-    if (reduced) return;
-    riseIn(card.current!.parentElement!.querySelectorAll(`[data-rise], ${STEP_ITEMS}`), { delay: 200, gap: 35, duration: 320, cap: 6 });
-    // Arrival only.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (!present || reduced || arrivalStep.current !== step) {
+      arrivalStep.current = null;
+      return;
+    }
+    const scope = card.current?.parentElement;
+    if (!scope) return;
+    return riseIn(scope.querySelectorAll(`[data-rise], ${STEP_ITEMS}`), { delay: 200, gap: 35, duration: 320, cap: 6 });
+  }, [card, present, reduced, step]);
 
   // Commit the new step synchronously, then focus its heading: the control just used may be
   // gone (Back on the second step, or Enter in a field), and focus would fall to <body>.
@@ -583,7 +616,7 @@ function Wizard({
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy || done || awaitingApproval) return;
+    if (busy || done) return;
     if (blocked) {
       const form = event.currentTarget;
       // Errors already on screen shake once, so a repeated Continue visibly registers.
@@ -605,10 +638,10 @@ function Wizard({
       initial="hidden"
       animate="shown"
       exit="exit"
-      className={cn("w-full", wide ? "max-w-4xl" : "max-w-[600px]", !present && "z-10")}
+      className={cn("w-full", !embedded && (wide ? "max-w-4xl" : "max-w-[600px]"), !present && "z-10")}
     >
       {/* Kept in layout (invisible, so not focusable) once done, so the card doesn't jump. */}
-      <Button
+      {!embedded && <Button
         type="button"
         variant="ghost"
         onClick={onBack}
@@ -617,24 +650,24 @@ function Wizard({
         className={cn("mb-4 min-h-11 text-muted-foreground transition-[opacity,visibility] duration-150 ease-snap sm:min-h-10", done && "invisible opacity-0")}
       >
         <ArrowLeft className="size-3.5" /> Back to machine choice
-      </Button>
+      </Button>}
       <form ref={card} noValidate onSubmit={submit} className="relative isolate rounded-xl">
-        <CardShell role={role} side="wizard" />
-        {done && (
+        {!embedded && <CardShell role={role} side="wizard" />}
+        {done && !embedded && (
           <div aria-hidden className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-[inherit]">
             <div className="finish-sweep absolute inset-0 opacity-40" style={SWEEP_STYLE} />
           </div>
         )}
         <LayoutGroup id={group}>
           {!done && (
-            <div data-rise className="border-b border-border px-4 pt-5 pb-4 sm:px-6">
+            <div data-rise className={cn(embedded ? "pb-4" : "border-b border-border px-4 pt-5 pb-4 sm:px-6")}>
               <h1 ref={heading} tabIndex={-1} className="text-[15px] font-medium outline-none">
                 {title}
               </h1>
               <Stepper steps={steps} step={step} />
             </div>
           )}
-          <div ref={body} className="px-4 py-6 sm:px-6">
+          <div ref={body} className={cn(embedded ? "py-6" : "px-4 py-6 sm:px-6")}>
             {done ?? (
               <>
                 {/* Keyed, so each step's heading is a new element that screen readers announce on focus. */}
@@ -649,7 +682,8 @@ function Wizard({
           </div>
         </LayoutGroup>
         {!done && (
-          <div data-rise className="flex flex-wrap items-center justify-end gap-2 border-t border-border px-4 py-3 sm:px-6">
+          <div data-rise className={cn("flex flex-wrap items-center justify-end gap-2 border-t border-border py-3", !embedded && "px-4 sm:px-6")}>
+            {embedded && <Button type="button" variant="ghost" disabled={busy} className="mr-auto" onClick={onBack}>Cancel</Button>}
             {step > 0 && (
               <Button type="button" variant="ghost" disabled={busy} onClick={() => go(step - 1)}>
                 Back
@@ -664,7 +698,7 @@ function Wizard({
                 </span>
               </Button>
             ) : (
-              <Button type="submit" variant={awaitingApproval ? "ghost" : "secondary"} className="min-w-24" disabled={busy || awaitingApproval}>
+              <Button type="submit" variant="secondary" className="min-w-24" disabled={busy}>
                 Continue
               </Button>
             )}
@@ -781,11 +815,16 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
   const INSTALLED = harnesses.filter((h) => h.installed);
   const NOT_INSTALLED = harnesses.filter((h) => !h.installed);
   const [step, setStep] = useState(0);
+  const [skipReading, setSkipReading] = useState(false);
   const [tried, setTried] = useState(false);
   const [name, setName] = useState(data.profileName);
   // Setup lists the installed harnesses until the person edits the list, as `setup plan` does without --harness.
   // Any harness can be listed, installed or not, as `--harness` allows.
-  const [listed, setListed] = useState<HarnessId[]>(() => (live ? harnesses.filter((h) => h.listed) : INSTALLED).map((h) => h.id));
+  const [listedDraft, setListed] = useState<HarnessId[] | null>(null);
+  const listed = useMemo(
+    () => listedDraft ?? harnesses.filter((h) => (live ? h.listed : h.installed)).map((h) => h.id),
+    [listedDraft, live, harnesses],
+  );
   // A target keeps its chosen offer id while its harness is unlisted, so re-listing the harness restores the choice.
   const [choices, setChoices] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [scan, setScan] = useState(true);
@@ -798,11 +837,14 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
   const selected = harnesses.filter((h) => listed.includes(h.id)).map((h) => h.id);
   const offered = useMemo(() => data.offers.filter((offer) =>
     offer.harnesses.some((harness) => listed.includes(harness)) && !data.present.includes(offer.id)
-    && !data.collisions.some((collision) => collision.kind === "folder" && collision.candidates.some((candidate) => candidate.id === offer.id)))
+    && !data.collisions.some((collision) => (collision.kind === "folder" || collision.folderItems !== undefined)
+      && collision.candidates.some((candidate) => candidate.id === offer.id)))
     .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
   [data.offers, data.present, data.collisions, listed]);
-  const collisionTargets = useMemo(() => new Set(data.collisions.filter((collision) => collision.kind === "candidates").map((collision) => collision.target)), [data.collisions]);
+  const collisionIds = useMemo(() => new Set(data.collisions.filter((collision) => collision.kind !== "folder")
+    .flatMap((collision) => collision.candidates.map(({ id }) => id))), [data.collisions]);
   const imported = useMemo(() => {
+    if (skipReading) return [];
     const offeredIds = new Set(offered.map((offer) => offer.id));
     const primary = new Map<string, ImportOffer>();
     const chosen = new Map<string, string>();
@@ -810,12 +852,16 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
     for (const offer of offered) if (!primary.has(offer.target)) primary.set(offer.target, offer);
     for (const offer of offered) {
       const choice = choices.get(offer.target);
-      if ((collisionTargets.has(offer.target) ? choice === offer.id : choice !== undefined && offeredIds.has(choice)) && !chosen.has(offer.target)) {
-        chosen.set(offer.target, collisionTargets.has(offer.target) ? offer.id : primary.get(offer.target)!.id);
+      const hasCollision = collisionIds.has(offer.id);
+      if ((hasCollision ? choice === offer.id : choice !== undefined && offeredIds.has(choice)) && !chosen.has(offer.target)) {
+        chosen.set(offer.target, hasCollision ? offer.id : primary.get(offer.target)!.id);
       }
     }
     return [...chosen.values()];
-  }, [offered, choices, collisionTargets]);
+  }, [offered, choices, collisionIds, skipReading]);
+  const importedIds = new Set(imported);
+  const skillConflict = data.collisions.find((collision) => collision.kind === "projected-skill"
+    && collision.candidates.filter(({ id }) => importedIds.has(id)).length > 1);
 
   // Validated as typed, never rewritten: stripping characters would turn "1.5" into a different port.
   const portNumber = Number(port);
@@ -836,22 +882,21 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
     <Wizard
       role="source"
       title={`Make ${data.hostname} the Source`}
-      steps={live ? ["Profile", "AI tools", "Import", "Approve", "Create"] : SOURCE_STEPS}
+      steps={live ? ["Profile", "AI tools", "Import", "Create"] : SOURCE_STEPS}
       step={step}
       wide={step === SOURCE_STEP.import}
       onStep={(s) => {
         setTried(false);
-        if (live && s === SOURCE_STEP.import && step === SOURCE_STEP.harnesses) void live.planSetup(selected, undefined, () => setStep(s));
-        else if (live && s === SOURCE_STEP.service && step === SOURCE_STEP.import) void live.planSetup(selected, imported, () => setStep(s));
-        // Continue on Approve is the approval itself: record it, then move to Create.
-        else if (live && s === SOURCE_STEP.create && !live.approved) void live.approveSetup(() => setStep(s));
+        if (live && s === SOURCE_STEP.harnesses && step === SOURCE_STEP.profile) void live.planSetup(undefined, skipReading ? [] : undefined, () => setStep(s));
+        else if (live && s === SOURCE_STEP.import && step === SOURCE_STEP.harnesses) void live.planSetup(selected, skipReading ? [] : undefined, () => setStep(s));
+        else if (live && s === 3 && step === SOURCE_STEP.import) void live.planSetup(selected, imported, () => setStep(s));
         else setStep(s);
       }}
       onBack={onBack}
-      finalLabel={live?.sourceState.kind === "needs-human-action" ? "Resume approved setup" : `Make ${data.hostname} the Source`}
+      finalLabel={live?.sourceState.kind === "needs-human-action" ? "Retry setup" : `Make ${data.hostname} the Source`}
       busyLabel="Creating…"
-      blocked={live ? !live.approved && step === SOURCE_STEP.create : (step === SOURCE_STEP.profile && !name.trim()) || (step === SOURCE_STEP.service && !portValid)}
-      awaitingApproval={!!live && step === SOURCE_STEP.service && !live.approved && !live.approver.trim()}
+      blocked={(step === SOURCE_STEP.import && skillConflict !== undefined)
+        || (!live && ((step === SOURCE_STEP.profile && !name.trim()) || (step === SOURCE_STEP.service && !portValid)))}
       onBlocked={() => {
         setTried(true);
         // The port lives under Advanced; its error must be visible.
@@ -885,7 +930,7 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
     >
       {live?.state.error && <ErrorNotice error={live.state.error} title="Setup could not continue" recovery="Follow the instructions above, then reload setup status before continuing. To review a new plan, go Back to machine choice and choose Source again." />}
       {(live?.sourceState.kind === "observation-lost" || live?.sourceState.kind === "failed") && <div className="space-y-2"><p>Setup could not finish or refresh its status. Reload setup status to check what has already completed before continuing.</p><Button type="button" variant="outline" onClick={live.reloadStatus}>Reload setup status</Button></div>}
-      {live?.sourceState.kind === "needs-human-action" && <p role="status">Setup needs your help. Follow the instructions in the setup details below, then resume the approved setup.</p>}
+      {live?.sourceState.kind === "needs-human-action" && <p role="status">Setup could not finish. Follow the instructions in the setup details below, then retry setup.</p>}
       {step === SOURCE_STEP.profile && (
         <div className="space-y-5">
           <p className="leading-relaxed text-muted-foreground">
@@ -895,6 +940,10 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
           {live ? <Facts items={[["Profile name", data.profileName], ["Naming", "The profile uses this machine's name. You can rename it later in Profile, Defaults."]]} /> : <Field label="Profile name" htmlFor="ob-name" hint="Choose a name for the shared setup. Canonfig saves it in ~/.canonfig/canonfig.jsonc." error={nameError} className="sm:max-w-80">
             <Input id="ob-name" value={name} onChange={(e) => setName(e.target.value)} aria-invalid={!!nameError} aria-describedby={nameError ? "ob-name-error" : undefined} />
           </Field>}
+          {live && <label className={CHECK_ROW}>
+            <Checkbox checked={skipReading} onCheckedChange={(checked) => setSkipReading(checked === true)} className="mt-px" />
+            <span>Skip reading existing tool configuration</span>
+          </label>}
         </div>
       )}
       {step === SOURCE_STEP.harnesses && (
@@ -909,7 +958,7 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
                 <label className={CHECK_ROW}>
                   <Checkbox
                     checked={listed.includes(h.id)}
-                    onCheckedChange={(c) => setListed((ids) => (c === true ? [...ids, h.id] : ids.filter((id) => id !== h.id)))}
+                    onCheckedChange={(c) => setListed(c === true ? [...listed, h.id] : listed.filter((id) => id !== h.id))}
                     className="mt-px"
                   />
                   <span className="min-w-0 font-medium">{h.name}</span>
@@ -926,7 +975,7 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
                     <label className={CHECK_ROW}>
                       <Checkbox
                         checked={listed.includes(h.id)}
-                        onCheckedChange={(c) => setListed((ids) => (c === true ? [...ids, h.id] : ids.filter((id) => id !== h.id)))}
+                        onCheckedChange={(c) => setListed(c === true ? [...listed, h.id] : listed.filter((id) => id !== h.id))}
                         className="mt-px"
                       />
                       <span className="min-w-0 font-medium">{h.name}</span>
@@ -940,14 +989,15 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
       )}
       {step === SOURCE_STEP.import && (
         <div className="space-y-5">
-          <ImportReview data={data} listed={listed} choices={choices} onChoices={setChoices} />
+          {skipReading ? <p className="text-muted-foreground">Import skipped.</p> : <ImportReview data={data} listed={listed} choices={choices} onChoices={setChoices} />}
+          {skillConflict && <FieldError><span role="alert">More than one selected item projects to <Mono>{skillConflict.target}</Mono>. Clear one of the selections to continue.</span></FieldError>}
           {!live && <label className={CHECK_ROW}>
             <Checkbox checked={scan} onCheckedChange={(c) => setScan(c === true)} className="mt-px" />
             <span>Suggest tools this setup needs so I can review them later</span>
           </label>}
         </div>
       )}
-      {step === SOURCE_STEP.service && (live ? <><SetupEvidence controller={live} view="approve" />{tried && !live.approved && <FieldError>Enter your name and approve this plan before continuing.</FieldError>}</> :
+      {step === SOURCE_STEP.service && !live && (
         <div className="space-y-5">
           <p className="leading-relaxed text-muted-foreground">
             Other machines need a connection to {data.hostname} to copy its setup. Choose when the Source service runs. They connect through SSH, a secure connection you configure when each machine joins.
@@ -988,9 +1038,9 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
           </Collapsible>
         </div>
       )}
-      {step === SOURCE_STEP.create && (
+      {(live ? step === 3 : step === SOURCE_STEP.create) && (
         <div>
-          {live ? <SetupEvidence controller={live} view="create" /> : progress === null ? (
+          {live ? <SetupEvidence controller={live} /> : progress === null ? (
             <>
               <p className="mb-3 leading-relaxed text-muted-foreground">Review what Canonfig will create on {data.hostname}, then make it the Source.</p>
               <ul className="space-y-2">
@@ -1023,7 +1073,7 @@ function SourceWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<So
 /* Follower enroll                                                     */
 /* ------------------------------------------------------------------ */
 
-function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<FollowerSetup>) {
+function FollowerWizard({ job, onRun, onBack, onDone, data, live, embedded }: WizardProps<FollowerSetup> & { embedded?: boolean }) {
   const LISTED = data.harnesses.filter((h) => h.listed);
   const FOLLOWER_INSTALLED = data.followerInstalled;
   const [step, setStep] = useState(0);
@@ -1045,10 +1095,10 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<
   const [advanced, setAdvanced] = useState(false);
   const [replace, setReplace] = useState(false);
   const [sshPort, setSshPort] = useState("22");
-  const [localPort, setLocalPort] = useState("");
+  const [timeoutMilliseconds, setTimeoutMilliseconds] = useState("30000");
   const sshTrust = useStateMachine<TrustState, TrustEvent>({ kind: "unverified" }, transitionTrust);
   const sourceTrust = useStateMachine<TrustState, TrustEvent>({ kind: "unverified" }, transitionTrust);
-  const sshIdentity = JSON.stringify([sshHost, sshUser, hostKey, sshPort, localPort]);
+  const sshIdentity = JSON.stringify([sshHost, sshUser, hostKey, sshPort]);
   const sourceIdentity = live ? JSON.stringify([live.envelope, live.inspection?.sourceFingerprint, live.inspection?.tlsFingerprint]) : data.endpoint;
   const trusted = sshTrust.state.kind === "verified" && sshTrust.state.identity === sshIdentity;
   const sourceTrusted = sourceTrust.state.kind === "verified" && sourceTrust.state.identity === sourceIdentity;
@@ -1085,7 +1135,8 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<
     trusted: step === 1 && tunnel && !trusted ? "Compare the SSH host key with the Source's copy, then select the confirmation." : null,
     sourceTrusted: live && step === 1 && !sourceTrusted ? "Compare both fingerprints with the Source through a separate trusted connection, then select the confirmation." : null,
     replace: live?.session.role === "follower" && step === 2 && !replace ? "Confirm replacement of this machine's enrollment." : null,
-    ports: live && step === 1 && tunnel && (![sshPort, localPort].every((port) => /^\d+$/.test(port) && Number(port) >= 1 && Number(port) <= 65535)) ? "Use whole port numbers from 1 to 65535." : null,
+    ports: live && step === 1 && tunnel ? tunnelPortError(sshPort) : null,
+    timeout: live && step === 1 && tunnel ? tunnelTimeoutError(timeoutMilliseconds) : null,
     name: step === 2 && !machineName ? "Enter a name for this machine." : null,
   };
   const blocked = Object.values(errors).some(Boolean);
@@ -1096,13 +1147,14 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<
   const pasteValid = live ? !!pasted.trim() : pasted.trim().startsWith("canonfig-invite-v1:");
   const readPasted = () => {
     setPasteTried(true);
-    if (live) void live.inspectInvitation(pasted, (inspection) => { setSourceTrusted(false); setTrusted(false); setLocalPort((URL.canParse(inspection.endpoint) ? new URL(inspection.endpoint).port : "") || "443"); });
+    if (live) void live.inspectInvitation(pasted, () => { setSourceTrusted(false); setTrusted(false); });
     else if (pasteValid) setInvite("(pasted)");
   };
 
   return (
     <Wizard
       role="follower"
+      embedded={embedded}
       title={`Copy the setup from ${sourceName}`}
       steps={["Invitation", "Connection", "This machine"]}
       step={step}
@@ -1117,10 +1169,10 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<
       onBlocked={() => {
         setTried(true);
         // The host key file lives under Advanced; its error must be visible.
-        if (errors.hostKey || errors.ports) setAdvanced(true);
+        if (errors.hostKey || errors.ports || errors.timeout) setAdvanced(true);
       }}
       busy={live ? live.state.loading : progress !== null && !done}
-      onFinish={() => live ? void live.join({ name: machineName, replace, tunnel, sshHost, sshUser, sshPort: Number(sshPort), hostKey, localPort: Number(localPort) }) : onRun(3000, steps.length)}
+      onFinish={() => live ? void live.join({ name: machineName, replace, tunnel, sshHost, sshUser, sshPort: Number(sshPort), hostKey, timeoutMilliseconds: Number(timeoutMilliseconds) }) : onRun(3000, steps.length)}
       done={
         done ? (
           <Finished
@@ -1205,7 +1257,7 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<
                   <div className="mt-4 flex flex-wrap justify-center gap-2">
                     {live ? <Input type="file" aria-label="Invitation file" onChange={async (event) => {
                       const file = event.target.files?.[0];
-                      if (file) void live.inspectInvitation(await file.text(), (inspection) => { setSourceTrusted(false); setTrusted(false); setLocalPort((URL.canParse(inspection.endpoint) ? new URL(inspection.endpoint).port : "") || "443"); }, file.name);
+                      if (file) void live.inspectInvitation(await file.text(), () => { setSourceTrusted(false); setTrusted(false); }, file.name);
                     }} /> : <Button type="button" variant="outline" size="sm" onClick={() => setInvite("~/Downloads/canonfig-invite")}>
                       Use the example file
                     </Button>}
@@ -1228,14 +1280,14 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<
               </div>
               <Facts
                 items={[
-                  ["File", <Mono className="text-foreground">{invite === "(pasted)" ? "Pasted" : invite}</Mono>],
-                  ["Source address", <Mono className="text-foreground">{live?.inspection?.endpoint ?? data.endpoint}</Mono>],
+                  ["File", <Mono key="file" className="text-foreground">{invite === "(pasted)" ? "Pasted" : invite}</Mono>],
+                  ["Source address", <Mono key="endpoint" className="text-foreground">{live?.inspection?.endpoint ?? data.endpoint}</Mono>],
                   ["Expires", live?.inspection?.expiresAt ?? "In 52 minutes, or once used"],
                   [
-                    <Term term="Follower Group">Groups</Term>,
-                    live ? live.inspection?.groups.join(", ") || "Base profile only" : <>
+                    <Term key="groups" term="Follower Group">Groups</Term>,
+                    live ? live.inspection?.groups.join(", ") || "Base profile only" : <span key="groups-value">
                       Allowed to receive shared passwords and tokens through <Mono>canonfig:secrets</Mono>
-                    </>,
+                    </span>,
                   ],
                 ]}
               />
@@ -1251,7 +1303,7 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<
           </p>
           {live?.inspection && <>
             <p className="text-sm text-muted-foreground">These fingerprints identify the Source and its secure connection. Compare both with the values shown on the Source through a separate trusted connection, such as an existing SSH session. If either differs, stop and request a new invitation.</p>
-            <Facts items={[["Source fingerprint", <Mono className="break-all">{live.inspection.sourceFingerprint}</Mono>], ["TLS fingerprint", <Mono className="break-all">{live.inspection.tlsFingerprint}</Mono>]]} />
+            <Facts items={[["Source fingerprint", <Mono key="source-fp" className="break-all">{live.inspection.sourceFingerprint}</Mono>], ["TLS fingerprint", <Mono key="tls-fp" className="break-all">{live.inspection.tlsFingerprint}</Mono>]]} />
             <label className={CHECK_ROW}><Checkbox checked={sourceTrusted} onCheckedChange={(checked) => setSourceTrusted(checked === true)} />I compared both fingerprints with the Source and they match.</label>
             {shown("sourceTrusted") && <FieldError>{shown("sourceTrusted")}</FieldError>}
           </>}
@@ -1310,31 +1362,11 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<
               <Collapsible open={advanced} onOpenChange={setAdvanced}>
                 <DisclosureTrigger>Advanced</DisclosureTrigger>
                 <CollapsibleContent className="mt-3">
-                  <Field
-                    label="Source SSH host public key file"
-                    htmlFor="ob-hostkey"
-                    hint="Copy /etc/ssh/ssh_host_ed25519_key.pub from the Source to this machine through a trusted connection. Enter the path to that copy. Never copy the private key."
-                    error={shown("hostKey")}
-                  >
-                    <Input
-                      id="ob-hostkey"
-                      value={hostKey}
-                      onChange={(e) => {
-                        setHostKey(e.target.value);
-                        setTrusted(false);
-                      }}
-                      spellCheck={false}
-                      autoComplete="off"
-                      aria-invalid={!!shown("hostKey")}
-                      aria-describedby={shown("hostKey") ? "ob-hostkey-error" : undefined}
-                      className="font-mono text-[12px]"
-                    />
-                  </Field>
-                  {live && <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                    <Field label="SSH port" htmlFor="ob-ssh-port"><Input id="ob-ssh-port" value={sshPort} onChange={(event) => setSshPort(event.target.value)} /></Field>
-                    <Field label="Local tunnel port" htmlFor="ob-local-port"><Input id="ob-local-port" value={localPort} onChange={(event) => setLocalPort(event.target.value)} /></Field>
-                    {shown("ports") && <FieldError>{shown("ports")}</FieldError>}
-                  </div>}
+                  <TunnelAdvancedFields value={{ hostKey, sshPort, timeoutMilliseconds }} showErrors={tried} onChange={(draft) => {
+                    setHostKey(draft.hostKey); setSshPort(draft.sshPort); setTimeoutMilliseconds(draft.timeoutMilliseconds);
+                    setTrusted(false);
+                  }} />
+                  {shown("hostKey") && <FieldError>{shown("hostKey")}</FieldError>}
                 </CollapsibleContent>
               </Collapsible>
             </>
@@ -1345,7 +1377,7 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<
         <div className="space-y-5">
           {progress === null ? (
             <>
-              <p className="text-muted-foreground">Name this follower so you can recognize it on the Source, then join to give it access to the shared setup.</p>
+              {live?.session.role !== "follower" && <p className="text-muted-foreground">Name this follower so you can recognize it on the Source, then join to give it access to the shared setup.</p>}
               <Field label="Name for this machine" htmlFor="ob-mname" hint={`Shown in Machines on ${sourceName}.`} error={shown("name")} className="sm:max-w-80">
                 <Input
                   id="ob-mname"
@@ -1396,10 +1428,17 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live }: WizardProps<
                 <Checkbox checked={useSchedule} onCheckedChange={(c) => setUseSchedule(c === true)} className="mt-px" />
                 <span className="font-medium">Sync daily at 09:00, the profile's default schedule</span>
               </label>}
-              <p className="text-sm text-muted-foreground">
+              {live?.session.role !== "follower" && <p className="text-sm text-muted-foreground">
                 {live ? "Joining registers this machine with the Source so it can copy the published setup. It does not apply the setup to your AI coding tools. Open Sync afterwards to review and apply the changes. You can choose tools and a sync schedule after joining." : <>Joining downloads <Term term="Profile Revision">revision 7</Term>, the version of the setup atlas published. It does not apply that setup to your AI coding tools. Open Sync afterwards to review and apply the changes.</>}
-              </p>
-              {live?.session.role === "follower" && <label className={CHECK_ROW}><Checkbox checked={replace} onCheckedChange={(checked) => setReplace(checked === true)} />Replace this machine's current connection to its Source with this invitation. It will follow the Source and groups in this invitation instead.</label>}
+              </p>}
+              {live?.session.role === "follower" && <section className="space-y-3" aria-label="Replacement consequences">
+                <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+                  <li>A new identity revokes the previous identity and removes its credential.</li>
+                  <li>Agent policy resets to deterministic-only, and the agent harness and its secret bindings are removed.</li>
+                  <li>Stored schedule choices, local-execution settings and invocation settings reset.</li>
+                </ul>
+                <label className={CHECK_ROW}><Checkbox checked={replace} onCheckedChange={(checked) => setReplace(checked === true)} />Replace this machine's enrollment</label>
+              </section>}
               {shown("replace") && <FieldError>{shown("replace")}</FieldError>}
             </>
           ) : (

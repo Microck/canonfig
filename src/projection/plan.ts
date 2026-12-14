@@ -1,15 +1,14 @@
 import { readFile } from "node:fs/promises";
-import { posix, win32 } from "node:path";
 
-import { Effect, Schema } from "effect";
+import { Effect, Redacted, Schema } from "effect";
 
-import { ContentDigest, ProfileRevisionId, ResourceId } from "../domain/brand.ts";
+import { ContentDigest, parseSurfaceResourceId, ProfileRevisionId, ResourceId, resourcesOwner, surfaceResourceId } from "../domain/brand.ts";
 import type {
   FollowerId,
   ProfileRevisionId as ProfileRevisionIdType,
   ResourceId as ResourceIdType,
 } from "../domain/brand.ts";
-import { configPathSegments, configPathsOverlap } from "../domain/config-path.ts";
+import { configPathSegments } from "../domain/config-path.ts";
 import type { PublishedResource, VerificationInput } from "../domain/profile.ts";
 import type { ApplyPolicy } from "../domain/resource.ts";
 import { ConfigValue } from "../domain/resource.ts";
@@ -28,6 +27,7 @@ import {
   sha256BytesHex,
   sha256Hex,
 } from "../profile/profile-codec.ts";
+import { loadNamedSecret } from "../secrets/secret-bindings.ts";
 import type { HarnessTakeover } from "../state/state-repository.types.ts";
 import { getConfigPath, parseConfigDocument, renderConfigDocument } from "../synchronization/config-codec.ts";
 import type { ConfigJson } from "../synchronization/config-value.ts";
@@ -48,32 +48,23 @@ import type {
   SynchronizationArtifact,
 } from "../synchronization/synchronization.types.ts";
 import { adapterFor } from "./adapters/index.ts";
-import { CanonicalFolderError, type KeyClaim, type LoadedFolder } from "./folder.ts";
+import { commandSkill, groupProjectedSkillNames, skillDirectoryFiles } from "./adapters/shared-documents.ts";
+import { resourceTargetFor, CanonicalFolderError, itemResourceId, type LoadedFolder, mapStoredSecrets, storedSecretNames } from "./folder.ts";
+import { diagnoseMcpConfiguration } from "./mcp-diagnostics.ts";
+import { mcpProxyBindingFile, projectWindowsNpmCommand, proxyMcpServer, readMcpProxyBinding } from "./mcp-launcher.ts";
+import { pathsFor, reservedResourcePaths, settingsSurfaceOf, supportedCategories, within } from "./layout-metadata.ts";
 import type {
   ConfigFormat,
   Diagnostic,
-  HarnessAdapter,
   HarnessLayout,
   OwnedSurface,
   RootContext,
   SurfaceContent,
 } from "./harness.ts";
-import { type CanonicalModel, modelFor, SURFACE_CATEGORIES, type SurfaceCategory, TARGET_IDS, type TargetId } from "./model.ts";
+import { type CanonicalModel, modelFor, type SettingsKey, type SkillTree, type SurfaceCategory, TARGET_IDS, type TargetId } from "./model.ts";
 import { hookRegistryJson, hookRunnerSource } from "./templates/runtime.ts";
 import type { Snapshot, SnapshotEntry, TakeoverUnit } from "./takeover.ts";
 import { canonicalFolderOwner, snapshotCopy } from "./takeover.ts";
-
-/**
- * The `surfaces` categories a harness can be given: every feature its adapter
- * does not mark unsupported, plus `settings` when it owns a settings file.
- * ui/src/shared/data.ts keeps a copy for the harness list; a test holds them equal.
- */
-export const supportedCategories = (adapter: HarnessAdapter, layout: HarnessLayout): ReadonlyArray<SurfaceCategory> =>
-  SURFACE_CATEGORIES.filter((category) =>
-    category === "settings"
-      ? layout.surfaces.some((surface) => surface.kind === "config" && surface.settings !== undefined)
-      : adapter.descriptor.capabilities[category] !== "unsupported"
-  );
 
 /**
  * Why `selected` is not a valid `surfaces.<harness>` entry, or undefined.
@@ -110,13 +101,6 @@ export class ProjectionHumanActionError extends TaggedError<ProjectionHumanActio
 /** The pseudo-harness that owns the shared `~/.agents/skills/` surface. */
 export const sharedSkillsOwner = "agents";
 
-/**
- * The pseudo-harness that owns authored `resources.<id>`: each resource is
- * one of its surfaces, rooted at the home directory, so takeover, snapshots,
- * restore and retirement treat it as they treat a harness surface.
- */
-export const resourcesOwner = "resources";
-
 /** One surface with the content this run projects into it. */
 export interface ProjectedSurface {
   readonly harness: string;
@@ -129,26 +113,6 @@ export interface ProjectedSurface {
    */
   readonly appendLocal: boolean;
 }
-
-/** A harness surface's resource id: `harness:<harness>:<surface>`. */
-export const surfaceResourceId = (harness: string, surface: string): ResourceIdType =>
-  Schema.decodeUnknownSync(ResourceId)(`harness:${harness}:${surface}`);
-
-/** The harness and surface a projection resource id names, if it names one. */
-export const parseSurfaceResourceId = (
-  id: string,
-): { readonly harness: string; readonly surface: string } | undefined => {
-  const match = /^harness:([^:]+):(.+)$/u.exec(id);
-  return match === null ? undefined : { harness: match[1]!, surface: match[2]! };
-};
-
-const pathsFor = (platform: RootContext["platform"]) => platform === "windows" ? win32 : posix;
-
-/** True when `path` is `root` or lies beneath it. */
-const within = (paths: typeof posix, root: string, path: string): boolean => {
-  const fromRoot = paths.relative(root, path);
-  return fromRoot === "" || (!fromRoot.startsWith("..") && !paths.isAbsolute(fromRoot));
-};
 
 /** Whether a declared key and a reserved pattern (`*` matches one segment) overlap. */
 const reservedOverlap = (key: string, reserved: string): boolean => {
@@ -201,12 +165,6 @@ const resolveConfigTarget = (surface: Extract<OwnedSurface, { readonly kind: "co
     return surface.target;
   });
 
-/** The config file that receives a harness's declared `settings.<harness>` keys, if it has one. */
-const settingsSurfaceOf = (layout: HarnessLayout) =>
-  layout.surfaces.find((candidate): candidate is Extract<OwnedSurface, { readonly kind: "config" }> =>
-    candidate.kind === "config" && candidate.settings !== undefined
-  );
-
 /** Merge a harness's declared settings into its settings file's content. */
 const withSettings = (
   harness: TargetId,
@@ -238,32 +196,20 @@ const withSettings = (
   ];
 };
 
-/**
- * Why a key claim (`settings/<harness>#<key>` in `local/local.jsonc`) cannot
- * apply on this machine, or undefined. The harness needs a settings file
- * Canonfig writes, and the key must not be one the harness keeps for itself:
- * Canonfig never writes those, so claiming one would only hide a typo.
- * Projection checks every claim, listed harness or not, and `canonfig overlay
- * set` checks one before it records it.
- */
-export const keyClaimIssue = (claim: KeyClaim, context: RootContext, model: CanonicalModel): string | undefined => {
-  const item = `settings/${claim.harness}#${claim.key}`;
-  const surface = settingsSurfaceOf(adapterFor(claim.harness).layout(context, model));
-  if (surface === undefined) return `overlay ${item}: ${claim.harness} has no settings file Canonfig writes`;
-  const reserved = (surface.settings?.reserved ?? []).find((pattern) => reservedOverlap(claim.key, pattern));
-  return reserved === undefined
-    ? undefined
-    : `overlay ${item}: ${claim.key} overlaps ${reserved}, which ${claim.harness} keeps for itself and Canonfig never writes`;
-};
 
-/** Whether config key `key` is the claimed key itself or a key inside it. */
-const claimCovers = (claimed: string, key: string): boolean =>
-  configPathsOverlap(claimed, key) && configPathSegments(key).length >= configPathSegments(claimed).length;
 
 export interface HarnessPlan {
   readonly harness: TargetId;
   readonly layout: HarnessLayout;
 }
+
+const projectionOverlap = (platform: RootContext["platform"]) => {
+  const paths = pathsFor(platform);
+  // macOS and Windows file systems ignore case by default.
+  const fold = (path: string) => platform === "linux" ? path : path.toLowerCase();
+  return (left: string, right: string) =>
+    within(paths, fold(left), fold(right)) || within(paths, fold(right), fold(left));
+};
 
 /**
  * Authored `resources.<id>` as surfaces of the `resources` pseudo-harness.
@@ -277,40 +223,25 @@ export const projectResources = (model: CanonicalModel, context: RootContext, co
   Effect.gen(function*() {
     if (model.resources.length === 0) return [];
     const paths = pathsFor(context.platform);
-    const reserved: Array<{ readonly owner: string; readonly path: string }> = [
-      { owner: "the Canonical Folder", path: model.folder },
-      { owner: "the shared agent directory", path: paths.join(context.home, ".agents") },
-    ];
-    for (const harness of TARGET_IDS) {
-      const layout = adapterFor(harness).layout(context, model);
-      const owner = adapterFor(harness).descriptor.name;
-      reserved.push(
-        { owner, path: layout.root },
-        ...layout.surfaces.flatMap((surface) => [surface.target, ...surface.kind === "config" ? surface.alternatives ?? [] : []])
-          .map((path) => ({ owner, path })),
-        ...layout.neverTouch.map((path) => ({ owner, path })),
-      );
-    }
-    // macOS and Windows file systems ignore case by default, so `~/.Codex`
-    // is `~/.codex` there; compare folded paths on those platforms.
-    const fold = (path: string) => context.platform === "linux" ? path : path.toLowerCase();
-    const overlaps = (left: string, right: string) =>
-      within(paths, fold(left), fold(right)) || within(paths, fold(right), fold(left));
+    const reserved = reservedResourcePaths(context, model);
+    const overlaps = projectionOverlap(context.platform);
     const surfaces: Array<ProjectedSurface> = [];
     for (const resource of model.resources) {
-      const target = paths.join(context.home, ...resource.target.slice("~/".length).split("/"));
+      const selected = resourceTargetFor(resource.target, context.platform);
+      if (selected === undefined) continue;
+      const target = paths.join(context.home, ...selected.slice("~/".length).split("/"));
       const clash = reserved.find((entry) => overlaps(entry.path, target));
       if (clash !== undefined) {
         return yield* new CanonicalFolderError({
           path: configPath,
-          message: `resources.${resource.id}.target ${resource.target} overlaps ${clash.path}, which belongs to ${clash.owner}; author harness configuration through the folder instead`,
+          message: `resources.${resource.id}.target ${selected} overlaps ${clash.path}, which belongs to ${clash.owner}; author harness configuration through the folder instead`,
         });
       }
       const sibling = surfaces.find((other) => overlaps(other.surface.target, target));
       if (sibling !== undefined) {
         return yield* new CanonicalFolderError({
           path: configPath,
-          message: `resources.${resource.id}.target ${resource.target} overlaps resources.${sibling.surface.id} at ${sibling.surface.target} on this machine's file system`,
+          message: `resources.${resource.id}.target ${selected} overlaps resources.${sibling.surface.id} at ${sibling.surface.target} on this machine's file system`,
         });
       }
       const base = { harness: resourcesOwner, root: context.home };
@@ -353,6 +284,7 @@ export const projectSurfaces = (
   loaded: LoadedFolder,
   context: RootContext,
   takeovers: ReadonlyArray<HarnessTakeover>,
+  excludedSkills: ReadonlySet<string>,
 ) =>
   Effect.gen(function*() {
     const model = loaded.model;
@@ -365,6 +297,13 @@ export const projectSurfaces = (
       platform: context.platform,
     };
     const configPath = paths.join(model.folder, "canonfig.jsonc");
+    const proxyBinding = yield* Effect.cached(Effect.tryPromise({
+      try: () => readMcpProxyBinding(model.folder),
+      catch: () => new CanonicalFolderError({
+        path: paths.join(model.folder, mcpProxyBindingFile),
+        message: "Cannot read the private MCP proxy binding. Check it in this machine's login session.",
+      }),
+    }));
     const pinned = new Map(takeovers.map((takeover) => [takeover.harness, takeover.root]));
     const checkRoot = (harness: string, root: string) => {
       if (!within(paths, context.home, root)) {
@@ -384,16 +323,12 @@ export const projectSurfaces = (
     };
     const surfaces: Array<ProjectedSurface> = [];
     const diagnostics: Array<Diagnostic> = [
-      ...loaded.ignoredLocal.map((path) => ({
-        level: "warning" as const,
-        code: "LOCAL_NOT_ALLOWED",
-        message: `${path} is not admitted by canonfig.jsonc local.allow and was not projected`,
+      ...loaded.shadowed.map((entry) => ({
+        level: "info" as const,
+        code: "LOCAL_SHADOWS_PUBLISHED",
+        message: entry.detail,
       })),
-      ...loaded.overlays.flatMap((overlay) => overlay.kind === "item" && !overlay.local ? [overlay] : []).map((overlay) => ({
-        level: "warning" as const,
-        code: "OVERLAY_UNUSED",
-        message: `overlay ${overlay.item} finds no admitted local/ item of that name, so ${overlay.published ? "the published item is projected" : "it changes nothing"}; add the local item or run 'canonfig overlay remove ${overlay.item}'`,
-      })),
+      ...(yield* diagnoseMcpConfiguration(loaded.mcpDiagnostics, context)),
     ];
     // Append-local text keeps Canonfig's section between reserved markers, so
     // the projected text must not hold them; refuse it before any write.
@@ -416,16 +351,70 @@ export const projectSurfaces = (
       if (issue !== undefined) return yield* new CanonicalFolderError({ path: configPath, message: issue });
     }
     const harnesses: Array<HarnessPlan> = [];
-    // Set when a harness that reads the shared skills directory is given skills.
-    let sharesSkills = false;
+    let sharedAuthoredSkills: ReadonlyArray<SkillTree> = [];
+    type CompiledCommand = { readonly id: string; readonly skill: SkillTree };
+    let sharedCommands: ReadonlyArray<CompiledCommand> = [];
+    let compiledCommands: ReadonlyArray<CompiledCommand> | undefined;
+    const checkSkillNames = (skills: ReadonlyArray<SkillTree>, generated: ReadonlyArray<CompiledCommand>, destination: string) => {
+      if (generated.length === 0) return Effect.void;
+      const names = groupProjectedSkillNames([
+        ...skills.map(({ name }) => ({ category: "skills" as const, name, source: `skills/${name}` })),
+        ...generated.map(({ id }) => ({ category: "commands" as const, name: id, source: `commands/${id}.md` })),
+      ], excludedSkills);
+      for (const [name, group] of names) {
+        const [other, item] = group;
+        if (other !== undefined && item !== undefined) return Effect.fail(new CanonicalFolderError({
+          path: configPath,
+          message: `${item.source} and ${other.source} both project to skill '${name}' in ${destination}; rename one of these items`,
+        }));
+      }
+      return Effect.void;
+    };
+    const requiredMcpTools = new Set<string>();
     for (const harness of model.harnesses) {
       const adapter = adapterFor(harness);
       const scoped = modelFor(model, harness);
-      const layout = adapter.layout(context, scoped);
+      let mcp = scoped.mcp.filter(([, server]) => server.harnesses?.includes(harness) ?? true);
+      for (const [, server] of mcp) {
+        for (const reference of server.requires ?? []) requiredMcpTools.add(itemResourceId(reference));
+      }
+      if (!loaded.local.preserveMcp.has(harness)
+        && mcp.some(([, server]) => server.transport !== "stdio" && server.proxy)) {
+        const binding = yield* proxyBinding;
+        if (binding === undefined) return yield* new CanonicalFolderError({
+          path: configPath,
+          message: "Start 'canonfig mcp proxy' on this machine before projecting proxied MCP servers.",
+        });
+        mcp = mcp.map(([name, server]) => [
+          name, server.transport !== "stdio" && server.proxy ? proxyMcpServer(name, server, binding) : server,
+        ]);
+      }
+      if (context.platform === "windows" && !loaded.local.preserveMcp.has(harness)) {
+        mcp = mcp.map(([name, server]) => [name, projectWindowsNpmCommand(name, server, context.environment("PATH"))]);
+      }
+      // The command category controls translation independently of authored skills.
+      const generated = adapter.descriptor.capabilities.commands === "translated" && scoped.commands.length > 0
+        ? compiledCommands ??= scoped.commands.map((command) => ({ id: command.id, skill: commandSkill(command) }))
+        : [];
+      const input = generated.length > 0
+        ? { ...scoped, commands: [], skills: [...scoped.skills, ...generated.map(({ skill }) => skill)] }
+        : scoped;
+      const layout = adapter.layout(context, input);
+      if (layout.sharedSkills) {
+        if (scoped.skills.length > 0) sharedAuthoredSkills = scoped.skills;
+        if (generated.length > 0) sharedCommands = generated;
+      } else {
+        yield* checkSkillNames(scoped.skills, generated, harness);
+      }
       yield* checkRoot(harness, layout.root);
       harnesses.push({ harness, layout });
-      if (layout.sharedSkills && scoped.skills.length > 0) sharesSkills = true;
-      const projection = adapter.project(scoped, layout, runtime);
+      // A native map may still contain a scoped-out server if Canonfig does not
+      // own the map or drift blocks the write. Keep its agent permissions.
+      const projection = adapter.project({
+        ...input,
+        mcpPermissionNames: scoped.mcp.map(([name]) => name),
+        mcp,
+      }, layout, runtime);
       diagnostics.push(...projection.diagnostics);
       const contents = yield* Effect.try({
         try: () => withSettings(harness, layout, projection.contents, scoped.settings[harness] ?? [], configPath),
@@ -456,22 +445,18 @@ export const projectSurfaces = (
         });
       }
     }
-    if (sharesSkills) {
+    if (sharedAuthoredSkills.length > 0 || sharedCommands.length > 0) {
       const root = paths.join(context.home, ".agents");
       yield* checkRoot(sharedSkillsOwner, root);
+      const target = paths.join(root, "skills");
+      // Different harnesses can request either category on this same directory.
+      yield* checkSkillNames(sharedAuthoredSkills, sharedCommands, target);
+      const skills = [...sharedAuthoredSkills, ...sharedCommands.map(({ skill }) => skill)];
       surfaces.push({
         harness: sharedSkillsOwner,
         root,
-        surface: { id: "skills", kind: "directory", target: paths.join(root, "skills") },
-        content: {
-          kind: "directory",
-          surface: "skills",
-          files: model.skills.flatMap((skill) => skill.files.map((file) => ({
-            path: `${skill.name}/${file.path}`,
-            content: file.content,
-            executable: file.executable,
-          }))),
-        },
+        surface: { id: "skills", kind: "directory", target },
+        content: { kind: "directory", surface: "skills", files: skillDirectoryFiles(skills) },
         appendLocal: sharedCategory("skills"),
       });
     }
@@ -487,7 +472,7 @@ export const projectSurfaces = (
       );
       surfaces.push(resource);
     }
-    return { surfaces, harnesses, diagnostics, runtime, runtimeVersion };
+    return { surfaces, harnesses, requiredMcpTools, diagnostics, runtime, runtimeVersion };
   });
 
 /** Units of takeover: whole files and directories, and single config keys. */
@@ -567,6 +552,7 @@ const configResource = (
   format: ConfigFormat,
   keys: ReadonlyArray<{ readonly path: string; readonly value: ConfigJson }>,
   releases?: ReadonlyArray<string>,
+  holdsSecrets = false,
 ): BuiltResource => {
   const content = renderConfigDocument({ format, keys });
   const digest = sha256BytesHex(content);
@@ -580,12 +566,48 @@ const configResource = (
         format,
         keys: keys.map((entry) => entry.path).sort((left, right) => left.localeCompare(right)),
         releases: releases === undefined ? undefined : [...releases].sort((left, right) => left.localeCompare(right)),
+        // Omitted unless true, so revisions without secrets keep their digests.
+        holdsSecrets: holdsSecrets || undefined,
       },
       verification: { method: "digest", digest },
     },
     artifacts: [{ digest, content }],
   };
 };
+
+/**
+ * An authored config resource's keys with each `{ "fromSecret": name }`
+ * replaced by the value this machine's secret store holds for `name`.
+ *
+ * Only the file gets the value. The folder, the published revision, plans and
+ * the state database keep the reference or a digest; the resolved bytes live
+ * in this run's memory and its private artifact directory (0700, files 0600),
+ * which the run removes when it finishes. A missing or unreadable secret
+ * stops planning, so no file is touched.
+ */
+const resolveResourceSecrets = (id: string, target: string, keys: ReadonlyArray<SettingsKey>) =>
+  Effect.gen(function*() {
+    const names = new Set(keys.flatMap((key) => storedSecretNames(key.value)));
+    if (names.size === 0) return { keys, holdsSecrets: false };
+    const values = new Map<string, string>();
+    for (const name of [...names].sort()) {
+      const loaded = yield* loadNamedSecret(name).pipe(Effect.mapError(() => new ProjectionHumanActionError({
+        harness: resourcesOwner,
+        message: `resources.${id} needs secret ${name}, which could not be read from the private credential directory. Check permissions on the credential directory, then sync again. Canonfig has not changed ${target}.`,
+      })));
+      if (loaded === undefined) {
+        return yield* new ProjectionHumanActionError({
+          harness: resourcesOwner,
+          message: `resources.${id} needs secret ${name}, which is missing on this machine. Run canonfig secrets sync on a follower enrolled in canonfig:secrets, or canonfig secrets set ${name}, then sync again. Canonfig has not changed ${target}.`,
+        });
+      }
+      values.set(name, Redacted.value(loaded));
+    }
+    return {
+      keys: keys.map((key) => ({ path: key.path, value: mapStoredSecrets(key.value, (name) => values.get(name)!) })),
+      holdsSecrets: true,
+    };
+  });
 
 export interface LocalRevisionPlan {
   readonly revision: PlanningLocalRevision;
@@ -627,7 +649,11 @@ export const planBuilt = (input: PlanBuiltInput) =>
     const resources: Array<PublishedResource> = [];
     const desired: Array<DesiredResourceEntry> = [];
     const observations: Array<ObservedResourceEntry> = [];
-    const observe = (resource: PublishedResource, desiredResource: DesiredResource, verification: VerificationInput) =>
+    const observe = (
+      resource: PublishedResource,
+      desiredResource: DesiredResource,
+      verification: VerificationInput,
+    ) =>
       Effect.gen(function*() {
         const observed: ObservedResourceState = yield* observeFollowerResource(
           { resource },
@@ -730,6 +756,7 @@ const heldResource = (
 /** What a projection run writes: built resources plus the takeovers they perform. */
 export interface Projection {
   readonly built: ReadonlyArray<BuiltResource>;
+  readonly requiredMcpTools: ReadonlySet<string>;
   /** Surfaces (and config keys) this run takes over, not yet owned. */
   readonly takeovers: ReadonlyArray<TakeoverUnit>;
   readonly diagnostics: ReadonlyArray<Diagnostic>;
@@ -778,26 +805,40 @@ export const buildProjection = (
   held: ReadonlyArray<TargetId> = [],
 ) =>
   Effect.gen(function*() {
-    const pendingTakeover = takeovers.find((takeover) => takeover._tag !== "Owned");
-    if (pendingTakeover !== undefined) {
-      return yield* new ProjectionHumanActionError({
-        harness: pendingTakeover.harness,
-        message: `${pendingTakeover.harness} surface ${pendingTakeover.surface} has ${pendingTakeover._tag.toLowerCase()} takeover state from run ${pendingTakeover.run}; run 'canonfig recover' before syncing, or explicitly abandon that run after reviewing its recovery evidence`,
-      });
-    }
+    const ownedTakeovers = takeovers.filter((takeover) => takeover._tag === "Owned");
     if (loaded.local.excludeSkills.length > 0 && !loaded.model.appendLocal.includes("skills")) {
       return yield* new CanonicalFolderError({
         path: pathsFor(context.platform).join(loaded.model.folder, "local", "local.jsonc"),
-        message: "excludeSkills requires the Source to share skill directories with local.appendLocal: [\"skills\"]",
+        message: "exclusions.skills requires the Source to share skill directories with local.appendLocal: [\"skills\"]",
       });
     }
     const excludedSkills = new Set(loaded.local.excludeSkills);
     const model = { ...loaded.model, harnesses: loaded.model.harnesses.filter((harness) => !held.includes(harness)) };
-    const projected = yield* projectSurfaces({ ...loaded, model }, context, takeovers);
-    const owned = new Set(takeovers.map((takeover) => `${takeover.harness}\0${takeover.surface}`));
+    // Keep pinned roots and pre-Canonfig Takeover Snapshots for both Owned and
+    // Reserved takeovers so retrying after an interrupted or partial first
+    // takeover never overwrites the original backup with already-modified files.
+    const projected = yield* projectSurfaces({ ...loaded, model }, context, takeovers, excludedSkills);
+    const snapshotted = new Set(takeovers.map((takeover) => `${takeover.harness}\0${takeover.surface}`));
+    const owned = new Set(ownedTakeovers.map((takeover) => `${takeover.harness}\0${takeover.surface}`));
     const isHeldHarness = heldResource([...held, ...loaded.local.excludeHarnesses], context, loaded.model);
     // A resource this machine excludes (as `restore` does) keeps its outputs and ownership too.
     const excludedResources = new Set(loaded.local.excludeResources.map((id) => surfaceResourceId(resourcesOwner, id)));
+    const resourcesWithoutTarget = new Set(loaded.model.resources
+      .filter(({ target }) => resourceTargetFor(target, context.platform) === undefined)
+      .map(({ id }) => surfaceResourceId(resourcesOwner, id)));
+    const isHeldAuthoredResource = (record: AppliedResourceRecord) =>
+      excludedResources.has(record.resource) || resourcesWithoutTarget.has(record.resource);
+    const heldAuthoredResources = appliedResources.filter(isHeldAuthoredResource);
+    const overlaps = projectionOverlap(context.platform);
+    for (const { harness, surface } of projected.surfaces) {
+      const conflict = heldAuthoredResources.find(({ target }) => target !== undefined && overlaps(target, surface.target));
+      if (conflict !== undefined) {
+        return yield* new ProjectionHumanActionError({
+          harness,
+          message: `${surfaceResourceId(harness, surface.id)} targets ${surface.target}, which overlaps ${conflict.target} still owned by ${conflict.resource}. Choose a different target or review and release the held resource before syncing.`,
+        });
+      }
+    }
     // Hermes projects each skill as its own `skill.<name>` surface. An excluded one is not
     // projected, and a copy Canonfig wrote earlier is held as it is: not written, checked or retired.
     const isExcludedSkillSurface = (harness: string, surface: string) =>
@@ -806,48 +847,18 @@ export const buildProjection = (
       const surface = parseSurfaceResourceId(record.resource);
       return surface !== undefined && isExcludedSkillSurface(surface.harness, surface.surface);
     };
-    const isHeldSurface = (record: AppliedResourceRecord) => isHeldHarness(record) || excludedResources.has(record.resource) || isHeldSkill(record);
+    const isHeldSurface = (record: AppliedResourceRecord) => isHeldHarness(record)
+      || isHeldAuthoredResource(record)
+      || isHeldSkill(record);
     // preserveMcp keeps model.mcp (agent files still name its servers) and drops only the native
     // MCP maps: their keys are never written, and keys Canonfig owned before are given back.
-    const preservedMcpKeys = (keys: ReadonlyArray<string>) => new Set(loaded.local.preserveMcp ? keys.filter((key) => nativeMcpKeys.has(key)) : []);
+    const preservedHarnesses: ReadonlySet<string> = loaded.local.preserveMcp;
+    const preservedMcpKeys = (harness: string, keys: ReadonlyArray<string>) =>
+      new Set(preservedHarnesses.has(harness) ? keys.filter((key) => nativeMcpKeys.has(key)) : []);
     const holdsOutputs = appliedResources.some(isHeldHarness);
     const applied = new Map(appliedResources.map((record) => [record.resource, record]));
     const folder = loaded.model.folder;
     const paths = pathsFor(context.platform);
-
-    // Key claims. A claimed key leaves its harness's settings file content
-    // before takeover units are counted, so Canonfig neither takes it over
-    // nor writes it, and a key an Applied Resource Record still owns under a
-    // claim is given back as it is (`releases`): not removed, not checked.
-    const claims = loaded.local.claims;
-    const localPath = paths.join(folder, "local", "local.jsonc");
-    for (const claim of claims) {
-      const issue = keyClaimIssue(claim, context, loaded.model);
-      if (issue !== undefined) return yield* new CanonicalFolderError({ path: localPath, message: issue });
-    }
-    const usedClaims = new Set<KeyClaim>();
-    // The keys of `harness`'s settings file that a claim covers. A claim
-    // inside a key Canonfig writes as one value (`mcp_servers.docs` under
-    // `mcp_servers`) would need part of that value, so it is refused.
-    const claimed = (harness: string, keys: ReadonlyArray<string>) =>
-      Effect.gen(function*() {
-        const covered = preservedMcpKeys(keys);
-        for (const claim of claims) {
-          if (claim.harness !== harness) continue;
-          for (const key of keys) {
-            if (!configPathsOverlap(claim.key, key)) continue;
-            if (!claimCovers(claim.key, key)) {
-              return yield* new CanonicalFolderError({
-                path: localPath,
-                message: `overlay settings/${harness}#${claim.key} claims part of ${key}, which Canonfig writes as one value; claim ${key} instead`,
-              });
-            }
-            covered.add(key);
-            usedClaims.add(claim);
-          }
-        }
-        return covered;
-      });
 
     const units: Array<TakeoverUnit> = [];
     const built: Array<BuiltResource> = [];
@@ -856,20 +867,20 @@ export const buildProjection = (
       const id = surfaceResourceId(projectedSurface.harness, projectedSurface.surface.id);
       let entry = projectedSurface;
       let releases: ReadonlyArray<string> = [];
-      // Key claims apply to a harness's settings file; preserved MCP keys to every config surface,
-      // including the separate MCP files and Hermes's or Qwen's MCP-and-hooks surface.
-      if (entry.surface.kind === "config" && entry.content.kind === "config" && (entry.surface.settings !== undefined || loaded.local.preserveMcp)) {
+      // Preserved MCP keys leave every config surface untouched, including separate MCP files.
+      if (entry.surface.kind === "config" && entry.content.kind === "config" && preservedHarnesses.has(entry.harness)) {
         const keys = entry.content.keys;
         const previous = applied.get(id);
         const ownedKeys = previous?.ownership === "ConfigKeys" ? previous.ownedKeys : [];
         const keyPaths = [...keys.map((key) => key.path), ...ownedKeys];
-        const covered = entry.surface.settings !== undefined ? yield* claimed(entry.harness, keyPaths) : preservedMcpKeys(keyPaths);
+        const covered = preservedMcpKeys(entry.harness, keyPaths);
         releases = ownedKeys.filter((key) => covered.has(key));
         entry = { ...entry, content: { ...entry.content, keys: keys.filter((key) => !covered.has(key.path)) } };
-        // Claims covering every key leave nothing to write or give back.
         if (entry.content.kind === "config" && entry.content.keys.length === 0 && releases.length === 0) continue;
       }
-      const pending = takeoverUnits(entry).filter((unit) => !owned.has(`${unit.harness}\0${unit.surface}`));
+      const allUnits = takeoverUnits(entry);
+      const pending = allUnits.filter((unit) => !snapshotted.has(`${unit.harness}\0${unit.surface}`));
+      const alreadyOwned = allUnits.some((unit) => owned.has(`${unit.harness}\0${unit.surface}`));
       units.push(...pending);
       const previousTarget = applied.get(id)?.target;
       if (previousTarget !== undefined && previousTarget !== entry.surface.target) {
@@ -882,7 +893,7 @@ export const buildProjection = (
       }
       // A surface shared with the machine keeps its policy from the first
       // write on: append-local never replaces what Canonfig did not write.
-      const policy = entry.appendLocal ? "append-local" : pending.length > 0 ? "replace" : "replace-if-unmodified";
+      const policy = entry.appendLocal ? "append-local" : !alreadyOwned ? "replace" : "replace-if-unmodified";
       const content = entry.content;
       if (content.kind === "file") {
         built.push(fileResource(id, entry.surface.target, policy, bytesOf(content.content), content.executable ?? false));
@@ -901,40 +912,33 @@ export const buildProjection = (
         // them: removing a locally edited key must still report drift.
         const previous = applied.get(id);
         const anyOwned = (previous?.ownership === "ConfigKeys" && previous.ownedKeys.length > 0)
-          || takeoverUnits(entry).length > pending.length;
+          || alreadyOwned;
+        // Only authored resources take `fromSecret`; harness settings keep their values as written.
+        const resolved = entry.harness === resourcesOwner
+          ? yield* resolveResourceSecrets(entry.surface.id, entry.surface.target, content.keys)
+          : { keys: content.keys, holdsSecrets: false };
         built.push(configResource(
           id,
           entry.surface.target,
           anyOwned ? "replace-if-unmodified" : "merge",
           entry.surface.format,
-          content.keys,
+          resolved.keys,
           releases.length > 0 ? releases : undefined,
+          resolved.holdsSecrets,
         ));
       }
     }
-    // A settings file this run projects nothing into would retire, and
-    // retirement removes every key its record owns. Claimed keys stay: the
-    // file is planned with no keys, giving the claimed ones back and removing
-    // only the others. Preserved MCP keys of any config surface stay the same way.
+    // Preserved MCP keys of any retiring config surface stay in place rather than being removed.
     const builtIds = new Set(built.map((item) => item.resource.id));
     for (const record of appliedResources) {
       const parsed = parseSurfaceResourceId(record.resource);
       const harness = TARGET_IDS.find((candidate) => candidate === parsed?.harness);
       if (harness === undefined || builtIds.has(record.resource) || isHeldSurface(record) || record.ownership !== "ConfigKeys") continue;
-      const settings = parsed?.surface === settingsSurfaceOf(adapterFor(harness).layout(context, loaded.model))?.id;
-      const covered = settings ? yield* claimed(harness, record.ownedKeys) : preservedMcpKeys(record.ownedKeys);
+      const covered = preservedMcpKeys(harness, record.ownedKeys);
       if (covered.size === 0) continue;
       built.push(configResource(record.resource, record.target, "replace-if-unmodified", record.configFormat, [], [...covered]));
     }
-    const diagnostics = [
-      ...projected.diagnostics,
-      ...claims.filter((claim) => !usedClaims.has(claim)).map((claim): Diagnostic => ({
-        level: "warning",
-        code: "CLAIM_UNUSED",
-        harness: claim.harness,
-        message: `overlay settings/${claim.harness}#${claim.key} covers no key Canonfig writes in ${claim.harness}'s settings file, so it changes nothing; run 'canonfig overlay remove settings/${claim.harness}#${claim.key}' if you no longer need it`,
-      })),
-    ];
+    const diagnostics = [...projected.diagnostics];
     if (loaded.model.hooks.length > 0) {
       // Install the runtime before any harness output can begin referring to it.
       const version = projected.runtimeVersion;
@@ -950,6 +954,7 @@ export const buildProjection = (
     }
     return {
       built,
+      requiredMcpTools: projected.requiredMcpTools,
       takeovers: units,
       diagnostics,
       harnesses: projected.harnesses,

@@ -1,15 +1,11 @@
 import { Effect, Redacted } from "effect";
 import type { BackupRequest } from "../../backup/backup.types.ts";
-import { FollowerCommands } from "../../cli/follower-commands.ts";
 import { asJson } from "../../profile/profile-codec.ts";
 import { GuiBackupRequest } from "../contract/backup.ts";
-import { GuiOperations } from "../operations.ts";
-import { mutationRoute, queryRoute, type GuiRoute } from "../routing.ts";
+import { mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
-export const backupRoutes = Effect.gen(function*() {
+export const backupRoutes = ({ follower: commands, operations }: GuiRouteDependencies) => {
   // This command service operates on the local machine for either role.
-  const commands = yield* FollowerCommands;
-  const operations = yield* GuiOperations;
   return [
     queryRoute("/api/backup/status", () => commands.backup({ action: "status" }).pipe(Effect.map(asJson))),
     mutationRoute("POST", "/api/backup", GuiBackupRequest, input => {
@@ -20,4 +16,4 @@ export const backupRoutes = Effect.gen(function*() {
       return operations.start(commands.backup(request).pipe(Effect.map(asJson)), () => Effect.succeed(null));
     }, 202),
   ] satisfies ReadonlyArray<GuiRoute>;
-});
+};

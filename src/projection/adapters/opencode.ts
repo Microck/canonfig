@@ -14,7 +14,7 @@ export const opencodeAdapter = openCodeFamilyAdapter({
     ],
     notes: [
       "Rules are linked from AGENTS.md.",
-      "Tool hooks compile into an OpenCode plugin; other lifecycle events are not emitted.",
+      "Hooks compile into an OpenCode v1 plugin and an OpenCode v2 plugin.",
     ],
   },
   root: (context) => context.join(xdgConfigHome(context), "opencode"),

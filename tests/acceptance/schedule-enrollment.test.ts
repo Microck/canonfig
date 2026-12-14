@@ -15,7 +15,7 @@ const isolatedCli = (prefix: string) => {
     ...process.env, HOME: home, USERPROFILE: home,
     XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"),
     XDG_CACHE_HOME: join(home, "cache"), APPDATA: join(home, "AppData", "Roaming"),
-    LOCALAPPDATA: join(home, "AppData", "Local"), CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"),
+    LOCALAPPDATA: join(home, "AppData", "Local"),
     NODE_NO_WARNINGS: "1",
   };
   const run = (args: string[]) => spawnSync(process.execPath,

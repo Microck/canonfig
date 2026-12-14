@@ -1,27 +1,31 @@
 import { randomUUID } from "node:crypto";
-import { realpath, rm } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { Effect, Schema } from "effect";
-import { FollowerCommands } from "../../cli/follower-commands.ts";
 import { redactText } from "../../cli/redaction.ts";
 import { CliCommandFailure, type CliPayload } from "../../cli/source-commands.ts";
 import { RunId } from "../../domain/brand.ts";
 import { MachineState } from "../../machine/machine-state.service.ts";
 import { sha256BytesHex } from "../../profile/profile-codec.ts";
-import { maximumAuthoringBytes, readAuthoringItem, readAuthoringItems, writeAuthoringItems, editAuthoringConfig, type AuthoringItem } from "../../projection/authoring.ts";
-import { decodeFolderConfig, decodeLocalConfig, parseOverlay } from "../../projection/folder.ts";
+import { MAXIMUM_ARCHIVE_BYTES } from "../../projection/archive.ts";
+import { readAuthoringItem, readAuthoringItems, writeAuthoringItems, editAuthoringConfig, type AuthoringItem } from "../../projection/authoring.ts";
+import { decodeFolderConfig, decodeLocalConfig } from "../../projection/folder.ts";
+import { emptyModel } from "../../projection/detect.ts";
+import { projectionSettingsFiles } from "../../projection/layout-metadata.ts";
+import { rootContext } from "../../projection/plan.ts";
 import { listSnapshots } from "../../projection/takeover.ts";
 import { synchronizeSharedSecrets } from "../../secrets/secret-client.ts";
 import { listSecrets, storeSecret, removeSecret, type SecretTransferError } from "../../secrets/secret-store.ts";
+import { withTunnel } from "../../enrollment/tunnel.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
 import {
-  GuiScheduleRequest, GuiHarnessRequest, GuiOverlayRequest, GuiRestoreRequest,
-  GuiLocalWrite, GuiLocalConfigRequest, GuiSecretSet, GuiSecretName, GuiExportRequest,
+  GuiScheduleRequest, GuiSynchronizationResult, GuiHarnessRequest, GuiRestoreRequest,
+  GuiLocalWrite, GuiLocalConfigRequest, GuiSecretSet, GuiSecretName, GuiExportRequest, GuiSyncApplyRequest,
+  GuiArchiveImportInput, GuiArchiveImportApply,
   type GuiLocalItem,
 } from "../contract/synchronization.ts";
-import { GuiOperations } from "../operations.ts";
-import { GuiQueries } from "../queries.ts";
-import { EmptyBody, commandFailure, maximumAuthoringBodyBytes, mutationRoute, queryRoute, type GuiRoute } from "../routing.ts";
+import { EmptyBody, commandFailure, maximumAuthoringBodyBytes, mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
 const invalid = (message: string) => new CliCommandFailure({ category: "usage-or-configuration", message });
 const printable = <Value>(value: Value): Schema.Json => Schema.decodeUnknownSync(Schema.Json)(JSON.parse(redactText(JSON.stringify(value))));
@@ -37,31 +41,30 @@ const RunResult = Schema.Struct({
   outcome: Schema.optionalKey(Schema.Struct({ run: RunId })),
 });
 
-/** Schema/JSON parser diagnostics may quote the input. Never echo a secret request. */
-const privateRequest = (route: GuiRoute): GuiRoute => ({
+/** Parser diagnostics may quote request bodies. Never echo private input. */
+const privateRequest = (route: GuiRoute, message = "Invalid secret request. Supply a name and a text value in JSON."): GuiRoute => ({
   ...route,
   handle: (request, url) => route.handle(request, url).pipe(Effect.mapError((error) =>
     error.message.startsWith("Invalid request:") || error.message.startsWith("Invalid JSON request:")
-      ? invalid("Invalid secret request. Supply a name and a text value in JSON.")
+      ? invalid(message)
       : error)),
 });
 
-export const synchronizationRoutes = Effect.gen(function*() {
-  const commands = yield* FollowerCommands;
-  const queries = yield* GuiQueries;
+export const synchronizationRoutes = ({ follower: commands, queries, operations }: GuiRouteDependencies) => Effect.gen(function*() {
   const machine = yield* MachineState;
   const repository = yield* StateRepository;
-  const operations = yield* GuiOperations;
-  const role = (allowed: ReadonlyArray<"source" | "follower">) => queries.session().pipe(
-    Effect.flatMap((session) => session.role !== "unconfigured" && allowed.includes(session.role)
+  const role = (allowed: ReadonlyArray<"source" | "follower" | "unconfigured">) => queries.session().pipe(
+    Effect.flatMap((session) => allowed.includes(session.role)
       ? Effect.succeed(session)
       : Effect.fail(invalid(`This operation requires a ${allowed.join(" or ")} machine.`))),
   );
   const follower = <A>(operation: Effect.Effect<A, CliCommandFailure>) =>
     role(["follower"]).pipe(Effect.andThen(operation), Effect.map(printable));
+  const anyRole = <A>(operation: Effect.Effect<A, CliCommandFailure>) =>
+    role(["source", "follower", "unconfigured"]).pipe(Effect.andThen(operation), Effect.map(printable));
   const both = <A>(operation: Effect.Effect<A, CliCommandFailure>) =>
     role(["source", "follower"]).pipe(Effect.andThen(operation), Effect.map(printable));
-  const localTarget = role(["follower"]).pipe(Effect.map((session) => ({
+  const localTarget = role(["source", "follower"]).pipe(Effect.map((session) => ({
     folder: session.folderPath, scope: "local" as const, statePath: join(session.folderPath, "state.sqlite"),
   })));
   const localItems = () => localTarget.pipe(
@@ -74,23 +77,20 @@ export const synchronizationRoutes = Effect.gen(function*() {
         try: () => ({ config: config(items.find((item) => item.path === "local.jsonc")), canonicalConfig: config(canonical) }),
         catch: (cause) => invalid(String(cause)),
       });
-      return { items: items.map(itemResponse), ...decoded };
+      const context = yield* rootContext((name) => process.env[name]);
+      const settingsFiles = projectionSettingsFiles(context, emptyModel(target.folder));
+      return { items: items.map(itemResponse), ...decoded, settingsFiles };
     })),
     Effect.provideService(MachineState, machine),
     Effect.mapError(commandFailure),
   );
-  const changeOverlay = (action: "set" | "remove", item: string) => {
-    // The command service expects the same boundary validation as the CLI parser.
-    const parsed = parseOverlay(item);
-    return follower(parsed.kind === "invalid"
-      ? Effect.fail(invalid(parsed.reason))
-      : commands.overlays({ change: { action, item } }));
-  };
+
 
   // Capture identity from this command's result or typed failure details, never a mutable "latest run".
   // Planning has no run journal. Before an apply returns its identity the journal is explicitly unknown.
-  const start = (operation: Effect.Effect<CliPayload, CliCommandFailure>, roles: ReadonlyArray<"source" | "follower"> = ["follower"]) => Effect.gen(function*() {
-    yield* role(roles);
+  // Sync, recovery and restore run for every role (#351); callers that need fewer roles, such as imports, pass `allowed`.
+  const start = (operation: Effect.Effect<CliPayload, CliCommandFailure>, allowed: ReadonlyArray<"source" | "follower" | "unconfigured"> = ["source", "follower", "unconfigured"]) => Effect.gen(function*() {
+    yield* role(allowed);
     let details: Schema.Json = null;
     let run: typeof RunId.Type | undefined;
     const capture = (value: CliPayload | undefined) => {
@@ -114,46 +114,45 @@ export const synchronizationRoutes = Effect.gen(function*() {
     Effect.provideService(StateRepository, repository),
     Effect.mapError(commandFailure),
   );
+  const importArchive = (input: typeof GuiArchiveImportInput.Type, dryRun: boolean, expectedSha256?: string) => Effect.gen(function*() {
+    const bytes = Buffer.from(input.base64, "base64");
+    if (bytes.length > MAXIMUM_ARCHIVE_BYTES) return yield* invalid(`Archive exceeds ${MAXIMUM_ARCHIVE_BYTES} bytes.`);
+    if (expectedSha256 !== undefined && sha256BytesHex(bytes) !== expectedSha256) return yield* invalid("Archive changed; verify it again.");
+    return yield* Effect.acquireUseRelease(
+      Effect.tryPromise({ try: () => mkdtemp(join(tmpdir(), "canonfig-gui-archive-")), catch: () => invalid("Could not prepare the archive upload.") }),
+      (directory) => Effect.gen(function*() {
+        const archive = join(directory, "upload.tar.gz");
+        yield* Effect.tryPromise({
+          try: () => writeFile(archive, bytes, { mode: 0o600, flag: "wx" }),
+          catch: () => invalid("Could not save the archive upload."),
+        });
+        return yield* commands.importArchive({ archive, dryRun, replace: input.replace, expectKey: input.expectKey }).pipe(Effect.map(printable));
+      }),
+      (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+    );
+  });
+  const archiveBody = { maximumBodyBytes: 4 * Math.ceil(MAXIMUM_ARCHIVE_BYTES / 3) + 1024 * 1024 };
   return [
     mutationRoute("POST", "/api/sync/plan", EmptyBody, () => start(commands.synchronize({ mode: "plan", noInput: false })), 202),
-    mutationRoute("POST", "/api/sync/apply", EmptyBody, () => start(commands.synchronize({ mode: "apply", noInput: false })), 202),
+    mutationRoute("POST", "/api/sync/apply", GuiSyncApplyRequest, ({ planDigest }) => start(commands.synchronize({ mode: "apply", noInput: false, expectedPlanDigest: planDigest })), 202),
     mutationRoute("POST", "/api/sync/reviews", EmptyBody, () => start(commands.synchronize({ mode: "plan", noInput: false, reviewLocal: true })), 202),
-    // A Source has local runs too (a restore from Backups), and recover/abandon resolve whichever run is open.
-    mutationRoute("POST", "/api/recovery", EmptyBody, () => start(commands.recover({ noInput: false }), ["source", "follower"]), 202),
-    mutationRoute("POST", "/api/recovery/abandon", EmptyBody, () => start(commands.abandon(), ["source", "follower"]), 202),
-    queryRoute("/api/schedule", () => follower(commands.scheduleStatus())),
-    mutationRoute("PUT", "/api/schedule", GuiScheduleRequest, (input) => follower(commands.setSchedule(input))),
-    queryRoute("/api/harnesses", () => both(commands.harnesses({}))),
-    mutationRoute("PUT", "/api/harnesses", GuiHarnessRequest, (change) => follower(commands.harnesses({ change }))),
-    queryRoute("/api/local/overlays", () => localTarget.pipe(
-      Effect.flatMap((target) => Effect.gen(function*() {
-        const root = yield* Effect.tryPromise({
-          try: () => realpath(target.folder),
-          catch: (cause) => invalid(String(cause)),
-        });
-        const anchor = yield* machine.normalizePath({ path: root });
-        const readConfig = (relativePath: string, prefixBytes?: number) => Effect.gen(function*() {
-          const path = yield* machine.normalizePath({ path: join(root, relativePath) });
-          return yield* machine.readFile({ path, anchor, maximumBytes: maximumAuthoringBytes, prefixBytes }).pipe(
-            Effect.catchTag("MachineFilesystemError", (error) => error.message.startsWith("ENOENT:")
-              ? Effect.succeed(undefined) : Effect.fail(error)),
-          );
-        });
-        // Check only the canonical file's identity and size; the command reads its contents.
-        if ((yield* readConfig("canonfig.jsonc", 0)) !== undefined) return yield* commands.overlays({});
-        const local = yield* readConfig("local/local.jsonc");
-        const config = yield* Effect.try({
-          try: () => local === undefined ? undefined :
-            decodeLocalConfig("local.jsonc", new TextDecoder("utf-8", { fatal: true }).decode(local)),
-          catch: (cause) => invalid(String(cause)),
-        });
-        // Local choices cannot resolve until a published profile has been mirrored.
-        return { configured: false, overlays: [], pending: config?.overlays ?? [] };
-      })),
-      Effect.mapError(commandFailure), Effect.map(printable),
+    queryRoute("/api/schedule", () => follower(commands.scheduleStatus()).pipe(
+      Effect.map((status) => ({ ...Schema.decodeUnknownSync(GuiSynchronizationResult)(status), machineTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone })),
     )),
-    mutationRoute("PUT", "/api/local/overlays", GuiOverlayRequest, ({ item }) => changeOverlay("set", item)),
-    mutationRoute("DELETE", "/api/local/overlays", GuiOverlayRequest, ({ item }) => changeOverlay("remove", item)),
+    mutationRoute("PUT", "/api/schedule", GuiScheduleRequest, (input) => follower(commands.setSchedule(input))),
+    mutationRoute("DELETE", "/api/schedule", EmptyBody, () => follower(commands.removeSchedule())),
+    // Every role can read and remove a watcher: a machine that enrolled after
+    // turning it on must be able to clean it up. enableWatch itself refuses on
+    // a Follower, whose folder is its Source's mirror.
+    // An unhealthy watcher fails the CLI status with the report as details; the page shows that report.
+    queryRoute("/api/watch", () => anyRole(commands.watchStatus().pipe(
+      Effect.catch((error) => error.details === undefined ? Effect.fail(error) : Effect.succeed(error.details)),
+    ))),
+    mutationRoute("PUT", "/api/watch", EmptyBody, () => anyRole(commands.enableWatch())),
+    mutationRoute("DELETE", "/api/watch", EmptyBody, () => anyRole(commands.disableWatch())),
+    queryRoute("/api/harnesses", () => both(commands.harnesses({}))),
+    mutationRoute("PUT", "/api/harnesses", GuiHarnessRequest, (change) => both(commands.harnesses({ change }))),
+
     queryRoute("/api/local/items", localItems),
     mutationRoute("PUT", "/api/local/items", GuiLocalWrite, ({ changes }) => localTarget.pipe(
       Effect.flatMap((target) => writeAuthoringItems(target, changes.map((change) => ({
@@ -167,24 +166,43 @@ export const synchronizationRoutes = Effect.gen(function*() {
       Effect.provideService(MachineState, machine), Effect.mapError(commandFailure),
       Effect.andThen(localItems),
     )),
-    // Takeover snapshots are per machine: a Source takes them too when it first projects into its own harnesses.
-    queryRoute("/api/backups", () => role(["source", "follower"]).pipe(
+    queryRoute("/api/backups", () => role(["source", "follower", "unconfigured"]).pipe(
       Effect.flatMap((session) => listSnapshots(join(session.folderPath, ".backups"))),
       Effect.mapError(commandFailure), Effect.map((snapshots) => ({ snapshots })),
     )),
-    mutationRoute("POST", "/api/backups/restore", GuiRestoreRequest, (input) => start(commands.restore(input), ["source", "follower"]), 202),
+    mutationRoute("POST", "/api/backups/restore", GuiRestoreRequest, (input) => start(commands.restore(input)), 202),
     queryRoute("/api/secrets", () => both(secrets(listSecrets()).pipe(
       Effect.map((entries) => ({ secrets: entries.map(({ name, origin }) => ({ name, origin })) })),
     ))),
     privateRequest(mutationRoute("PUT", "/api/secrets", GuiSecretSet, ({ name, value }) =>
-      role(["source"]).pipe(Effect.andThen(secrets(storeSecret(name, value)).pipe(Effect.map(({ name, origin }) => ({ name, origin }))))))),
+      both(secrets(storeSecret(name, value, "local")).pipe(Effect.map(({ name, origin }) => ({ name, origin })))))),
     privateRequest(mutationRoute("DELETE", "/api/secrets", GuiSecretName, ({ name }) =>
-      role(["source"]).pipe(Effect.andThen(secrets(removeSecret(name)).pipe(Effect.map((removed) => ({ name, removed }))))))),
-    mutationRoute("POST", "/api/secrets/sync", EmptyBody, () => follower(secrets(synchronizeSharedSecrets()))),
+      both(secrets(removeSecret(name)).pipe(Effect.map((removed) => ({ name, removed })))))),
+    mutationRoute("POST", "/api/secrets/sync", EmptyBody, () => follower(Effect.gen(function*() {
+      const configuration = yield* repository.getFollowerSynchronizationConfiguration().pipe(Effect.mapError(commandFailure));
+      const stateFile = yield* repository.databaseFile().pipe(Effect.mapError(commandFailure));
+      if (configuration === undefined) return yield* secrets(synchronizeSharedSecrets());
+      return yield* withTunnel(
+        {
+          stateDirectory: join(dirname(stateFile), "tunnel"),
+          sourceEndpoint: configuration.source.endpoint,
+          tlsFingerprint: configuration.source.tlsFingerprint,
+          sourceFingerprint: configuration.source.signingFingerprint,
+        },
+        (endpoint) => secrets(synchronizeSharedSecrets(endpoint)),
+      ).pipe(
+        Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)),
+      );
+    }))),
     queryRoute("/api/tunnel", () => follower(commands.tunnelStatus())),
-    mutationRoute("POST", "/api/tunnel/start", EmptyBody, () => follower(commands.restartTunnel({}))),
-    mutationRoute("POST", "/api/tunnel/stop", EmptyBody, () => follower(commands.stopTunnel({ forget: false }))),
+    mutationRoute("DELETE", "/api/tunnel", EmptyBody, () => follower(commands.removeTunnel())),
     mutationRoute("DELETE", "/api/enrollment", EmptyBody, () => follower(commands.unenroll())),
+    privateRequest(mutationRoute("POST", "/api/imports/preview", GuiArchiveImportInput, (input) =>
+      role(["source", "unconfigured"]).pipe(Effect.andThen(importArchive(input, true))),
+    200, archiveBody), "Invalid archive upload or signing fingerprint."),
+    privateRequest(mutationRoute("POST", "/api/imports", GuiArchiveImportApply, (input) => start(
+      importArchive(input, false, input.sha256), ["source", "unconfigured"],
+    ), 202, archiveBody), "Invalid verified archive upload."),
     mutationRoute("POST", "/api/exports", GuiExportRequest, ({ includeHarnesses }) => Effect.gen(function*() {
       yield* role(["source", "follower"]);
       const home = yield* machine.normalizePath({ path: "~" }).pipe(Effect.mapError(commandFailure));
@@ -194,9 +212,8 @@ export const synchronizationRoutes = Effect.gen(function*() {
           Effect.flatMap((value) => Schema.decodeUnknownEffect(ExportResult)(value)),
           Effect.mapError((error) => error instanceof CliCommandFailure ? error : invalid("Export returned an invalid archive receipt.")),
         );
-        // Read through the same anchored, bounded file reader as export. Check the exact published bytes.
         const path = yield* machine.normalizePath({ path: exported.output });
-        const archive = yield* machine.readFile({ path, anchor: home, maximumBytes: 256 * 1024 * 1024 });
+        const archive = yield* machine.readFile({ path, maximumBytes: 256 * 1024 * 1024 });
         if (sha256BytesHex(archive) !== exported.sha256) {
           return yield* invalid("The exported archive changed before download. Export again.");
         }

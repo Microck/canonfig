@@ -73,19 +73,12 @@ export const mutationPathLengths = (
 
 const temporaryPattern = /^\.cf-[0-9a-f]{12}\.tmp$/u;
 const guardPattern = /^\.cf-[0-9a-f]{12}\.guard$/u;
-// Names written by releases before the fixed-length shape. Only a run those
-// releases left open can still contain them, and recovering or abandoning that
-// run after the upgrade has to clean them up the same way.
-const legacyTemporaryPattern =
-  /^(?:\..+\.canonfig-[0-9a-f]{24}|\.canonfig-(?:write|directory)-[0-9A-Za-z]{6})$/u;
-const legacyGuardPattern = /^(?:\..+\.canonfig-guard-|\.canonfig-guard-)[0-9a-f]{24}$/u;
+type TemporaryEntryKind = "temporary" | "guard";
 
-export type TemporaryEntryKind = "temporary" | "guard";
-
-export const temporaryEntryKind = (name: string): TemporaryEntryKind | undefined =>
-  guardPattern.test(name) || legacyGuardPattern.test(name)
+const temporaryEntryKind = (name: string): TemporaryEntryKind | undefined =>
+  guardPattern.test(name)
     ? "guard"
-    : temporaryPattern.test(name) || legacyTemporaryPattern.test(name)
+    : temporaryPattern.test(name)
     ? "temporary"
     : undefined;
 
@@ -138,6 +131,7 @@ export const removeTemporaryEntriesAt = async (
   directory: string,
   recursive: boolean,
   path: typeof posix | typeof win32,
+  includeGuards = true,
 ): Promise<ReadonlyArray<string>> => {
   let entries;
   try {
@@ -154,11 +148,11 @@ export const removeTemporaryEntriesAt = async (
     if (kind === "temporary") {
       await rm(entryPath, { recursive: true, force: true });
       removed.push(entryPath);
-    } else if (kind === "guard" && entry.isDirectory()) {
+    } else if (includeGuards && kind === "guard" && entry.isDirectory()) {
       await releaseGuard(entryPath, directory, path);
       removed.push(entryPath);
     } else if (recursive && entry.isDirectory()) {
-      removed.push(...await removeTemporaryEntriesAt(entryPath, true, path));
+      removed.push(...await removeTemporaryEntriesAt(entryPath, true, path, includeGuards));
     }
   }
   return removed;

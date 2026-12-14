@@ -74,6 +74,8 @@ export interface TaggedRuntimeError extends Error {
   readonly snapshot?: string | undefined;
   readonly revision?: string | undefined;
   readonly run?: string | undefined;
+  readonly primary?: Error | undefined;
+  readonly secondary?: string | undefined;
   readonly state?: string | undefined;
   readonly target?: string | undefined;
   readonly task?: string | undefined;
@@ -96,15 +98,12 @@ const list = (value: ReadonlyArray<string> | undefined): string =>
 const declaredMessage = (error: TaggedRuntimeError): string | undefined =>
   error.message.length > 0 ? error.message : undefined;
 
-interface FailureDescriptor {
-  readonly category: (error: TaggedRuntimeError) => CliFailureCategory;
-  readonly message: (error: TaggedRuntimeError) => string;
-}
+type FailureDescriptor = (error: TaggedRuntimeError) => RuntimeFailureDescription;
 
 const describe = (
   category: CliFailureCategory,
   message: (error: TaggedRuntimeError) => string,
-): FailureDescriptor => ({ category: () => category, message });
+): FailureDescriptor => (error) => ({ category, message: message(error) });
 
 /**
  * For an error that carries its own failure class as a field. Its class is data
@@ -114,7 +113,7 @@ const describe = (
 const classified = (
   category: (error: TaggedRuntimeError) => CliFailureCategory,
   message: (error: TaggedRuntimeError) => string,
-): FailureDescriptor => ({ category, message });
+): FailureDescriptor => (error) => ({ category: category(error), message: message(error) });
 
 /**
  * Prefers the error's declared `message` field and falls back to a rendering
@@ -166,11 +165,6 @@ export const failureTaxonomy = {
   ActionKindMismatchError: describe(
     "internal",
     (error) => `action ${text(error.id)} does not match its declared kind`,
-  ),
-  ActionNotInPlanError: describe(
-    "internal",
-    (error) =>
-      `run ${text(error.run)} refers to action ${text(error.action)}, which is not in its plan`,
   ),
   DuplicateActionError: describe(
     "internal",
@@ -240,13 +234,9 @@ export const failureTaxonomy = {
     "conflict-or-drift",
     () => "text ownership changed; replan and review synchronization",
   ),
-  LeaseTransitionError: declared(
-    "conflict-or-drift",
-    () => "this command is already stopping or performing a self-update operation",
-  ),
   UpdateTransitionError: declared(
     "internal",
-    () => "the self-update transaction cannot make that state transition",
+    () => "the update transaction cannot make that state transition",
   ),
 
   // Authored profile validation. The operator wrote something Canonfig cannot
@@ -388,11 +378,6 @@ export const failureTaxonomy = {
     "usage-or-configuration",
     (error) => `resource ${text(error.resource)} cannot publish source ${text(error.path)}: ${text(error.reason)}`,
   ),
-  PublicationNotConfiguredError: describe(
-    "usage-or-configuration",
-    (error) =>
-      `${text(error.operation)} needs a configured Source Machine; run 'canonfig source init' first`,
-  ),
   PublicationSigningError: describe(
     "usage-or-configuration",
     (error) =>
@@ -421,14 +406,7 @@ export const failureTaxonomy = {
     "usage-or-configuration",
     (error) => `no published profile revision ${text(error.revision)}`,
   ),
-  RunNotFoundError: describe(
-    "usage-or-configuration",
-    (error) => `no synchronization run ${text(error.run)}`,
-  ),
-  RecoveryRunNotFoundError: describe(
-    "usage-or-configuration",
-    (error) => `follower ${text(error.follower)} has no run to recover`,
-  ),
+
 
   // Machine and scheduler configuration.
   ExecutableNotFoundError: describe(
@@ -449,17 +427,16 @@ export const failureTaxonomy = {
     "usage-or-configuration",
     (error) => `the scheduled job's ${text(error.field)} is not valid`,
   ),
-  // Declared twice with different fields: `{ id }` for an authored profile
-  // schedule and `{ field, message }` for a native scheduler job. Both render
-  // here until the duplicate tag is resolved.
-  InvalidScheduleError: declared(
+  InvalidProfileScheduleError: describe(
     "usage-or-configuration",
     (error) => {
-      const resource = text(error.id);
-      return resource.length > 0
-        ? `resource ${resource} declares an invalid schedule`
-        : `the schedule's ${text(error.field)} is not valid`;
+      const summary = `resource ${text(error.id)} declares an invalid schedule`;
+      return error.reason ? `${summary}: ${error.reason}` : summary;
     },
+  ),
+  InvalidScheduleError: declared(
+    "usage-or-configuration",
+    (error) => `the schedule's ${text(error.field)} is not valid`,
   ),
   UnsupportedHarnessError: describe(
     "usage-or-configuration",
@@ -475,6 +452,7 @@ export const failureTaxonomy = {
   ),
   AuthoringInvalid: describe("usage-or-configuration", (error) => `${text(error.path)}: ${error.message}`),
   AuthoringConflict: describe("conflict-or-drift", (error) => error.message),
+  SynchronizationPlanChangedError: describe("conflict-or-drift", () => "The plan changed. Review a new plan."),
   // A setup import item changed between approval and apply.
   ImportChangedError: describe(
     "conflict-or-drift",
@@ -489,6 +467,12 @@ export const failureTaxonomy = {
     (error) => `takeover snapshot ${text(error.snapshot)} does not exist`,
   ),
   // `canonfig export` and `canonfig import`; each message ends with the fix.
+  ArchiveSecondaryError: (error: TaggedRuntimeError): RuntimeFailureDescription => {
+    const secondary = error.secondary ?? "archive error reporting failed";
+    if (error.primary === undefined) return { category: "internal", message: secondary };
+    const primary = describeRuntimeError(error.primary);
+    return { category: primary.category, message: `${primary.message}\n${secondary}` };
+  },
   ArchiveRequestError: describe(
     "usage-or-configuration",
     (error) => `${text(error.path)} ${error.message}; nothing was written`,
@@ -524,7 +508,7 @@ export const failureTaxonomy = {
   ),
   TunnelHostKeyBypassError: declared(
     "usage-or-configuration",
-    (error) => `SSH option ${text(error.flag)} is not allowed for a managed tunnel`,
+    (error) => `SSH option ${text(error.flag)} is not allowed for an SSH tunnel`,
   ),
   TunnelHostKeyError: declared(
     "authentication-or-revocation",
@@ -532,26 +516,21 @@ export const failureTaxonomy = {
   ),
   TunnelReadinessError: declared(
     "transport",
-    (error) => `the managed tunnel endpoint ${text(error.endpoint)} did not become ready`,
+    (error) => `the ephemeral SSH tunnel for ${text(error.endpoint)} did not become ready`,
   ),
   TunnelProcessError: declared(
     "transport",
-    (error) => `${text(error.operation)} could not manage the SSH tunnel process`,
+    (error) => `${text(error.operation)} could not manage the ephemeral SSH tunnel process`,
   ),
-  TunnelDownError: declared(
-    "transport",
-    (error) =>
-      `the managed tunnel ${text(error.endpoint)} is down; run \`canonfig tunnel start\``,
-  ),
-  SourceServiceConfigurationError: declared(
+  NativeServiceConfigurationError: declared(
     "usage-or-configuration",
     (error) => `${text(error.operation)} cannot be configured on this machine`,
   ),
-  SourceServiceManagerError: declared(
+  NativeServiceManagerError: declared(
     "human-action-required",
     (error) => `the native service manager could not ${text(error.operation)}`,
   ),
-  SourceServiceVerificationError: declared(
+  NativeServiceVerificationError: declared(
     "verification-or-apply-failure",
     (error) => `${text(error.operation)} did not converge: ${text(error.state)}`,
   ),
@@ -610,15 +589,6 @@ export const failureTaxonomy = {
     (error) =>
       `credential ${text(error.reference)} could not be ${text(error.operation)}`,
   ),
-  RecoveryIntegrityError: declared(
-    "human-action-required",
-    (error) => `the rollback material for run ${text(error.run)} is not intact`,
-  ),
-  RecoveryLocalEditError: describe(
-    "human-action-required",
-    (error) =>
-      `${list(error.paths)} changed after run ${text(error.run)} was interrupted: the current content matches neither the content before the run nor what the run was writing, so recovery stopped without changing anything. The file and the pre-run snapshot ${text(error.snapshot)} are kept. Save your edit elsewhere or restore one of those versions, then run 'canonfig recover' again, or run 'canonfig abandon' to keep the files as they are`,
-  ),
 
   // Agent harness refusals. A refused, timed-out or unusable proposal is work a
   // person must finish, not a failed apply, because resolution happens before
@@ -660,21 +630,14 @@ export const failureTaxonomy = {
     () => "the agent harness returned output Canonfig cannot use",
   ),
 
-  LocalItemCollisionError: describe(
-    "human-action-required",
-    (error) => `${text(error.path)}: ${error.message}`,
-  ),
+
   ProjectionHumanActionError: declared(
     "human-action-required",
     (error) => `${text(error.harness)} needs human action before projection`,
   ),
 
   // Something already on this machine blocks the requested change.
-  ActiveRunExistsError: describe(
-    "conflict-or-drift",
-    (error) =>
-      `follower ${text(error.follower)} has a run still open; run 'canonfig recover' first, or 'canonfig abandon' to close it without rollback when it cannot be recovered`,
-  ),
+
   RunLockHeldError: describe(
     "conflict-or-drift",
     (error) =>
@@ -682,19 +645,7 @@ export const failureTaxonomy = {
         ? `another canonfig process is starting '${text(error.operation ?? "a run")}' for this follower (lock ${text(error.path)}); wait a moment, then retry`
         : `another canonfig process (PID ${count(error.pid)}) has been running '${text(error.operation)}' for this follower since ${text(error.since)}; wait for it to finish, then retry. If PID ${count(error.pid)} is not a canonfig process, delete ${text(error.path)} and retry`,
   ),
-  UpgradeGateError: describe(
-    "conflict-or-drift",
-    (error) => {
-      const creatingFormat = count(error.creatingStateFormat);
-      const currentFormat = count(error.currentStateFormat);
-      // The same build can meet a run recorded under another state format;
-      // naming that build twice told the operator to use the build already
-      // running.
-      return error.creatingIdentity === error.currentIdentity
-        ? `run ${text(error.run)} was recorded in state format ${creatingFormat}, but this canonfig ${text(error.currentVersion)} (source ${text(error.currentIdentity)}) uses state format ${currentFormat}. finish the run with a build that uses state format ${creatingFormat} or set CANONFIG_ACCEPT_FOREIGN_BUILD=1 to accept the migration`
-        : `run ${text(error.run)} was created by canonfig ${text(error.creatingVersion)} (source ${text(error.creatingIdentity)}, state format ${creatingFormat}); this is canonfig ${text(error.currentVersion)} (source ${text(error.currentIdentity)}, state format ${currentFormat}). finish the run with the creating build or set CANONFIG_ACCEPT_FOREIGN_BUILD=1 to accept the upgrade`;
-    },
-  ),
+
   DuplicateFollowerIdentityError: declared(
     "conflict-or-drift",
     () => "the follower identity is already enrolled",
@@ -802,18 +753,13 @@ export const failureTaxonomy = {
         ? `${text(error.path)} was written, but ${error.message}`
         : `${text(error.path)} no longer holds the file Canonfig wrote: ${error.message}`,
   ),
-  NpmArtifactError: declared(
-    "verification-or-apply-failure",
-    (error) => `${text(error.operation)} failed for the npm artifact`,
-  ),
   BinaryArtifactError: declared(
     "verification-or-apply-failure",
     () => "the native binary artifact could not be installed",
   ),
-  RollbackCleanupError: declared(
+  RunOutcomeFollowUpError: describe(
     "verification-or-apply-failure",
-    (error) =>
-      `rollback material for run ${text(error.run)} could not be cleaned up (${text(error.outcome)})`,
+    () => "an archive run could not record its outcome. Re-run the command to verify final state",
   ),
   // The target is valid, but this machine cannot take a path that long until
   // the operator enables Windows long paths or shortens the target.
@@ -839,6 +785,10 @@ export const failureTaxonomy = {
     (error) =>
       `${text(error.operation)} left the schedule ${text(error.state)}`,
   ),
+  ScheduleRunTimeoutError: declared(
+    "verification-or-apply-failure",
+    () => "the native synchronization job did not finish before the wait timed out",
+  ),
   ProcessStartError: declared(
     "verification-or-apply-failure",
     (error) => `${text(error.executable)} could not be started`,
@@ -857,6 +807,7 @@ export const failureTaxonomy = {
 
 /** The failure class and message for a tagged error reaching the CLI boundary. */
 export interface RuntimeFailureDescription {
+  readonly code?: string | undefined;
   readonly category: CliFailureCategory;
   readonly message: string;
 }
@@ -884,9 +835,10 @@ export const describeRuntimeError = (
         ?? `an unexpected ${error._tag ?? "error"} occurred`,
     };
   }
-  const message = descriptor.message(error);
+  const { category, message } = descriptor(error);
   return {
-    category: descriptor.category(error),
+    category,
+    code: error._tag,
     message: message.length > 0 ? message : `an unexpected ${error._tag} occurred`,
   };
 };

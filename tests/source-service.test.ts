@@ -5,16 +5,14 @@ import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { generate } from "selfsigned";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { CertificateFingerprint } from "../src/domain/brand.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
-import { renderSourceService } from "../src/source-service/source-service.render.ts";
-import { sourceServiceLayer } from "../src/source-service/source-service.layer.ts";
-import { SourceService } from "../src/source-service/source-service.service.ts";
-import type { SourceServiceSpecification } from "../src/source-service/source-service.types.ts";
+import { type NativeServiceSpecification, renderNativeService } from "../src/machine/native-service.ts";
+import { makeSourceService, type SourceServiceClient } from "../src/source-service/source-service.ts";
 
 const decode = Schema.decodeUnknownSync;
 const sourceFingerprint = decode(CertificateFingerprint)("b".repeat(64));
@@ -37,8 +35,9 @@ const serveArguments = [
 ];
 
 const specification = (
-  overrides: Partial<SourceServiceSpecification>,
-): SourceServiceSpecification => ({
+  overrides: Partial<NativeServiceSpecification>,
+): NativeServiceSpecification => ({
+  name: { stem: "canonfig-source", launchdLabel: "dev.canonfig.source", description: "Canonfig Source server" },
   platform: "linux",
   home: "/home/source",
   executable: "/usr/local/bin/node",
@@ -50,12 +49,12 @@ const specification = (
 
 describe("source service definitions", () => {
   it("quotes systemd paths and escapes native argument expansion", async () => {
-    const rendered = await Effect.runPromise(renderSourceService(specification({
+    const rendered = await Effect.runPromise(renderNativeService(specification({
       home: "/home/100% source",
       executable: "/home/100% source/.nvm/node",
       environment: [
         { name: "HOME", value: "/home/100% source" },
-        { name: "CANONFIG_LOCAL_CREDENTIAL_ROOT", value: "/srv/$keys" },
+        { name: "XDG_DATA_HOME", value: "/srv/$keys" },
       ],
       arguments: [...serveArguments.slice(0, -1), "$PORT"],
     })));
@@ -68,7 +67,7 @@ describe("source service definitions", () => {
     const lines = rendered.definition.split("\n");
     // `%` is a specifier everywhere; `$` expands only in ExecStart arguments.
     expect(lines).toContain("Environment=\"HOME=/home/100%% source\"");
-    expect(lines).toContain("Environment=\"CANONFIG_LOCAL_CREDENTIAL_ROOT=/srv/$keys\"");
+    expect(lines).toContain("Environment=\"XDG_DATA_HOME=/srv/$keys\"");
     expect(lines).toContain(
       "ExecStart=\"/home/100%% source/.nvm/node\" \"/opt/canonfig/dist/runtime/main.js\" "
         + "\"source\" \"serve\" \"--host\" \"127.0.0.1\" \"--port\" \"$$PORT\"",
@@ -76,7 +75,7 @@ describe("source service definitions", () => {
   });
 
   it("renders a launchd agent that runs at login and restarts after a crash", async () => {
-    const rendered = await Effect.runPromise(renderSourceService(specification({
+    const rendered = await Effect.runPromise(renderNativeService(specification({
       platform: "macos",
       home: "/Users/source",
       executable: "/opt/homebrew/opt/node@24/bin/node",
@@ -108,7 +107,7 @@ describe("source service definitions", () => {
   });
 
   it("renders an at-logon Task Scheduler task without a time limit", async () => {
-    const rendered = await Effect.runPromise(renderSourceService(specification({
+    const rendered = await Effect.runPromise(renderNativeService(specification({
       platform: "windows",
       home: "C:\\Users\\Source User",
       executable: "C:\\Program Files\\nodejs\\node.exe",
@@ -125,7 +124,7 @@ describe("source service definitions", () => {
     );
     expect(rendered.definition).toContain("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>");
     expect(rendered.definition).toContain(
-      "<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>",
+      "<RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure>",
     );
     expect(rendered.definition).toContain(
       "<Command>C:\\Program Files\\nodejs\\node.exe</Command>"
@@ -135,14 +134,14 @@ describe("source service definitions", () => {
   });
 
   it("refuses environment Task Scheduler cannot carry", async () => {
-    const error = await Effect.runPromise(Effect.flip(renderSourceService(specification({
+    const error = await Effect.runPromise(Effect.flip(renderNativeService(specification({
       platform: "windows",
       home: "C:\\Users\\source",
       principal: "HOST\\source",
-      environment: [{ name: "CANONFIG_LOCAL_CREDENTIAL_ROOT", value: "C:\\keys" }],
+      environment: [{ name: "CANONFIG_TAILSCALE_SOCKET", value: "C:\\keys" }],
     }))));
 
-    expect(error.message).toContain("CANONFIG_LOCAL_CREDENTIAL_ROOT");
+    expect(error.message).toContain("CANONFIG_TAILSCALE_SOCKET");
   });
 });
 
@@ -151,8 +150,7 @@ const freePort = (): Promise<number> =>
     const server = createNetServer();
     server.once("error", rejectPort);
     server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      const port = typeof address === "object" && address !== null ? address.port : 0;
+      const port = Schema.decodeUnknownSync(Schema.Struct({ port: Schema.Int }))(server.address()).port;
       server.close(() => resolvePort(port));
     });
   });
@@ -170,15 +168,15 @@ describe.skipIf(process.platform === "win32")("systemd Source service lifecycle"
     const root = await mkdtemp(join(tmpdir(), "canonfig-source-service-"));
     roots.push(root);
     const systemctl = await fakeSystemctl(root, systemctlScript);
-    const layer = sourceServiceLayer({
+    const service = await Effect.runPromise(makeSourceService({
       stateDirectory: join(root, ".canonfig"),
       platform: "linux",
       home: root,
       environment: { CANONFIG_SYSTEMCTL: systemctl },
       readinessTimeoutMilliseconds: 1_000,
-    }).pipe(Layer.provide(linuxMachineStateLayer()));
-    const run = <Success, Failure>(program: Effect.Effect<Success, Failure, SourceService>) =>
-      Effect.runPromise(program.pipe(Effect.provide(layer)));
+    }).pipe(Effect.provide(linuxMachineStateLayer())));
+    const run = <Success, Failure>(fn: (service: SourceServiceClient) => Effect.Effect<Success, Failure>) =>
+      Effect.runPromise(fn(service));
     return { root, run };
   };
 
@@ -200,15 +198,18 @@ describe.skipIf(process.platform === "win32")("systemd Source service lifecycle"
     };
 
     // Nothing serves the Source yet: install must not claim success.
-    const notServing = await run(Effect.flip(Effect.flatMap(SourceService, (service) =>
+    const notServing = await run((service) => Effect.flip(
       service.install({ hostname: "127.0.0.1", port }, identity)
-    )));
-    expect(notServing).toMatchObject({ _tag: "SourceServiceVerificationError", state: "not-serving" });
+    ));
+    expect(notServing).toMatchObject({ _tag: "NativeServiceVerificationError", state: "not-serving" });
     const unit = await readFile(
       join(root, ".config", "systemd", "user", "canonfig-source.service"),
       "utf8",
     );
     expect(unit).toContain(`"--port" "${port}"`);
+    // Installed Source units match only when byte-identical, so the watcher's
+    // stop behaviour must not leak into them and mark them drifted.
+    expect(unit).not.toContain("KillMode");
     const calls = await readFile(join(root, "systemctl.calls"), "utf8");
     expect(calls).toContain("--user daemon-reload");
     expect(calls).toContain("--user enable canonfig-source.service");
@@ -231,7 +232,7 @@ describe.skipIf(process.platform === "win32")("systemd Source service lifecycle"
       server.closeAllConnections();
       server.close(() => resolveClose());
     }));
-    const status = await run(Effect.flatMap(SourceService, (service) => service.status(identity)));
+    const status = await run((service) => service.status(identity));
     expect(status).toMatchObject({
       state: "running",
       serving: true,
@@ -239,14 +240,14 @@ describe.skipIf(process.platform === "win32")("systemd Source service lifecycle"
       manager: { installed: true, matches: true, enabled: true, active: true, pid: 4242 },
       logs: "journalctl --user -u canonfig-source.service",
     });
-    const confirmed = await run(Effect.flatMap(SourceService, (service) =>
-      service.install({ hostname: "127.0.0.1", port }, identity)
-    ));
+    const confirmed = await run((service) =>
+      service.install({ hostname: "127.0.0.1", port }, identity),
+    );
     expect(confirmed.change).toBe("unchanged");
     expect(JSON.parse(await readFile(join(root, ".canonfig/source-service.json"), "utf8")))
       .toMatchObject({ version: 2, registration: { _tag: "Installed", requested: { port } } });
 
-    const removed = await run(Effect.flatMap(SourceService, (service) => service.remove()));
+    const removed = await run((service) => service.remove());
     expect(removed.change).toBe("removed");
     expect(await readFile(join(root, "systemctl.calls"), "utf8"))
       .toContain("--user disable --now canonfig-source.service");
@@ -260,14 +261,14 @@ describe.skipIf(process.platform === "win32")("systemd Source service lifecycle"
       "case \"$2\" in restart) echo 'restart failed' >&2; exit 1;; show) printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nUnitFileState=enabled\\n';; esac\nexit 0",
     );
     const port = await freePort();
-    const error = await run(Effect.flip(Effect.flatMap(SourceService, (service) =>
+    const error = await run((service) => Effect.flip(
       service.install({ hostname: "127.0.0.1", port }, {
         tlsFingerprint: decode(CertificateFingerprint)("a".repeat(64)),
         sourceFingerprint,
       })
-    )));
-    expect(error._tag).toBe("SourceServiceManagerError");
-    const status = await run(Effect.flatMap(SourceService, (service) => service.status(undefined)));
+    ));
+    expect(error._tag).toBe("NativeServiceManagerError");
+    const status = await run((service) => service.status(undefined));
     expect(status).toMatchObject({
       endpoint: `https://127.0.0.1:${port}`,
       manager: { installed: true, matches: true },
@@ -280,8 +281,8 @@ describe.skipIf(process.platform === "win32")("systemd Source service lifecycle"
     const { root, run } = await setup("exit 0");
     await mkdir(join(root, ".canonfig"), { recursive: true });
     await writeFile(join(root, ".canonfig/source-service.json"), "{ broken");
-    const error = await run(Effect.flip(Effect.flatMap(SourceService, (service) => service.status(undefined))));
-    expect(error).toMatchObject({ _tag: "SourceServiceConfigurationError" });
+    const error = await run((service) => Effect.flip( service.status(undefined)));
+    expect(error).toMatchObject({ _tag: "NativeServiceConfigurationError" });
     expect(error.message).toContain("source-service.json");
   });
 
@@ -289,14 +290,14 @@ describe.skipIf(process.platform === "win32")("systemd Source service lifecycle"
     const { root, run } = await setup("exit 0");
     await mkdir(join(root, ".canonfig"), { recursive: true });
     await writeFile(join(root, ".canonfig/source-service.json.lock"), "other operation");
-    const removed = await run(Effect.flip(Effect.flatMap(SourceService, (service) => service.remove())));
-    expect(removed).toMatchObject({ _tag: "SourceServiceConfigurationError" });
-    const installed = await run(Effect.flip(Effect.flatMap(SourceService, (service) =>
+    const removed = await run((service) => Effect.flip(service.remove()));
+    expect(removed).toMatchObject({ _tag: "NativeServiceConfigurationError" });
+    const installed = await run((service) => Effect.flip(
       service.install({ hostname: "127.0.0.1", port: 23456 }, {
         tlsFingerprint: decode(CertificateFingerprint)("a".repeat(64)), sourceFingerprint,
       })
-    )));
-    expect(installed).toMatchObject({ _tag: "SourceServiceConfigurationError" });
+    ));
+    expect(installed).toMatchObject({ _tag: "NativeServiceConfigurationError" });
     await expect(access(join(root, "systemctl.calls"))).rejects.toMatchObject({ code: "ENOENT" });
   });
   it("retains interrupted removal intent and refuses reinstall until removal finishes", async () => {
@@ -310,18 +311,18 @@ describe.skipIf(process.platform === "win32")("systemd Source service lifecycle"
     }));
     await mkdir(join(root, ".config/systemd/user"), { recursive: true });
     await writeFile(join(root, ".config/systemd/user/canonfig-source.service"), "installed definition");
-    const removed = await run(Effect.flip(Effect.flatMap(SourceService, (service) => service.remove())));
-    expect(removed._tag).toBe("SourceServiceManagerError");
+    const removed = await run((service) => Effect.flip(service.remove()));
+    expect(removed._tag).toBe("NativeServiceManagerError");
     expect(JSON.parse(await readFile(join(root, ".canonfig/source-service.json"), "utf8")))
       .toMatchObject({ version: 2, registration: { _tag: "Removing", requested } });
-    const installed = await run(Effect.flip(Effect.flatMap(SourceService, (service) =>
+    const installed = await run((service) => Effect.flip(
       service.install(requested, {
         tlsFingerprint: decode(CertificateFingerprint)("a".repeat(64)), sourceFingerprint,
       })
-    )));
-    expect(installed).toMatchObject({ _tag: "SourceServiceConfigurationError" });
+    ));
+    expect(installed).toMatchObject({ _tag: "NativeServiceConfigurationError" });
     expect(installed.message).toContain("finish");
-    const status = await run(Effect.flatMap(SourceService, (service) => service.status(undefined)));
+    const status = await run((service) => service.status(undefined));
     expect(status.endpoint).toBe("https://127.0.0.1:23456");
     expect(status.detail).toContain("removing");
   });
@@ -330,14 +331,14 @@ describe.skipIf(process.platform === "win32")("systemd Source service lifecycle"
       "echo 'Failed to connect to bus: No medium found' >&2\nexit 1",
     );
     const port = await freePort();
-    const error = await run(Effect.flip(Effect.flatMap(SourceService, (service) =>
+    const error = await run((service) => Effect.flip(
       service.install({ hostname: "127.0.0.1", port }, {
         tlsFingerprint: decode(CertificateFingerprint)("a".repeat(64)),
         sourceFingerprint,
       })
-    )));
+    ));
 
-    expect(error._tag).toBe("SourceServiceManagerError");
+    expect(error._tag).toBe("NativeServiceManagerError");
     expect(error.message).toContain("no user session bus");
     expect(error.message).toContain("loginctl enable-linger");
   });

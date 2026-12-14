@@ -1,10 +1,10 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { automaticSkillUpdates, type AutomaticSkillOptions } from "./automatic.ts";
-import { CliExitCode } from "../cli/exit-codes.ts";
-import { CanonfigError, errorMessage } from "./errors.ts";
+import { CliExitCode, exitCodeForFailure } from "../cli/exit-codes.ts";
+import { CanonfigError, describeSkillFailure } from "./errors.ts";
 import type { CliIo } from "../cli/cli.ts";
-import { commandFailureExitCode, renderCommandResult, toCliPayload } from "../cli/command-output.ts";
+import { renderCommandResult, toCliPayload } from "../cli/command-output.ts";
 import { checkSkills, listSkills, trackSkill, updateSkills } from "./manager.ts";
 
 export const skillsHelp = `Canonfig upstream skill updates
@@ -41,38 +41,54 @@ must be publicly accessible; credential helpers and interactive login are disabl
 // update skills on the Source and publish.
 const defaultLocation = () => ({ root: path.join(homedir(), ".canonfig"), config: "skills-sources.json" });
 
-export function parseSkillsArguments(args: readonly string[]) {
-  const filtered = args.filter((arg) => arg !== "--json" && arg !== "--no-input");
-  const command = filtered[0] ?? "help";
-  if (command === "help" || args.includes("--help") || args.includes("-h")) return { command: "help", location: defaultLocation(), values: new Map<string, string>(), names: [] as string[], apply: false };
-  if (!["track", "list", "check", "update", "auto"].includes(command)) throw new CanonfigError("SKILL_COMMAND_UNKNOWN", `Unknown skills command: ${command}`);
-  const values = new Map<string, string>(); const names: string[] = [];
-  let apply = false; let dryRun = false; let once = false;
-  for (let index = 1; index < filtered.length; index++) {
-    const arg = filtered[index]!;
+const valueOptions = new Set(["--root", "--config", "--name", "--path", "--source", "--ref", "--subdir", "--interval"]);
+const trackOnlyOptions = ["--path", "--source", "--ref", "--subdir"] as const;
+
+function parseSkillsOptions(tokens: readonly string[]) {
+  const values = new Map<string, string>();
+  const names: string[] = [];
+  let apply = false;
+  let dryRun = false;
+  let once = false;
+  for (let index = 0; index < tokens.length; index++) {
+    const arg = tokens[index]!;
     if (arg === "--once") { once = true; continue; }
     if (arg === "--apply") { apply = true; continue; }
     if (arg === "--dry-run") { dryRun = true; continue; }
-    if (!["--root", "--config", "--name", "--path", "--source", "--ref", "--subdir", "--interval"].includes(arg)) throw new CanonfigError("SKILL_OPTION_UNKNOWN", `Unknown skills option: ${arg}`);
-    const value = filtered[++index];
+    if (!valueOptions.has(arg)) throw new CanonfigError("SKILL_OPTION_UNKNOWN", `Unknown skills option: ${arg}`);
+    const value = tokens[++index];
     if (!value || value.startsWith("--")) throw new CanonfigError("SKILL_OPTION_REQUIRED", `${arg} requires a value`);
-    if (arg === "--name") names.push(value);
-    else {
-      if (values.has(arg)) throw new CanonfigError("SKILL_OPTION_INVALID", `${arg} must not be repeated`);
-      values.set(arg, value);
-    }
+    if (arg === "--name") { names.push(value); continue; }
+    if (values.has(arg)) throw new CanonfigError("SKILL_OPTION_INVALID", `${arg} must not be repeated`);
+    values.set(arg, value);
   }
-  if ((apply || dryRun) && !(["update", "auto"].includes(command))) throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "--apply and --dry-run are only valid with update or auto");
+  return { values, names, apply, dryRun, once };
+}
+
+function parseIntervalSeconds(raw: string | undefined): number {
+  const interval = raw ?? "86400";
+  const seconds = Number(interval);
+  if (!/^\d+$/u.test(interval) || !Number.isSafeInteger(seconds) || seconds < 60 || seconds > 604800) {
+    throw new CanonfigError("SKILL_OPTION_INVALID", "--interval must be whole seconds between 60 and 604800");
+  }
+  return seconds;
+}
+
+export function parseSkillsArguments(args: readonly string[]) {
+  const filtered = args.filter((arg) => arg !== "--json" && arg !== "--no-input");
+  const command = filtered[0] ?? "help";
+  if (command === "help" || args.includes("--help") || args.includes("-h")) return { command: "help", location: defaultLocation(), values: new Map<string, string>(), names: Array<string>(), apply: false };
+  if (!["track", "list", "check", "update", "auto"].includes(command)) throw new CanonfigError("SKILL_COMMAND_UNKNOWN", `Unknown skills command: ${command}`);
+  const { values, names, apply, dryRun, once } = parseSkillsOptions(filtered.slice(1));
+  if ((apply || dryRun) && command !== "update" && command !== "auto") throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "--apply and --dry-run are only valid with update or auto");
   if (apply && dryRun) throw new CanonfigError("SKILL_OPTION_INVALID", "Choose either --apply or --dry-run");
-  if (command !== "track" && ["--path", "--source", "--ref", "--subdir"].some((key) => values.has(key))) throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "Source registration options are only valid with track; edit the source configuration to change tracked refs");
-  const fallback = defaultLocation();
-  const location = { root: path.resolve(values.get("--root") ?? fallback.root), config: values.get("--config") ?? fallback.config };
+  if (command !== "track" && trackOnlyOptions.some((key) => values.has(key))) throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "Source registration options are only valid with track; edit the source configuration to change tracked refs");
   if (command === "track" && (names.length !== 1 || !values.get("--source") || !values.get("--ref") || !values.get("--path"))) throw new CanonfigError("SKILL_TRACK_REQUIRED", "track requires exactly one --name, --path, --source and --ref");
   if (command === "list" && names.length) throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "list does not accept --name");
   if ((once || values.has("--interval")) && command !== "auto") throw new CanonfigError("SKILL_OPTION_NOT_ALLOWED", "--once and --interval require auto");
-  const interval = values.get("--interval") ?? "86400";
-  if (!/^\d+$/u.test(interval) || !Number.isSafeInteger(Number(interval)) || Number(interval) < 60 || Number(interval) > 604800) throw new CanonfigError("SKILL_OPTION_INVALID", "--interval must be whole seconds between 60 and 604800");
-  return { command, location, values, names, apply, once, intervalSeconds: Number(interval) };
+  const fallback = defaultLocation();
+  const location = { root: path.resolve(values.get("--root") ?? fallback.root), config: values.get("--config") ?? fallback.config };
+  return { command, location, values, names, apply, once, intervalSeconds: parseIntervalSeconds(values.get("--interval")) };
 }
 
 export async function runSkillsCli(args: readonly string[], io: CliIo, signal?: AbortSignal): Promise<void> {
@@ -114,11 +130,8 @@ export async function runSkillsCli(args: readonly string[], io: CliIo, signal?: 
     renderCommandResult(io, { command: `skills.${command}`, message: apply ? "Skill updates applied" : "Skill update preview", data: toCliPayload({ applied: apply, skills: checks }), exitCode: conflicts ? CliExitCode.conflictOrDrift : CliExitCode.success, json,
       human: checks.length ? checks.map((check) => `${check.name}: ${apply && check.status === "update-available" ? "updated" : check.status} (+${check.added.length} ~${check.changed.length} -${check.removed.length})`).join("\n") + (apply ? "\n" : "\nPreview only. Use update --apply to write; local edits will block the entire selected update.\n") : "No skills tracked. Nothing changed.\n" });
   } catch (error) {
-    const code = error instanceof CanonfigError ? error.code : undefined;
-    const exitCode = code === "SKILL_FETCH_FAILED" ? CliExitCode.transport
-      : code === "SKILL_RECOVERY_REQUIRED" ? CliExitCode.humanActionRequired
-      : code === "SKILL_VERIFY_FAILED" ? CliExitCode.verificationOrApplyFailure
-      : commandFailureExitCode(code);
-    renderCommandResult(io, { command: `skills.${command}`, message: errorMessage(error), data: error instanceof CanonfigError ? { code: error.code } : undefined, exitCode, json });
+    const { category, code, message } = describeSkillFailure(error);
+    const exitCode = exitCodeForFailure(category);
+    renderCommandResult(io, { command: `skills.${command}`, message, code, data: code === undefined ? undefined : { code }, exitCode, json });
   }
 }

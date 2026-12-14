@@ -24,9 +24,9 @@ import type {
   RecipeMethod,
   RecipeSource,
 } from "../domain/resource.ts";
-import type { McpQualificationInput } from "../domain/mcp-qualification.ts";
+import type { RecipeVersionPolicy } from "../domain/recipe-versions.ts";
 import type { AgentHarnessConfiguration } from "../agent/agent-resolution.types.ts";
-import type { AgentResolution } from "../agent/agent-resolution.service.ts";
+import type { AgentResolver } from "../agent/agent-resolution.ts";
 
 /** Transfer metadata is deliberately separate from a resource's Apply Policy. */
 export interface AvailableBlob {
@@ -62,6 +62,13 @@ export type DesiredResource =
      * written, removed or checked (a key claim).
      */
     readonly releases?: ReadonlyArray<string> | undefined;
+    /**
+     * The desired content holds values resolved from this machine's secret
+     * store (an authored resource's `fromSecret`). The file is then kept
+     * owner-only (0600, a private ACL on Windows), and parser messages about
+     * it are withheld because they can quote its text.
+     */
+    readonly holdsSecrets?: boolean | undefined;
   }
   | {
     readonly kind: "skill";
@@ -76,7 +83,6 @@ export type DesiredResource =
     readonly recipes: ReadonlyArray<ToolRecipe>;
     readonly loginRequired: boolean;
     readonly loginInstructions?: string | undefined;
-    readonly qualification?: McpQualificationInput | undefined;
     /**
      * Declared bounds for installing this tool with a bounded agent. Absent
      * means an agent may not install it, and an unresolvable tool becomes a
@@ -111,6 +117,7 @@ export interface ToolRecipe {
   readonly method: RecipeMethod;
   readonly package: string;
   readonly version?: string | undefined;
+  readonly versionPolicy?: RecipeVersionPolicy | undefined;
   readonly indexPolicy?: RecipeIndexPolicy | undefined;
   readonly source?: RecipeSource | undefined;
   readonly buildPolicy?: BuildPolicy | undefined;
@@ -277,16 +284,9 @@ export interface SynchronizationRunInput {
    * part of the persisted plan and is never consulted during planning.
    */
   readonly agent?: SynchronizationAgentConfiguration | undefined;
-  readonly agentResolution?: AgentResolution["Service"] | undefined;
+  readonly agentResolution?: AgentResolver | undefined;
+  /** Called immediately before an action begins mutating disk for a resource. */
+  readonly onMutationStarted?: ((resource: ResourceId) => void) | undefined;
 }
 
-/** Hydrated immutable inputs needed to resume one persisted follower run. */
-export interface SynchronizationRecoveryInput {
-  readonly follower: FollowerId;
-  readonly revision: PlanningRevision;
-  readonly artifacts: ReadonlyArray<SynchronizationArtifact>;
-  readonly knownSecrets?: ReadonlyArray<string> | undefined;
-  readonly limits?: Partial<SynchronizationExecutionLimits> | undefined;
-  readonly agent?: SynchronizationAgentConfiguration | undefined;
-  readonly agentResolution?: AgentResolution["Service"] | undefined;
-}
+

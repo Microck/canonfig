@@ -3,7 +3,7 @@ title: Doctor probes and exit codes
 description: Look up what each canonfig doctor probe checks, what its result proves, and which exit code each failure category returns.
 ---
 
-`canonfig doctor` checks this machine with eight probes. Each probe has its own
+`canonfig doctor` checks this machine with ten probes. Each probe has its own
 time limit, so one slow or failing probe does not hide the others. To fix a
 specific error, see [Recover from a failed or blocked sync](/docs/how-to/recover).
 
@@ -15,8 +15,11 @@ canonfig doctor --no-input --timeout-ms 10000 --json
 | Option | Effect |
 | --- | --- |
 | `--no-input` | Never prompt. Use it in scripts and over SSH. |
-| `--timeout-ms <ms>` | Time limit for each probe. Default `5000`. |
+| `--timeout-ms <ms>` | Time limit for each probe, from `1` through `300000` milliseconds. Default `5000`. |
 | `--json` | Print the full report, schema `canonfig.doctor/v1`, including each probe's `details`. |
+
+In the browser, open **Settings > Health check > Advanced checks** below the
+results to set the same per-probe timeout, then choose **Run checks**.
 
 ## Report and exit code
 
@@ -48,6 +51,8 @@ A probe that runs past `--timeout-ms` fails with `<probe> probe timed out`.
 | `package-managers` | Which of apt, brew, bun, cargo, npm, pnpm, uv, and winget Canonfig can start |
 | `agent-adapter` | The agent policy and whether the configured Configuration Agent executable exists |
 | `harnesses` | Which Target Harnesses are installed, listed in `canonfig.jsonc`, and excluded on this machine, with pinned roots and takeover snapshots |
+| `mcp` | That every MCP server each installed harness declares starts and answers, the way that harness starts it |
+| `tailscale` | Whether Tailscale is running here, with its addresses and MagicDNS name |
 
 ### runtime
 
@@ -70,14 +75,13 @@ A probe that runs past `--timeout-ms` fails with `<probe> probe timed out`.
 | Result | `verification` | Meaning |
 | --- | --- | --- |
 | pass | `session-probe` | Canonfig wrote, read, and deleted a test item in this session. |
-| warning | `session-probe-failed` | The Secret Service or Credential Manager is installed, but the test item could not be saved and read back. The message says what to do; `details.reason` has the provider's error. |
-| warning | `configuration` | The local-file policy is in use; credentials are stored unencrypted. |
-| warning | `not-verified` | What is missing and what to do, for example `secret-tool was not found on PATH. Install it with ...`. The same text is in `details.recovery`. |
+| warning | `session-probe-failed` | The private credential directory could not be written and read back. The message says what to do; `details.reason` has the error. |
+| warning | `not-verified` | Private credential storage is unavailable. The same text is in `details.recovery`. |
 | fail, Human Action Required | | `credential capability check failed: <detail>` |
 
-On Linux and Windows the check stores a fixed non-secret test item under a
-unique name, reads it back, and deletes it. Existing credentials are never read
-or changed.
+Canonfig checks write access with a disposable probe: it stores a test item under
+a unique name in the outside-folder private credential directory, reads it back,
+and deletes it.
 
 ### source
 
@@ -89,9 +93,9 @@ only after that succeeds.
 | pass | `source is reachable, TLS-pinned, and authenticated` | |
 | skipped | | No Source Machine is configured, for example on the Source Machine itself. |
 | fail, Human Action Required | `this machine's credential store could not return the follower credential, so no Source request was made: <detail>` | The store is locked or unreachable. The Follower Identity is not revoked. |
-| fail, Human Action Required | `this machine's credential store did not return the follower credential within <ms> ms, so no Source request was made; ...` | A locked keyring or Keychain may be waiting for an unlock prompt this session cannot show. `details.stage` is `credential-load`. |
+| fail, Human Action Required | `this machine's private credential store did not return the follower credential within <ms> ms, so no Source request was made` | Reading the private credential file timed out. `details.stage` is `credential-load`. |
 | fail, transport | `configured source is unreachable` | No connection. |
-| fail, transport | `configured source is unreachable because the managed tunnel <endpoint> is down: <detail>` (or `stopped`) | The managed tunnel is not running. Run `canonfig tunnel start`. |
+| fail, transport | `SSH to <user@host> ...` | The ephemeral SSH tunnel could not connect or forward to the Source. Check SSH access and run `canonfig tunnel status`. |
 | fail, authentication | `source TLS pin validation failed` | The Source Machine's certificate differs from the pinned one. |
 | fail, authentication | `source authentication failed` | The Source Machine rejected the credential, for example because it revoked this Follower Machine. |
 | fail, configuration | `source probe configuration is invalid` | The recorded Source Machine endpoint cannot be used. |
@@ -121,8 +125,6 @@ For each schedule state and its fix, see
 | --- | --- |
 | pass | `installer invocation is available`; `details.available` lists the managers |
 | fail, configuration | `no supported package manager is available` |
-
-The probe honors installer bindings set with `canonfig installer set`.
 
 ### agent-adapter
 
@@ -154,6 +156,43 @@ and changes nothing. `details` holds `listed`, `excluded`, `detected`,
 
 See [Choose which harnesses Canonfig manages](/docs/how-to/choose-harnesses) and
 the [harness reference](/docs/reference/harnesses).
+
+### mcp
+
+The probe reads each installed harness's own config file, including entries
+Canonfig did not write, and starts every MCP server it declares. It starts one
+harness's servers at a time, all at once, as that harness does when a session
+begins, and gives Codex servers only the environment Codex passes them. A
+server passes when it answers `initialize` and lists its tools. A server whose
+entry sets a startup timeout gets that, up to 120 seconds; any other server gets
+10 seconds, or `--timeout-ms` when that is longer. `details` has
+one line per server with the harnesses that declare it.
+
+On Windows, doctor uses [Codex 0.171.0's stdio environment rules](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/rmcp-client/src/utils.rs#L16-L59). A server receives the core Windows variables and variables named in `env_vars`. Values in `env` override them, with case-insensitive names.
+
+Streamable HTTP and HTTP+SSE checks also verify that the server accepts
+replies to its ping requests. HTTP+SSE uses the stream's advertised message
+endpoint on the same origin. For Streamable HTTP, Canonfig allows up to two
+seconds to close an opened session and reports cleanup failures in that
+server's detail. The check result still reflects the handshake and tool listing.
+
+| Result | Message |
+| --- | --- |
+| pass | `<n> MCP server(s) started and listed their tools` |
+| warning | Remote servers that require OAuth sign-in are left to the harness. |
+| skipped | `no installed harness declares an MCP server` |
+| fail, apply failure | `<n> of <total> MCP server(s) failed to start or answer: <servers>`, with each server's reason in `details` |
+
+After the probes, an enrolled Follower sends its report to the Source, and a
+Source records its own. The Source shows each machine's latest report under
+**Health** in that machine's details on the Machines page.
+
+### tailscale
+
+| Result | Message |
+| --- | --- |
+| pass | `Tailscale is ready at <name>` |
+| skipped | Tailscale is not ready here: not installed, not running, logged out, an expired node key, userspace networking, MagicDNS unavailable, or no supported address. The message names the cause. |
 
 ## Exit codes
 

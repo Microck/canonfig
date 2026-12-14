@@ -1,12 +1,12 @@
 // Machine map edge: the line from the Source Machine to one follower,
-// styled by what that link is doing right now.
+// styled by what that link is doing right now and scaled for the single-world canvas.
 import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { EdgeLabelRenderer, getBezierPath, type Edge, type EdgeProps } from "@xyflow/react";
 import { LinkBreak } from "@/components/icons";
 import { usePrefersReducedMotion } from "@/lib/dither";
 import { STATE_META } from "@/shared/metadata";
-import { PACKET_FILL, PACKET_PATH, TONE_STROKE, type Link } from "./model";
+import { PACKET_FILL, PACKET_PATH, TONE_STROKE, WORLD_SCALE, type Link } from "./model";
 
 export type SyncEdgeData = {
   link: Link;
@@ -20,7 +20,7 @@ export type SyncEdgeType = Edge<SyncEdgeData, "sync">;
 /** Seconds for one packet to travel Source to follower, and packets in flight: slow while a revision waits, brisk during a run. */
 const WAITING = { trip: 3.2, packets: 2 };
 const RUNNING = { trip: 1.6, packets: 3 };
-const PACKET_CELL = 2;
+const PACKET_CELL = 2 * WORLD_SCALE;
 const PACKET_OFFSET = (-4 * PACKET_CELL) / 2;
 /** Tooltip distance from the pointer, and the minimum margin it keeps from the viewport edge. */
 const TIP_OFFSET = 14;
@@ -44,10 +44,17 @@ function placeTip(el: HTMLElement | null, pointer: { x: number; y: number }) {
   el.style.top = `${Math.max(TIP_MARGIN, Math.min(top, vh - TIP_MARGIN - h))}px`;
 }
 
-export const SyncEdge = memo(function SyncEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data }: EdgeProps<SyncEdgeType>) {
+export const SyncEdge = memo(function SyncEdge({
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  sourcePosition,
+  targetPosition,
+  data,
+}: EdgeProps<SyncEdgeType>) {
   const reduced = usePrefersReducedMotion();
   const [pointer, setPointer] = useState<{ x: number; y: number } | null>(null);
-  // Where the tooltip anchors while the edge has keyboard focus: the middle of the line on screen.
   const [focusAt, setFocusAt] = useState<{ x: number; y: number } | null>(null);
   const tipRef = useRef<HTMLDivElement>(null);
   const hitRef = useRef<SVGPathElement>(null);
@@ -55,13 +62,10 @@ export const SyncEdge = memo(function SyncEdge({ sourceX, sourceY, targetX, targ
   const [d, labelX, labelY] = getBezierPath({ sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition });
   const anchor = pointer ?? focusAt;
 
-  // First placement before paint, when the tooltip opens or switches between pointer and focus.
   useLayoutEffect(() => {
     if (anchor) placeTip(tipRef.current, anchor);
   }, [anchor]);
 
-  // React Flow renders the focusable wrapper <g> around this component, so its focus events are
-  // only reachable through the DOM. The bezier is symmetric, so its box centre is the line's middle.
   useEffect(() => {
     const hit = hitRef.current;
     const wrapper = hit?.closest(".react-flow__edge");
@@ -79,7 +83,6 @@ export const SyncEdge = memo(function SyncEdge({ sourceX, sourceY, targetX, targ
     };
   }, []);
 
-  // Escape dismisses it without moving the pointer or focus (WCAG 1.4.13); it stays closed until the pointer re-enters or focus returns.
   const open = anchor !== null;
   useEffect(() => {
     if (!open) return;
@@ -99,74 +102,110 @@ export const SyncEdge = memo(function SyncEdge({ sourceX, sourceY, targetX, targ
   const stroke = TONE_STROKE[link.tone];
   const packet = PACKET_FILL[link.tone];
   const quiet = link.tone === "quiet";
-  const opacity = link.broken ? (strong ? 0.75 : 0.5) : quiet ? 1 : strong ? 1 : 0.72;
-  const width = (quiet ? 1 : 1.25) + (strong ? 0.5 : 0);
+  const opacity = link.broken ? (strong ? 0.78 : 0.55) : quiet ? 1 : strong ? 1 : 0.78;
+  const width = ((quiet ? 1.15 : 1.45) + (strong ? 0.55 : 0)) * WORLD_SCALE;
   const meta = STATE_META[link.state];
   const pace = link.running ? RUNNING : WAITING;
 
   return (
     <>
-      <g style={{ opacity }}>
-        {!link.broken && (
-          <defs>
-            <marker id={markerId} viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
-              <path d="M1.5 1.5 L8.5 5 L1.5 8.5" fill="none" stroke={quiet && strong ? "var(--muted-foreground)" : stroke} strokeWidth={1.4} strokeLinecap="round" strokeLinejoin="round" />
-            </marker>
-          </defs>
-        )}
+      <g data-fleet-edge="">
+        <g style={{ opacity }}>
+          {!link.broken && (
+            <defs>
+              <marker
+                id={markerId}
+                viewBox="0 0 10 10"
+                refX="8.5"
+                refY="5"
+                markerWidth={9 * WORLD_SCALE}
+                markerHeight={9 * WORLD_SCALE}
+                markerUnits="userSpaceOnUse"
+                orient="auto-start-reverse"
+              >
+                <path
+                  d="M1.5 1.5 L8.5 5 L1.5 8.5"
+                  fill="none"
+                  stroke={quiet && strong ? "var(--muted-foreground)" : stroke}
+                  strokeWidth={1.5}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </marker>
+            </defs>
+          )}
+          <path
+            d={d}
+            fill="none"
+            stroke={quiet && strong ? "var(--muted-foreground)" : stroke}
+            strokeWidth={width}
+            strokeDasharray={link.broken ? `${5 * WORLD_SCALE} ${6 * WORLD_SCALE}` : undefined}
+            markerEnd={link.broken ? undefined : `url(#${markerId})`}
+          />
+        </g>
+
+        {link.flowing &&
+          (reduced ? (
+            <path
+              d={d}
+              fill="none"
+              stroke={packet}
+              strokeWidth={1.5 * WORLD_SCALE}
+              strokeDasharray={`${1.5 * WORLD_SCALE} ${4.5 * WORLD_SCALE}`}
+              opacity={0.9}
+            />
+          ) : (
+            Array.from({ length: pace.packets }, (_, i) => {
+              const begin = `${(-i * pace.trip) / pace.packets}s`;
+              return (
+                <g key={`${link.running}-${i}`} opacity={0}>
+                  <animateMotion dur={`${pace.trip}s`} begin={begin} repeatCount="indefinite" path={d} />
+                  <animate
+                    attributeName="opacity"
+                    values="0;1;1;0"
+                    keyTimes="0;0.12;0.82;1"
+                    dur={`${pace.trip}s`}
+                    begin={begin}
+                    repeatCount="indefinite"
+                  />
+                  <path
+                    d={PACKET_PATH}
+                    transform={`translate(${PACKET_OFFSET} ${PACKET_OFFSET}) scale(${PACKET_CELL})`}
+                    fill={packet}
+                  />
+                </g>
+              );
+            })
+          ))}
+
         <path
+          ref={hitRef}
           d={d}
           fill="none"
-          stroke={quiet && strong ? "var(--muted-foreground)" : stroke}
-          strokeWidth={width}
-          strokeDasharray={link.broken ? "5 6" : undefined}
-          markerEnd={link.broken ? undefined : `url(#${markerId})`}
+          stroke="transparent"
+          strokeWidth={18 * WORLD_SCALE}
+          className="react-flow__edge-interaction"
+          onPointerEnter={(e) => setPointer({ x: e.clientX, y: e.clientY })}
+          onPointerMove={(e) => pointer && placeTip(tipRef.current, { x: e.clientX, y: e.clientY })}
+          onPointerLeave={() => setPointer(null)}
         />
       </g>
 
-      {link.flowing &&
-        (reduced ? (
-          // Still frame for reduced motion: a dotted run says "something is on its way".
-          <path d={d} fill="none" stroke={packet} strokeWidth={1.5} strokeDasharray="1.5 4.5" opacity={0.9} />
-        ) : (
-          Array.from({ length: pace.packets }, (_, i) => {
-            const begin = `${(-i * pace.trip) / pace.packets}s`;
-            return (
-              // Keyed by mode: SMIL timing must restart when the pace changes.
-              <g key={`${link.running}-${i}`} opacity={0}>
-                <animateMotion dur={`${pace.trip}s`} begin={begin} repeatCount="indefinite" path={d} />
-                <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.12;0.82;1" dur={`${pace.trip}s`} begin={begin} repeatCount="indefinite" />
-                <path d={PACKET_PATH} transform={`translate(${PACKET_OFFSET} ${PACKET_OFFSET}) scale(${PACKET_CELL})`} fill={packet} />
-              </g>
-            );
-          })
-        ))}
-
-      {/* A wide invisible stroke so the hairline is easy to hover. */}
-      <path
-        ref={hitRef}
-        d={d}
-        fill="none"
-        stroke="transparent"
-        strokeWidth={18}
-        className="react-flow__edge-interaction"
-        onPointerEnter={(e) => setPointer({ x: e.clientX, y: e.clientY })}
-        // Following the pointer moves the open tooltip directly: state per move would re-render the whole edge.
-        onPointerMove={(e) => pointer && placeTip(tipRef.current, { x: e.clientX, y: e.clientY })}
-        onPointerLeave={() => setPointer(null)}
-      />
-
       {link.broken && (
         <EdgeLabelRenderer>
-          {/* The loading skeleton draws no edges, so this badge would float alone as a dot: skullet-ignore keeps
-              skullet from drawing it, and cf-broken-link hides its own border while the page loads (machine-map.css). */}
           <span
             skullet-ignore=""
             aria-hidden
-            className="cf-broken-link pointer-events-none absolute grid size-5 place-items-center rounded-full border border-border bg-panel text-bad/80"
-            style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
+            data-fleet-edge=""
+            className="cf-broken-link pointer-events-none absolute grid place-items-center rounded-full border border-border bg-panel text-bad/85"
+            style={{
+              width: 22 * WORLD_SCALE,
+              height: 22 * WORLD_SCALE,
+              borderWidth: WORLD_SCALE,
+              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+            }}
           >
-            <LinkBreak className="size-3" />
+            <LinkBreak style={{ width: 12 * WORLD_SCALE, height: 12 * WORLD_SCALE }} />
           </span>
         </EdgeLabelRenderer>
       )}
@@ -178,7 +217,9 @@ export const SyncEdge = memo(function SyncEdge({ sourceX, sourceY, targetX, targ
             role="tooltip"
             className="pointer-events-none fixed z-50 max-w-64 animate-in rounded-md border border-border-strong bg-popover px-2.5 py-1.5 text-xs whitespace-pre-line text-popover-foreground shadow-md shadow-black/40 duration-150 ease-snap fade-in-0"
           >
-            <p className="font-medium">{name}: {meta.label}</p>
+            <p className="font-medium">
+              {name}: {meta.label}
+            </p>
             <p className="text-muted-foreground">{meta.hint}</p>
             {link.detail && <p className="mt-1 text-muted-foreground">{link.detail}</p>}
           </div>,

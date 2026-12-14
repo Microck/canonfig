@@ -1,7 +1,4 @@
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -34,16 +31,12 @@ machineStateContract("macOS", {
   nativeOperations: process.platform === "darwin",
   localFileLayer: (root) =>
     macosMachineStateLayer({
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
+      credentialDirectory: join(root, "credentials"),
       environment: environment(root),
     }),
-  secureStoreLayer: (root) =>
+  unavailableCredentialLayer: (root) =>
     macosMachineStateLayer({
-      credentialPolicy: { kind: "secure-store" },
-      credentialStoreAccess: "unavailable",
+      credentialAvailable: false,
       environment: environment(root),
     }),
   schedulerAssertions: (rendered) => {
@@ -52,6 +45,29 @@ machineStateContract("macOS", {
     expect(rendered.schedule).toContain("<key>StartCalendarInterval</key>");
     expect(rendered.schedule).toContain("<key>Hour</key><integer>0</integer>");
   },
+});
+
+it("defaults macOS credentials outside ~/.canonfig/ under Library/Application Support", async () => {
+  const root = await mkdtemp(join(tmpdir(), "canonfig-macos-cred-dir-"));
+  try {
+    const home = join(root, "home");
+    const layer = macosMachineStateLayer({
+      environment: [{ name: "HOME", value: home }, { name: "PATH", value: executableDirectory }],
+    });
+    const capability = await runWith(
+      layer,
+      Effect.flatMap(MachineState, (machine) => machine.credentialCapability()),
+    );
+    expect(capability).toEqual({
+      kind: "local-file",
+      path: {
+        platform: "macos",
+        absolute: join(home, "Library", "Application Support", "canonfig", "credentials"),
+      },
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 describe("macOS native scheduler inspection", () => {
@@ -64,7 +80,7 @@ describe("macOS native scheduler inspection", () => {
     const invocations: Array<ReadonlyArray<string>> = [];
     const layerFor = (serviceLabel: string | undefined) =>
       macosMachineStateLayer({
-        credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+        credentialDirectory: join(root, "credentials"),
         environment: serviceLabel === undefined
           ? environment(root)
           : [...environment(root), { name: "XPC_SERVICE_NAME", value: serviceLabel }],
@@ -104,6 +120,13 @@ describe("macOS native scheduler inspection", () => {
     );
     expect(invocations.map((argv) => argv[0])).toEqual(["bootout", "enable", "bootstrap"]);
 
+    invocations.length = 0;
+    await runWith(
+      layerFor(undefined),
+      Effect.flatMap(MachineState, (machine) => machine.startSchedulerJob(rendered)),
+    );
+    expect(invocations).toEqual([["kickstart", `gui/${process.getuid?.() ?? 0}/${label}`]]);
+
     // Running as the agent's own process: the plist is written and launchd
     // picks it up on the next login, but nothing boots this process out.
     invocations.length = 0;
@@ -131,7 +154,7 @@ describe("macOS native scheduler inspection", () => {
     const home = join(root, "home");
     let disabledList = "";
     const unloadedLayer = macosMachineStateLayer({
-      credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+      credentialDirectory: join(root, "credentials"),
       environment: environment(root),
       launchctlRunner: (arguments_) =>
         Effect.succeed(arguments_[0] === "print-disabled"
@@ -200,7 +223,7 @@ describe("macOS native scheduler inspection", () => {
       expect(disabled).toMatchObject({ installed: true, enabled: false });
 
       const failedLayer = macosMachineStateLayer({
-        credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+        credentialDirectory: join(root, "credentials"),
         environment: environment(root),
         launchctlRunner: () =>
           Effect.succeed({
@@ -223,109 +246,6 @@ describe("macOS native scheduler inspection", () => {
       expect(failures.inspection).toBeInstanceOf(HumanActionRequiredError);
       expect(failures.snapshot).toBeInstanceOf(HumanActionRequiredError);
     } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-});
-
-describe.skipIf(process.platform !== "darwin")("macOS keychain session probe", () => {
-  it("runs the real session probe and reports an honest capability", async () => {
-    const root = await mkdtemp(join(tmpdir(), "canonfig-keychain-probe-"));
-    const layer = macosMachineStateLayer({
-      credentialPolicy: { kind: "secure-store" },
-      environment: environment(root),
-    });
-    const capability = await runWith(
-      layer,
-      Effect.flatMap(MachineState, (machine) => machine.credentialCapability()),
-    );
-    // Continuous integration runners and locked keychains cannot write the
-    // login keychain from this session at all; the probe must then report
-    // structured unavailability, never a defect and never provider presence.
-    if (capability.kind === "secure-noninteractive") {
-      expect(capability).toEqual({
-        kind: "secure-noninteractive",
-        provider: "keychain",
-        verification: "session-probe",
-      });
-    } else {
-      expect(capability.kind).toBe("unavailable");
-      if (capability.kind === "unavailable") {
-        expect(capability.recovery).toContain("session");
-      }
-    }
-  });
-});
-
-// Manual qualification for the supported execution context: a per-user
-// LaunchAgent in the logged-in graphical domain. Run with
-// CANONFIG_KEYCHAIN_QUALIFICATION=1 on a logged-in macOS host.
-const qualification = process.platform === "darwin"
-  && process.env.CANONFIG_KEYCHAIN_QUALIFICATION === "1";
-describe.skipIf(!qualification)("gui LaunchAgent keychain qualification", () => {
-  it("runs the keychain write probe from a bootstrapped gui/<uid> agent", async () => {
-    const identifier = randomUUID();
-    const label = `dev.canonfig.qualification.${identifier}`;
-    const root = await mkdtemp(join(tmpdir(), "canonfig-qualification-"));
-    const plist = join(root, `${label}.plist`);
-    const outcomePath = join(root, "outcome.json");
-    const childScript = `
-      const { spawnSync } = require("node:child_process");
-      const { writeFileSync } = require("node:fs");
-      const sentinel = "canonfig-session-probe write check";
-      const service = "dev.canonfig.session-probe.${identifier}";
-      const identity = ["-a", "canonfig-session-probe", "-s", service];
-      const run = (args) => spawnSync("/usr/bin/security", args);
-      const outcome = { ok: false, stage: "add" };
-      try {
-        const add = run(["add-generic-password", "-U", ...identity, "-w", sentinel]);
-        if (add.status !== 0) throw new Error(String(add.stderr));
-        const load = run(["find-generic-password", ...identity, "-w"]);
-        if (load.status !== 0 || load.stdout.toString().trim() !== sentinel) {
-          outcome.stage = "load";
-          throw new Error(String(load.stderr) + load.stdout.toString());
-        }
-        const remove = run(["delete-generic-password", ...identity]);
-        if (remove.status !== 0) throw new Error(String(remove.stderr));
-        outcome.ok = true;
-      } catch (error) {
-        outcome.error = String(error);
-      } finally {
-        writeFileSync(${JSON.stringify(outcomePath)}, JSON.stringify(outcome));
-      }
-    `;
-    const plistContent = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>${label}</string>
-  <key>ProgramArguments</key><array>
-    <string>${process.execPath}</string><string>-e</string><string>${childScript.replaceAll("<", "\\u003c")}</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-</dict></plist>`;
-    await writeFile(plist, plistContent);
-    const uid = process.getuid?.() ?? 0;
-    const bootstrap = spawnSync("/bin/launchctl", ["bootstrap", `gui/${uid}`, plist]);
-    try {
-      expect(bootstrap.status).toBe(0);
-      // launchd exposes no completion signal for a RunAtLoad agent, so the
-      // only way to await the run is polling its outcome file. A fixed sleep
-      // would just guess at agent startup time.
-      const deadline = Date.now() + 30_000;
-      while (!existsSync(outcomePath) && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-      // SAFETY: the agent writes the outcome file before exiting, so the file
-      // exists here and holds exactly the one JSON outcome object.
-      const outcome = JSON.parse(await readFile(outcomePath, "utf8")) as {
-        ok: boolean;
-        stage?: string;
-        error?: string;
-      };
-      expect(outcome.error ?? outcome.stage).toBeUndefined();
-      expect(outcome.ok).toBe(true);
-    } finally {
-      spawnSync("/bin/launchctl", ["bootout", `gui/${uid}/${label}`]);
       await rm(root, { recursive: true, force: true });
     }
   });

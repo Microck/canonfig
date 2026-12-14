@@ -4,7 +4,7 @@ import { Effect, Option, Schema } from "effect";
 
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { MachinePath, ProcessEnvironmentEntry } from "../machine/machine-state.types.ts";
-import { resolveInstallerInvocation } from "./installer-bindings.ts";
+import { resolveInstallerInvocation } from "./tool-installer.ts";
 
 /**
  * Asking an installer what it has installed. Presence of the executable says
@@ -30,6 +30,109 @@ export const installedVersionMatches = (method: string, installed: string, pinne
   method === "uv" || method === "winget"
     ? installed.toLowerCase() === pinned.toLowerCase()
     : installed === pinned;
+
+/**
+ * Order two digit strings without converting them, so a component wider than
+ * a safe integer still compares correctly.
+ */
+const compareDigits = (left: string, right: string): number => {
+  const a = left.replace(/^0+(?=\d)/u, "");
+  const b = right.replace(/^0+(?=\d)/u, "");
+  return a.length !== b.length ? a.length - b.length : a < b ? -1 : a > b ? 1 : 0;
+};
+
+const semver = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u;
+
+/**
+ * SemVer 2.0 precedence: numeric core, then a release above any of its
+ * pre-releases, then pre-release identifiers left to right (numeric below
+ * alphanumeric, a shorter list below a longer one). Build metadata is ignored.
+ */
+const compareSemver = (left: string, right: string): number | undefined => {
+  const a = semver.exec(left);
+  const b = semver.exec(right);
+  if (a === null || b === null) return undefined;
+  for (const index of [1, 2, 3]) {
+    const order = compareDigits(a[index]!, b[index]!);
+    if (order !== 0) return order;
+  }
+  if (a[4] === undefined || b[4] === undefined) return (a[4] === undefined ? 1 : 0) - (b[4] === undefined ? 1 : 0);
+  const leftIds = a[4].split(".");
+  const rightIds = b[4].split(".");
+  for (let index = 0; index < Math.min(leftIds.length, rightIds.length); index += 1) {
+    const x = leftIds[index]!;
+    const y = rightIds[index]!;
+    const xNumeric = /^\d+$/u.test(x);
+    const yNumeric = /^\d+$/u.test(y);
+    const order = xNumeric && yNumeric ? compareDigits(x, y)
+      : xNumeric !== yNumeric ? (xNumeric ? -1 : 1)
+      : x < y ? -1 : x > y ? 1 : 0;
+    if (order !== 0) return order;
+  }
+  return leftIds.length - rightIds.length;
+};
+
+/**
+ * Dot-separated numeric versions (e.g. uv, winget, brew). A missing trailing
+ * component is zero, so `1.2` equals `1.2.0`.
+ */
+const compareNumericDotted = (left: string, right: string): number | undefined => {
+  const pattern = /^\d+(?:\.\d+)*$/u;
+  if (!pattern.test(left) || !pattern.test(right)) return undefined;
+  const a = left.split(".");
+  const b = right.split(".");
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    const order = compareDigits(a[index] ?? "0", b[index] ?? "0");
+    if (order !== 0) return order;
+  }
+  return 0;
+};
+
+/**
+ * Order an installed version against a recipe's pin: negative when older, zero
+ * when equivalent, positive when newer. Returns undefined when a version falls
+ * outside SemVer or dotted-numeric order; the planner then treats it as not
+ * satisfying the pin and reinstalls.
+ */
+const compareBrewVersion = (left: string, right: string): number | undefined => {
+  const split = /^(\d+(?:\.\d+)*)(?:_(\d+))?$/u;
+  const a = split.exec(left);
+  const b = split.exec(right);
+  if (a === null || b === null) return undefined;
+  const base = compareNumericDotted(a[1]!, b[1]!);
+  if (base === undefined || base !== 0) return base;
+  return compareDigits(a[2] ?? "0", b[2] ?? "0");
+};
+
+const compareAptVersion = (left: string, right: string): number | undefined => {
+  const split = /^(\d+(?:\.\d+)*)(?:-(\d+))?$/u;
+  const a = split.exec(left);
+  const b = split.exec(right);
+  if (a === null || b === null) return undefined;
+  const base = compareNumericDotted(a[1]!, b[1]!);
+  if (base === undefined || base !== 0) return base;
+  return compareDigits(a[2] ?? "0", b[2] ?? "0");
+};
+
+export const compareInstalledVersion = (method: string, installed: string, pinned: string): number | undefined => {
+  switch (method) {
+    case "npm":
+    case "pnpm":
+    case "bun":
+    case "cargo":
+      return compareSemver(installed, pinned);
+    case "brew":
+    case "homebrew":
+      return compareBrewVersion(installed, pinned);
+    case "apt":
+      return compareAptVersion(installed, pinned);
+    case "uv":
+    case "winget":
+      return compareNumericDotted(installed, pinned);
+    default:
+      return undefined;
+  }
+};
 
 /** `uv tool list`: one `<name> v<version>` line per tool, then its entrypoints. */
 export const parseUvToolList = (output: string, packageName: string): string | undefined => {

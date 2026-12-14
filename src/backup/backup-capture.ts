@@ -6,7 +6,8 @@ import { basename, dirname, isAbsolute, join, matchesGlob, relative, sep } from 
 import { pipeline } from "node:stream/promises";
 import { Schema } from "effect";
 import { ContentDigest } from "../domain/brand.ts";
-import { openAnchoredDirectory, sameIdentity } from "../machine/anchored-directory.ts";
+import { openAnchoredDirectory } from "../machine/anchored-directory.ts";
+import { sameIdentity } from "../machine/regular-file.ts";
 import { archivePathProblem, caseCollision, type ArchiveFile, type ManifestFile } from "../projection/archive.ts";
 import type { BackupPolicy } from "./backup.types.ts";
 import { BackupIoError, hashBackupFile, runBackupTool } from "./backup-io.ts";

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,16 +9,9 @@ import { describe, expect, it } from "vitest";
 
 import { CredentialReference } from "../../src/domain/brand.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
-import { macosMachineStateLayer } from "../../src/machine/macos.layer.ts";
-import { windowsMachineStateLayer } from "../../src/machine/windows.layer.ts";
+import { windowsMachineStateLayer, windowsPowerShellExecutable } from "../../src/machine/windows.layer.ts";
 import { CredentialStorageError } from "../../src/machine/machine-state.errors.ts";
-import type { SecurityRunner } from "../../src/machine/keychain-session-probe.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
-import { windowsPowerShellExecutable } from "../../src/machine/windows-credentials.ts";
-import {
-  nativeCredentialWriteCommand,
-  nativeSecretStoreLayer,
-} from "../../src/secrets/native-secret-store.ts";
 import { applyTransferredSecrets } from "../../src/secrets/secret-store.ts";
 
 const ManifestSchema = Schema.Struct({
@@ -40,28 +33,13 @@ describe("shared-secret cleanup retry", () => {
   it("does not create another credential while retired cleanup is blocked", async () => {
     const root = mkdtempSync(join(tmpdir(), "canonfig-secret-retry-"));
     const home = join(root, "home");
-    const base = linuxMachineStateLayer({
+    const secure = linuxMachineStateLayer({
       environment: [
         { name: "HOME", value: home },
         { name: "PATH", value: join(root, "bin") },
       ],
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
+      credentialDirectory: join(root, "credentials"),
     });
-    const secure = Layer.effect(
-      MachineState,
-      Effect.map(MachineState, (machine) => ({
-        ...machine,
-        credentialCapability: () =>
-          Effect.succeed({
-            kind: "secure-noninteractive" as const,
-            provider: "secret-service" as const,
-            verification: "provider-presence" as const,
-          }),
-      })),
-    ).pipe(Layer.provide(base));
     let credentialWrites = 0;
     const blocked = Layer.effect(
       MachineState,
@@ -135,10 +113,7 @@ describe("shared-secret cleanup retry", () => {
         { name: "HOME", value: join(root, "home") },
         { name: "PATH", value: process.env.PATH ?? "" },
       ],
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
+      credentialDirectory: join(root, "credentials"),
     });
     const input = "bounded-standard-input";
 
@@ -176,10 +151,7 @@ describe("shared-secret cleanup retry", () => {
         { name: "HOME", value: join(root, "home") },
         { name: "PATH", value: process.env.PATH ?? "" },
       ],
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
+      credentialDirectory: join(root, "credentials"),
     });
 
     try {
@@ -205,121 +177,6 @@ describe("shared-secret cleanup retry", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
-
-  it("keeps macOS secret values out of arguments and environment", () => {
-    const secret = "mac-secret-value-not-process-metadata";
-    const command = nativeCredentialWriteCommand(
-      { kind: "secure-noninteractive", provider: "keychain", verification: "provider-presence" },
-      { name: "canonfig-secret", value: Redacted.make(secret) },
-    );
-
-    expect(command).toBeDefined();
-    if (command === undefined) throw new Error("expected a Keychain command");
-    const metadata = JSON.stringify({
-      arguments: command.arguments,
-      environment: command.environment,
-    });
-    const input = Buffer.from(command.standardInput).toString("utf8");
-    expect(metadata).not.toContain(secret);
-    expect(command.executable).toBe("/usr/bin/osascript");
-    expect(command.arguments.slice(0, 3)).toEqual(["-l", "JavaScript", "-e"]);
-    expect(command.environment).toEqual([]);
-    expect(input).not.toContain(secret);
-    expect(input).toContain(Buffer.from(secret, "utf8").toString("hex"));
-    expect(JSON.parse(input)).toMatchObject({ operation: "store" });
-  });
-
-  it.runIf(process.platform === "darwin").each([
-    { label: "ASCII", secret: "macos-keychain-token-round-trip" },
-    { label: "hex-looking", secret: "deadbeef1234" },
-    { label: "2000-byte", secret: "a".repeat(2000) },
-    { label: "16-KiB", secret: "a".repeat(16 * 1024) },
-    { label: "multibyte", secret: "é🔐-macos-keychain-round-trip" },
-    { label: "leading UTF-8 BOM", secret: "\uFEFFtoken" },
-    { label: "quoted multiline", secret: "quote \" and slash \\\nsecond line\n" },
-  ])(
-    "round-trips a $label secret through macOS Keychain stdin",
-    async ({ secret }) => {
-      const name = `canonfig-native-secret-${randomUUID()}`;
-      // This test proves the native stdin codec round-trip, so the capability
-      // must not depend on whether this particular session passes the live
-      // probe: the probe runner is a fixture that answers the lifecycle, and
-      // the real keychain work still happens in the store and load below.
-      const probeRunner: SecurityRunner = (invocation) =>
-        Effect.sync(() => {
-          const command = invocation.arguments[0];
-          return {
-            exitCode: 0,
-            signal: null,
-            standardOutput: command === "find-generic-password"
-              ? new TextEncoder().encode("canonfig-session-probe write check")
-              : new Uint8Array(),
-            standardError: new Uint8Array(),
-          };
-        });
-      const layer = nativeSecretStoreLayer(
-        macosMachineStateLayer({
-          credentialPolicy: { kind: "secure-store" },
-          credentialStoreAccess: "available",
-          securityRunner: probeRunner,
-        }),
-      );
-      let reference: typeof CredentialReference.Type | undefined;
-
-      try {
-        reference = await Effect.runPromise(
-          Effect.gen(function*() {
-            const machine = yield* MachineState;
-            return yield* machine.storeCredential({
-              name,
-              value: Redacted.make(secret),
-            });
-          }).pipe(Effect.provide(layer)),
-        );
-        const loaded = await Effect.runPromise(
-          Effect.gen(function*() {
-            const machine = yield* MachineState;
-            return yield* machine.loadCredential({ reference: reference! });
-          }).pipe(Effect.provide(layer)),
-        );
-        expect(Redacted.value(loaded)).toBe(secret);
-      } finally {
-        if (reference !== undefined) {
-          try {
-            await Effect.runPromise(
-              Effect.gen(function*() {
-                const machine = yield* MachineState;
-                yield* machine.removeCredential(reference!);
-              }).pipe(Effect.provide(layer)),
-            );
-          } catch {
-            // Best-effort cleanup for the ephemeral CI credential.
-          }
-        }
-      }
-    },
-  );
-
-  it("keeps multibyte Windows secret values out of process metadata", () => {
-    const secret = "é🔐-windows-secret-value";
-    const command = nativeCredentialWriteCommand(
-      { kind: "secure-noninteractive", provider: "credential-manager", verification: "provider-presence" },
-      { name: "canonfig-secret", value: Redacted.make(secret) },
-      { SystemRoot: "C:\\Windows" },
-    );
-
-    expect(command).toBeDefined();
-    if (command === undefined) {
-      throw new Error("expected a Credential Manager command");
-    }
-    const metadata = JSON.stringify({
-      arguments: command.arguments,
-      environment: command.environment,
-    });
-    expect(metadata).not.toContain(secret);
-    expect(metadata).not.toContain("CANONFIG_SECRET");
-    expect(Buffer.from(command.standardInput).toString("utf8")).toBe(secret);
   });
 
   it.runIf(process.platform === "win32")(
@@ -363,47 +220,30 @@ describe("shared-secret cleanup retry", () => {
   );
 });
 
-describe("Windows native credential contract", () => {
-
-
-  for (const path of ["machine", "secret-transfer"] as const) {
-    it.runIf(process.platform === "win32").each([
-      { label: "ASCII", secret: "native-vault-fixture" },
-      { label: "Unicode", secret: "é🔐日本語-native-vault" },
-      { label: "BOM", secret: "\uFEFFnative-vault" },
-      { label: "16KiB ASCII", secret: "x".repeat(16_384) },
-      { label: "16KiB Unicode", secret: "é🔐\n".repeat(2340) + "tail" },
-      { label: "quoted multiline", secret: "quote \"; slash \\ and newline\nsecond line\n" },
-    ])(`round-trips and removes $label through ${path}`, async ({ secret }) => {
-      const name = `canonfig-vault-test-${randomUUID()}`;
-      const reference = Schema.decodeUnknownSync(CredentialReference)(
-        `credential-manager:${createHash("sha256").update(name).digest("hex")}`,
-      );
-      const base = windowsMachineStateLayer({ credentialPolicy: { kind: "secure-store" } });
-      const layer = path === "machine" ? base : nativeSecretStoreLayer(base);
-      let removed = false;
-      try {
-        await Effect.runPromise(Effect.gen(function*() {
-          const machine = yield* MachineState;
-          const stored = yield* machine.storeCredential({ name, value: Redacted.make(secret) });
-          expect(stored).toBe(reference);
-          const loaded = yield* machine.loadCredential({ reference });
-          expect(Redacted.value(loaded)).toBe(secret);
-          yield* machine.removeCredential(reference);
-          removed = true;
-          const missing = yield* machine.loadCredential({ reference }).pipe(Effect.exit);
-          expect(missing._tag).toBe("Failure");
-        }).pipe(Effect.provide(layer)));
-      } finally {
-        // A failed store may have created its item before reporting an error.
-        // Only the independently generated reference from this test is removed.
-        if (!removed) {
-          await Effect.runPromise(Effect.gen(function*() {
-            const machine = yield* MachineState;
-            yield* machine.removeCredential(reference);
-          }).pipe(Effect.provide(layer))).catch(() => undefined);
-        }
-      }
-    }, 120_000);
-  }
+describe("Windows private outside-folder credential contract", () => {
+  it.runIf(process.platform === "win32").each([
+    { label: "ASCII", secret: "native-vault-fixture" },
+    { label: "Unicode", secret: "é🔐日本語-native-vault" },
+    { label: "BOM", secret: "\uFEFFnative-vault" },
+    { label: "16KiB ASCII", secret: "x".repeat(16_384) },
+    { label: "16KiB Unicode", secret: "é🔐\n".repeat(2340) + "tail" },
+    { label: "quoted multiline", secret: "quote \"; slash \\ and newline\nsecond line\n" },
+  ])("round-trips and removes $label through private Windows credentials", async ({ secret }) => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-win-cred-"));
+    const name = `canonfig-cred-test-${randomUUID()}`;
+    const layer = windowsMachineStateLayer({ credentialDirectory: join(root, "credentials") });
+    try {
+      await Effect.runPromise(Effect.gen(function*() {
+        const machine = yield* MachineState;
+        const stored = yield* machine.storeCredential({ name, value: Redacted.make(secret) });
+        const loaded = yield* machine.loadCredential({ reference: stored });
+        expect(Redacted.value(loaded)).toBe(secret);
+        yield* machine.removeCredential(stored);
+        const missing = yield* machine.loadCredential({ reference: stored }).pipe(Effect.exit);
+        expect(missing._tag).toBe("Failure");
+      }).pipe(Effect.provide(layer)));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

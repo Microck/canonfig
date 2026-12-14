@@ -1,23 +1,38 @@
-import { Fragment } from 'react';
-import websitePackage from '@/package.json';
-import { CopyCommand } from './copy-command';
+import { Fragment, type ReactNode } from 'react';
+import type { Metadata } from 'next';
+import { shareImage } from '@/lib/site';
+import { DEMO, SiteFooter, SiteNav } from './chrome';
 import HeroDiagram from './demos/hero';
 import { HarnessStrip } from './demos/harness-strip';
-import { RevealOnScroll } from './demos/offscreen';
+import { ProjectionPreview } from './demos/projection';
 import { PublishScene } from './demos/publish';
 import SafetyCards from './demos/safety';
 import { DitherBand } from './dither-band';
-import { Mark } from './mark';
-import { revealDelay } from './reveal';
+import { InstallBox } from './install-box';
 import './page.css';
 
-// The release scripts bump website/package.json with every release.
-const VERSION = websitePackage.version;
-const REPO = 'https://github.com/Microck/canonfig';
-const INSTALL = 'npm install --global @microck/canonfig';
-const FIRST_SYNC = '/docs/tutorials/first-sync/';
-// The demo is a separate app under /demo/, so use a plain link.
-const DEMO = '/demo/';
+const TITLE = 'Canonfig: one AI agent setup on every machine';
+const DESCRIPTION =
+  'Keep your instructions, skills, MCP servers, hooks, and settings in ~/.canonfig/. Canonfig writes native config files for Claude Code, Codex, and 14 other agents on one machine or across all of them.';
+
+export const metadata: Metadata = {
+  title: { absolute: TITLE },
+  description: DESCRIPTION,
+  alternates: {
+    canonical: '/',
+    types: {
+      'application/rss+xml': '/changelog/rss.xml',
+    },
+  },
+  openGraph: {
+    type: 'website',
+    siteName: 'Canonfig',
+    title: TITLE,
+    description: DESCRIPTION,
+    url: '/',
+    images: [shareImage],
+  },
+};
 
 /**
  * Links into /docs are plain <a> elements, not next/link: the docs are a
@@ -27,44 +42,18 @@ const DEMO = '/demo/';
 export default function HomePage() {
   return (
     <>
-      <RevealOnScroll />
-      <SiteNav />
+      <SiteNav current="home" />
       <main id="main">
         <Hero />
         <HarnessStrip />
+        <Projection />
         <Safety />
         <Machines />
         <Surface />
+        <Faq />
       </main>
-      <SiteFooter />
+      <SiteFooter showClosing />
     </>
-  );
-}
-
-/* ------------------------------------------------------------------ chrome --- */
-
-function SiteNav() {
-  return (
-    <header className="nav">
-      <a className="sa-sr nav-skip" href="#main">
-        Skip to content
-      </a>
-      <div className="nav-inner">
-        <a href="/" className="nav-brand">
-          <Mark size={22} />
-          <span>Canonfig</span>
-          <span className="nav-version sa-mono">{VERSION}</span>
-        </a>
-        <nav className="nav-links" aria-label="Site">
-          <a className="sa-btn sa-btn-ghost" href={REPO}>
-            GitHub
-          </a>
-          <a className="sa-btn sa-btn-primary" href="/docs/">
-            Read the docs
-          </a>
-        </nav>
-      </div>
-    </header>
   );
 }
 
@@ -74,8 +63,8 @@ const HEADLINE = [
   { words: ['on', 'every', 'machine.'], em: true },
 ];
 
-// Intro timing (page.css `.intro`): one word every 80ms, then the lead and the
-// buttons 100ms apart, then the map (hero.css) once the words have landed.
+// Intro timing (page.css `.intro`): one word every 80ms, then the lead,
+// install box, actions, and map once the words have landed.
 const WORD_STAGGER_MS = 80;
 const LEAD_DELAY_MS = 420;
 
@@ -90,7 +79,7 @@ function Hero() {
             // which would swallow a trailing space of its own.
             const spans = words.map((text) => (
               <Fragment key={text}>
-                <span className="intro intro-word" style={{ animationDelay: `${word++ * WORD_STAGGER_MS}ms` }}>
+                <span className="intro intro-word" style={{ '--animation-delay': `${word++ * WORD_STAGGER_MS}ms` }}>
                   {text}
                 </span>{' '}
               </Fragment>
@@ -98,29 +87,43 @@ function Hero() {
             return em ? <em key="em">{spans}</em> : spans;
           })}
         </h1>
-        <p className="hero-lead intro" style={{ animationDelay: `${LEAD_DELAY_MS}ms` }}>
-          Edit ~/.canonfig/. Canonfig writes each agent's config files.
+        <p className="hero-lead intro" style={{ '--animation-delay': `${LEAD_DELAY_MS}ms` }}>
+          Sync instructions, skills, MCP servers, and hooks from <code>~/.canonfig/</code>.
         </p>
-        <div className="hero-actions intro" style={{ animationDelay: `${LEAD_DELAY_MS + 100}ms` }}>
-          <a className="sa-btn sa-btn-primary" href={FIRST_SYNC}>
-            Install Canonfig
-            <Arrow />
+        <div className="hero-install intro" style={{ '--animation-delay': `${LEAD_DELAY_MS + 90}ms` }}>
+          <InstallBox defaultTab="npm" align="start" />
+        </div>
+        <div className="hero-actions intro" style={{ '--animation-delay': `${LEAD_DELAY_MS + 160}ms` }}>
+          <a className="sa-btn sa-btn-primary" href={DEMO}>
+            Try the interactive demo
           </a>
-          <a className="sa-btn sa-btn-ghost" href={DEMO}>
-            Try the demo
+          <a className="sa-btn sa-btn-ghost" href="/docs/tutorials/first-sync/">
+            First sync tutorial
           </a>
         </div>
       </div>
 
       {/* The map stands on the GUI's dithered horizon, full width and faded
           out on every side, so the texture has no edge of its own. */}
-      <div className="hero-map intro intro-fade" style={{ animationDelay: `${LEAD_DELAY_MS + 200}ms` }}>
+      <div className="hero-map intro intro-fade" style={{ '--animation-delay': `${LEAD_DELAY_MS + 220}ms` }}>
         <DitherBand />
         <div className="hero-stage">
           <HeroDiagram />
         </div>
       </div>
     </section>
+  );
+}
+
+function Projection() {
+  return (
+    <Section id="projection">
+      <SectionHead
+        title="One folder, every harness."
+        lead="Author your setup once in ~/.canonfig/. Canonfig writes only the files and keys it owns for each installed agent, and leaves logins, sessions, and history untouched."
+      />
+      <ProjectionPreview />
+    </Section>
   );
 }
 
@@ -137,55 +140,53 @@ function Safety() {
 function Machines() {
   return (
     <Section id="machines">
-      <SectionHead title="Publish changes to your other machines." />
-      <div className="rv" style={revealDelay(80)}>
-        <a className="shot" href={DEMO}>
-          <PublishScene />
-          <span className="shot-caption">
-            Try the interactive demo
-            <Arrow />
-          </span>
-        </a>
-      </div>
+      <SectionHead
+        title="Run it from the terminal or your browser."
+        lead="Launch canonfig ui on any machine to inspect plans, publish signed revisions, zoom into each machine's harness patchboard, and review hand-edit diffs."
+      />
+      <a className="shot" href={DEMO}>
+        <PublishScene />
+        <span className="shot-caption">Try the interactive browser demo</span>
+      </a>
     </Section>
   );
 }
 
-/** What it does and does not do, one short line each (docs index, README). */
+/** What Canonfig does and does not do, verified against v8.0.0. */
 function Surface() {
   const does = [
-    'Writes each agent\'s config files',
-    'Signs and versions each revision',
-    'Checks files after writing them',
-    'Runs on Linux, macOS and Windows',
-    'Syncs on a schedule',
+    'Projects ~/.canonfig/ into 16 harnesses on one machine or many',
+    'Applies local edits automatically with canonfig watch',
+    'Ships a local browser workspace and machine map via canonfig ui',
+    'Signs and versions every revision, then verifies files after writing',
+    'Shares named secrets only with canonfig:secrets machines',
+    'Runs on Linux, macOS, and Windows with native OS schedules',
   ];
-  const doesNot = ['Copy changes back from followers', 'Change logins, sessions or history', 'Require a hosted service', 'Publish files you did not add'];
+  const doesNot = [
+    'Copy changes back from followers',
+    'Touch logins, sessions, or chat history',
+    'Require a hosted service or resident follower daemon',
+    'Publish files outside the ~/.canonfig/ allowlist',
+  ];
 
   return (
     <Section id="surface">
       <div className="checks">
         <div>
-          <h2 className="sa-label rv" data-tone="ok" style={revealDelay(0)}>
+          <h2 className="sa-label" data-tone="ok">
             Canonfig
           </h2>
           <ul className="check-list" data-tone="ok">
-            {does.map((item, index) => (
-              <li key={item} className="rv" style={revealDelay(40 + index * 40)}>
-                {item}
-              </li>
+            {does.map((item) => (
+              <li key={item}>{item}</li>
             ))}
           </ul>
         </div>
         <div>
-          <h2 className="sa-label rv" style={revealDelay(60)}>
-            It doesn't
-          </h2>
+          <h2 className="sa-label">It doesn&apos;t</h2>
           <ul className="check-list" data-tone="off">
-            {doesNot.map((item, index) => (
-              <li key={item} className="rv" style={revealDelay(100 + index * 40)}>
-                {item}
-              </li>
+            {doesNot.map((item) => (
+              <li key={item}>{item}</li>
             ))}
           </ul>
         </div>
@@ -194,141 +195,112 @@ function Surface() {
   );
 }
 
-/**
- * The page closes on a single centered line and one button, on a tinted
- * full-bleed band that sits above the footer rather than inside main.
- */
-function Closing() {
+interface FaqItem {
+  readonly question: string;
+  readonly answer: ReactNode;
+}
+
+const FAQ_ITEMS: ReadonlyArray<FaqItem> = [
+  {
+    question: 'Can I use Canonfig on just one computer?',
+    answer: (
+      <>
+        Yes. You can author <code>~/.canonfig/</code> locally without setting up a Source service or enrolling other machines, and Canonfig will project your shared instructions, skills, MCP servers, hooks, and settings into every installed harness on that computer. Run <code>canonfig watch enable</code> to apply edits automatically whenever you save a file in the folder.
+      </>
+    ),
+  },
+  {
+    question: 'Will it overwrite my existing config, logins, or chat history?',
+    answer: (
+      <>
+        Before Canonfig first writes to a harness, it saves what it is about to replace into a private Takeover Snapshot under <code>~/.canonfig/.backups/</code>, and <code>canonfig restore</code> puts those files back. Every harness also has a fixed never-touch list for auth files, sessions, and history, and in shared files such as <code>~/.claude.json</code> Canonfig modifies only the keys it owns. See the{' '}
+        <a href="/docs/reference/harnesses/">harness reference</a>.
+      </>
+    ),
+  },
+  {
+    question: 'How do MCP API keys and shared secrets work?',
+    answer: (
+      <>
+        Structured configuration in <code>canonfig.jsonc</code> is checked for recognizable literal credentials and blocks publication before anything is signed; keep secrets out of authored files such as <code>AGENTS.md</code> and hook scripts. Reference environment variables with <code>{'{ "fromEnv": "NAME" }'}</code>, or store named secrets in owner-only local credential files with <code>canonfig secrets set</code> and reference them with <code>fromSecret</code>. Shared secrets are transferred only to followers enrolled in the <code>canonfig:secrets</code> group over the pinned HTTPS connection. See{' '}
+        <a href="/docs/how-to/share-mcp-credentials/">Share MCP credentials</a>.
+      </>
+    ),
+  },
+  {
+    question: 'How is this different from a dotfiles repo with stow, chezmoi, or git?',
+    answer: (
+      <>
+        Dotfiles tools copy identical files into fixed paths. AI harnesses disagree on file locations, formats (TOML, JSON, JSONC, YAML, Markdown, TypeScript plugins), hook event names, and shared state files that mix user logins with MCP settings. Canonfig translates one canonical folder into all 16 native formats, verifies every written surface, isolates machine-local overrides in <code>~/.canonfig/local/</code>, and handles Linux, macOS, and Windows path differences.
+      </>
+    ),
+  },
+  {
+    question: 'What happens if I edit a managed file directly on a follower?',
+    answer: (
+      <>
+        Canonfig detects the edit as Follower Drift, keeps your hand-edited file intact, and stops the sync at that resource instead of overwriting your work. Resources applied before the conflict stay applied; later resources are skipped until you resolve it. You can inspect the diff in <code>canonfig ui</code> or run <code>canonfig sync --plan</code> to choose whether to keep the local change or take the Source&apos;s version. See{' '}
+        <a href="/docs/how-to/recover/#resolve-follower-drift">Resolve Follower Drift</a>.
+      </>
+    ),
+  },
+  {
+    question: 'Does Canonfig require a cloud service or open ports on the internet?',
+    answer: (
+      <>
+        No. Your Source Machine serves signed Profile Revisions over loopback HTTPS by default, and remote followers connect through an ephemeral on-demand SSH tunnel (<code>canonfig tunnel</code>) or directly over a private Tailscale or Headscale tailnet with pinned TLS and signing keys. Scheduled syncs run through systemd, launchd, or Windows Task Scheduler with no resident follower daemon. See{' '}
+        <a href="/docs/how-to/connect-over-tailnet/">Connect over a tailnet</a>.
+      </>
+    ),
+  },
+  {
+    question: 'How do updates and version compatibility work?',
+    answer: (
+      <>
+        Run <code>canonfig update apply --apply</code> to update a user-owned global npm installation within the same major version, or roll out the Source&apos;s release to enrolled followers with <code>canonfig source update --apply</code>. A Source Machine and its Follower Machines must stay on the same <code>major.minor</code> release line. See the{' '}
+        <a href="/changelog/">changelog</a> for upgrade notes across releases.
+      </>
+    ),
+  },
+];
+
+function Faq() {
   return (
-    <section className="sa-grid closing" aria-labelledby="closing-title" data-reveal>
-      <div>
-        <h2 className="sa-display rv" id="closing-title" style={revealDelay(0)}>
-          Install Canonfig.
-        </h2>
-        <div className="rv" style={revealDelay(60)}>
-          <CopyCommand command={INSTALL} />
-        </div>
-        <div className="closing-actions rv" style={revealDelay(120)}>
-          <a className="sa-btn sa-btn-primary" href={FIRST_SYNC}>
-            Sync your first two machines
-            <Arrow />
-          </a>
-        </div>
+    <Section id="faq">
+      <SectionHead
+        title="Common questions"
+        lead="How Canonfig handles single-machine setups, backups, secrets, hand edits, and transport."
+      />
+      <div className="faq">
+        {FAQ_ITEMS.map((item) => (
+          <details key={item.question} className="faq-item">
+            <summary className="faq-summary">
+              <span>{item.question}</span>
+              <span className="faq-icon" aria-hidden="true" />
+            </summary>
+            <p className="faq-answer">{item.answer}</p>
+          </details>
+        ))}
       </div>
-    </section>
+    </Section>
   );
 }
 
 /* ------------------------------------------------------------- primitives --- */
 
-function Section({ id, children }: { id: string; children: React.ReactNode }) {
+function Section({ id, children }: { id: string; children: ReactNode }) {
   return (
-    <section id={id} className="sa-grid sa-section" data-reveal>
+    <section id={id} className="sa-grid sa-section">
       <div>{children}</div>
     </section>
   );
 }
 
-/** A section heading rises before its content. */
-function SectionHead({ title }: { title: string }) {
+function SectionHead({ title, lead }: { title: string; lead?: string }) {
   return (
-    <div className="sa-head rv" style={revealDelay(0)}>
+    <div className="sa-head">
       <h2>{title}</h2>
+      {lead ? <p className="sa-head-lead">{lead}</p> : null}
     </div>
-  );
-}
-
-function Arrow() {
-  return (
-    <svg width="1em" height="1em" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-      <path d="M3 8h9M8.5 4.5 12 8l-3.5 3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function SiteFooter() {
-  const groups = [
-    {
-      title: 'Use Canonfig',
-      links: [
-        { label: 'First sync', href: FIRST_SYNC },
-        {
-          label: 'Publish from the folder',
-          href: '/docs/how-to/publish-from-the-folder/',
-        },
-        { label: 'Choose harnesses', href: '/docs/how-to/choose-harnesses/' },
-        {
-          label: 'Restore from a backup',
-          href: '/docs/how-to/restore-from-a-backup/',
-        },
-      ],
-    },
-    {
-      title: 'Reference',
-      links: [
-        { label: 'Commands', href: '/docs/reference/cli/' },
-        {
-          label: 'The ~/.canonfig/ folder',
-          href: '/docs/reference/canonfig-folder/',
-        },
-        { label: 'Harnesses', href: '/docs/reference/harnesses/' },
-        {
-          label: 'Platform differences',
-          href: '/docs/reference/cross-platform/',
-        },
-      ],
-    },
-    {
-      title: 'How it works',
-      links: [
-        {
-          label: 'How Canonfig works',
-          href: '/docs/explanation/architecture/',
-        },
-        { label: 'Security', href: '/docs/reference/security/' },
-        { label: 'Recover a sync', href: '/docs/how-to/recover/' },
-        { label: 'Interactive demo', href: DEMO },
-      ],
-    },
-    {
-      title: 'Project',
-      links: [
-        { label: 'GitHub', href: REPO },
-        {
-          label: 'npm package',
-          href: 'https://www.npmjs.com/package/@microck/canonfig',
-        },
-        { label: 'Releases', href: `${REPO}/releases` },
-        { label: 'MIT license', href: `${REPO}/blob/main/LICENSE` },
-      ],
-    },
-  ];
-
-  return (
-    <footer className="foot">
-      <Closing />
-      <div className="sa-grid">
-        <div className="foot-inner">
-          <div className="foot-brand">
-            <span className="foot-brand-name">
-              <Mark size={22} />
-              Canonfig {VERSION}
-            </span>
-          </div>
-          {groups.map((group) => (
-            <nav key={group.title} aria-label={group.title}>
-              <h2 className="sa-label">{group.title}</h2>
-              <ul>
-                {group.links.map((link) => (
-                  <li key={link.label}>
-                    <a href={link.href}>{link.label}</a>
-                  </li>
-                ))}
-              </ul>
-            </nav>
-          ))}
-        </div>
-      </div>
-    </footer>
   );
 }

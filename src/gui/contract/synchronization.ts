@@ -1,10 +1,48 @@
 import { Schema } from "effect";
+import { ContentDigest } from "../../domain/brand.ts";
 import { TARGET_IDS } from "../../projection/model.ts";
 import { SyncScheduleSchema } from "../../schedule/schedule-manager.types.ts";
+import { cliFailureCategories } from "../../cli/exit-codes.ts";
+import { GuiSourceServiceStatus } from "./administration.ts";
 import { GuiBase64 } from "./profile.ts";
 
 export const GuiSynchronizationResult = Schema.Record(Schema.String, Schema.Json);
 export interface GuiSynchronizationResult extends Schema.Schema.Type<typeof GuiSynchronizationResult> {}
+/** The scheduler runs on the GUI host, which can be in a different zone from the browser. */
+export const GuiScheduleStatus = Schema.StructWithRest(
+  Schema.Struct({ machineTimezone: Schema.NonEmptyString }),
+  [Schema.Record(Schema.String, Schema.Json)],
+);
+export type GuiScheduleStatus = typeof GuiScheduleStatus.Type;
+export const GuiSyncApplyRequest = Schema.Struct({ planDigest: ContentDigest });
+/** One sync the watcher ran, recorded for `watch status` and the GUI. */
+export const WatchPass = Schema.Union([
+  Schema.Struct({ at: Schema.String, outcome: Schema.Literal("applied"), message: Schema.String }),
+  Schema.Struct({
+    at: Schema.String,
+    outcome: Schema.Literal("failed"),
+    message: Schema.String,
+    /** The CLI failure category, which sets the exit status a manual sync would have had. */
+    category: Schema.Literals(cliFailureCategories),
+  }),
+]);
+export type WatchPass = typeof WatchPass.Type;
+// Both services run under the same native service manager, so they report it in one shape.
+const nativeService = GuiSourceServiceStatus.fields;
+/** `canonfig watch status`: the supervised folder watcher on a Source or unenrolled machine. */
+export const GuiWatchStatus = Schema.Struct({
+  state: Schema.Literals(["not-installed", "running", "not-running", "drifted"]),
+  platform: nativeService.platform,
+  mechanism: nativeService.mechanism,
+  serviceName: Schema.String,
+  definitionPath: Schema.optionalKey(Schema.String),
+  manager: nativeService.manager,
+  supportedModes: Schema.String,
+  logs: Schema.String,
+  detail: Schema.String,
+  lastPass: Schema.optionalKey(WatchPass),
+});
+export type GuiWatchStatus = typeof GuiWatchStatus.Type;
 export const GuiScheduleRequest = Schema.Union([
   Schema.Struct({ profileDefault: Schema.Literal(true) }),
   Schema.Struct({ schedule: SyncScheduleSchema }),
@@ -27,7 +65,7 @@ export const GuiHarnessReport = Schema.Struct({
   })),
 });
 export interface GuiHarnessReport extends Schema.Schema.Type<typeof GuiHarnessReport> {}
-export const GuiOverlayRequest = Schema.Struct({ item: Schema.NonEmptyString });
+
 export const GuiRestoreRequest = Schema.Struct({ snapshot: Schema.NonEmptyString });
 export const GuiBackups = Schema.Struct({ snapshots: Schema.Array(Schema.String) });
 export interface GuiBackups extends Schema.Schema.Type<typeof GuiBackups> {}
@@ -43,6 +81,7 @@ export const GuiLocalItems = Schema.Struct({
   items: Schema.Array(GuiLocalItem),
   config: Schema.Record(Schema.String, Schema.Json),
   canonicalConfig: Schema.Record(Schema.String, Schema.Json),
+  settingsFiles: Schema.Record(Schema.String, Schema.Struct({ owned: Schema.Array(Schema.String), reserved: Schema.Array(Schema.String) })),
 });
 export interface GuiLocalItems extends Schema.Schema.Type<typeof GuiLocalItems> {}
 export const GuiLocalChange = Schema.Struct({
@@ -63,7 +102,7 @@ export const GuiLocalConfigRequest = Schema.Struct({
   })),
 });
 
-/** Both roles may list metadata. Only Source may set/remove; values are request-body-only. */
+/** Both roles list metadata and set/remove machine-local entries. Source-owned values cannot be replaced locally. Values are request-body-only. */
 export const GuiSecretSummary = Schema.Struct({ name: Schema.String, origin: Schema.Literals(["local", "source"]) });
 export interface GuiSecretSummary extends Schema.Schema.Type<typeof GuiSecretSummary> {}
 export const GuiSecrets = Schema.Struct({ secrets: Schema.Array(GuiSecretSummary) });
@@ -88,3 +127,29 @@ export const GuiArchiveDownload = Schema.Struct({
   signer: Schema.String,
 });
 export interface GuiArchiveDownload extends Schema.Schema.Type<typeof GuiArchiveDownload> {}
+
+/** Archive bytes stay in memory in the browser and in a private, short-lived server file. */
+export const GuiArchiveImportInput = Schema.Struct({
+  base64: GuiBase64,
+  replace: Schema.Boolean,
+  expectKey: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u))),
+});
+export const GuiArchiveImportApply = Schema.Struct({
+  ...GuiArchiveImportInput.fields,
+  sha256: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+});
+export const GuiArchiveImportResult = Schema.Struct({
+  sha256: Schema.String,
+  manifestSha256: Schema.String,
+  signer: Schema.String,
+  folderFiles: Schema.Number,
+  replaced: Schema.Array(Schema.String),
+  kept: Schema.optionalKey(Schema.Array(Schema.String)),
+  harnessFiles: Schema.optionalKey(Schema.Struct({
+    verified: Schema.Number, harnesses: Schema.Array(Schema.String), note: Schema.String,
+  })),
+  plan: Schema.Json,
+  backup: Schema.optionalKey(Schema.String),
+  outcome: Schema.optionalKey(Schema.Json),
+});
+export interface GuiArchiveImportResult extends Schema.Schema.Type<typeof GuiArchiveImportResult> {}

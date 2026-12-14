@@ -131,18 +131,7 @@ const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine
       process.platform === "win32" ? undefined : 0o755,
     );
   }
-  // Windows has no npm Canonfig can run from PATH: npm.cmd needs a shell. A
-  // Windows operator binds npm to Node and npm-cli.js instead, and this is
-  // the document `canonfig installer set npm` records for that binding.
-  if (process.platform === "win32") {
-    write(resolve(home, ".canonfig", "installers", "npm.json"), `${JSON.stringify({
-      schema: "canonfig.installer/v1",
-      method: "npm",
-      platform: "windows",
-      executable: process.execPath,
-      arguments: [npmCli!],
-    })}\n`);
-  }
+  // Windows npm is exposed in fixtureBin alongside node.exe and node_modules/npm.
   // A systemd user manager of this machine's own: enabling the timer writes a
   // marker that `show` then reports. Canonfig runs systemctl with no
   // environment, not even PATH, so the script names the marker by absolute
@@ -181,7 +170,6 @@ const environmentFor = (
     XDG_DATA_HOME: resolve(target.home, ".local", "share"),
     XDG_CACHE_HOME: resolve(target.home, ".cache"),
     TMPDIR: process.env.TMPDIR ?? tmpdir(),
-    CANONFIG_LOCAL_CREDENTIAL_ROOT: resolve(target.home, ".canonfig-credentials"),
     // This file spawns the packed CLI around a hundred times, and each cold
     // start spends most of its ~1.4s compiling the same modules. Node's
     // on-disk compile cache keeps the bytecode between spawns (about 25% off
@@ -189,7 +177,6 @@ const environmentFor = (
     // lives under packedRoot so afterAll removes it.
     NODE_COMPILE_CACHE: compileCache,
     PATH: [target.bin, fixtureBin].join(delimiter),
-    DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/canonfig-packed-test-bus",
   };
   // Windows processes need these to start at all; nothing else of the host's
   // environment reaches the CLI.
@@ -456,7 +443,7 @@ const authorSourceFolder = (folder: string, edition: 1 | 2) => {
       ...edition === 1 ? { restricted: ["skills/restricted", "tools/human"] } : undefined,
     },
     scheduleDefault: "daily@04:30",
-    local: { allow: ["skills"] },
+    local: { appendLocal: ["skills"] },
   } satisfies Readonly<Record<string, ConfigValue>>;
   write(resolve(folder, "canonfig.jsonc"), `// The packed Source's folder\n${JSON.stringify(config, undefined, 2)}\n`);
   write(
@@ -513,11 +500,20 @@ esac
 `, 0o700);
   write(failingSystemctl, "#!/bin/sh\nexit 42\n", 0o700);
   // The real node and npm, as every follower's tools see them. npm also makes
-  // the doctor's package-manager probe pass; on Windows each machine binds it
-  // instead (`machine`).
+  // the doctor's package-manager probe pass. On Windows, expose npm.cmd next
+  // to node.exe and node_modules/npm so resolveInstallerInvocation unwraps it
+  // directly to node.exe + npm-cli.js without a shell.
   symlinkSync(process.execPath, resolve(fixtureBin, executableName("node")));
   if (process.platform !== "win32") {
     symlinkSync(resolve(dirname(process.execPath), "npm"), resolve(fixtureBin, "npm"));
+  } else if (npmCli !== undefined) {
+    write(resolve(fixtureBin, "npm.cmd"), "@echo off\r\n");
+    mkdirSync(resolve(fixtureBin, "node_modules"), { recursive: true });
+    symlinkSync(
+      dirname(dirname(npmCli)),
+      resolve(fixtureBin, "node_modules", "npm"),
+      "junction",
+    );
   }
   // The `probe` tool verifies like node, except that while the crash marker
   // is armed (not empty) it disarms it and kills the canonfig process
@@ -611,10 +607,10 @@ describe("packed Canonfig executable", () => {
     const sourceStatus = invoke(source, ["status", "--json"]);
     expect(help).toMatchObject({ status: 0, stderr: "" });
     expect(help.stdout).toContain("Usage: canonfig");
-    expect(version).toMatchObject({ status: 0, stdout: "7.2.0\n", stderr: "" });
+    expect(version).toMatchObject({ status: 0, stdout: "8.1.0\n", stderr: "" });
     expect(versionJson).toMatchObject({ status: 0, stderr: "" });
     expect(JSON.parse(versionJson.stdout)).toMatchObject({
-      packageVersion: "7.2.0",
+      packageVersion: "8.1.0",
       sourceDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
     });
     expect(sourceStatus).toMatchObject({ status: 0, stderr: "" });
@@ -794,35 +790,20 @@ describe("packed Canonfig executable", () => {
     expect(plan.data).toMatchObject({ revision: packedRevision, notInstalled: ["claude-code", "codex"] });
   });
 
-  it("resolves the enrolled credential policy without the environment", () => {
-    // A native scheduled job carries no environment, and the local-file policy
-    // used to be selected only by CANONFIG_LOCAL_CREDENTIAL_ROOT, so a follower
-    // enrolled under it had no credential during a scheduled run and every
-    // fire failed. The enrolled configuration is the authority now.
-    const withoutEnvironment = invoke(
-      transport,
-      ["status", "--json"],
-      { CANONFIG_LOCAL_CREDENTIAL_ROOT: undefined },
-    );
-    expect(withoutEnvironment.status, withoutEnvironment.stderr).toBe(0);
-    expect(JSON.parse(withoutEnvironment.stdout).data.follower.name).toBe(
+  it("resolves private credentials outside ~/.canonfig/ without extra env overrides", () => {
+    const status = invoke(transport, ["status", "--json"]);
+    expect(status.status, status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout).data.follower.name).toBe(
       "packed-transport-follower",
     );
 
-    // A plan needs the credential to authenticate to the source, so this is
-    // the assertion that actually exercises credential resolution.
-    const planned = invoke(
-      transport,
-      ["sync", "--plan", "--json"],
-      { CANONFIG_LOCAL_CREDENTIAL_ROOT: undefined },
-    );
+    const planned = invoke(transport, ["sync", "--plan", "--json"]);
     expect(planned.status, planned.stderr).toBe(0);
 
     // Conflicting environment hints must not replace the enrolled authority.
     const diagnosed = invoke(transport, [
       "doctor", "--no-input", "--timeout-ms", "5000", "--json",
     ], {
-      CANONFIG_LOCAL_CREDENTIAL_ROOT: undefined,
       CANONFIG_SOURCE_ENDPOINT: "https://127.0.0.1:9",
       CANONFIG_SOURCE_TLS_FINGERPRINT: "0".repeat(64),
       CANONFIG_SOURCE_CREDENTIAL_REFERENCE: "local-file:/missing-doctor-fixture",
@@ -1055,26 +1036,7 @@ describe("packed Canonfig executable", () => {
       independentlyVerified: { status: "verified" },
       secondRunNoOp: true,
     });
-    const recovery = invoke(laptop, ["recover", "--no-input", "--json"]);
-    expect(recovery.status).toBe(2);
-    expect(recovery.stdout).toBe("");
-    expect(JSON.parse(recovery.stderr)).toMatchObject({
-      command: "recover",
-      status: "error",
-      exitCode: 2,
-    });
 
-    // `abandon` is the terminal close for a run `recover` cannot resolve. It
-    // reports the same way when there is nothing open, so an operator can tell
-    // "nothing to abandon" from "abandoned it".
-    const abandon = invoke(laptop, ["abandon", "--json"]);
-    expect(abandon.status).toBe(2);
-    expect(abandon.stdout).toBe("");
-    expect(JSON.parse(abandon.stderr)).toMatchObject({
-      command: "abandon",
-      status: "error",
-      exitCode: 2,
-    });
 
     requireSuccess(invoke(source, ["source", "revoke", follower, "--json"]), "revoke");
     const rejected = invoke(laptop, ["sync", "--apply", "--json"]);
@@ -1217,7 +1179,7 @@ describe("packed Canonfig executable", () => {
       noInput: true,
       probes: expect.arrayContaining([
         expect.objectContaining({ name: "source", status: "pass" }),
-        expect.objectContaining({ name: "credentials", status: "warning" }),
+        expect.objectContaining({ name: "credentials", status: "pass" }),
       ]),
     });
 
@@ -1352,18 +1314,18 @@ describe("packed Canonfig executable", () => {
     );
     expect(scheduleDrift.data).toMatchObject({ status: { state: "current" } });
 
-    // The apply of revision two dies mid-run, after its artifacts and journal
-    // are on disk; `recover` finishes it from the journal.
+    // The apply of revision two dies mid-run; re-running `sync --apply`
+    // finishes converging cleanly without needing a recovery command.
     write(crashMarker, "armed\n");
     const interrupted = invoke(workstation, ["sync", "--apply", "--no-input", "--json"]);
     expect(interrupted.signal, interrupted.stdout + interrupted.stderr).toBe("SIGKILL");
     expect(readText(crashMarker)).toBe("");
-    const recovered = requireSuccess(
-      invoke(workstation, ["recover", "--no-input", "--json"]),
-      "recover the interrupted apply",
+    const retried = requireSuccess(
+      invoke(workstation, ["sync", "--apply", "--no-input", "--json"]),
+      "re-run sync after the interrupted apply",
     );
-    expect(recovered.data).toMatchObject({
-      revision: expect.stringMatching(new RegExp(`^${revisionTwo}:view:`, "u")),
+    expect(retried.data).toMatchObject({
+      revision: revisionTwo,
       outcome: { outcome: "Converged", run: expect.any(String) },
     });
     expect(readText(resolve(claude, "CLAUDE.md"))).toContain("Packed instructions, second edition");

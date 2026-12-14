@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { Effect, Schema } from "effect";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { caseCollision } from "../projection/archive.ts";
-import { calendarFor, validateSchedule } from "../schedule/schedule-manager.layer.ts";
+import { calendarFor, validateSchedule } from "../schedule/schedule-manager.ts";
 import { stableRuntimeExecutable } from "../schedule/schedule-command.ts";
 import { SyncScheduleSchema } from "../schedule/schedule-manager.types.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
@@ -36,7 +36,7 @@ const readJobs = (folder: string) => backupWork("Read backup schedule journal", 
 const writeJobs = (folder: string, jobs: ReadonlyArray<BackupJob>) => Effect.gen(function*() {
   const machine = yield* MachineState;
   yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: journalPath(folder) }),
-    anchor: yield* machine.normalizePath({ path: folder }), content: Buffer.from(`${JSON.stringify(jobs)}\n`), mode: 0o600 });
+    content: Buffer.from(`${JSON.stringify(jobs)}\n`), mode: 0o600 });
 });
 
 export const backupScheduleStatus = (folder: string) => Effect.gen(function*() {

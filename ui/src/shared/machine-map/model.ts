@@ -202,10 +202,11 @@ export interface XY {
 
 interface Saved {
   looks: Record<string, Look>;
-  positions: Partial<Record<MapRole, Record<string, XY>>>;
+  /** Single-world positions scaled at WORLD_SCALE; stored apart from legacy 1x coordinates. */
+  worldPositions: Partial<Record<MapRole, Record<string, XY>>>;
 }
 
-const EMPTY: Saved = { looks: {}, positions: {} };
+const EMPTY: Saved = { looks: {}, worldPositions: {} };
 
 function readRaw(): string | null {
   try {
@@ -220,7 +221,7 @@ function parse(raw: string | null): Saved {
   if (!raw) return EMPTY;
   try {
     const parsed = JSON.parse(raw) as Partial<Saved>;
-    return { looks: parsed.looks ?? {}, positions: parsed.positions ?? {} };
+    return { looks: parsed.looks ?? {}, worldPositions: parsed.worldPositions ?? {} };
   } catch {
     // Unreadable data: start from defaults rather than break the map.
     return EMPTY;
@@ -283,9 +284,9 @@ function subscribe(onChange: () => void) {
 export const useMapStore = () => useSyncExternalStore(subscribe, read, () => EMPTY);
 
 export const mapStore = {
-  /** Saved positions, read once to seed nodes; not reactive. */
+  /** Saved single-world positions, read once to seed nodes; not reactive. */
   positions(role: MapRole): Record<string, XY> {
-    return read().positions[role] ?? {};
+    return read().worldPositions[role] ?? {};
   },
   /** A machine's saved look right now, for event handlers that run after a commit this render has not seen. */
   look(id: string): Look | undefined {
@@ -302,28 +303,48 @@ export const mapStore = {
   },
   setPositions(role: MapRole, positions: Record<string, XY>) {
     const s = read();
-    commit({ ...s, positions: { ...s.positions, [role]: positions } });
+    commit({ ...s, worldPositions: { ...s.worldPositions, [role]: positions } });
   },
   resetPositions(role: MapRole) {
     const s = read();
-    const { [role]: _removed, ...positions } = s.positions;
-    commit({ ...s, positions });
+    const { [role]: _removed, ...worldPositions } = s.worldPositions;
+    commit({ ...s, worldPositions });
   },
 };
 
 // ---------------------------------------------------------------------------
-// Layout: the Source on top, followers in centred rows under it.
+// Single-world spatial geometry: every machine card lives at WORLD_SCALE times
+// its Fleet card face size so its interior Patchboard (hub, harness racks, and
+// live Bezier wires) renders at exact 1:1 native resolution inside the walls.
 
-export const NODE_W = 248;
-export const NODE_H = 104;
-/** The "Add machine" slot is narrower than a machine, so the row stays readable at fit. */
-export const ADD_W = 156;
+export const WORLD_SCALE = 4.5;
+export const FACE_W = 268;
+export const FACE_H = 148;
+export const NODE_W = Math.round(FACE_W * WORLD_SCALE); // 1206
+export const NODE_H = Math.round(FACE_H * WORLD_SCALE); // 666
+export const ADD_FACE_W = 196;
+export const ADD_W = Math.round(ADD_FACE_W * WORLD_SCALE); // 882
 export const ADD_ID = "add-machine";
-const GAP_X = 28;
-const ROW_Y = NODE_H + 120;
+export const FLEET_GAP_X = Math.round(22 * WORLD_SCALE); // 99
+export const FLEET_SOURCE_GAP = Math.round(92 * WORLD_SCALE); // 414
+const ROW_Y = NODE_H + FLEET_SOURCE_GAP;
 /** Wider than this, a single row only fits a panel at an unreadable zoom, so followers wrap. */
 const ROW_MAX = 6;
-const ROW_GAP = 48;
+const ROW_GAP = Math.round(52 * WORLD_SCALE);
+
+export const ROOM_PAD_X = 48;
+export const ROOM_PAD_TOP = 50;
+export const ROOM_PAD_BOTTOM = 38;
+export const HUB_W = 272;
+export const HUB_ESTIMATED_H = 544;
+export const RACK_W = 740;
+export const RACK_OFFSET_X = 418;
+export const RACK_GAP_Y = 16;
+
+export const COARSE_GRID_GAP = Math.round(22 * WORLD_SCALE);
+export const COARSE_GRID_SIZE = Math.round(1.5 * WORLD_SCALE);
+export const FINE_GRID_GAP = 20;
+export const FINE_GRID_SIZE = 1.4;
 
 /** Default top-left positions for the given ids in follower rows (plus the Source). */
 export function defaultLayout(ids: readonly string[]): Record<string, XY> {
@@ -332,30 +353,98 @@ export function defaultLayout(ids: readonly string[]): Record<string, XY> {
     const row = ids.slice(start, start + ROW_MAX);
     const widths = row.map((id) => (id === ADD_ID ? ADD_W : NODE_W));
     const y = ROW_Y + (start / ROW_MAX) * (NODE_H + ROW_GAP);
-    let x = -(widths.reduce((sum, w) => sum + w, 0) + (row.length - 1) * GAP_X) / 2;
+    let x = -(widths.reduce((sum, w) => sum + w, 0) + (row.length - 1) * FLEET_GAP_X) / 2;
     row.forEach((id, i) => {
       out[id] = { x, y };
-      x += widths[i] + GAP_X;
+      x += widths[i] + FLEET_GAP_X;
     });
   }
   return out;
 }
 
-/** What a node can ask of the map. Context, not node data, so node data stays plain values. */
+/**
+ * Merges rebuilt React Flow nodes with previous node state while preserving
+ * React Flow's measured dimensions so edges do not unmount and remount mid-flight.
+ */
+export function mergeMapNodes<
+  T extends { id: string; position: XY; selected?: boolean; measured?: { width?: number; height?: number } },
+>(
+  prev: readonly T[],
+  built: readonly T[],
+  opts: { graphChanged: boolean; interiorDragged: boolean },
+): T[] {
+  const byId = new Map(prev.map((n) => [n.id, n]));
+  return built.map((next) => {
+    const existing = byId.get(next.id);
+    if (!existing) return next;
+    const keepPos = !opts.graphChanged && (!next.id.startsWith("interior-") || opts.interiorDragged);
+    const base: T = {
+      ...next,
+      position: keepPos ? existing.position : next.position,
+      selected: opts.graphChanged ? false : existing.selected,
+    };
+    return existing.measured ? { ...base, measured: existing.measured } : base;
+  });
+}
+
+/** What fleet nodes and interior Patchboard nodes can ask of the map. */
 export interface MapActions {
-  open: (id: string) => void;
+  role: MapRole;
+  /** Enter a machine's Patchboard room (semantic zoom). */
+  enterRoom: (id: string) => void;
+  /** Pull back out from the active machine room onto the Fleet map. */
+  exitRoom: () => void;
+  /** Open the host workspace's machine detail panel for a machine. */
+  openDetails: (id: string) => void;
   invite: () => void;
   /** Open the Customize sheet for this machine, or close it if it is already open for it. */
   toggleCustomize: (id: string) => void;
   /** The machine the Customize sheet is open for. */
   customizingId: string | null;
+  /** Active machine room id while focused (stays set throughout exit flight until complete). */
+  focusedId: string | null;
+  /** Active machine room id for UI chrome (clears immediately on exit). */
+  activeId: string | null;
+  /** Highlighted surface category on hover or click-lock. */
+  focusCat: import("@/shared/metadata").SurfaceCategory | null;
+  lockedCat: import("@/shared/metadata").SurfaceCategory | null;
+  setHoveredCat: (cat: import("@/shared/metadata").SurfaceCategory | null) => void;
+  toggleLockedCat: (cat: import("@/shared/metadata").SurfaceCategory) => void;
+  hoveredHarness: import("@/shared/metadata").HarnessId | null;
+  setHoveredHarness: (id: import("@/shared/metadata").HarnessId | null) => void;
+  inspectedIssue: { machineId: string; harnessId: import("@/shared/metadata").HarnessId; category: import("@/shared/metadata").SurfaceCategory } | null;
+  openIssue: (machineId: string, harnessId: import("@/shared/metadata").HarnessId) => void;
+  /** False when the current session cannot read the Source profile's surface routing table (live Follower). */
+  routingAvailable: boolean;
+  /** Open the snapshot-level confirmation dialog before invoking a whole-snapshot restore. */
+  requestRestoreSnapshot?: (machineId: string, snapshotId: string) => void;
+  surfaces: Partial<Record<import("@/shared/metadata").HarnessId, import("@/shared/metadata").SurfaceCategory[]>>;
+  supportedSurfaces?: Readonly<Record<string, readonly string[]>>;
+  surfaceSummaries: Partial<Record<import("@/shared/metadata").SurfaceCategory, import("./harnesses").SurfaceHubSummary>>;
+  harnessActions?: import("./harnesses").MachineHarnessActions;
 }
 
 export const MapActionsContext = createContext<MapActions>({
-  open: () => {},
+  role: "source",
+  enterRoom: () => {},
+  exitRoom: () => {},
+  openDetails: () => {},
   invite: () => {},
   toggleCustomize: () => {},
   customizingId: null,
+  focusedId: null,
+  activeId: null,
+  focusCat: null,
+  lockedCat: null,
+  setHoveredCat: () => {},
+  toggleLockedCat: () => {},
+  hoveredHarness: null,
+  setHoveredHarness: () => {},
+  inspectedIssue: null,
+  openIssue: () => {},
+  routingAvailable: true,
+  surfaces: {},
+  surfaceSummaries: {},
 });
 
 // ---------------------------------------------------------------------------

@@ -1,14 +1,15 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import { Effect, Schema } from "effect";
 import { withRunLock } from "../../src/synchronization/run-lock.ts";
 import { GuiOperation } from "../../src/gui/contract/operations.ts";
-import { GuiSetupJournal, GuiSetupStatus } from "../../src/gui/contract/enrollment.ts";
+import { GuiSetupPlan, GuiSetupStatus } from "../../src/gui/contract/enrollment.ts";
 
 const entry = resolve(import.meta.dirname, "../../src/runtime/main.ts");
 const homes: string[] = [];
@@ -16,7 +17,7 @@ const children = new Set<ChildProcess>();
 const fixture = () => {
   const home = mkdtempSync(join(tmpdir(), "canonfig-gui-enrollment-"));
   homes.push(home);
-  const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".state"), CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"), CANONFIG_LOG: "off" };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_STATE_HOME: join(home, ".state"), XDG_DATA_HOME: join(home, "credentials"), CANONFIG_LOG: "off" };
   return { home, env, invoke: (args: string[]) => spawnSync(process.execPath, ["--import", "tsx", entry, "--json", ...args], { env, encoding: "utf8", timeout: 30_000 }) };
 };
 
@@ -45,14 +46,20 @@ async function gui(env: NodeJS.ProcessEnv) {
   if (!cookie) throw new Error("Session cookie missing");
   return {
     ...server,
-    async request(path: string, body?: unknown) {
-      const response = await fetch(`${origin}${path}`, { method: body === undefined ? "GET" : "POST", headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", "x-canonfig-request": "browser" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    async request(path: string, body?: Schema.Json, method?: string) {
+      const init: RequestInit = {
+        method: method ?? (body === undefined ? "GET" : "POST"),
+        headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/json", "x-canonfig-request": "browser" },
+      };
+      if (body !== undefined) init.body = JSON.stringify(body);
+      const response = await fetch(`${origin}${path}`, init);
       return { status: response.status, body: await response.json() };
     },
   };
 }
+const TcpPort = Schema.Struct({ port: Schema.Int });
 interface GuiTestServer {
-  request(path: string, body?: unknown): Promise<{ status: number; body: unknown }>;
+  request(path: string, body?: Schema.Json): Promise<{ status: number; body: unknown }>;
 }
 async function finish(server: GuiTestServer, ticket: { id: string }, pollStatus?: () => Promise<void>) {
   for (let attempt = 0; attempt < 500; attempt++) {
@@ -60,9 +67,7 @@ async function finish(server: GuiTestServer, ticket: { id: string }, pollStatus?
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     const operation = Schema.decodeUnknownSync(GuiOperation)(response.body);
     if (operation.state !== "running") return operation;
-    const { promise, resolve } = Promise.withResolvers<void>();
-    setImmediate(resolve);
-    await promise;
+    await delay(20);
   }
   throw new Error("Operation did not finish");
 }
@@ -75,35 +80,53 @@ afterEach(async () => {
 });
 
 describe("real enrollment and setup endpoints", () => {
-  it("explains the preserved 7.1.0 setup journal shape in both clients without changing it", async () => {
+  it("explains an earlier setup.json format in both clients and replaces it on plan", async () => {
     const machine = fixture();
     mkdirSync(join(machine.home, ".codex"), { recursive: true });
     writeFileSync(join(machine.home, ".codex", "AGENTS.md"), "Keep these instructions.\n");
     const server = await gui(machine.env);
-    const input = { role: "source", scope: "full", mode: "simple", files: [], harnesses: ["codex"], imports: { kind: "offer" } };
+    const input = { role: "source", scope: "full", files: [], harnesses: ["codex"], imports: { kind: "offer" } };
     const planned = await server.request("/api/setup/plan", input);
     expect(planned.status).toBe(200);
-    const journal = Schema.decodeUnknownSync(GuiSetupJournal)(planned.body);
-    if (!journal.imports) throw new Error("Source plan did not contain an import review");
-    // The preserved 7.1.0 repro has only request, offered and present, with four fields per offer.
-    const legacy = JSON.stringify({ ...journal, schema: "canonfig.setup/v2", imports: {
-      request: "offer", present: [], offered: journal.imports.offered.map(({ id, target, secrets, notes }) => ({ id, target, secrets, notes })),
+    const plan = Schema.decodeUnknownSync(GuiSetupPlan)(planned.body);
+    if (!plan.imports) throw new Error("Source plan did not contain an import review");
+    const legacy = JSON.stringify({ ...plan, schema: "canonfig.setup/v2", imports: {
+      request: "offer", present: [], offered: plan.imports.offered.map(({ id, target, secrets, notes }) => ({ id, target, secrets, notes })),
     } });
     const path = join(machine.home, ".canonfig", "setup.json");
     writeFileSync(path, legacy);
-    for (const [endpoint, body] of [["/api/setup", undefined], ["/api/setup/plan", input]] as const) {
-      const response = await server.request(endpoint, body);
-      expect(response.status).toBe(400);
-      expect(response.body).toMatchObject({ category: "human-action-required", exitCode: 3 });
-      expect(response.body.message).toContain(`The setup journal at ${path} was written by an earlier Canonfig`);
-      expect(response.body.message).toContain("move it aside and start setup again");
-      expect(readFileSync(path, "utf8")).toBe(legacy);
-    }
+    const response = await server.request("/api/setup");
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({ category: "human-action-required", exitCode: 3 });
+    expect(response.body.message).toContain(`The setup file at ${path} was written by an earlier Canonfig`);
+    expect(response.body.message).toContain("Run setup plan again to replace it");
+    expect(readFileSync(path, "utf8")).toBe(legacy);
     const cli = machine.invoke(["setup", "status"]);
     expect(cli.status).toBe(3);
     expect(cli.stderr).toContain("was written by an earlier Canonfig");
-    expect(cli.stderr).toContain("move it aside and start setup again");
+    expect(cli.stderr).toContain("Run setup plan again to replace it");
     expect(readFileSync(path, "utf8")).toBe(legacy);
+    const replaced = await server.request("/api/setup/plan", input);
+    expect(replaced.status).toBe(200);
+  }, 60_000);
+
+  it.runIf(process.platform === "linux")("does not read existing tool configuration when planning with no-import", async () => {
+    const machine = fixture();
+    mkdirSync(join(machine.home, ".codex"), { recursive: true });
+    const instructions = join(machine.home, ".codex", "AGENTS.md");
+    writeFileSync(instructions, "Private instructions must not be read without import consent.\n");
+    utimesSync(instructions, new Date(0), new Date());
+    const server = await gui(machine.env);
+    const input = { role: "source", scope: "full", files: [], harnesses: ["codex"] };
+    const skipped = await server.request("/api/setup/plan", { ...input, imports: { kind: "none" } });
+    expect(skipped.status).toBe(200);
+    expect(skipped.body.imports).toEqual({ request: "none", offered: [], present: [], skipped: [], collisions: [] });
+    expect(statSync(instructions).atimeMs).toBe(0);
+    // Confirm the access-time witness detects the normal read path on this filesystem.
+    const offered = await server.request("/api/setup/plan", { ...input, imports: { kind: "offer" } });
+    expect(offered.status).toBe(200);
+    expect(offered.body.imports.offered).toContainEqual(expect.objectContaining({ id: "codex/instructions/AGENTS.md" }));
+    expect(statSync(instructions).atimeMs).toBeGreaterThan(0);
   }, 60_000);
 
   it("carries structured skips and collisions with home-relative source paths", async () => {
@@ -118,7 +141,7 @@ describe("real enrollment and setup endpoints", () => {
     }
     const server = await gui(machine.env);
     const plan = await server.request("/api/setup/plan", {
-      role: "source", scope: "full", mode: "simple", files: [],
+      role: "source", scope: "full", files: [],
       harnesses: ["codex", "claude-code"], imports: { kind: "offer" },
     });
     expect(plan.status).toBe(200);
@@ -153,7 +176,6 @@ describe("real enrollment and setup endpoints", () => {
     const original = readFileSync(journalPath, "utf8");
     await Effect.runPromise(withRunLock(journalPath, "test setup journal owner", Effect.sync(() => {
       for (const args of [
-        ["setup", "approve", "--approver", "reviewer"],
         ["setup", "apply"],
         ["setup", "plan", "--role", "follower", "--scope", "cli-only", "--intent", "different"],
       ]) {
@@ -177,34 +199,28 @@ describe("real enrollment and setup endpoints", () => {
       expect(response.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
       expect(response.body.message).not.toContain(envelope);
     }
-    const unknown = await server.request("/api/setup/approve", { approver: "reviewer", planDigest: "stale", extra: true });
+    const unknown = await server.request("/api/setup/apply", { planDigest: "stale", extra: true });
     expect(unknown.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }, 60_000);
 
-  it("lists real import offers, requires approval, detects stale review and applies the real setup journal", async () => {
+  it("lists real import offers, detects stale digests, and applies the real setup plan", async () => {
     const machine = fixture();
     mkdirSync(join(machine.home, ".codex"), { recursive: true });
     writeFileSync(join(machine.home, ".codex", "AGENTS.md"), "Keep this real instruction.\n");
     const server = await gui(machine.env);
-    expect((await server.request("/api/setup")).body).toMatchObject({ stage: "role", approved: false });
-    const input = { role: "source", scope: "full", mode: "simple", files: [], harnesses: ["codex"], imports: { kind: "offer" } };
+    expect((await server.request("/api/setup")).body).toMatchObject({ phase: "unplanned" });
+    const input = { role: "source", scope: "full", files: [], harnesses: ["codex"], imports: { kind: "offer" } };
     const plan = await server.request("/api/setup/plan", input);
     expect(plan.status).toBe(200);
     expect(plan.body.imports.offered.length).toBeGreaterThan(0);
-    const refused = await server.request("/api/setup/apply", { planDigest: plan.body.planDigest });
-    expect(refused.status, JSON.stringify(refused.body)).toBe(202);
-    const refusal = await finish(server, refused.body);
-    expect(refusal).toMatchObject({ state: "failed", failure: { category: "human-action-required", exitCode: 3 } });
     const selected = plan.body.imports.offered.map((offer: { id: string }) => offer.id);
     const revised = await server.request("/api/setup/plan", { ...input, imports: { kind: "some", requested: selected } });
     expect(revised.body.planDigest).not.toBe(plan.body.planDigest);
-    expect((await server.request("/api/setup/approve", { approver: "reviewer", planDigest: plan.body.planDigest })).body).toMatchObject({ category: "conflict-or-drift", exitCode: 4 });
     const staleApply = await server.request("/api/setup/apply", { planDigest: plan.body.planDigest });
     expect(staleApply.status).toBe(202);
     expect(await finish(server, staleApply.body)).toMatchObject({
       state: "failed", failure: { category: "conflict-or-drift", exitCode: 4 },
     });
-    expect((await server.request("/api/setup/approve", { approver: "reviewer", planDigest: revised.body.planDigest })).body.approvals).toEqual(expect.arrayContaining([expect.objectContaining({ approver: "reviewer", digest: revised.body.planDigest })]));
     const apply = await server.request("/api/setup/apply", { planDigest: revised.body.planDigest });
     expect(apply.status).toBe(202);
     let statusPolls = 0;
@@ -232,9 +248,7 @@ describe("real enrollment and setup endpoints", () => {
     const listener = createServer();
     listener.listen(0, "127.0.0.1");
     await once(listener, "listening");
-    const address = listener.address();
-    if (address === null || typeof address === "string") throw new Error("No TCP port");
-    const port = address.port;
+    const { port } = Schema.decodeUnknownSync(TcpPort)(listener.address());
     listener.close();
     await once(listener, "close");
     const serving = await start(source.env, ["source", "serve", "--port", String(port)]);
@@ -254,7 +268,7 @@ describe("real enrollment and setup endpoints", () => {
     const tunnelRefusal = await targetGui.request("/api/enrollment/tunnel", {
       envelope: invitation.body.envelope, sshHost: "127.0.0.1", sshUser: "test",
       sshPort: 22, sshHostKeyPath: join(target.home, "missing-host-key"),
-      localPort: 17342, trustConfirmed: false,
+      timeoutMilliseconds: 30000, trustConfirmed: false,
     });
     expect(tunnelRefusal.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
     const joinTicket = await targetGui.request("/api/enrollment", { envelope: invitation.body.envelope, followerName: "Real follower", replace: false });
@@ -278,5 +292,95 @@ describe("real enrollment and setup endpoints", () => {
     const replaced = await finish(targetGui, replacing.body);
     expect(replaced.state, JSON.stringify(replaced)).toBe("succeeded");
     expect((await targetGui.request("/api/enrollment")).body.follower.name).toBe("Replacement follower");
+  }, 120_000);
+  it.skipIf(process.platform === "win32")("configures on-demand tunnel transport independently, verifies timeouts, and removes without reenrollment", async () => {
+    const source = fixture();
+    expect(source.invoke(["source", "init"]).status).toBe(0);
+    writeFileSync(join(source.home, ".canonfig", "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "tunnel", name: "Tunnel" }, harnesses: [] }));
+    expect(source.invoke(["source", "publish", "--reviewer", "test"]).status).toBe(0);
+    const listener = createServer().listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    const { port } = Schema.decodeUnknownSync(TcpPort)(listener.address());
+    listener.close(); await once(listener, "close");
+    const serving = await start(source.env, ["source", "serve", "--port", String(port)]);
+    const sourceGui = await gui(source.env);
+    const invitation = await sourceGui.request("/api/invitations", { endpoint: serving.url, groups: [], expiresInMilliseconds: 3_600_000 });
+    const target = fixture();
+    const bin = join(target.home, "bin");
+    mkdirSync(bin);
+    // Only a loopback TCP forwarder is launched. No SSH server, credentials or native manager.
+    writeFileSync(join(bin, "ssh"), `#!${process.execPath}
+const net = require("node:net");
+const args = process.argv.slice(2);
+const forward = args[args.indexOf("-L") + 1];
+const match = forward.match(/^(\\[[^\\]]+\\]|[^:]+):(\\d+):(\\[[^\\]]+\\]|[^:]+):(\\d+)$/);
+if (!match) process.exit(2);
+const host = (value) => value.replace(/[\\[\\]]/g, "");
+net.createServer((client) => {
+  const upstream = net.connect(Number(match[4]), host(match[3]));
+  client.pipe(upstream).pipe(client);
+  upstream.on("error", () => client.destroy());
+  client.on("error", () => upstream.destroy());
+}).listen(Number(match[2]), host(match[1]));
+process.on("SIGTERM", () => process.exit(0));
+`, { mode: 0o700 });
+    const api = await gui({ ...target.env, PATH: bin, INVOCATION_ID: "", CANONFIG_SYSTEMCTL: "/bin/false", CANONFIG_SYSTEMD_RUN: "/bin/false" });
+    const joined = await api.request("/api/enrollment", { envelope: invitation.body.envelope, followerName: "Tunnel follower", replace: false });
+    expect((await finish(api, joined.body)).state).toBe("succeeded");
+    const before = (await api.request("/api/enrollment")).body;
+    const keyPath = join(target.home, "source.pub");
+    writeFileSync(keyPath, `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`);
+    const input = { envelope: invitation.body.envelope, sshHost: "disposable.invalid", sshUser: "test", sshPort: 2222, sshHostKeyPath: keyPath, timeoutMilliseconds: 11000, trustConfirmed: true };
+    for (const invalid of [{ timeoutMilliseconds: 300001 }, { timeoutMilliseconds: 999 }, { trustConfirmed: false }]) {
+      expect((await api.request("/api/enrollment/tunnel", { ...input, ...invalid })).body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
+    }
+    const journalPath = join(target.home, ".canonfig", "tunnel", "tunnel.json");
+    const configured = await api.request("/api/enrollment/tunnel", input);
+    expect(configured.status).toBe(202);
+    const completed = await finish(api, configured.body);
+    expect(completed, JSON.stringify(completed)).toMatchObject({ state: "succeeded", result: { configured: true, endpoint: serving.url } });
+    expect(JSON.parse(readFileSync(journalPath, "utf8"))).toMatchObject({ version: 3, config: { timeoutMilliseconds: 11000 } });
+    expect((await api.request("/api/enrollment")).body).toEqual(before);
+    expect((await api.request("/api/tunnel")).body).toMatchObject({ configured: true, endpoint: serving.url });
+    expect((await api.request("/api/tunnel", {}, "DELETE")).body).toMatchObject({ removed: true });
+    expect((await api.request("/api/tunnel")).body.configured).toBe(false);
+    expect((await api.request("/api/enrollment")).body).toEqual(before);
+  }, 120_000);
+  // The SSH tunnel case: replacing a Source moves the tunnel's loopback endpoint to the new Source, so the old one
+  // is unreachable when the replacement retires its identity. Stopping the old Source's server is the same condition.
+  it("finishes replacing a Source that is no longer reachable and names the revoke command to run there", async () => {
+    const source = async (id: string) => {
+      const machine = fixture();
+      expect(machine.invoke(["source", "init"]).status).toBe(0);
+      writeFileSync(join(machine.home, ".canonfig", "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id, name: id }, harnesses: [], groups: {} }));
+      expect(machine.invoke(["source", "publish", "--reviewer", "test"]).status).toBe(0);
+      const listener = createServer();
+      listener.listen(0, "127.0.0.1"); await once(listener, "listening");
+      const { port } = Schema.decodeUnknownSync(TcpPort)(listener.address());
+      listener.close(); await once(listener, "close");
+      const serving = await start(machine.env, ["source", "serve", "--port", String(port)]);
+      const api = await gui(machine.env);
+      const invitation = await api.request("/api/invitations", { endpoint: serving.url, groups: [], expiresInMilliseconds: 3_600_000 });
+      expect(invitation.status).toBe(200);
+      return { api, serving, envelope: invitation.body.envelope };
+    };
+    const previous = await source("previous");
+    const candidate = await source("candidate");
+    const target = fixture();
+    const api = await gui(target.env);
+    const initial = await api.request("/api/enrollment", { envelope: previous.envelope, followerName: "old", replace: false });
+    expect((await finish(api, initial.body)).state).toBe("succeeded");
+    const old = (await api.request("/api/enrollment")).body.follower.id;
+    const stopped = once(previous.serving.child, "exit");
+    previous.serving.child.kill("SIGTERM");
+    await stopped;
+    const replacement = await api.request("/api/enrollment", { envelope: candidate.envelope, followerName: "new", replace: true });
+    const completed = await finish(api, replacement.body);
+    expect(completed.state, JSON.stringify(completed)).toBe("succeeded");
+    expect(completed.result).toMatchObject({ previousIdentity: { follower: old, credentialRemoved: true, revoked: false } });
+    expect(JSON.stringify(completed.result)).toContain(`canonfig source revoke ${old}`);
+    expect((await api.request("/api/enrollment")).body).toMatchObject({ follower: { name: "new" }, pending: false });
+    // Nothing claimed the old identity was revoked: its Source still lists it as active.
+    expect((await previous.api.request("/api/machines")).body.followers).toEqual([expect.objectContaining({ name: "old", revoked: false })]);
   }, 120_000);
 });

@@ -1,20 +1,22 @@
 import { Schema } from "effect";
+import { DoctorSourceReport } from "../../domain/fleet-update.ts";
 import { TailnetReport } from "../../domain/tailnet.ts";
 import type { AgentPolicy } from "../../domain/identity.ts";
 import type { FollowerAgentHarnessConfiguration } from "../../synchronization/follower-sync-config.ts";
 import { GuiError } from "./session.ts";
+import { AgentModelToken, AgentSecretBindingSchema } from "../../domain/agent-harness-bounds.ts";
 
 export const GuiAgentPolicy = Schema.Literals(["deterministic-only", "agent-propose", "agent-apply"]) satisfies Schema.Codec<AgentPolicy>;
 /** Browser-safe wire fields. Domain configuration modules also define Node-only errors. */
 export const GuiAgentHarness = Schema.Struct({
   kind: Schema.Literals(["codex", "claude", "custom"]),
   executable: Schema.NonEmptyString,
-  model: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isPattern(/^[^\s-][^\s]*$/u))),
+  model: Schema.optionalKey(AgentModelToken),
   /** Omitted in responses when credential-bearing; omitted writes preserve the stored collection. */
   arguments: Schema.optionalKey(Schema.Array(Schema.String)),
   /** Omitted in responses when credential-bearing; an explicit array replaces the stored collection. */
   environment: Schema.optionalKey(Schema.Array(Schema.Struct({ name: Schema.NonEmptyString, value: Schema.String }))),
-  secretBindings: Schema.optionalKey(Schema.Array(Schema.Struct({ name: Schema.NonEmptyString, secret: Schema.NonEmptyString }))),
+  secretBindings: Schema.optionalKey(Schema.Array(AgentSecretBindingSchema)),
   maximumInputBytes: Schema.Int.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1024 * 1024)),
   allowedPaths: Schema.Array(Schema.NonEmptyString),
   allowedExecutables: Schema.Array(Schema.NonEmptyString),
@@ -60,29 +62,10 @@ export const GuiSourceServiceChange = Schema.Struct({
 export const GuiSourceServiceRemoval = Schema.Struct({
   change: Schema.Literals(["removed", "unchanged"]), serviceName: Schema.String,
 });
-export const GuiInstallerMethod = Schema.Literals(["apt", "brew", "bun", "cargo", "npm", "pnpm", "uv", "winget"]);
-export const GuiInstallerBinding = Schema.Struct({
-  schema: Schema.Literal("canonfig.installer/v1"),
-  method: GuiInstallerMethod,
-  platform: Schema.Literals(["linux", "macos", "windows"]),
-  executable: Schema.String,
-  arguments: Schema.Array(Schema.String),
-});
-/** A PATH executable that would make a valid binding; the GUI offers it as a one-click choice. */
-export const GuiDetectedInstaller = Schema.Struct({
-  method: GuiInstallerMethod, executable: Schema.String, arguments: Schema.Array(Schema.String),
-});
-export const GuiInstallers = Schema.Struct({
-  bindings: Schema.Array(GuiInstallerBinding),
-  detected: Schema.Array(GuiDetectedInstaller),
-});
-export const GuiInstallerSetInput = GuiDetectedInstaller;
-export const GuiInstallerSet = Schema.Struct({ binding: GuiInstallerBinding });
-export const GuiInstallerRemoval = Schema.Struct({ removed: Schema.Boolean });
-export const GuiInstallerCheck = Schema.Struct({
-  binding: GuiInstallerBinding,
-  verified: Schema.Literal(true),
-  scope: Schema.Literal("current-process"),
+export const GuiDoctorInput = Schema.Struct({
+  timeoutMilliseconds: Schema.optionalKey(Schema.Int.check(
+    Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(300_000),
+  )),
 });
 
 export const GuiDoctorReport = Schema.Struct({
@@ -97,27 +80,23 @@ export const GuiDoctorReport = Schema.Struct({
     category: Schema.optionalKey(GuiError.fields.category),
     details: Schema.optionalKey(Schema.Record(Schema.String, Schema.Union([Schema.Boolean, Schema.Number, Schema.String]))),
   })),
+  sourceReport: Schema.optionalKey(DoctorSourceReport),
 });
-export const GuiSelfUpdateStatus = Schema.Struct({
+export const GuiUpdateStatus = Schema.Struct({
   platform: Schema.String,
-  enabled: Schema.Boolean,
+  supported: Schema.Boolean,
   pending: Schema.Boolean,
-  settings: Schema.NullOr(Schema.Json),
-});
-/** Manual checks offer only the installed major's newest stable release.
- * Detail also reports newer majors and pairing/state warnings for line changes.
- */
-export const GuiSelfUpdateCheck = Schema.Struct({
-  current: Schema.String,
-  candidate: Schema.String,
-  status: Schema.Literals(["current", "available", "deferred", "updated"]),
+  version: Schema.String,
   detail: Schema.String,
 });
-export const GuiSelfUpdateEnable = Schema.Struct({
-  npmCli: Schema.NonEmptyString,
-  confirmIdle: Schema.Boolean,
+/** Checks offer the installed major's newest stable release and report newer majors in detail. */
+export const GuiUpdateCheck = Schema.Struct({
+  current: Schema.String,
+  candidate: Schema.String,
+  status: Schema.Literals(["current", "available", "updated"]),
+  detail: Schema.String,
 });
-export const GuiSelfUpdateProgress = Schema.Struct({
+export const GuiUpdateProgress = Schema.Struct({
   phase: Schema.Literals(["checking", "staging", "verifying", "activating", "complete"]),
   candidate: Schema.NullOr(Schema.String),
 });

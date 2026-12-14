@@ -23,10 +23,10 @@ function NavigationProbe({ backend, session }: { backend: WorkspaceBackend; sess
 
 function ResourceProbe() {
   const workspace = useWorkspace();
-  const busy = workspace.pageLoading || workspace.admin.agent.loading || workspace.admin.agent.harnessLoading || workspace.admin.installers.loading;
+  const busy = workspace.pageLoading || workspace.admin.agent.loading || workspace.admin.agent.harnessLoading || workspace.admin.version.loading;
   return <div aria-busy={busy}>
     {workspace.machineName}
-    {workspace.view === "installers" && "Installers"}
+    {workspace.view === "version" && workspace.admin.version.data && "Version"}
     {workspace.view === "agent" && workspace.admin.agent.data && "Agent policy loaded"}
     <button onClick={workspace.reload}>Reload</button>
     {workspace.view === "agent" && workspace.admin.agent.data && <button onClick={() => {
@@ -49,13 +49,19 @@ for (const role of ["source", "follower"] as const) {
   it(`${role} Overview fetches only session/status and revisits retain page reads`, async () => {
     const requests: string[] = [];
     const mutations: { path: string; body: unknown }[] = [];
-    const setup = { discoveryPaths: [], stage: "approved", approved: true, approvals: [], stages: [], items: [], catalog: [], planDigest: "navigation-plan" };
+    const setup = {
+      role: "source", scope: "full", intent: "Persisted setup rationale",
+      discoveryPaths: ["/tmp/discovery/package.json"], discoveryInputs: [{ path: "/tmp/discovery/package.json", digest: "discovery-digest" }],
+      phase: "planned", items: [], catalog: [], planDigest: "navigation-plan",
+    };
     const responses: Record<string, unknown> = {
       "/api/session": { role, machineName: "Navigation fixture", folderPath: "/tmp/navigation-fixture", version: "7.1.0" },
       "/api/status": { machineRole: { role }, lifecycle: {}, tunnel: null },
-      "/api/installers": { bindings: [], detected: [] },
       "/api/agent/policy": "deterministic-only",
       "/api/agent/harness": { configured: false },
+      "/api/update": { supported: true, pending: false, version: "7.1.0", platform: "linux", detail: "Ready" },
+      "/api/fleet-update": { directive: null, releases: [] },
+      "/api/machines": { followers: [] },
       "/api/setup": setup,
       "/api/setup/apply": { id: "setup-operation" },
       "/api/operations/setup-operation": { id: "setup-operation", state: "succeeded", journal: null, result: {} },
@@ -81,7 +87,10 @@ for (const role of ["source", "follower"] as const) {
             responses[path] = { configured: true, value: parsed };
             outgoing.end(JSON.stringify(parsed));
           } else {
-            if (path === "/api/setup/apply") setup.stage = "complete";
+            if (path === "/api/setup/apply") {
+              setup.phase = "applied";
+              responses["/api/setup"] = { ...setup, discoveryPaths: [] };
+            }
             outgoing.end(JSON.stringify(responses[path]));
           }
         });
@@ -114,21 +123,22 @@ for (const role of ["source", "follower"] as const) {
       await act(async () => { root.render(<NavigationProbe backend={backend} session={session} />); });
       await settle("Navigation fixture");
       assert.deepEqual(requests, ["/api/session", "/api/status"]);
-      await act(async () => { navigate(`/${role}/settings/installers`); });
-      await settle("Installers");
-      assert.deepEqual(requests, ["/api/session", "/api/status", "/api/installers"]);
+      await act(async () => { navigate(`/${role}/settings/version`); });
+      await settle("Version");
+      assert.ok(requests.includes("/api/update"));
+      const beforeAgent = requests.length;
       // Only a Follower has an Agent policy page; on a Source the route does not exist and reads nothing.
       await act(async () => { navigate(`/${role}/settings/agent`); });
       if (role === "follower") {
         await settle("Agent policy loaded");
-        assert.deepEqual(requests.slice(3).sort(), ["/api/agent/harness", "/api/agent/policy"]);
+        assert.deepEqual(requests.slice(beforeAgent).sort(), ["/api/agent/harness", "/api/agent/policy"]);
       } else {
         await act(async () => { await delay(25); });
-        assert.deepEqual(requests.slice(3), []);
+        assert.deepEqual(requests.slice(beforeAgent), []);
       }
       const count = requests.length;
-      await act(async () => { navigate(`/${role}/settings/installers`); });
-      await settle("Installers");
+      await act(async () => { navigate(`/${role}/settings/version`); });
+      await settle("Version");
       await act(async () => { navigate(`/${role}/overview`); });
       await settle("Navigation fixture");
       assert.equal(requests.length, count);
@@ -137,20 +147,26 @@ for (const role of ["source", "follower"] as const) {
       await act(async () => { reload.click(); });
       await settle("Navigation fixture");
       assert.deepEqual(requests.slice(count), ["/api/status"]);
-      await act(async () => { navigate(`/${role}/settings/installers`); });
-      await settle("Installers");
+      await act(async () => { navigate(`/${role}/settings/version`); });
+      await settle("Version");
       assert.equal(requests.length, count + 1, "Overview Reload must not invalidate another page");
       await act(async () => { navigate(`/${role === "source" ? "follower" : "source"}/settings/agent`); });
       await act(async () => { await delay(25); });
       assert.equal(requests.length, count + 1, "wrong-role routes must not read resources");
       await act(async () => { navigate(`/${role}/settings/setup`); });
-      await settle("Apply approved setup");
+      await settle("Apply setup");
       assert.equal(requests.filter((path) => path === "/api/setup").length, 1);
-      const apply = [...container.querySelectorAll("button")].find((button) => button.textContent === "Apply approved setup");
+      // This controller has never planned: all details must come from persisted GET status.
+      for (const value of ["Role", "Scope", "Persisted setup rationale", "/tmp/discovery/package.json", "discovery-digest"]) {
+        assert.ok(container.textContent?.includes(value), `Missing persisted setup detail: ${value}`);
+      }
+      const apply = [...container.querySelectorAll("button")].find((button) => button.textContent === "Apply setup");
       assert.ok(apply);
       const statusReadsBeforeApply = requests.filter((path) => path === "/api/status").length;
       await act(async () => { apply.click(); });
       await settle("Done");
+      const labels = [...container.querySelectorAll("details dt")].map((label) => label.textContent);
+      assert.ok(!labels.includes("Discovery paths"), "Empty discovery paths have no metadata row");
       assert.deepEqual(mutations.at(-1), { path: "/api/setup/apply", body: { planDigest: "navigation-plan" } });
       assert.equal(requests.filter((path) => path === "/api/setup").length, 2, "Apply refreshes setup exactly once");
       const afterApply = requests.filter((path) => path !== "/api/status").length;
@@ -168,8 +184,8 @@ for (const role of ["source", "follower"] as const) {
         await act(async () => { save.click(); });
         await settle("Policy and harness saved.");
         const agentWrites = mutations.filter(({ path }) => path.startsWith("/api/agent/"));
-        assert.deepEqual(agentWrites.map(({ path }) => path), ["/api/agent/policy", "/api/agent/harness"]);
-        assert.equal(agentWrites[0]!.body, "agent-propose");
+        assert.deepEqual(agentWrites.map(({ path }) => path), ["/api/agent/harness", "/api/agent/policy"]);
+        assert.equal(agentWrites[1]!.body, "agent-propose");
       }
     } finally {
       await act(async () => { root.unmount(); });
@@ -182,18 +198,18 @@ for (const role of ["source", "follower"] as const) {
   });
 }
 
-it("self-update offers a same-major minor, preserves major notices and pairing warnings, and stops requests after installation", async () => {
+it("update offers a same-major minor, preserves major notices and pairing warnings, and stops requests after installation", async () => {
   const requests: string[] = [];
   let operationReads = 0;
-  const detail = "Source and Followers only pair on the same major.minor, so update every machine. 8.0.0: a new major is available; it installs automatically if auto updates are on, or with npm install --global @microck/canonfig@8.0.0.";
+  const detail = "Source and Followers only pair on the same major.minor, so update every machine. 8.0.0: a new major is available; run npm install --global @microck/canonfig@8.0.0.";
   const responses: Record<string, unknown> = {
     "/api/session": { role: "source", machineName: "Update fixture", folderPath: "/tmp/update-fixture", version: "7.1.0" },
     "/api/status": { machineRole: { role: "source" }, lifecycle: {}, tunnel: null },
-    "/api/self-update": { enabled: true, pending: false, platform: "linux", settings: { npmCli: "/tmp/update-fixture/npm/bin/npm-cli.js" } },
+    "/api/update": { supported: true, pending: false, version: "7.1.0", platform: "linux", detail: "User-owned global npm installation is ready for updates." },
     "/api/fleet-update": null,
-    "/api/machines": { followers: [], invitations: [] },
-    "/api/self-update/check": { current: "7.1.0", candidate: "7.1.0", status: "available", detail },
-    "/api/self-update/apply": { id: "update-operation" },
+    "/api/machines": { followers: [], invitations: [], health: {} },
+    "/api/update/check": { current: "7.1.0", candidate: "7.1.0", status: "available", detail },
+    "/api/update/apply": { id: "update-operation" },
   };
   // This disposable HTTP fixture exercises the real browser transport and schemas,
   // but never invokes an installer or shuts down an operator's GUI.
@@ -212,7 +228,7 @@ it("self-update offers a same-major minor, preserves major notices and pairing w
         : { id: "update-operation", state: "succeeded", journal: { phase: "complete", candidate: "7.1.0" }, result: { current: "7.1.0", candidate: "7.1.0", status: "updated", detail: `Installed 7.1.0. Receipt unavailable; keep the update record for recovery. ${detail}` } }));
       return;
     }
-    outgoing.statusCode = path in responses ? path === "/api/self-update/apply" ? 202 : 200 : 404;
+    outgoing.statusCode = path in responses ? path === "/api/update/apply" ? 202 : 200 : 404;
     incoming.resume();
     outgoing.end(JSON.stringify(responses[path] ?? { message: `Unexpected request ${path}` }));
   });
@@ -246,7 +262,7 @@ it("self-update offers a same-major minor, preserves major notices and pairing w
   }
   try {
     await act(async () => { root.render(<LiveApp backend={backend} />); });
-    await settle("/tmp/update-fixture/npm/bin/npm-cli.js");
+    await settle("User-owned global npm installation is ready for updates.");
     await click("Check for updates");
     await settle(detail);
     await click("Install 7.1.0…");

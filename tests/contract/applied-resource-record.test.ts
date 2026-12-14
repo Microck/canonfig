@@ -10,57 +10,51 @@ import {
 import { removedResourceState, removedResourceVerification } from "../../src/synchronization/observation.ts";
 import { planRemoved } from "../../src/synchronization/resource-plans.ts";
 import type { DesiredResource } from "../../src/synchronization/synchronization.types.ts";
-import { actionProgressOutcome, blockRunRollback, reduceActionResult, restoreAction, withRollbackOutcome, type ActionResult } from "../../src/synchronization/executor.ts";
+import { actionProgressOutcome, blockedByPrerequisite, reduceActionResult, startActionProgress, type ActionResult } from "../../src/synchronization/executor.ts";
 
 describe("Action result transitions", () => {
   const run = Schema.decodeUnknownSync(RunId)("action-result-contract");
   const resource = Schema.decodeUnknownSync(ResourceId)("action-resource");
   it.each([
-    [{ kind: "human", human: { reason: "human step", instructions: "finish the step" } }, "HumanActionRequired"],
     [{ kind: "drift", drift: { resource, target: "/disposable/target", desiredDigest: "a".repeat(64), observedDigest: "b".repeat(64), lastAppliedDigest: "c".repeat(64) } }, "FollowerDrift"],
-    [{ kind: "failed", reason: "write failed", rollbackState: { _tag: "NotRequired" } }, "Failed"],
-  ] satisfies ReadonlyArray<readonly [ActionResult, string]>)("never reports convergence after %j", (result, outcome) => {
-    const progress = Effect.runSync(reduceActionResult({ _tag: "Running", verified: new Set() }, result));
+    [{ kind: "failed", reason: "write failed" }, "Failed"],
+  ] satisfies ReadonlyArray<readonly [ActionResult, string]>)("stops and never reports convergence after %j", (result, outcome) => {
+    const progress = Effect.runSync(reduceActionResult(startActionProgress(new Set()), result));
     expect(actionProgressOutcome(run, progress).outcome).toBe(outcome);
     expect(Effect.runSync(Effect.flip(reduceActionResult(progress, { kind: "verified", resource })))).toMatchObject({
       _tag: "InvalidExecutionPlanError",
     });
   });
 
+  it("keeps going after an action that needs a person and reports every such action", () => {
+    const first = { reason: "no recipe for agent-tui", instructions: "install agent-tui" };
+    const second = { reason: "no recipe for tesseract", instructions: "install tesseract" };
+    let progress = Effect.runSync(reduceActionResult(startActionProgress(new Set()), { kind: "human", human: first }));
+    progress = Effect.runSync(reduceActionResult(progress, { kind: "verified", resource }));
+    progress = Effect.runSync(reduceActionResult(progress, { kind: "human", human: second }));
+    expect(actionProgressOutcome(run, progress)).toEqual({ outcome: "HumanActionRequired", run, actions: [first, second] });
+  });
+
+  it("blocks an action whose prerequisite needed a person, naming what it waits for", () => {
+    const tool = Schema.decodeUnknownSync(ResourceId)("tools:agent-tui");
+    const prerequisite = Schema.decodeUnknownSync(ActionId)("action:tools:agent-tui:0:human-action");
+    const blocked = new Map([[prerequisite, tool]]);
+    expect(blockedByPrerequisite({ resource, before: [] }, blocked)).toBeUndefined();
+    expect(blockedByPrerequisite({ resource, before: [prerequisite] }, blocked)).toEqual({
+      kind: "human",
+      human: { reason: `${resource} waits for ${tool}, which needs human action`, instructions: `Resolve ${tool}, then run synchronization again.`, resource },
+    });
+  });
+
   it("adds only verified resource results to convergence", () => {
-    let progress = Effect.runSync(reduceActionResult({ _tag: "Running", verified: new Set() }, { kind: "verified" }));
+    let progress = Effect.runSync(reduceActionResult(startActionProgress(new Set()), { kind: "verified" }));
     progress = Effect.runSync(reduceActionResult(progress, { kind: "verified", resource }));
     expect(actionProgressOutcome(run, progress)).toEqual({ outcome: "Converged", run, verified: [resource] });
   });
 });
 
-describe("rollback completion", () => {
-  const run = Schema.decodeUnknownSync(RunId)("rollback-contract");
-  const action = Schema.decodeUnknownSync(ActionId)("inverse");
-  const resource = Schema.decodeUnknownSync(ResourceId)("owned-resource");
-  it.each(["physical", "ownership"] as const)("keeps %s failures incomplete at the public boundary", (phase) => {
-    const blocked = Effect.runSync(restoreAction(
-      phase === "physical" ? Effect.fail("inverse refused") : Effect.void,
-      phase === "ownership" ? Effect.fail("journal refused") : Effect.die("ownership must not run before the inverse"),
-    ));
-    expect(blocked).toMatchObject({ _tag: "Blocked", phase });
-    const rollback = blockRunRollback({ _tag: "Complete" }, {
-      action, resource,
-      state: { _tag: "Blocked", phase, reference: "/disposable/inverse" },
-    });
-    expect(withRollbackOutcome({ outcome: "Failed", run, reason: "stopped" }, rollback))
-      .toMatchObject({ rollbackIncomplete: true, failedRollbackResources: [resource] });
-  });
-  it("reports a completed inverse only after ownership commits", () => {
-    expect(Effect.runSync(restoreAction(Effect.void, Effect.void))).toEqual({ _tag: "Restored" });
-    expect(withRollbackOutcome({ outcome: "Failed", run, reason: "stopped" }, { _tag: "Complete" }))
-      .toMatchObject({ rollbackIncomplete: false, failedRollbackResources: [] });
-  });
-});
-
 const decode = Schema.decodeUnknownSync;
 const digest = decode(ContentDigest)("a".repeat(64));
-const fingerprint = decode(ContentDigest)("b".repeat(64));
 const resourceId = decode(ResourceId)("harness:codex:instructions");
 const common = {
   resource: resourceId,
@@ -69,22 +63,6 @@ const common = {
   appliedAt: "2026-11-06T00:00:00Z",
   target: "/disposable/ownership-test",
 };
-const provenance = {
-  schema: "canonfig.recipe-provenance/v1",
-  upstream: "https://example.invalid/tool",
-  version: "1.0.0",
-  platform: "linux",
-  architecture: "arm64",
-  artifactDigest: digest,
-  entrypoint: "bin/tool",
-  dependencyPolicy: "locked",
-  executionContext: "user",
-  method: "npm",
-  package: "tool",
-  compatibility: "v1",
-  target: "tool",
-  fingerprint,
-} as const;
 const treeEntries = [
   { path: "nested", digest, executable: true, mode: 0o750, objectKind: "directory" },
   { path: "nested/file", digest, executable: false, mode: 0o640, objectKind: "regular" },
@@ -97,7 +75,6 @@ const variants = [
   { ...common, ownership: "DirectoryEntries", kind: "directory", policy: "append-local", mode: 0o750, ownedFiles: treeEntries },
   { ...common, ownership: "DirectoryEntries", kind: "skill", policy: "replace-if-unmodified", mode: 0o750, ownedFiles: treeEntries },
   { ...common, ownership: "ConfigKeys", kind: "config", policy: "merge", ownedKeys: ["model"], configFormat: "toml" },
-  { ...common, ownership: "QualifiedTool", kind: "tool", policy: "ensure", installerRecipe: provenance },
 ] as const;
 
 const published = (kind: PublishedResource["kind"], policy: PublishedResource["policy"]): PublishedResource => ({
@@ -111,7 +88,7 @@ const published = (kind: PublishedResource["kind"], policy: PublishedResource["p
 const recordFor = (
   resource: PublishedResource,
   desired: DesiredResource,
-  ownership: { readonly ownedFiles?: typeof treeEntries; readonly ownedKeys?: ReadonlyArray<string>; readonly installerRecipe?: typeof provenance } = {},
+  ownership: { readonly ownedFiles?: typeof treeEntries; readonly ownedKeys?: ReadonlyArray<string> } = {},
 ) => createAppliedResourceRecord({
   resource,
   desired,
@@ -139,8 +116,6 @@ describe("Applied Resource Record ownership boundary", () => {
     { ...variants[4], policy: "append-local" },
     { ...variants[5], ownedKeys: undefined },
     { ...variants[5], configFormat: undefined },
-    { ...variants[6], installerRecipe: undefined },
-    { ...variants[6], policy: "replace" },
   ])("rejects incomplete or contradictory ownership %#", (record) => {
     expect(() => decode(AppliedResourceRecordSchema)(record)).toThrow();
   });
@@ -170,11 +145,9 @@ describe("verified Applied Resource Record construction", () => {
     expect(() => recordFor(published("config", "merge"), desired)).toThrow();
   });
 
-  it("pins qualified tools to provenance and never records mere discovery or credentials", () => {
+  it("never records tools or credentials as applied filesystem ownership", () => {
     const desired = { kind: "tool", toolId: "tool", recipes: [], loginRequired: false } as const;
     expect(recordFor(published("tool", "ensure"), desired)).toBeUndefined();
-    expect(recordFor(published("tool", "ensure"), desired, { installerRecipe: provenance }))
-      .toMatchObject({ ownership: "QualifiedTool", digest: fingerprint, installerRecipe: provenance });
     expect(recordFor(published("credential", "require-local"), { kind: "credential", reference: "TOKEN", instructions: "Set TOKEN" }))
       .toBeUndefined();
   });
@@ -188,7 +161,7 @@ describe("verified Applied Resource Record construction", () => {
 });
 
 describe("Applied Resource Record retirement interpretation", () => {
-  it.each(variants.filter((record) => record.ownership !== "QualifiedTool"))(
+  it.each(variants)(
     "always reconstructs $ownership $kind ownership",
     (record) => {
       const applied = decode(AppliedResourceRecordSchema)(record);
@@ -228,7 +201,4 @@ describe("Applied Resource Record retirement interpretation", () => {
     expect(removedResourceVerification(applied, state.desired)).toEqual({ method: "symlink", target: "destination" });
   });
 
-  it("makes qualified tool retirement release-only, never an uninstall", () => {
-    expect(removedResourceState(decode(AppliedResourceRecordSchema)(variants[6]))).toBeUndefined();
-  });
 });

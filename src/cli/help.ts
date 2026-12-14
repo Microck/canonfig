@@ -1,5 +1,6 @@
+import { groupHelpRequested } from "../runtime/command-routing.ts";
 import { buildIdentity } from "../runtime/build-identity.ts";
-import { CliExitCode } from "./exit-codes.ts";
+import { CliExitCode, cliFailureCategories, exitCodeForFailure } from "./exit-codes.ts";
 
 // This module and its imports load no Effect and no command graph: the
 // entrypoint answers help and --version from here before importing anything
@@ -7,20 +8,13 @@ import { CliExitCode } from "./exit-codes.ts";
 
 export const programName = "canonfig";
 export const programDisplayName = "Canonfig";
-export const programVersion = "7.2.0";
+export const programVersion = "8.1.0";
 
 const helpHeader = `${programDisplayName} ${programVersion}`;
 
-export const installerHelp = [
-  "  installer list",
-  "  installer set <method> --executable <absolute-path> [--arg <absolute-entrypoint>]",
-  "  installer check <method>",
-  "  installer remove <method>",
-].join("\n");
-
 /**
  * One command group as it appears in help. `areas` are the first argv tokens
- * that select the group, so `canonfig abandon --help` finds the recovery
+ * that select the group, so `canonfig restore --help` finds the sync
  * group. Groups dispatched before `evaluateCli` (secrets, skills, installer)
  * print their own detailed help; the global listing still names them so no
  * group is discoverable only from the website.
@@ -33,6 +27,8 @@ export interface HelpGroup {
 }
 
 export const uiUsage = "ui [--port <n>] [--tailnet | --host <address>] [--origin <https-url>] [--no-open]";
+
+export const secretsHelpCommands = ["set", "list", "remove", "sync"] as const;
 
 export const helpGroups: ReadonlyArray<HelpGroup> = [
   {
@@ -63,10 +59,45 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "configure and schedule reconcile native backup and restore-drill jobs, never the synchronization job.",
       "configure, enable and check test the destination, password and tools first. A missing tool, remote, sign-in or write access is refused; an unreachable host is only a warning.",
       "run reads back the stored archive before applying retention. prune previews deletion unless --apply is supplied.",
-      "restore --to writes only a new private HOME. --recover-credentials imports identity and secrets into new native secure-store references.",
+      "restore --to writes only a new private HOME. --recover-credentials imports identity and secrets into new references in the private local credential store.",
       "restore --apply uses the existing Canonical Folder import and Projection path; harness histories are not applied live.",
       "verify checks every file and signature. drill also restores into disposable private storage. The latest snapshot is the default.",
       "Use owners and --owner to recover another machine without adopting its retention namespace.",
+    ],
+  },
+  {
+    title: "Report an issue",
+    areas: ["report-issue"],
+    usage: ["report-issue --stdin [--submit | --automatic]", "report-issue automatic status|account|disable", "report-issue automatic enable --account <id> --revision <revision>"],
+    notes: [
+      "Pipe in a UTF-8 JSON object with title and body strings (up to 60 KiB).",
+      "Preview locally by default. After review, --submit creates a public issue in Microck/canonfig",
+      "using the GitHub CLI signed in to github.com and returns the issue URL.",
+      "--automatic requires opt-in on this machine and uses the account that opted in.",
+      "Leave out private data. Report vulnerabilities at github.com/Microck/canonfig/security/advisories/new.",
+    ],
+  },
+  {
+    title: "MCP launcher and proxy",
+    areas: ["mcp"],
+    usage: ["mcp run <name>", "mcp proxy [--port <port>]"],
+    notes: [
+      "Launch an applied MCP server with shared secrets resolved only in memory.",
+      "Reads ~/.canonfig/ and its allowed local overlays. Stdout is reserved for MCP frames.",
+      "Exit 20: missing secret; 21: credential store unavailable; 22: child could not start.",
+      "Use secrets sync or secrets set to supply a missing secret, then restart the server.",
+      "Share one loopback process for Streamable HTTP servers marked proxy: true.",
+      "Start the proxy before syncing harnesses. Its default port is 17343.",
+    ],
+  },
+  {
+    title: "Tool launcher",
+    areas: ["tool"],
+    usage: ["tool run <id> [-- <args...>]"],
+    notes: [
+      "Launch a declared tool with secrets from tools.<id>.env in its environment.",
+      "Pass all child arguments after --. The command returns the child's exit code.",
+      "Exit 20: missing secret; 21: credential store unavailable; 22: child could not start.",
     ],
   },
   {
@@ -74,21 +105,21 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     areas: ["ui"],
     usage: [uiUsage],
     notes: [
-      "Open the local browser interface with live Overview status for this machine.",
+      "Set up this machine or manage its configuration in the browser. The workspace follows the machine's role.",
       "Runs in the foreground on 127.0.0.1 with a random port by default.",
       "--tailnet detects Tailscale or Headscale and binds only its local interface, with a MagicDNS sign-in URL.",
       "It requires kernel networking and MagicDNS, refuses --host/--origin, and never changes Serve or Funnel.",
       "--host binds a loopback or Tailscale address (100.64.0.0/10, fd7a:115c:a1e0::/48) to reach it over your tailnet.",
       "--origin also accepts an https proxy origin, such as tailscale serve's, and prints its sign-in URL; it needs --port.",
       "The printed sign-in URL works once. --no-open leaves opening it to you.",
-      "Press Ctrl-C to stop. Other screens remain available only in the public demo.",
+      "Press Ctrl-C to stop the browser server.",
     ],
   },
   {
-    title: "Self-update",
-    areas: ["self-update"],
-    usage: ["self-update enable|disable|status|check|apply|auto [--apply]"],
-    notes: ["Opt-in stable updates for user-private global npm installations; see self-update --help.", "Manual updates stay in the current major. Auto installs current-line patches or newer majors, never in-major minors. Active commands and unfinished syncs block activation."],
+    title: "Update",
+    areas: ["update"],
+    usage: ["update status|check|apply [--apply]"],
+    notes: ["Stable updates for user-private global npm installations; see update --help.", "Installs the newest stable release in the current major and reports newer majors."],
   },
   {
     title: "Source Machine",
@@ -104,7 +135,7 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "source invite --endpoint <https-url> --output <path> [--expires <duration>] [--group <name>...]",
       "  [--timeout-ms <ms>]",
       "source revoke <follower-id>",
-      "source update --canary <follower-id> [--apply]",
+      "source update [--apply]",
       "source update status",
       "source update stop [--apply]",
     ],
@@ -124,9 +155,8 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "Use the printed HTTPS endpoint in invitations; Followers enroll and sync directly, retaining TLS pins and Source signatures.",
       "CANONFIG_TAILSCALE_EXECUTABLE and CANONFIG_TAILSCALE_SOCKET select a nonstandard client or socket.",
       "invite writes a mode-0600 single-use envelope; move it over a private channel.",
-      "update rolls the Source's exact release out to enrolled followers on",
-      "their next sync. The canary runs first; failed health halts the rollout.",
-      "Preview by omitting --apply. No daemon, forced restart or automatic downgrade.",
+      "update rolls the Source's exact release out to all active enrolled followers on",
+      "their next sync. Preview by omitting --apply. No automatic downgrade.",
     ],
   },
   {
@@ -156,7 +186,8 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     title: "Synchronization",
     areas: ["sync"],
     usage: [
-      "sync [--plan | --apply] [--no-input] [--review-local] [--no-backup]",
+      "sync [--plan | --apply [--expect-plan <digest>]] [--no-backup]",
+      "sync --plan --review-local [--no-backup]",
     ],
     notes: [
       "On an enrolled follower, sync fetches the latest authorized revision, mirrors its",
@@ -171,28 +202,25 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "lists every harness surface it would take over and whether it keeps a backup.",
       "--apply journals every action and verifies each resource independently. Before",
       "Canonfig first writes a harness surface it copies the prior content to a takeover",
-      "snapshot in ~/.canonfig/.backups/ (the first snapshot and the 4 most recent are kept).",
+      "snapshot in ~/.canonfig/.backups/. Canonfig keeps the first harness snapshot,",
+      "the first folder snapshot taken during import, and the four most recent snapshots.",
       "--no-backup takes over without a snapshot, as does \"backups\": false in",
       "~/.canonfig/local/local.jsonc.",
       "Outputs that canonfig.jsonc local.appendLocal shares with this machine keep its own",
       "text below the Source section, or its own entries beside Canonfig's. --review-local",
-      "with --plan writes each first adoption's exact text to private JSON files under",
+      "with an interactive plan writes each first adoption's exact text to private JSON files under",
       "~/.canonfig/.reviews/. They may hold secrets: read them locally, never share them.",
       "--no-input never prompts. Native schedules run: sync --apply --no-input --scheduled",
     ],
   },
   {
-    title: "Recovery",
-    areas: ["recover", "abandon", "restore"],
+    title: "Restore",
+    areas: ["restore"],
     usage: [
-      "recover [--no-input]",
-      "abandon",
       "restore [<snapshot>]",
     ],
     notes: [
-      "recover resumes or rolls back the interrupted run from its journal.",
-      "abandon closes a run recover cannot resolve; it does not roll anything back.",
-      "restore writes a takeover snapshot back (the latest by default) as a journaled run,",
+      "restore writes a takeover snapshot back (the latest by default),",
       "releases those surfaces and excludes their harnesses (and resources) in",
       "~/.canonfig/local/local.jsonc. An append-local surface keeps this machine's content",
       "and loses only Canonfig's part. It refuses a surface that changed since Canonfig",
@@ -250,39 +278,20 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "local skills add <name>",
       "local skills remove <name>",
       "local mcp status",
-      "local mcp preserve",
-      "local mcp project",
+      "local mcp preserve [--harness <id>]...",
+      "local mcp project [--harness <id>]...",
     ],
     notes: [
       "Edits ~/.canonfig/local/local.jsonc on Sources and Followers; concurrent edits are refused.",
       "Kept-local skill names require Source local.appendLocal to include skills.",
       "Names use lowercase letters, digits and hyphens, starting with a letter or digit.",
       "MCP preservation leaves native maps alone, not disabled; it does not verify servers work.",
+      "Repeat --harness to preserve or project selected harnesses; omit it to change every harness.",
+      "status reports preservedMcpHarnesses; preserveMcp is true only when all harnesses are preserved.",
       "Removing preservation does not adopt conflicting local skills or MCP configuration.",
     ],
   },
-  {
-    title: "Local overlays",
-    areas: ["overlay"],
-    usage: [
-      "overlay list",
-      "overlay set <category>/<name>",
-      "overlay remove <category>/<name>",
-      "overlay set settings/<harness>#<key>",
-      "overlay remove settings/<harness>#<key>",
-    ],
-    notes: [
-      "A Local Overlay lets this machine's ~/.canonfig/local/ item replace the published",
-      "item of the same name instead of stopping with a name collision. Categories:",
-      "rules, skills, agents, commands, mcp, and settings/<harness> (local keys replace",
-      "the published keys they overlap). The Source's local.allow must admit the category.",
-      "A key claim, settings/<harness>#<key>, makes one key of that harness's settings file",
-      "this machine's: Canonfig never writes, removes or reports drift on it there, and the",
-      "other keys it owns in the file still follow the Source. Removing the claim lets the",
-      "next sync write the published value again.",
-      "Overlays and claims live in ~/.canonfig/local/local.jsonc and are never published.",
-    ],
-  },
+
   {
     title: "Status",
     areas: ["status"],
@@ -302,21 +311,18 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     ],
   },
   {
-    title: "Managed SSH tunnel",
+    title: "On-demand SSH tunnel",
     areas: ["tunnel"],
     usage: [
-      "tunnel start --invitation <path> --ssh-host <host> --ssh-user <user> --ssh-host-key-file <path>",
-      "  [--ssh-port <port>] [--local-host <127.0.0.1|::1>] [--local-port <port>]",
-      "  [--ssh-executable <path>] [--ssh-argument <arg>]... [--timeout-ms <ms>]",
-      "tunnel start [--timeout-ms <ms>]",
+      "tunnel configure --invitation <path> --ssh-host <host> --ssh-user <user> --ssh-host-key-file <path>",
+      "  [--ssh-port <port>] [--ssh-executable <path>] [--ssh-argument <arg>]... [--timeout-ms <ms>]",
       "tunnel status",
-      "tunnel stop [--forget]",
+      "tunnel remove",
     ],
     notes: [
-      "Start the Source first, then the tunnel. The first start records the tunnel;",
-      "tunnel start without --invitation restarts that record, so the invitation need",
-      "not be kept. stop keeps the record (nothing restarts it); stop --forget deletes it.",
-      "Scheduled syncs restart a tunnel that went down once before fetching.",
+      "Saves pinned SSH tunnel settings and proves connectivity with a one-shot ephemeral tunnel.",
+      "Each Source-bound command (enroll, sync, status, doctor, secrets sync, unenroll) opens",
+      "a fresh SSH tunnel on an ephemeral loopback port and closes it when done.",
     ],
   },
   {
@@ -342,31 +348,31 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     ],
   },
   {
-    title: "Journaled setup",
+    title: "Setup",
     areas: ["setup"],
     usage: [
       "setup plan --role <source|follower> [--scope <full|cli-only>] [--file <path>...]",
-      "  [--mode <simple|advanced>] [--intent <text>]",
-      "  [--harness <id>...] [--import <harness|item-id>... | --import-all | --no-import]",
-      "setup approve --approver <name>",
-      "setup apply",
+      "  [--intent <text>] [--harness <id>...]",
+      "  [--import <harness|item-id>... | --import-all | --no-import]",
+      "setup apply [--expect-plan <digest>]",
       "setup status",
     ],
     notes: [
+      "Setup is two-phase: plan inspects this machine and writes setup.json; apply",
+      "executes the planned steps in order. Pass --expect-plan <digest> to ensure",
+      "the plan did not change since review.",
       "--file bounds tool discovery only. It does not choose which files are synced;",
-      "the published profile does. --mode records the interview depth you chose; it",
-      "does not change the plan. setup status shows role, scope, mode, discovery paths,",
-      "approver, and completed stages.",
-      "A full Source plan has a harnesses stage: it lists the installed harnesses (or",
-      "the ones ~/.canonfig/canonfig.jsonc already lists) and scaffolds ~/.canonfig/",
+      "the published profile does. setup status shows the current phase, role, scope,",
+      "discovery paths, plan digest, and per-item results.",
+      "A full Source plan lists the installed harnesses (or the ones",
+      "~/.canonfig/canonfig.jsonc already lists) and scaffolds ~/.canonfig/",
       "(canonfig.jsonc, AGENTS.md, skills/). --harness replaces that list.",
       "The plan offers each selected harness's instructions, rules, skills, agents,",
       "commands and MCP servers for a one-time import and imports none by default.",
       "--import names a harness or an offered item id; --import-all takes every item;",
       "--no-import does not read the harnesses at all. Items whose names collide are",
       "listed as exclusions until one is named. Credential-looking MCP values become",
-      "fromEnv references, and the plan lists each one. The plan digest covers the",
-      "harness list and every chosen item, so changing either needs a new approval.",
+      "fromEnv references, and the plan lists each one.",
     ],
   },
   {
@@ -376,12 +382,34 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "schedule set <daily@HH:mm|weekly:Day[,Day...]@HH:mm> [--timezone <IANA>] [--executable <path>]",
       "schedule set --default",
       "schedule status",
+      "schedule run [--timeout-ms <ms>]",
       "schedule remove",
     ],
     notes: [
       "Times are local to --timezone, or to this machine's zone. set prints the zone,",
       "the next run, and a warning when the time does not exist on a daylight-saving",
       "day. --default installs the profile's suggested schedule; sync never installs one.",
+      "run starts the installed native job in the user's session and waits up to two",
+      "hours for its result. Use it over SSH when the credential store is unavailable.",
+    ],
+  },
+  {
+    title: "Automatic local sync",
+    areas: ["watch"],
+    usage: [
+      "watch",
+      "watch enable",
+      "watch status",
+      "watch disable",
+    ],
+    notes: [
+      "On the Source or an unenrolled machine, watch runs sync --apply --no-input at",
+      "start and again 0.5 s after each change to ~/.canonfig/ (canonfig.jsonc, AGENTS.md,",
+      "rules/, skills/, agents/, commands/, hooks/, files/, local/), until stopped.",
+      "A failed pass is reported and the watcher waits for the next change.",
+      "enable runs the watcher as a native user service (systemd user unit, launchd",
+      "agent, or Task Scheduler logon task); disable removes it. Publishing to",
+      "Followers stays a separate source publish, and a Follower refuses watch.",
     ],
   },
   {
@@ -392,18 +420,19 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "secrets list",
       "secrets remove <name>",
       "secrets sync",
-      "secrets bootstrap",
     ],
   },
   {
     title: "Upstream skills (details: canonfig skills --help)",
     areas: ["skills"],
-    usage: ["skills track|list|check|update [--root <path>] [--name <id>...] [--apply]", "skills auto [--root <path>] [--name <id>...] [--apply] [--once] [--interval <seconds>]"],
-  },
-  {
-    title: "Installer bindings (details: canonfig installer --help)",
-    areas: ["installer"],
-    usage: installerHelp.split("\n").map((line) => line.trim()),
+    usage: [
+      "skills track --name <id> --path <path> --source <repo> --ref <ref> [--subdir <path>]",
+      "skills list",
+      "skills check [--name <id>]...",
+      "skills update [--name <id>]... [--apply | --dry-run]",
+      "skills auto [--name <id>]... [--apply | --dry-run] [--once] [--interval <seconds>]",
+    ],
+    notes: ["All skills commands accept --root <path> and --config <path>."],
   },
 ];
 
@@ -415,10 +444,15 @@ const exitCodeSummary = [
 ];
 
 const globalOptions = [
+  { flags: ["-h", "--help"], description: "Show help for the selected command group or every group" },
+  { flags: ["-V", "--version"], description: "Show version" },
+  { flags: ["--json"], description: "Emit the stable canonfig.cli/v1 JSON envelope" },
+  { flags: ["--no-input"], description: "Run without interactive prompts" },
+];
+
+const globalOptionLines = [
   "Global options:",
-  "  -h, --help     Show help; after a command group, show that group's help",
-  "  -V, --version  Show version",
-  "  --json         Emit the stable canonfig.cli/v1 JSON envelope",
+  ...globalOptions.map(({ flags, description }) => `  ${flags.join(", ").padEnd(14)} ${description}`),
 ];
 
 const usageBlock = (group: HelpGroup, program: string, prefix: string): ReadonlyArray<string> =>
@@ -438,7 +472,7 @@ export const renderGlobalHelp = (header: string, program: string): string => [
     ...usageBlock(group, program, "  "),
     "",
   ]),
-  ...globalOptions,
+  ...globalOptionLines,
   "",
   ...exitCodeSummary,
   "",
@@ -455,7 +489,7 @@ export const renderGroupHelp = (header: string, program: string, group: HelpGrou
   ...usageBlock(group, program, "  "),
   ...(group.notes === undefined ? [] : ["", ...group.notes]),
   "",
-  ...globalOptions,
+  ...globalOptionLines,
   "",
   `Run '${program} --help' for every command group.`,
   "",
@@ -471,7 +505,26 @@ const helpText = renderGlobalHelp(helpHeader, programName);
 const helpFor = (arguments_: ReadonlyArray<string>): string => {
   const area = arguments_.find((argument) => !argument.startsWith("-"));
   const group = area === undefined ? undefined : helpGroupFor(area);
-  return group === undefined ? helpText : renderGroupHelp(helpHeader, programName, group);
+  if (!arguments_.includes("--json")) {
+    return group === undefined ? helpText : renderGroupHelp(helpHeader, programName, group);
+  }
+  const secrets = area === "secrets";
+  return JSON.stringify({
+    schema: "canonfig.cli/v1",
+    command: secrets ? "secrets.help" : "help",
+    status: "success",
+    exitCode: CliExitCode.success,
+    message: secrets ? "secrets.help completed" : group?.title ?? "Canonfig command help",
+    data: {
+      commands: secrets ? secretsHelpCommands : undefined,
+      helpGroups: group === undefined ? helpGroups : [group],
+      exitCodes: [
+        { exitCode: CliExitCode.success, category: "success" },
+        ...cliFailureCategories.map((category) => ({ exitCode: exitCodeForFailure(category), category })),
+      ],
+      globalOptions,
+    },
+  });
 };
 
 export type HelpOrVersionOutcome =
@@ -482,7 +535,8 @@ export type HelpOrVersionOutcome =
 export const helpOrVersion = (
   arguments_: ReadonlyArray<string>,
 ): HelpOrVersionOutcome | undefined => {
-  if (arguments_.length === 0 || arguments_.includes("--help") || arguments_.includes("-h")) {
+  if (arguments_.length === 0 || arguments_.includes("--help") || arguments_.includes("-h")
+    || (arguments_.includes("--json") && groupHelpRequested(arguments_))) {
     return { _tag: "Help", text: helpFor(arguments_), exitCode: CliExitCode.success };
   }
   if (arguments_.includes("--version") || arguments_.includes("-V")) {

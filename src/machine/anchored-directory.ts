@@ -3,11 +3,12 @@ import { lstat, open, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 
 import type { FileIdentity } from "./machine-state.types.ts";
+import { sameIdentity } from "./regular-file.ts";
 
 /**
  * A directory reached from an anchor through real directories only, never a
  * link, for reads and writes that must not leave the anchor
- * (`ReadFileInput.anchor`, `AtomicWriteInput.anchor`).
+ * during backup capture and storage.
  *
  * On Linux every component is opened relative to the previous one's
  * descriptor (`/proc/self/fd/<n>/<name>` with O_NOFOLLOW), and `base` names
@@ -30,10 +31,6 @@ export interface AnchoredDirectory {
   readonly verify: () => Promise<void>;
   readonly close: () => Promise<void>;
 }
-
-/** Two lstat or fstat results name the same filesystem object. */
-export const sameIdentity = (left: FileIdentity, right: FileIdentity): boolean =>
-  left.dev === right.dev && left.ino === right.ino;
 
 const componentsBelow = (anchor: string, directory: string): ReadonlyArray<string> => {
   const remainder = relative(anchor, directory);

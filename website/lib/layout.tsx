@@ -7,9 +7,9 @@ import logo from "@/public/logo.png";
 export const baseOptions: BaseLayoutProps = {
   nav: {
     title: (
-      <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+      <div className="docs-brand">
         <img src={logo.src} alt="" width={24} height={24} />
-        <span style={{ fontWeight: 600 }}>Canonfig</span>
+        <span>Canonfig</span>
       </div>
     ),
     url: "/docs",
@@ -21,6 +21,12 @@ export const baseOptions: BaseLayoutProps = {
       text: "CLI reference",
       url: "/docs/reference/cli",
       active: "nested-url",
+    },
+    {
+      text: "Changelog",
+      url: "/changelog/",
+      external: true,
+      active: "none",
     },
     {
       // The demo is a separate app under /demo/. Use a plain <a>, not a Next link.

@@ -3,20 +3,25 @@ import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
 
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
+
+import { classifyAuthoredResourceId, parseSurfaceResourceId, ResourceId, resourcesOwner, surfaceResourceId } from "../src/domain/brand.ts";
 
 import {
   CanonicalFolderError,
   decodeFolderConfig,
+  decodeLocalConfig,
   type FolderResourceInput,
+  type FolderTool,
   loadCanonicalFolder,
-  LocalItemCollisionError,
 } from "../src/projection/folder.ts";
 import { nativeTools } from "../src/projection/adapters/tools.ts";
 import type { RootContext } from "../src/projection/harness.ts";
 import { projectResources } from "../src/projection/plan.ts";
 import { ampPluginSource } from "../src/projection/templates/runtime.ts";
+import { TARGET_IDS } from "../src/projection/model.ts";
+import type { ConfigValue } from "../src/domain/resource.ts";
 
 const roots: Array<string> = [];
 afterEach(() => {
@@ -35,7 +40,43 @@ const folder = (files: Record<string, string>): string => {
 
 const minimal = "{ \"version\": 1, \"harnesses\": [\"claude-code\"] }";
 
+describe("MCP server harness lists", () => {
+  it.each([[[]], [["unknown-harness"]], ["codex"]])("rejects an invalid list %j in either config", (harnesses) => {
+    const mcp = { docs: { transport: "streamable-http", url: "https://example.invalid/mcp", harnesses } };
+    expect(() => decodeFolderConfig("canonfig.jsonc", JSON.stringify({ version: 1, harnesses: ["codex"], mcp })))
+      .toThrow(/\["mcp"\]\["docs"\]\["harnesses"\]/u);
+    expect(() => decodeLocalConfig("local.jsonc", JSON.stringify({ mcp })))
+      .toThrow(/\["mcp"\]\["docs"\]\["harnesses"\]/u);
+  });
+});
+
 describe("Canonical Folder loader", () => {
+  it.each([
+    [undefined, []],
+    [false, []],
+    [true, TARGET_IDS],
+    [["codex"], ["codex"]],
+    [["pi", "codex", "codex"], ["codex", "pi"]],
+  ])("normalizes MCP preservation %j into harness membership", async (mcp, expected) => {
+    const root = folder({ "canonfig.jsonc": minimal, "local/local.jsonc": JSON.stringify(mcp === undefined ? {} : { exclusions: { mcp } }) });
+    const loaded = await loadCanonicalFolder(root);
+    expect([...loaded.local.preserveMcp]).toEqual(expected);
+  });
+
+  it.each([[], ["not-a-harness"], ["codex", false], "codex", null].map((value) => ({ value })))("rejects invalid MCP preservation $value", async ({ value }) => {
+    const root = folder({ "canonfig.jsonc": minimal, "local/local.jsonc": JSON.stringify({ exclusions: { mcp: value } }) });
+    await expect(loadCanonicalFolder(root)).rejects.toThrow(/exclusions.*mcp/u);
+  });
+
+  it("includes normalized MCP membership in the plan input digest", async () => {
+    const root = folder({ "canonfig.jsonc": minimal, "local/local.jsonc": '{"exclusions":{"mcp":["pi","codex","codex"]}}' });
+    const first = await loadCanonicalFolder(root);
+    writeFileSync(join(root, "local/local.jsonc"), '{"exclusions":{"mcp":["codex","pi"]}}');
+    expect((await loadCanonicalFolder(root)).digest).toBe(first.digest);
+    writeFileSync(join(root, "local/local.jsonc"), '{"exclusions":{"mcp":["codex"]}}');
+    expect((await loadCanonicalFolder(root)).digest).not.toBe(first.digest);
+  });
+
   it("loads the authoring allowlist into the Canonical Model", async () => {
     const root = folder({
       "canonfig.jsonc": `{
@@ -77,7 +118,7 @@ describe("Canonical Folder loader", () => {
       "agents/reviewer.md": `---\ndescription: Reviews\n${tools}---\nReview the change.\n`,
     });
     const { model } = await loadCanonicalFolder(root);
-    const source = ampPluginSource("", [], model.agents.map((agent) => ({ agent, tools: nativeTools("amp", agent) })), []);
+    const source = ampPluginSource("", [], model.agents.map((agent) => ({ agent, tools: nativeTools("amp", agent) })));
     // Execute the generated module to inspect the permissions passed to Amp.
     const javascript = stripTypeScriptTypes(source);
     const plugin = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString("base64")}`);
@@ -118,60 +159,55 @@ describe("Canonical Folder loader", () => {
     expect(loaded.model.instructions).toBe("Be brief.\n");
   });
 
-  it("adds allowed local items, ignores the rest, and stops on a name collision", async () => {
+  it("always loads local items, automatically shadows published items, and applies local exclusions", async () => {
     const root = folder({
-      "canonfig.jsonc": "{ \"version\": 1, \"harnesses\": [\"codex\", \"qwen\"], \"local\": { \"allow\": [\"skills\"] } }",
+      "canonfig.jsonc": "{ \"version\": 1, \"harnesses\": [\"codex\", \"qwen\"] }",
       "local/skills/mine/SKILL.md": "---\nname: mine\ndescription: Mine\n---\nMine.\n",
       "local/commands/extra.md": "---\ndescription: Extra\n---\nExtra.\n",
-      "local/local.jsonc": "{ \"excludeHarnesses\": [\"qwen\"], \"backups\": false }",
+      "local/local.jsonc": "{ \"exclusions\": { \"harnesses\": [\"qwen\"] }, \"backups\": false }",
     });
     const loaded = await loadCanonicalFolder(root);
     expect(loaded.model.skills.map((skill) => skill.name)).toEqual(["mine"]);
-    expect(loaded.model.commands).toEqual([]);
-    expect(loaded.ignoredLocal).toEqual(["local/commands/"]);
+    expect(loaded.model.commands.map((command) => command.id)).toEqual(["extra"]);
     expect(loaded.model.harnesses).toEqual(["codex"]);
+    expect(loaded.shadowed).toEqual([]);
 
     mkdirSync(join(root, "skills", "mine"), { recursive: true });
     writeFileSync(join(root, "skills", "mine", "SKILL.md"), "---\nname: mine\ndescription: Published\n---\nP.\n");
-    await expect(loadCanonicalFolder(root)).rejects.toBeInstanceOf(LocalItemCollisionError);
+    const shadowed = await loadCanonicalFolder(root);
+    expect(shadowed.model.skills).toHaveLength(1);
+    expect(shadowed.model.skills[0]?.description).toBe("Mine");
+    expect(shadowed.shadowed).toEqual([expect.objectContaining({ category: "skills", item: "skills/mine" })]);
   });
 
-  it("reads key claims from the overlays list and refuses ones that cannot apply", async () => {
-    const claimed = (overlays: ReadonlyArray<string>, settings?: Readonly<Record<string, Readonly<Record<string, string>>>>) => folder({
-      "canonfig.jsonc": "{ \"version\": 1, \"harnesses\": [\"codex\"], \"local\": { \"allow\": [\"settings\"] } }",
-      "local/local.jsonc": JSON.stringify({ overlays, settings }),
+  it("merges local settings over overlapping published settings keys and records shadowing", async () => {
+    const root = folder({
+      "canonfig.jsonc": JSON.stringify({
+        version: 1,
+        harnesses: ["codex"],
+        settings: { codex: { model: "published", "tui.theme": "light", approval: "auto" } },
+      }),
+      "local/local.jsonc": JSON.stringify({
+        settings: { codex: { model: "local-override", tui: { theme: "dark" } } },
+      }),
     });
-    const loaded = await loadCanonicalFolder(claimed(["settings/codex#model", "settings/codex#tui.theme"]));
-    expect(loaded.local.claims).toEqual([{ harness: "codex", key: "model" }, { harness: "codex", key: "tui.theme" }]);
-    expect(loaded.overlays).toEqual([
-      { kind: "claim", item: "settings/codex#model", harness: "codex", key: "model" },
-      { kind: "claim", item: "settings/codex#tui.theme", harness: "codex", key: "tui.theme" },
+    const loaded = await loadCanonicalFolder(root);
+    expect(loaded.model.settings.codex).toEqual([
+      { path: "approval", value: "auto" },
+      { path: "model", value: "local-override" },
+      { path: "tui", value: { theme: "dark" } },
     ]);
-    for (const overlays of [["settings/nope#model"], ["settings/codex#a..b"], ["settings/codex#"]]) {
-      await expect(loadCanonicalFolder(claimed(overlays)), overlays[0]).rejects.toBeInstanceOf(CanonicalFolderError);
-    }
-    // A local setting for a claimed key would ask Canonfig to write it after all.
-    await expect(loadCanonicalFolder(claimed(["settings/codex#tui"], { codex: { "tui.theme": "dark" } })))
-      .rejects.toThrow("overlaps the key claim settings/codex#tui");
+    expect(loaded.shadowed).toEqual([
+      expect.objectContaining({ category: "settings", item: "settings/codex" }),
+      expect.objectContaining({ category: "settings", item: "settings/codex" }),
+    ]);
   });
 
-  it("only warns about a local category that is not allowed, whatever it holds", async () => {
+  it("validates local skill directories strictly because local items always load", async () => {
     const root = folder({
       "canonfig.jsonc": minimal,
       "local/skills/example/notes.txt": "no SKILL.md here\n",
-      "local/rules/Not A Rule.txt": "not a document\n",
     });
-    const outside = folder({ "secret.md": "---\ndescription: x\n---\nsecret\n" });
-    mkdirSync(join(root, "local", "agents"), { recursive: true });
-    symlinkSync(join(outside, "secret.md"), join(root, "local", "agents", "leak.md"));
-    mkdirSync(join(root, "local", "commands"));
-    const loaded = await loadCanonicalFolder(root);
-    expect(loaded.model.skills).toEqual([]);
-    expect(loaded.model.rules).toEqual([]);
-    expect(loaded.model.agents).toEqual([]);
-    expect(loaded.ignoredLocal).toEqual(["local/rules/", "local/skills/", "local/agents/"]);
-
-    writeFileSync(join(root, "canonfig.jsonc"), "{ \"version\": 1, \"harnesses\": [], \"local\": { \"allow\": [\"skills\"] } }");
     await expect(loadCanonicalFolder(root)).rejects.toThrow("has no SKILL.md");
   });
 
@@ -254,6 +290,18 @@ describe("canonfig.jsonc validation detail", () => {
       reason: "installer uv cannot honor requested version",
     },
     {
+      name: "unknown version policy",
+      fields: { versionPolicy: "profile-disposable-value" },
+      field: "[\"versionPolicy\"]",
+      reason: "Expected \"at-least\" | \"exact\"",
+    },
+    {
+      name: "at-least policy on a source recipe",
+      fields: { method: "source", version: "abc123", versionPolicy: "at-least" },
+      field: "[\"versionPolicy\"]",
+      reason: "source recipes always install their exact version; remove versionPolicy or set it to \"exact\"",
+    },
+    {
       name: "unsafe registry package",
       fields: { method: "npm", package: "https://operator:profile-disposable-value@example.test/tool.tgz" },
       field: "[\"package\"]",
@@ -282,9 +330,78 @@ describe("canonfig.jsonc validation detail", () => {
   });
 });
 
+describe("tool version policy", () => {
+  const decodeTool = (recipe: Partial<FolderTool["recipes"][number]>) =>
+    decodeFolderConfig("/home/operator/.canonfig/canonfig.jsonc", JSON.stringify({
+      version: 1,
+      harnesses: [],
+      tools: { codex: { executable: "codex", recipes: [{ platform: "macos", method: "npm", package: "@openai/codex", version: "0.167.1", ...recipe }] } },
+    })).tools?.["codex"]?.recipes[0];
+
+  it.each(["at-least", "exact"] as const)("accepts versionPolicy %s and keeps it on the recipe", (versionPolicy) => {
+    expect(decodeTool({ versionPolicy })).toMatchObject({ versionPolicy });
+  });
+
+  it("leaves the policy unset when the recipe omits it", () => {
+    expect(decodeTool({})).not.toHaveProperty("versionPolicy");
+  });
+
+  it("refuses at-least on a binary recipe, whose pin names reviewed bytes", () => {
+    expect(() => decodeTool({
+      method: "binary", package: "codex", version: "0.167.1", architecture: "arm64", entrypoint: "codex",
+      source: { source: "https://example.test/codex", integrity: `sha256-${Buffer.alloc(32).toString("base64")}` },
+      versionPolicy: "at-least",
+    })).toThrow('binary recipes always install their exact version; remove versionPolicy or set it to "exact"');
+  });
+});
+
+describe("tool secret environment", () => {
+  it.each([
+    { TOKEN: "literal" },
+    { TOKEN: { fromSecret: "example", extra: true } },
+    { "INVALID=NAME": { fromSecret: "example" } },
+    { constructor: { fromSecret: "example" } },
+    { TOKEN: { fromSecret: "example" }, token: { fromSecret: "other" } },
+  ])("rejects invalid tool environment %j", (env) => {
+    const tools = { example: { executable: "example", recipes: [], env } };
+    expect(() => decodeFolderConfig("canonfig.jsonc", JSON.stringify({ version: 1, harnesses: [], tools })))
+      .toThrow(/env/u);
+  });
+});
+
 describe("authored resource targets", () => {
   const config = (resources: Readonly<Record<string, FolderResourceInput>>) =>
     JSON.stringify({ version: 1, harnesses: [], resources });
+
+  it("identifies authored surface IDs independently of native harness IDs", () => {
+    const authored = surfaceResourceId(resourcesOwner, "notes");
+    const native = surfaceResourceId("codex", "instructions");
+    const missingSurface = Schema.decodeUnknownSync(ResourceId)("harness:resources:");
+    expect(parseSurfaceResourceId(authored)).toEqual({ harness: resourcesOwner, surface: "notes" });
+    expect(classifyAuthoredResourceId(authored)).toBe("authored");
+    expect(classifyAuthoredResourceId(native)).toBe("other");
+    expect(classifyAuthoredResourceId(missingSurface)).toBe("invalid");
+    expect(parseSurfaceResourceId(missingSurface)).toBeUndefined();
+    expect(() => surfaceResourceId(resourcesOwner, "")).toThrow("Invalid projection resource owner or surface");
+    expect(() => surfaceResourceId("codex:extra", "instructions")).toThrow("Invalid projection resource owner or surface");
+    expect(parseSurfaceResourceId(surfaceResourceId("codex", "skill:name")))
+      .toEqual({ harness: "codex", surface: "skill:name" });
+  });
+
+  it("keeps fromSecret references in config resources and refuses ones it would write literally", async () => {
+    const keys = { "auth.api_key": { fromSecret: "kagi.key" }, tokens: ["plain", { fromSecret: "kagi.key" }] };
+    const accepted = folder({ "canonfig.jsonc": config({ kagi: { kind: "config", target: "~/.config/kagi/config.toml", format: "toml", keys } }) });
+    const { model } = await loadCanonicalFolder(accepted);
+    expect(model.resources).toMatchObject([{ id: "kagi", keys: [
+      { path: "auth.api_key", value: { fromSecret: "kagi.key" } },
+      { path: "tokens", value: ["plain", { fromSecret: "kagi.key" }] },
+    ] }]);
+    const refusedValues: ReadonlyArray<ConfigValue> = [{ fromSecret: "kagi.key", extra: true }, { fromSecret: "../escape" }, { nested: { fromSecret: 7 } }];
+    for (const value of refusedValues) {
+      const refused = folder({ "canonfig.jsonc": config({ kagi: { kind: "config", target: "~/.config/kagi/config.toml", format: "toml", keys: { auth: value } } }) });
+      await expect(loadCanonicalFolder(refused)).rejects.toThrow('resources.kagi key auth: write a shared secret as { "fromSecret": "<name>" }');
+    }
+  });
 
   it("refuses two targets that differ only in case, since the folder reaches case-insensitive file systems", async () => {
     const root = folder({
@@ -295,6 +412,33 @@ describe("authored resource targets", () => {
       "files/a.md": "a\n",
     });
     await expect(loadCanonicalFolder(root)).rejects.toThrow(/overlaps resources\.\w+\.target/u);
+  });
+
+  it("selects only the current platform's paths and allows different platforms to reuse a target", async () => {
+    const resource = { kind: "config", format: "json", keys: { enabled: true } } as const;
+    const root = folder({ "canonfig.jsonc": config({
+      shared: { ...resource, target: { linux: "~/.shared", windows: "~/settings.json" } },
+      mac: { ...resource, target: { macos: "~/.shared" } },
+    }) });
+    const { model } = await loadCanonicalFolder(root);
+    for (const [platform, expected] of [["linux", "/home/dana/.shared"], ["macos", "/home/dana/.shared"], ["windows", "C:\\Users\\dana\\settings.json"]] as const) {
+      const paths = platform === "windows" ? win32 : posix;
+      const home = platform === "windows" ? "C:\\Users\\dana" : "/home/dana";
+      const context = { platform, home, appData: paths.join(home, "data"), environment: () => undefined, join: paths.join };
+      const projected = await Effect.runPromise(projectResources(model, context, "canonfig.jsonc"));
+      expect(projected.map(({ surface }) => surface.target)).toEqual([expected]);
+    }
+
+    writeFileSync(join(root, "canonfig.jsonc"), config({
+      windows: { ...resource, target: { windows: "~/.local/settings.json" } },
+      portable: { ...resource, target: "~/.local" },
+    }));
+    await expect(loadCanonicalFolder(root)).rejects.toThrow(/overlaps.*on windows/u);
+  });
+
+  it.each([{}, { macos: "relative" }, { windows: "~/../escape" }, { win32: "~/tool.json" }])("rejects malformed target maps %j", async (target) => {
+    const root = folder({ "canonfig.jsonc": config({ tool: { kind: "config", target, format: "json", keys: {} } }) });
+    await expect(loadCanonicalFolder(root)).rejects.toThrow(/target/u);
   });
 
   it("refuses a case-only spelling of a harness directory on a Windows machine, and not on Linux", async () => {

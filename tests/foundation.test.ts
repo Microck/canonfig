@@ -36,9 +36,9 @@ describe("Canonfig foundation CLI", () => {
   // CF-61: every command group is discoverable from global help, and each
   // group answers its own --help instead of repeating the global listing.
   const commandAreas = [
-    "source", "follower", "sync", "recover", "abandon", "status",
+    "source", "follower", "sync", "status",
     "doctor", "tunnel", "profile", "agent", "setup", "schedule",
-    "secrets", "installer",
+    "secrets",
   ] as const;
 
   it.each(commandAreas)("lists the %s command group in global help", (area) => {
@@ -48,19 +48,24 @@ describe("Canonfig foundation CLI", () => {
     );
   });
 
-  it.each(commandAreas.filter((area) => !["secrets", "installer"].includes(area)))(
+  it.each(commandAreas.filter((area) => area !== "secrets"))(
     "renders group help for %s --help",
     (area) => {
       const global = evaluateCli(["--help"]);
-      for (const arguments_ of [[area, "--help"], ["--json", area, "-h"]]) {
-        const outcome = evaluateCli(arguments_);
-        expect(outcome._tag).toBe("Help");
-        if (outcome._tag !== "Help" || global._tag !== "Help") continue;
-        expect(outcome.exitCode).toBe(0);
-        expect(outcome.text).not.toBe(global.text);
-        expect(outcome.text).toMatch(new RegExp(`^  ${programName} ${area}( |$)`, "mu"));
-        expect(outcome.text).toContain(`Run '${programName} --help' for every command group.`);
-      }
+      const outcome = evaluateCli([area, "--help"]);
+      expect(outcome).toMatchObject({ _tag: "Help", exitCode: 0 });
+      if (outcome._tag !== "Help" || global._tag !== "Help") return;
+      expect(outcome.text).not.toBe(global.text);
+      expect(outcome.text).toMatch(new RegExp(`^  ${programName} ${area}( |$)`, "mu"));
+      expect(outcome.text).toContain(`Run '${programName} --help' for every command group.`);
+
+      const structured = evaluateCli(["--json", area, "-h"]);
+      expect(structured).toMatchObject({ _tag: "Help", exitCode: 0 });
+      if (structured._tag !== "Help") return;
+      expect(JSON.parse(structured.text)).toMatchObject({
+        schema: "canonfig.cli/v1", command: "help", exitCode: 0,
+        data: { helpGroups: [{ areas: expect.arrayContaining([area]) }] },
+      });
     },
   );
 
@@ -175,7 +180,7 @@ describe("Canonfig foundation CLI", () => {
   it("renders the package version with a successful outcome", () => {
     expect(evaluateCli(["--version"])).toEqual({
       _tag: "Version",
-      text: "7.2.0",
+      text: "8.1.0",
       exitCode: 0,
     });
   });
@@ -203,7 +208,7 @@ describe("Canonfig foundation CLI", () => {
     expect(help.stdout).toContain("Usage: canonfig");
     expect(help.stderr).toBe("");
     expect(version.status).toBe(0);
-    expect(version.stdout.trim()).toBe("7.2.0");
+    expect(version.stdout.trim()).toBe("8.1.0");
     expect(version.stderr).toBe("");
   }, 60_000);
 

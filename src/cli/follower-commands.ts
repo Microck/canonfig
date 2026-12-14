@@ -1,10 +1,11 @@
 import type { BackupRequest } from "../backup/backup.types.ts";
-import { Context, type Effect } from "effect";
+import type { Effect } from "effect";
 
 import type { AgentPolicy } from "../domain/identity.ts";
 import type { FollowerId } from "../domain/brand.ts";
 import type { EnrollmentInvitationGrant } from "../enrollment/enrollment.types.ts";
 import type { TargetId } from "../projection/model.ts";
+import type { LocalPreservationChange } from "../projection/authoring.ts";
 import type { SyncSchedule } from "../schedule/schedule-manager.types.ts";
 import type {
   CliCommandFailure,
@@ -12,6 +13,7 @@ import type {
 } from "./source-commands.ts";
 import type { FollowerAgentHarnessConfiguration } from
   "../synchronization/follower-sync-config.ts";
+import type { WatchPass } from "../gui/contract/synchronization.ts";
 
 export interface FollowerEnrollInput {
   readonly invitation: EnrollmentInvitationGrant;
@@ -30,12 +32,23 @@ export interface SynchronizeInput {
   readonly noBackup?: boolean | undefined;
   /** With `--plan`: write private append-local adoption reviews, never output. */
   readonly reviewLocal?: boolean | undefined;
+  /** GUI Apply must match the plan the person reviewed. CLI apply plans immediately. */
+  readonly expectedPlanDigest?: string | undefined;
+}
+
+export interface WatchInput {
+  /** Called after each pass with what it did. */
+  readonly report: (pass: WatchPass) => void;
 }
 
 /** CLI-specific work runs inside the same invocation boundary as synchronization. */
 export type SynchronizationExecution<Requirements = never> = (
   synchronize: Effect.Effect<CliPayload, CliCommandFailure>,
-) => Effect.Effect<CliPayload, CliCommandFailure, Requirements>;
+  endpointOverride?: string | undefined,
+) => Effect.Effect<{
+  readonly payload: CliPayload;
+  readonly deferredFleetCheck?: string | undefined;
+}, CliCommandFailure, Requirements>;
 
 export interface RestoreInput {
   /** Snapshot id under `~/.canonfig/.backups/`; the latest when absent. */
@@ -66,14 +79,7 @@ export interface HarnessesInput {
   readonly change?: { readonly action: "include" | "exclude"; readonly harness: TargetId } | undefined;
 }
 
-export interface OverlaysInput {
-  /** `set` or `remove` one `<category>/<name>`; absent lists the overlays. */
-  readonly change?: { readonly action: "set" | "remove"; readonly item: string } | undefined;
-}
 
-export interface RecoverInput {
-  readonly noInput: boolean;
-}
 
 export interface DoctorCommandInput {
   readonly noInput: boolean;
@@ -88,14 +94,12 @@ export type ScheduleInput =
   /** `schedule set --default`: follow the selected profile's scheduleDefault. */
   | { readonly profileDefault: true };
 
-export interface TunnelStartCommandInput {
+export interface TunnelConfigureCommandInput {
   readonly invitationPath: string;
   readonly sshHost: string;
   readonly sshPort: number;
   readonly sshUser: string;
   readonly sshHostKeyPath: string;
-  readonly localHost: "127.0.0.1" | "::1";
-  readonly localPort: number;
   readonly sshExecutable?: string | undefined;
   readonly sshArguments: ReadonlyArray<string>;
   readonly timeoutMilliseconds: number;
@@ -113,14 +117,10 @@ export interface FollowerCommandsService {
    * record.
    */
   readonly unenroll: () => Effect.Effect<CliPayload, CliCommandFailure>;
-  readonly abandon: () => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly synchronize: <Requirements = never>(
     input: SynchronizeInput,
     execute?: SynchronizationExecution<Requirements>,
   ) => Effect.Effect<CliPayload, CliCommandFailure, Requirements>;
-  readonly recover: (
-    input: RecoverInput,
-  ) => Effect.Effect<CliPayload, CliCommandFailure>;
   /** Write a takeover snapshot back and exclude its harnesses on this machine. */
   readonly restore: (
     input: RestoreInput,
@@ -137,12 +137,9 @@ export interface FollowerCommandsService {
   readonly harnesses: (
     input: HarnessesInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
-  /** List this machine's Local Overlays, or set or remove one in `local/local.jsonc`. */
-  readonly overlays: (
-    input: OverlaysInput,
-  ) => Effect.Effect<CliPayload, CliCommandFailure>;
+
   readonly localPreservation: (
-    change?: { readonly skill: string; readonly action: "add" | "remove" } | { readonly preserveMcp: boolean },
+    change?: LocalPreservationChange,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly status: (
     follower?: FollowerId,
@@ -159,24 +156,27 @@ export interface FollowerCommandsService {
     input: ScheduleInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly scheduleStatus: () => Effect.Effect<CliPayload, CliCommandFailure>;
+  readonly runSchedule: (
+    input: { readonly timeoutMilliseconds: number },
+  ) => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly removeSchedule: () => Effect.Effect<CliPayload, CliCommandFailure>;
+  /**
+   * Apply the Canonical Folder each time it changes, until interrupted. A
+   * Source or unenrolled machine only: a Follower applies its Source's
+   * revisions on its schedule instead.
+   */
+  readonly watch: (input: WatchInput) => Effect.Effect<CliPayload, CliCommandFailure>;
+  readonly watchStatus: () => Effect.Effect<CliPayload, CliCommandFailure>;
+  /** Install and start the native user service that runs `canonfig watch`. */
+  readonly enableWatch: () => Effect.Effect<CliPayload, CliCommandFailure>;
+  readonly disableWatch: () => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly doctor: (
     input: DoctorCommandInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
-  readonly startTunnel: (
-    input: TunnelStartCommandInput,
-  ) => Effect.Effect<CliPayload, CliCommandFailure>;
-  /** Restart from the recorded tunnel configuration; no invitation needed. */
-  readonly restartTunnel: (
-    input: { readonly timeoutMilliseconds?: number | undefined },
+  readonly configureTunnel: (
+    input: TunnelConfigureCommandInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly tunnelStatus: () => Effect.Effect<CliPayload, CliCommandFailure>;
-  readonly stopTunnel: (
-    input: { readonly forget: boolean },
-  ) => Effect.Effect<CliPayload, CliCommandFailure>;
+  readonly removeTunnel: () => Effect.Effect<CliPayload, CliCommandFailure>;
 }
 
-export class FollowerCommands extends Context.Service<
-  FollowerCommands,
-  FollowerCommandsService
->()("canonfig/cli/FollowerCommands") {}

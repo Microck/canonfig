@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { pathToFileURL } from "node:url";
 import { mkdtempSync, rmSync } from "node:fs";
-import { access, readFile, rm, stat } from "node:fs/promises";
+import { access, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,15 +11,16 @@ import { PassThrough } from "node:stream";
 import { Cause, Effect, Exit, Layer, ManagedRuntime, Redacted, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { fakeSsh, freePort, stopFakeSsh } from "../fixtures/tunnel-forwarder.ts";
 import {
   CertificateFingerprint,
   CredentialReference,
   GroupName,
 } from "../../src/domain/brand.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import { enrollFollower } from "../../src/enrollment/follower-client.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
+import { configureTunnel } from "../../src/enrollment/tunnel.ts";
 import type {
   FollowerEnrollment,
   SourceServerHandle,
@@ -33,10 +34,12 @@ import {
 } from "../../src/machine/machine-state.errors.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
 import { windowsMachineStateLayer } from "../../src/machine/windows.layer.ts";
+import { createRuntimeCommands, runtimeLayer } from "../../src/runtime/layers.ts";
 import {
   applyTransferredSecrets,
   clearTransferredSecrets,
   loadSharedSecrets,
+  listSecrets,
   maximumSecretBytes,
   maximumSharedSecretPayloadBytes,
   removeSecret,
@@ -67,7 +70,7 @@ interface SourceRuntime {
     effect: Effect.Effect<
       Value,
       Failure,
-      Enrollment | MachineState | StateRepository
+      MachineState | StateRepository
     >,
   ) => Promise<Value>;
   readonly dispose: () => Promise<void>;
@@ -100,16 +103,15 @@ afterEach(async () => {
 const localFileMachineLayer = (
   platform: TestPlatform,
   root: string,
+  available = true,
 ): Layer.Layer<MachineState> => {
   const options = {
     environment: [
       { name: "HOME", value: join(root, "home") },
       { name: "PATH", value: join(root, "bin") },
     ],
-    credentialPolicy: {
-      kind: "local-file" as const,
-      path: join(root, "credentials"),
-    },
+    credentialDirectory: join(root, "credentials"),
+    credentialAvailable: available,
   };
   switch (platform) {
     case "macos":
@@ -121,24 +123,9 @@ const localFileMachineLayer = (
   }
 };
 
-// Integration tests use a deterministic temporary credential backend while
-// advertising the secure-store capability that production requires. Dedicated
-// tests below prove that unwrapped local-file layers are rejected.
 const secureTestMachineLayer = (
   layer: Layer.Layer<MachineState>,
-): Layer.Layer<MachineState> =>
-  Layer.effect(
-    MachineState,
-    Effect.map(MachineState, (machine) => ({
-      ...machine,
-      credentialCapability: () =>
-        Effect.succeed({
-          kind: "secure-noninteractive" as const,
-          provider: "secret-service" as const,
-          verification: "provider-presence" as const,
-        }),
-    })),
-  ).pipe(Layer.provide(layer));
+): Layer.Layer<MachineState> => layer;
 
 const failingRemovalMachineLayer = (
   layer: Layer.Layer<MachineState>,
@@ -171,10 +158,7 @@ const fixture = (): Fixture => {
   const source = machineLayer(join(root, "source"));
   const follower = machineLayer(join(root, "follower"));
   const runtime = ManagedRuntime.make(
-    EnrollmentLive.pipe(
-      Layer.provideMerge(stateRepositoryLayer(join(root, "source.sqlite"))),
-      Layer.provideMerge(source.layer),
-    ),
+    Layer.merge(stateRepositoryLayer(join(root, "source.sqlite")), source.layer),
   );
   runtimes.push(runtime);
   return {
@@ -194,7 +178,7 @@ const start = async (
   hostname = "127.0.0.1",
 ): Promise<SourceServerHandle> => {
   await setup.runtime.runPromise(Effect.gen(function*() {
-    const enrollment = yield* Enrollment;
+    const enrollment = yield* makeEnrollment();
     yield* enrollment.initializeSource();
   }));
   const server = await setup.runtime.runPromise(startSourceServer({ hostname }));
@@ -208,7 +192,7 @@ const enroll = async (
   groups: ReadonlyArray<typeof GroupName.Type>,
 ): Promise<FollowerEnrollment> => {
   const invitation = await setup.runtime.runPromise(Effect.gen(function*() {
-    const enrollment = yield* Enrollment;
+    const enrollment = yield* makeEnrollment();
     return yield* enrollment.createInvitation({
       endpoint: server.endpoint,
       expiresInMilliseconds: 60_000,
@@ -302,6 +286,113 @@ const storedValue = async (
 };
 
 describe("secure secret transfer", () => {
+  it("reports safe transport codes without exposing the follower credential", async () => {
+    const setup = fixture();
+    const server = await start(setup);
+    const token = "synthetic-private-token\ninvalid-header";
+    const credentialReference = await runFollower(setup, Effect.flatMap(MachineState, (machine) =>
+      machine.storeCredential({ name: "invalid-header", value: Redacted.make(token) })));
+    const request = { endpoint: server.endpoint, tlsFingerprint: server.fingerprint, credentialReference };
+
+    const headerError = await runFollower(setup, Effect.flip(fetchSharedSecrets(request)));
+    expect(headerError).toMatchObject({
+      category: "transport", operation: "fetch shared secrets", message: expect.stringContaining("ERR_INVALID_CHAR"),
+    });
+    expect(JSON.stringify(headerError)).not.toContain("synthetic-private-token");
+    expect(String(headerError)).not.toContain("synthetic-private-token");
+
+    await server.close();
+    const refused = await runFollower(setup, Effect.flip(fetchSharedSecrets(request)));
+    expect(refused).toMatchObject({
+      category: "transport", operation: "inspect secret source", message: expect.stringContaining("ECONNREFUSED"),
+    });
+  });
+
+  it.skipIf(process.platform === "win32").each([false, true])(
+    "syncs shared secrets over an on-demand ephemeral SSH tunnel (drop mid-transfer: %s)",
+    async (dropSecretTransfer) => {
+      const setup = fixture();
+      const sourceStatePath = join(setup.sourceHome, ".canonfig", "state.sqlite");
+      const source = ManagedRuntime.make(runtimeLayer({ statePath: sourceStatePath }, setup.sourceMachine));
+      const followerFolder = join(setup.followerHome, ".canonfig");
+      const followerStatePath = join(followerFolder, "state.sqlite");
+      const follower = ManagedRuntime.make(runtimeLayer({ statePath: followerStatePath }, setup.followerMachine));
+      const sourceCommands = await source.runPromise(createRuntimeCommands({ statePath: sourceStatePath }));
+      const followerCommands = await follower.runPromise(createRuntimeCommands({ statePath: followerStatePath }));
+      const tunnelDirectory = join(followerFolder, "tunnel");
+      await mkdir(tunnelDirectory, { recursive: true });
+      let server: SourceServerHandle | undefined;
+      try {
+        const sourceFolder = join(setup.sourceHome, ".canonfig");
+        await source.runPromise(sourceCommands.source.initialize());
+        await writeFile(join(sourceFolder, "canonfig.jsonc"), JSON.stringify({ version: 1, profile: { id: "secrets", name: "Secrets" }, harnesses: [] }));
+        await writeFile(join(sourceFolder, "AGENTS.md"), "Published instructions.\n");
+        await source.runPromise(sourceCommands.source.publish({ reviewer: "test" }));
+        await source.runPromise(storeSecret("tunnel-token", "synthetic-shared-value"));
+        const manifest = Schema.decodeUnknownSync(Schema.fromJsonString(SecretManifestReferenceSchema))(
+          await readFile(join(sourceFolder, "secrets.json"), "utf8"),
+        );
+        const reference = manifest.secrets[0]?.reference;
+        if (reference === undefined) throw new Error("No shared credential was stored");
+        let dropConnections = false;
+        const { invitation } = await source.runPromise(Effect.gen(function*() {
+          const enrollment = yield* makeEnrollment();
+          const machine = yield* MachineState;
+          const credentials = yield* enrollment.sourceCredentials();
+          const started = yield* startSourceServer({ hostname: "127.0.0.1" }).pipe(
+            Effect.provideService(MachineState, {
+              ...machine,
+              loadCredential: (input) => machine.loadCredential(input).pipe(Effect.tap(() =>
+                dropConnections && dropSecretTransfer && input.reference === reference
+                  ? Effect.promise(() => stopFakeSsh(tunnelDirectory))
+                  : Effect.void)),
+            }),
+          );
+          server = started;
+          const sshExecutable = yield* Effect.promise(() => fakeSsh(tunnelDirectory));
+          const configured = yield* configureTunnel({
+            sshHost: "source.example", sshPort: 22, sshUser: "operator",
+            sshHostKey: `ssh-ed25519 ${Buffer.alloc(32, 1).toString("base64")}`,
+            remoteHost: "127.0.0.1", remotePort: Number(new URL(started.endpoint).port),
+            tlsFingerprint: credentials.material.tlsFingerprint,
+            sourceFingerprint: credentials.material.source.publicKeyFingerprint,
+            stateDirectory: tunnelDirectory, sshExecutable,
+          });
+          expect(configured.configured).toBe(true);
+          const invitation = yield* enrollment.createInvitation({
+            endpoint: started.endpoint, expiresInMilliseconds: 60_000, groups: [group(SECRET_SHARE_GROUP)],
+          });
+          return { invitation };
+        }));
+        await follower.runPromise(followerCommands.follower.enroll({ invitation, followerName: "Secret Follower", replace: false }));
+        dropConnections = true;
+        const receipt = { outcome: { outcome: "Converged" } };
+        const synchronized = await follower.runPromise(Effect.exit(
+          followerCommands.follower.synchronize({ mode: "apply", noInput: true, scheduled: true })));
+        if (!dropSecretTransfer) {
+          expect(synchronized).toMatchObject({ _tag: "Success", value: receipt });
+          expect(await follower.runPromise(listSecrets())).toEqual([{ name: "tunnel-token", origin: "source" }]);
+          expect(await readFile(join(followerFolder, "AGENTS.md"), "utf8")).toBe("Published instructions.\n");
+        } else {
+          if (!Exit.isFailure(synchronized)) throw new Error("Expected shared-secret synchronization to fail");
+          const failure = Cause.findErrorOption(synchronized.cause);
+          expect(failure._tag).toBe("Some");
+          if (failure._tag === "Some") {
+            expect(failure.value).toMatchObject({ category: "transport" });
+          }
+          expect(JSON.stringify(failure)).not.toContain("synthetic-shared-value");
+        }
+        const invocations = await follower.runPromise(Effect.flatMap(StateRepository, (repository) => repository.listScheduledInvocations()));
+        expect(invocations).toMatchObject([{ _tag: dropSecretTransfer ? "Failed" : "Completed" }]);
+      } finally {
+        await stopFakeSsh(tunnelDirectory);
+        await server?.close();
+        await follower.dispose();
+        await source.dispose();
+      }
+    },
+  );
+
   it.each(["127.0.0.1", "::1"])("transfers authorized secrets over pinned TLS at %s and removes stale values", async (hostname) => {
     const setup = fixture();
     const secretValue = "github-token-value-that-never-belongs-in-json";
@@ -309,11 +400,13 @@ describe("secure secret transfer", () => {
     const server = await start(setup, hostname);
     const enrolled = await enroll(setup, server, [group(SECRET_SHARE_GROUP)]);
 
-    const fetched = await runFollower(setup, fetchSharedSecrets({
+    const fetchSecrets = () => runFollower(setup, fetchSharedSecrets({
       endpoint: server.endpoint,
       tlsFingerprint: server.fingerprint,
       credentialReference: enrolled.credentialReference,
     }));
+    const [fetched, concurrent] = await Promise.all([fetchSecrets(), fetchSecrets()]);
+    expect(concurrent).toEqual(fetched);
     expect(fetched.status).toBe("shared");
     if (fetched.status !== "shared") throw new Error("expected shared secrets");
     expect(fetched.payload.secrets).toEqual([{
@@ -404,7 +497,7 @@ describe("secure secret transfer", () => {
     expect(await storedValue(setup, "revoked-token")).toBe("remove-me");
 
     await setup.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.updateFollowerGroups(enrolled.follower.id, []);
     }));
     const revoked = await runFollower(setup, fetchSharedSecrets({
@@ -434,7 +527,7 @@ describe("secure secret transfer", () => {
     await runFollower(setup, applyTransferredSecrets(fetched.payload));
 
     await setup.runtime.runPromise(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.revokeFollower(enrolled.follower.id);
     }));
     await expect(
@@ -473,7 +566,7 @@ describe("secure secret transfer", () => {
     ).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("rejects local-file storage before opening the secret transport", async () => {
+  it("rejects unavailable private credential storage before opening the secret transport", async () => {
     const root = mkdtempSync(join(tmpdir(), "canonfig-secret-preflight-"));
     temporaryDirectories.push(root);
     const fingerprint = Schema.decodeUnknownSync(CertificateFingerprint)(
@@ -491,7 +584,7 @@ describe("secure secret transfer", () => {
           credentialReference: reference,
           timeoutMilliseconds: 100,
         }).pipe(
-          Effect.provide(localFileMachineLayer("linux", root)),
+          Effect.provide(localFileMachineLayer("linux", root, false)),
         ),
       ),
     ).rejects.toMatchObject({
@@ -624,15 +717,15 @@ describe("secure secret transfer", () => {
     });
   });
 
-  it("rejects local-file credential mode on every platform seam", async () => {
+  it("rejects unavailable private credential storage on every platform seam", async () => {
     const root = mkdtempSync(join(tmpdir(), "canonfig-secret-policy-"));
     temporaryDirectories.push(root);
 
     for (const platform of ["linux", "macos", "windows"] as const) {
       await expect(
         Effect.runPromise(
-          storeSecret("blocked", "never-write-plaintext").pipe(
-            Effect.provide(localFileMachineLayer(platform, join(root, platform))),
+          storeSecret("blocked", "never-write-when-unavailable").pipe(
+            Effect.provide(localFileMachineLayer(platform, join(root, platform), false)),
           ),
         ),
       ).rejects.toMatchObject({

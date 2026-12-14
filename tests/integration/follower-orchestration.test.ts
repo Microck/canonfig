@@ -9,8 +9,7 @@ import { Effect, Fiber, Layer, ManagedRuntime, Redacted, Schema } from "effect";
 import { parse as parseJsonc } from "jsonc-parser";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { AgentResolutionLive } from "../../src/agent/agent-resolution.layer.ts";
-import { AgentResolution } from "../../src/agent/agent-resolution.service.ts";
+import type { AgentResolver } from "../../src/agent/agent-resolution.ts";
 import { DeniedAgentCapabilityError } from "../../src/agent/agent-resolution.errors.ts";
 import {
   ActionId,
@@ -24,20 +23,19 @@ import {
 } from "../../src/domain/brand.ts";
 import type { ProfileRevision } from "../../src/domain/profile.ts";
 import type { ConfigValue } from "../../src/domain/resource.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import { enrollFollower } from "../../src/enrollment/follower-client.ts";
 import { startSourceServer } from "../../src/enrollment/source-server.ts";
 import type { FollowerEnrollment, SourceServerHandle } from "../../src/enrollment/enrollment.types.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
+import { MachineFilesystemError } from "../../src/machine/machine-state.errors.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
 import type { RenderedSchedulerJob, SchedulerBackend } from "../../src/machine/machine-state.types.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
 import type { TargetId } from "../../src/projection/model.ts";
 import { canonicalJson, sha256Hex } from "../../src/profile/profile-codec.ts";
 import { makePublication, type ProfileRevisionSigner } from "../../src/profile/publication.ts";
-import { scheduleManagerLayer } from "../../src/schedule/schedule-manager.layer.ts";
-import { ScheduleManager } from "../../src/schedule/schedule-manager.service.ts";
+import { makeScheduleManager, type ScheduleManagerService } from "../../src/schedule/schedule-manager.ts";
 import { SyncScheduleSchema, type SyncSchedule } from "../../src/schedule/schedule-manager.types.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
@@ -46,13 +44,11 @@ import {
   FollowerSynchronizationConfiguration,
 } from "../../src/synchronization/follower-sync-config.ts";
 import {
-  abandonFollowerRun,
-  recoverFollower,
   resolveAgentTasks,
   synchronizeFollower,
 } from "../../src/synchronization/follower-orchestration.ts";
 import { parseConfigDocument } from "../../src/synchronization/config-codec.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
+import { followerConvergence } from "../../src/synchronization/run-status.ts";
 
 /**
  * Follower orchestration in process: a Source publishes a real
@@ -122,7 +118,7 @@ const machineLayer = (
       { name: "HOME", value: join(root, "home") },
       { name: "PATH", value: [join(root, "bin"), ...options.path ?? []].join(":") },
     ],
-    credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+    credentialDirectory: join(root, "credentials"),
     schedulerBackend: options.schedulerBackend,
   });
 
@@ -131,7 +127,7 @@ interface SourceMachine {
   readonly folder: string;
   readonly server: SourceServerHandle;
   /** Run an effect against the Source's enrollment, machine and state. */
-  readonly run: <Value, Error>(effect: Effect.Effect<Value, Error, Enrollment | MachineState | StateRepository>) => Promise<Value>;
+  readonly run: <Value, Error>(effect: Effect.Effect<Value, Error, MachineState | StateRepository>) => Promise<Value>;
   /** `canonfig source publish`: compile and sign the folder as it is now. */
   readonly publish: () => Promise<ProfileRevision>;
 }
@@ -140,14 +136,14 @@ interface SourceMachine {
 const startSource = async (root: string, author: (folder: string) => void): Promise<SourceMachine> => {
   const folder = join(root, "source", "home", ".canonfig");
   author(folder);
-  const layer = EnrollmentLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(join(folder, "state.sqlite"))),
-    Layer.provideMerge(machineLayer(join(root, "source"))),
+  const layer = Layer.merge(
+    stateRepositoryLayer(join(folder, "state.sqlite")),
+    machineLayer(join(root, "source")),
   );
   const runtime = ManagedRuntime.make(layer);
   runtimes.push(runtime);
   const run: SourceMachine["run"] = (effect) => runtime.runPromise(effect);
-  const source = await run(Effect.flatMap(Enrollment, (enrollment) => enrollment.initializeSource()));
+  const source = await run(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.initializeSource()));
   // The signer `source publish` builds from the Source's enrolled signing key.
   const privateKey = createPrivateKey(Redacted.value(
     await run(Effect.flatMap(MachineState, (machine) => machine.loadCredential({ reference: source.signingKeyReference }))),
@@ -179,8 +175,6 @@ const startSource = async (root: string, author: (folder: string) => void): Prom
   return { folder, server, run, publish };
 };
 
-type MachineLayer = Layer.Layer<MachineState>;
-
 interface FollowerOptions {
   readonly name: string;
   readonly groups?: ReadonlyArray<string>;
@@ -189,8 +183,8 @@ interface FollowerOptions {
   /** More PATH entries after the follower's own `bin`. */
   readonly path?: ReadonlyArray<string>;
   readonly schedulerBackend?: SchedulerBackend;
-  /** The ScheduleManager a sync reconciles through; none skips schedule reconciliation. */
-  readonly schedules?: (machine: MachineLayer) => Layer.Layer<ScheduleManager>;
+  /** The ScheduleManager a sync reconciles through; true uses the real manager, none skips schedule reconciliation. */
+  readonly schedules?: true | ScheduleManagerService;
   /** Follower-owned settings saved with the enrollment configuration. */
   readonly configuration?: Partial<FollowerSynchronizationConfiguration>;
 }
@@ -213,7 +207,7 @@ const enroll = async (root: string, source: SourceMachine, options: FollowerOpti
     write(join(bin, adapterFor(harness).descriptor.executables[0]!), "#!/bin/sh\nexit 0\n", 0o755);
   }
   const machine = machineLayer(machineRoot, { path: options.path, schedulerBackend: options.schedulerBackend });
-  const invitation = await source.run(Effect.flatMap(Enrollment, (enrollment) => enrollment.createInvitation({
+  const invitation = await source.run(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.createInvitation({
     endpoint: source.server.endpoint,
     expiresInMilliseconds: 60_000,
     groups: options.groups?.map((group) => decode(GroupName)(group)),
@@ -255,19 +249,25 @@ const enroll = async (root: string, source: SourceMachine, options: FollowerOpti
       });
     }));
   await configure();
-  const application = Layer.mergeAll(
-    repository,
-    machine,
-    AgentResolutionLive,
-    SynchronizationLive.pipe(Layer.provide(Layer.merge(repository, machine))),
-  );
-  const schedules = options.schedules?.(machine);
-  const sync = (mode: "plan" | "apply") => {
-    const synchronized = synchronizeFollower(state, mode, { environment: () => undefined, noBackup: false });
-    return Effect.runPromise(schedules === undefined
-      ? synchronized.pipe(Effect.provide(application))
-      : synchronized.pipe(Effect.provide(Layer.merge(application, schedules))));
-  };
+  const application = Layer.merge(repository, machine);
+  const scheduleOverride: ScheduleManagerService | null | undefined =
+    options.schedules === undefined
+      ? null
+      : options.schedules === true
+      ? undefined
+      : options.schedules;
+  const sync = (mode: "plan" | "apply") =>
+    Effect.runPromise(
+      synchronizeFollower(
+        state,
+        mode,
+        { environment: () => undefined, noBackup: false },
+        undefined,
+        false,
+        undefined,
+        { scheduleManager: scheduleOverride },
+      ).pipe(Effect.provide(application)),
+    );
   // Only a plan-mode run carries `plan`.
   const plan = async () => {
     const planned = await sync("plan");
@@ -275,7 +275,7 @@ const enroll = async (root: string, source: SourceMachine, options: FollowerOpti
     return planned;
   };
   return {
-    home, bin, folder, state, machine, application, schedules, enrolled, follower,
+    home, bin, folder, state, machine, application, enrolled, follower,
     configure, withRepository, plan, apply: () => sync("apply"),
   };
 };
@@ -283,6 +283,31 @@ const enroll = async (root: string, source: SourceMachine, options: FollowerOpti
 /** The plan's action kinds for one resource. */
 const kindsOf = (plan: { readonly actions: ReadonlyArray<{ readonly resource: string; readonly kind: string }> }, resource: string) =>
   plan.actions.filter((action) => action.resource === resource).map((action) => action.kind);
+
+/**
+ * A uv that keeps isort's installed version in `state`, as `uv tool list`
+ * reports it, logs each call to `calls`, and installs the requested
+ * `isort==<version>` when `honorsPin` (otherwise it exits 0 and changes nothing).
+ */
+const versionKeepingUv = (state: string, calls: string, honorsPin: boolean) => `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, args.join(" ") + "\\n");
+if (args[0] === "tool" && args[1] === "list") {
+  process.stdout.write("isort v" + fs.readFileSync(${JSON.stringify(state)}, "utf8") + "\\n- isort\\n");
+} else if (args[0] === "python" && args[1] === "find") {
+  process.stdout.write(process.execPath + "\\n");
+} else if (args[0] === "venv") {
+  fs.mkdirSync(args[1], { recursive: true });
+} else if (args[0] === "pip") {
+  if (args[1] === "freeze") process.stdout.write("isort==5.13.2\\n");
+} else if (args[0] === "tool" && args[1] === "install") {
+  const requested = args.find((arg) => arg.startsWith("isort=="));
+  if (${String(honorsPin)}) fs.writeFileSync(${JSON.stringify(state)}, requested.slice("isort==".length));
+} else {
+  process.exit(42);
+}
+`;
 
 /** Parse a mirror or projected JSON file as JSONC, the way Canonfig reads it. */
 const readJson = (path: string) => parseConfigDocument("json", read(path));
@@ -329,38 +354,18 @@ describe("production follower orchestration", () => {
   it.each([
     { installerHonorsPin: true, outcome: "Converged" },
     { installerHonorsPin: false, outcome: "Failed" },
-  ])("reinstalls a present uv tool at its new pin and checks the installed version (installer honors pin: $installerHonorsPin)", async ({ installerHonorsPin, outcome }) => {
+  ])("reinstalls a present uv tool at its new exact pin and checks the installed version (installer honors pin: $installerHonorsPin)", async ({ installerHonorsPin, outcome }) => {
     const root = temporaryRoot("tool-pin");
     const state = join(root, "installed-version");
     const calls = join(root, "uv-calls");
     const source = await startSource(root, (folder) => authorFolder(folder, {
-      tools: { isort: { executable: "isort", recipes: [{ platform: "linux", method: "uv", package: "isort", version: "5.13.2" }] } },
+      tools: { isort: { executable: "isort", recipes: [{ platform: "linux", method: "uv", package: "isort", version: "5.13.2", versionPolicy: "exact" }] } },
     }));
     const follower = await enroll(root, source, { name: "Pin follower" });
     // The tool installed by an earlier revision that pinned 6.0.1.
     write(join(follower.home, ".local", "bin", "isort"), "#!/bin/sh\nexit 0\n", 0o755);
     await writeFile(state, "6.0.1");
-    // A uv that keeps the installed version in a file, as `uv tool list`
-    // reports it, and installs exactly the requested `isort==<version>`.
-    write(join(follower.bin, "uv"), `#!${process.execPath}
-const fs = require("node:fs");
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(calls)}, args.join(" ") + "\\n");
-if (args[0] === "tool" && args[1] === "list") {
-  process.stdout.write("isort v" + fs.readFileSync(${JSON.stringify(state)}, "utf8") + "\\n- isort\\n");
-} else if (args[0] === "python" && args[1] === "find") {
-  process.stdout.write(process.execPath + "\\n");
-} else if (args[0] === "venv") {
-  fs.mkdirSync(args[1], { recursive: true });
-} else if (args[0] === "pip") {
-  if (args[1] === "freeze") process.stdout.write("isort==5.13.2\\n");
-} else if (args[0] === "tool" && args[1] === "install") {
-  const requested = args.find((arg) => arg.startsWith("isort=="));
-  if (${String(installerHonorsPin)}) fs.writeFileSync(${JSON.stringify(state)}, requested.slice("isort==".length));
-} else {
-  process.exit(42);
-}
-`, 0o755);
+    write(join(follower.bin, "uv"), versionKeepingUv(state, calls, installerHonorsPin), 0o755);
 
     const planned = await follower.plan();
     expect(planned.plan.actions.filter((action) => action.resource === "tools:isort")).toEqual([
@@ -382,6 +387,36 @@ if (args[0] === "tool" && args[1] === "list") {
         reason: expect.stringContaining("reports isort 6.0.1 installed, not the pinned 5.13.2"),
       });
     }
+  });
+
+  it.each([
+    { installed: "6.0.1", expected: "no-op", after: "6.0.1" },
+    { installed: "5.0.0", expected: "install-tool", after: "5.13.2" },
+  ])("keeps a newer uv tool and upgrades an older one under the default at-least pin (installed $installed)", async ({ installed, expected, after }) => {
+    const root = temporaryRoot("tool-at-least");
+    const state = join(root, "installed-version");
+    const calls = join(root, "uv-calls");
+    const source = await startSource(root, (folder) => authorFolder(folder, {
+      tools: { isort: { executable: "isort", recipes: [{ platform: "linux", method: "uv", package: "isort", version: "5.13.2" }] } },
+    }));
+    const follower = await enroll(root, source, { name: "At-least follower" });
+    write(join(follower.home, ".local", "bin", "isort"), "#!/bin/sh\nexit 0\n", 0o755);
+    await writeFile(state, installed);
+    write(join(follower.bin, "uv"), versionKeepingUv(state, calls, true), 0o755);
+
+    const planned = (await follower.plan()).plan.actions.filter((action) => action.resource === "tools:isort");
+    expect(planned).toEqual([expected === "no-op"
+      ? expect.objectContaining({
+        kind: "no-op",
+        detail: { kind: "no-op", versionNotice: expect.stringContaining("Keeps isort 6.0.1, which is newer than the pinned 5.13.2") },
+      })
+      : expect.objectContaining({ kind: "install-tool", detail: expect.objectContaining({ version: "5.13.2", replaces: installed }) })]);
+
+    const applied = await follower.apply();
+    expect(applied.outcome).toMatchObject({ outcome: "Converged" });
+    expect(await readFile(state, "utf8")).toBe(after);
+    const installs = (await readFile(calls, "utf8")).split("\n").filter((call) => call.startsWith("tool install"));
+    expect(installs).toHaveLength(expected === "no-op" ? 0 : 1);
   });
 
   // A profile's `agentInstall.paths` is written once for every follower, so it
@@ -548,6 +583,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
           enabled: true, servicePresent: true, schedulePresent: true, service: installedJob.service, schedule: installedJob.schedule,
         }),
       install: (definition) => Effect.sync(() => { installedJob = definition; installs += 1; }),
+      start: () => Effect.die("unused"),
       remove: () => Effect.sync(() => { installedJob = undefined; }),
       restore: () => Effect.die("unused"),
     };
@@ -555,11 +591,11 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     const follower = await enroll(root, source, {
       name: "Schedule follower",
       schedulerBackend: scheduler,
-      schedules: (machine) => scheduleManagerLayer.pipe(Layer.provide(machine)),
+      schedules: true,
       configuration: { scheduleOverride: { kind: "schedule", schedule: operatorSchedule } },
     });
-    const withSchedules = <Value, Error>(effect: Effect.Effect<Value, Error, ScheduleManager>) =>
-      Effect.runPromise(effect.pipe(Effect.provide(follower.schedules!)));
+    const withSchedules = <Value, Error>(effect: (manager: ScheduleManagerService) => Effect.Effect<Value, Error>) =>
+      Effect.runPromise(Effect.flatMap(makeScheduleManager(), effect).pipe(Effect.provide(follower.machine)));
     // The job as an earlier renderer bound it: the operator's cadence, but a
     // binding the current renderer no longer produces. The stale executable
     // is a real probe-passing script: the set-time probe runs `<executable>
@@ -567,9 +603,9 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     // refuse install instead of seeding the stale job (Microck/canonfig#132).
     const staleExecutable = join(follower.bin, "old-canonfig");
     write(staleExecutable, "#!/bin/sh\nexit 0\n", 0o755);
-    await withSchedules(Effect.flatMap(ScheduleManager, (manager) => manager.install({ schedule: operatorSchedule, executable: staleExecutable })));
+    await withSchedules((manager) => manager.install({ schedule: operatorSchedule, executable: staleExecutable }));
     const staleJob = installedJob!;
-    const status = () => withSchedules(Effect.flatMap(ScheduleManager, (manager) => manager.status({ schedule: operatorSchedule })));
+    const status = () => withSchedules((manager) => manager.status({ schedule: operatorSchedule }));
     const drifted = await status();
     expect(drifted.state).toBe("drifted");
 
@@ -605,17 +641,18 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
       })),
       snapshot: () => Effect.die("unused"),
       install: (definition) => Effect.sync(() => { installedJob = definition; disabled = false; installs += 1; }),
+      start: () => Effect.die("unused"),
       remove: () => Effect.sync(() => { installedJob = undefined; }),
       restore: () => Effect.die("unused"),
     };
     const follower = await enroll(root, source, {
       name: "Consent follower",
       schedulerBackend: scheduler,
-      schedules: (machine) => scheduleManagerLayer.pipe(Layer.provide(machine)),
+      schedules: true,
     });
-    const installDefault = () => Effect.runPromise(Effect.flatMap(ScheduleManager, (manager) => manager.install({
+    const installDefault = () => Effect.runPromise(Effect.flatMap(makeScheduleManager(), (manager) => manager.install({
       schedule: { kind: "daily", localTime: "04:30" },
-    })).pipe(Effect.provide(follower.schedules!)));
+    })).pipe(Effect.provide(follower.machine)));
 
     // CF-47: the follower never ran `schedule set`, so the default is only offered.
     expect((await follower.plan()).schedule).toMatchObject({ action: "available" });
@@ -730,7 +767,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
       scheduledInvocation: defaultScheduledInvocation,
       updatedAt: "2026-08-16T00:00:01Z",
     });
-    const recordingAgent = AgentResolution.of({
+    const recordingAgent: AgentResolver = {
       resolve: (input) => Effect.succeed({
         outcome: "applied" as const,
         task: input.task,
@@ -753,11 +790,9 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
           matched: true,
         },
       }),
-    });
+    };
     const applied = await Effect.runPromise(
-      resolveAgentTasks(baseConfiguration, plan, false).pipe(
-        Effect.provideService(AgentResolution, recordingAgent),
-      ),
+      resolveAgentTasks(baseConfiguration, plan, false, undefined, false, recordingAgent),
     );
     expect(applied.plan.actions[0]).toMatchObject({
       kind: "no-op",
@@ -773,7 +808,10 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
         },
         plan,
         true,
-      ).pipe(Effect.provideService(AgentResolution, recordingAgent)),
+        undefined,
+        false,
+        recordingAgent,
+      ),
     );
     expect(missingHarness.plan.actions[0]).toMatchObject({
       kind: "human-action",
@@ -800,7 +838,10 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
         },
         plan,
         true,
-      ).pipe(Effect.provideService(AgentResolution, recordingAgent)),
+        undefined,
+        false,
+        recordingAgent,
+      ),
     );
     expect(launcherClassified.plan.actions[0]).toMatchObject({
       kind: "human-action",
@@ -815,7 +856,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     // used to compute this and discard it, so the agent task showed unchanged
     // with an empty agentResolutions and no reason at all, while the same
     // failure during apply ended the run.
-    const refusingAgent = AgentResolution.of({
+    const refusingAgent: AgentResolver = {
       resolve: () =>
         Effect.fail(
           new DeniedAgentCapabilityError({
@@ -823,11 +864,9 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
             value: "/tmp/canonfig-agent",
           }),
         ),
-    });
+    };
     const refused = await Effect.runPromise(
-      resolveAgentTasks(baseConfiguration, plan, false, undefined, true).pipe(
-        Effect.provideService(AgentResolution, refusingAgent),
-      ),
+      resolveAgentTasks(baseConfiguration, plan, false, undefined, true, refusingAgent),
     );
     expect(refused.agentResolutions).toEqual([
       expect.objectContaining({
@@ -875,8 +914,9 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     };
     // A fixture ScheduleManager holding one job that exists without any
     // decision of this follower.
-    const profileScheduleManager = ScheduleManager.of({
+    const profileScheduleManager: ScheduleManagerService = {
       install: () => Effect.die("unused"),
+      run: () => Effect.die("unused"),
       inspect: () => Effect.die("unused"),
       reconcile: () => Effect.die("unused"),
       update: (input) => Effect.sync(() => {
@@ -919,11 +959,11 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
         profileSchedule = undefined;
         return { change: "removed" as const };
       }),
-    });
+    };
     const follower = await enroll(root, source, {
       name: "Production follower",
       harnesses: ["claude-code"],
-      schedules: () => Layer.succeed(ScheduleManager, profileScheduleManager),
+      schedules: profileScheduleManager,
     });
     const { folder, home } = follower;
     expect(follower.enrolled.authorizedProfiles?.map((entry) => entry.profileId)).toEqual([profileId]);
@@ -968,11 +1008,11 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
       reusedBlobs: publicBlobCount,
       outcome: { outcome: "Converged" },
     });
-    expect(source.server.blobRequests()).toBe(publicBlobCount);
+    expect(source.server.revisionRequests()).toBeGreaterThanOrEqual(2);
 
-    // Joining `alpha` widens the view of the same revision: only the grouped
-    // blobs travel.
-    await source.run(Effect.flatMap(Enrollment, (enrollment) =>
+    // Joining `alpha` widens the view of the same revision: only the new
+    // grouped blobs are written into the local cache.
+    await source.run(Effect.flatMap(makeEnrollment(), (enrollment) =>
       enrollment.updateFollowerGroups(follower.follower.id, [decode(GroupName)("alpha")])
     ));
     const alphaViewSync = await follower.apply();
@@ -984,9 +1024,8 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     });
     expect(read(join(folder, "rules", "alpha-only.md"))).toBe("alpha-only content\n");
     expect(read(join(home, ".claude", "rules", "alpha-only.md"))).toContain("alpha-only content");
-    expect(source.server.blobRequests()).toBe(authorizedBlobCount);
 
-    await source.run(Effect.flatMap(Enrollment, (enrollment) => enrollment.updateFollowerGroups(follower.follower.id, [])));
+    await source.run(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.updateFollowerGroups(follower.follower.id, [])));
     const publicViewAgain = await follower.apply();
     expect(publicViewAgain).toMatchObject({
       revision: revision.id,
@@ -999,23 +1038,6 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect((await follower.withRepository(Effect.flatMap(StateRepository, (repository) =>
       repository.getFollowerSynchronizationConfiguration()
     )))?.scheduleDefault).toEqual({ type: "daily", at: "00:00", timezone: "local" });
-    expect(source.server.blobRequests()).toBe(authorizedBlobCount);
-    // The grouped rule's mirror item was removed once, by a journaled action.
-    const database = new DatabaseSync(follower.state, { readOnly: true });
-    // SAFETY: COUNT(*) AS count always returns one numeric SQLite aggregate row.
-    const removalCount = database.prepare(`
-      SELECT COUNT(*) AS count
-      FROM action_journal
-      WHERE action_id LIKE 'action:rules:alpha-only:%:remove-resource'
-        AND state = 'succeeded'
-    `).get() as { count: number };
-    database.close();
-    expect(removalCount.count).toBe(1);
-
-    // The plan the orphaned run below claims. Recovering a run interrupted
-    // mid-apply needs the projection content that run stored, so it is
-    // exercised with a real interrupted run in tests/acceptance/cross-platform.test.ts.
-    const planned = await follower.plan();
 
     // The next revision drops a skill file, the grouped rule and its group,
     // and moves the schedule default.
@@ -1053,60 +1075,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(read(join(folder, "AGENTS.md"))).toBe("local drift\n");
     expect(read(join(home, ".claude", "CLAUDE.md"))).toContain("canonical follower content");
 
-    // A run whose revision the Source no longer serves, such as one an
-    // earlier release left open, can only be closed. recover must say so
-    // instead of sending the operator into a recover/apply loop.
-    const orphan = {
-      ...revision,
-      id: decode(ProfileRevisionId)(`${revision.profileId}:${"f".repeat(64)}`),
-      sequence: 99,
-    };
-    const firstAction = planned.plan.actions[0]!.id;
-    await follower.withRepository(Effect.flatMap(StateRepository, (repository) =>
-      Effect.andThen(
-        repository.publishRevision({ revision: orphan }),
-        repository.startRun({
-          id: decode(RunId)("orphaned-revision-run"),
-          follower: follower.follower.id,
-          revision: orphan.id,
-          plan: { ...planned.plan, revision: orphan.id },
-          startedAt: "2026-11-03T02:00:00Z",
-          pendingRollbackReferences: new Map([[firstAction,
-            join(root, "old-cache", "canonfig", "rollback", "orphaned-revision-run", `${sha256Hex(firstAction)}.json`)]]),
-        }),
-      )
-    ));
-    const unrecoverable = await Effect.runPromise(Effect.flip(
-      recoverFollower(follower.state).pipe(Effect.provide(follower.application)),
-    ));
-    expect(unrecoverable).toMatchObject({
-      _tag: "FollowerSynchronizationConfigurationError",
-      message: expect.stringContaining(`run orphaned-revision-run cannot be recovered: its revision ${orphan.id} is not stored on this machine`),
-    });
-    expect(unrecoverable.message).toContain(
-      "run 'canonfig abandon' to close it without rollback, then 'canonfig sync --apply'",
-    );
-    const rollbackDirectories = await Effect.runPromise(Effect.flatMap(MachineState, (machine) =>
-      machine.userDirectories()).pipe(Effect.provide(follower.machine)));
-    const rollbackRoot = join(root, "old-cache", "canonfig", "rollback");
-    expect(rollbackRoot.startsWith(rollbackDirectories.cache.absolute)).toBe(false);
-    const abandonedSnapshots = join(rollbackRoot, "orphaned-revision-run");
-    const otherSnapshots = join(rollbackRoot, "another-run");
-    const actionHash = sha256Hex(firstAction);
-    await mkdir(abandonedSnapshots, { recursive: true });
-    await mkdir(otherSnapshots, { recursive: true });
-    await writeFile(join(abandonedSnapshots, `${actionHash}.json`), "{}", { mode: 0o600 });
-    await writeFile(join(abandonedSnapshots, `${actionHash}.json.${"b".repeat(64)}.bin`), "synthetic-private-preimage", { mode: 0o600 });
-    await writeFile(join(abandonedSnapshots, ".cf-123456789abc.tmp"), "partial", { mode: 0o600 });
-    await writeFile(join(otherSnapshots, "keep.bin"), "other run preimage", { mode: 0o600 });
-
-    await expect(Effect.runPromise(
-      abandonFollowerRun(follower.state).pipe(Effect.provide(follower.application)),
-    )).resolves.toMatchObject({ run: "orphaned-revision-run", abandoned: true });
-    await expect(stat(abandonedSnapshots)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(read(join(otherSnapshots, "keep.bin"))).toBe("other run preimage");
-
-    await source.run(Effect.flatMap(Enrollment, (enrollment) => enrollment.revokeFollower(follower.follower.id)));
+    await source.run(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.revokeFollower(follower.follower.id)));
     const revoked = await Effect.runPromise(Effect.flip(
       synchronizeFollower(follower.state, "apply", { environment: () => undefined, noBackup: false })
         .pipe(Effect.provide(follower.application)),
@@ -1223,61 +1192,75 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
   });
 
-  it("releases takeovers of surfaces an abandoned first run never applied", async () => {
-    const root = temporaryRoot("abandoned-takeover");
+  it("projects a harness while a tool required only by an excluded MCP server needs action", async () => {
+    const root = temporaryRoot("scoped-mcp-tool-follower");
+    const source = await startSource(root, (folder) => authorFolder(folder, {
+      tools: { probe: { executable: "probe-tool", recipes: [{ platform: "linux", method: "cargo", package: "probe-tool", version: "1.0.0" }] } },
+      mcp: { probe: { transport: "stdio", command: "probe-tool", requires: ["tools/probe"], harnesses: ["codex"] } },
+    }, { "AGENTS.md": "Prefer small diffs.\n" }));
+    const follower = await enroll(root, source, { name: "Scoped tool follower", harnesses: ["claude-code"] });
+
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "HumanActionRequired" });
+    expect(read(join(follower.home, ".claude", "CLAUDE.md"))).toContain("Prefer small diffs.");
+    expect(existsSync(join(follower.home, ".claude.json"))).toBe(false);
+  });
+
+  it("keeps applied takeovers and releases unapplied surfaces after a partial failure", async () => {
+    const root = temporaryRoot("partial-failure-takeover");
     const source = await startSource(root, (folder) => authorFolder(folder, { harnesses: ["amp", "claude-code", "qwen"] }, {
       "AGENTS.md": "Prefer small diffs.\n",
     }));
-    const follower = await enroll(root, source, { name: "Abandoned follower", harnesses: ["amp", "claude-code", "qwen"] });
+    const follower = await enroll(root, source, { name: "Partial failure follower", harnesses: ["amp", "claude-code", "qwen"] });
     const instructions = join(follower.home, ".claude", "CLAUDE.md");
     const qwen = join(follower.home, ".qwen", "QWEN.md");
     write(join(follower.home, ".config", "amp", "AGENTS.md"), "old amp\n");
     write(instructions, "old instructions\n");
     write(qwen, "old qwen\n");
-    // The run is killed while writing CLAUDE.md: amp sorts before it and is
-    // applied, qwen sorts after it and never runs. Only the first write is
-    // held; later ones restore the file.
-    const { promise: started, resolve: notify } = Promise.withResolvers<void>();
-    let held = false;
-    const holding = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+    // Writing CLAUDE.md fails: amp sorts before it and converges, qwen sorts
+    // after it and never runs. Unapplied takeovers are released automatically.
+    let failedOnce = false;
+    const failing = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
       ...service,
       atomicWrite: (input: Parameters<typeof service.atomicWrite>[0]) => {
-        if (held || input.path.absolute !== instructions) return service.atomicWrite(input);
-        held = true;
-        notify();
-        return Effect.never;
+        if (failedOnce || input.path.absolute !== instructions) return service.atomicWrite(input);
+        failedOnce = true;
+        return Effect.fail(new MachineFilesystemError({
+          operation: "atomicWrite",
+          path: instructions,
+          message: "EACCES: simulated write failure",
+        }));
       },
     }))).pipe(Layer.provide(follower.machine));
     const repository = stateRepositoryLayer(follower.state);
-    const fiber = Effect.runFork(synchronizeFollower(follower.state, "apply", { environment: () => undefined, noBackup: false }).pipe(
-      Effect.provide(Layer.mergeAll(
-        repository,
-        holding,
-        AgentResolutionLive,
-        SynchronizationLive.pipe(Layer.provide(Layer.merge(repository, holding))),
-      )),
-    ));
-    await started;
-    await Effect.runPromise(Fiber.interrupt(fiber));
-    await expect(Effect.runPromise(
-      abandonFollowerRun(follower.state).pipe(Effect.provide(follower.application)),
-    )).resolves.toMatchObject({ abandoned: true });
+    const failedRun = await Effect.runPromise(
+      synchronizeFollower(follower.state, "apply", { environment: () => undefined, noBackup: false }).pipe(
+        Effect.provide(Layer.mergeAll(
+          repository,
+          failing,
+        )),
+      ),
+    );
+    expect(failedRun.outcome).toMatchObject({ outcome: "Failed" });
     const database = new DatabaseSync(follower.state, { readOnly: true });
-    const rowsAfterAbandon = database.prepare("SELECT harness, surface FROM harness_takeovers").all();
+    const rowsAfterFailure = database.prepare("SELECT harness, surface FROM harness_takeovers").all();
     database.close();
+    expect(rowsAfterFailure.map((row) => row.harness)).toContain("amp");
+    expect(rowsAfterFailure.map((row) => row.harness)).not.toContain("qwen");
 
     const retried = await follower.apply();
     expect(retried.outcome).toMatchObject({ outcome: "Converged" });
     expect(read(instructions)).toContain("Prefer small diffs.");
     expect(read(qwen)).toContain("Prefer small diffs.");
     const backups = join(follower.folder, ".backups");
-    const retrySnapshot = join(backups, readdirSync(backups).sort().at(-1)!);
+    const allSnapshots = readdirSync(backups).sort();
+    expect(allSnapshots).toHaveLength(2);
+    const firstSnapshot = join(backups, allSnapshots[0]!);
+    const retrySnapshot = join(backups, allSnapshots[1]!);
+    // claude-code started mutating in run 1 so its original pre-Canonfig copy stays in run 1's snapshot;
+    // qwen never started so its takeover snapshot is captured cleanly on retry.
+    expect(read(join(firstSnapshot, "claude-code", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
     expect(read(join(retrySnapshot, "qwen", ".qwen", "QWEN.md"))).toBe("old qwen\n");
-    expect(read(join(retrySnapshot, "claude-code", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
-
-    expect(rowsAfterAbandon.map((row) => row.harness)).toContain("amp");
-    expect(rowsAfterAbandon.map((row) => row.harness)).not.toContain("qwen");
   });
 
   it("retains a removed hook script until its drifted plugin is updated", async () => {
@@ -1287,18 +1270,22 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
       hooks: [{ id: "check", event: "before_tool", run: ["hooks/check.sh"], onFailure: "block" }],
     }, {
       "hooks/check.sh": "#!/bin/sh\nexit 0\n",
-      "commands/review.md": "---\ndescription: Review\n---\nReview the change.\n",
+      // Keep the plugin active after removing its only hook so this exercises a plugin update.
+      "agents/reviewer.md": "---\ndescription: Reviews changes\n---\nReview the change.\n",
     }));
     const follower = await enroll(root, source, { name: "Hook follower", harnesses: ["amp"] });
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
     const plugin = join(follower.home, ".config", "amp", "plugins", "canonfig.ts");
     const original = read(plugin);
-    write(plugin, `${original}\n// Local edit\n`);
+    expect(original).toContain('runCanonfig("check"');
+    const edited = `${original}\n// Local edit\n`;
+    write(plugin, edited);
     writeConfig(source.folder, { harnesses: ["amp"], hooks: [] });
     rmSync(join(source.folder, "hooks", "check.sh"));
     await source.publish();
     const script = join(follower.folder, "hooks", "check.sh");
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    expect(read(plugin)).toBe(edited);
     expect(read(script)).toBe("#!/bin/sh\nexit 0\n");
     write(plugin, original);
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
@@ -1319,7 +1306,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(original).toContain("rules/style.md");
     const executable = join(root, "rule-follower", "bin", "amp");
     const local = join(follower.folder, "local", "local.jsonc");
-    if (held === "excluded") write(local, JSON.stringify({ excludeHarnesses: ["amp"] }));
+    if (held === "excluded") write(local, JSON.stringify({ exclusions: { harnesses: ["amp"] } }));
     else rmSync(executable);
     rmSync(join(source.folder, "rules", "style.md"));
     await source.publish();
@@ -1355,6 +1342,65 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(existsSync(join(follower.home, ".claude", "skills", "deploy"))).toBe(false);
   });
 
+  it("retains the MCP scope through signed publication and follower projection", async () => {
+    const root = temporaryRoot("mcp-scope-follower");
+    const harnesses = ["claude-code", "codex"] as const;
+    const docs = { transport: "stdio", command: "docs-server" };
+    const source = await startSource(root, (folder) => authorFolder(folder, { harnesses, mcp: { docs } }));
+    const follower = await enroll(root, source, { name: "MCP follower", harnesses });
+    const claude = join(follower.home, ".claude.json");
+    const codex = join(follower.home, ".codex", "config.toml");
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readJson(claude)).toHaveProperty("mcpServers.docs.command", "docs-server");
+
+    const scoped = { ...docs, harnesses: ["codex"] };
+    writeConfig(source.folder, { harnesses, mcp: { docs: scoped } });
+    const revision = await source.publish();
+    expect(revision.resources.find(({ id }) => id === "mcp:docs")?.spec).toMatchObject({
+      keys: [{ path: "mcp.docs", value: scoped }],
+    });
+
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readJson(join(follower.folder, "canonfig.jsonc"))).toHaveProperty("mcp.docs", scoped);
+    expect(readJson(claude)).not.toHaveProperty("mcpServers");
+    expect(parseConfigDocument("toml", read(codex))).toHaveProperty("mcp_servers.docs.command", "docs-server");
+  });
+
+  it("updates and retires a published skill with follower runtime artifacts", async () => {
+    const root = temporaryRoot("skill-runtime-artifacts");
+    const source = await startSource(root, (folder) => authorFolder(folder, {}, {
+      "skills/deploy/SKILL.md": "---\nname: deploy\ndescription: Deploy\n---\nDeploy.\n",
+      "skills/deploy/scripts/helper.py": "version = 1\n",
+    }));
+    const follower = await enroll(root, source, { name: "Skill follower", harnesses: ["claude-code"] });
+    const mirror = join(follower.folder, "skills", "deploy");
+    const projected = join(follower.home, ".claude", "skills", "deploy");
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+
+    for (const skill of [mirror, projected]) {
+      write(join(skill, ".DS_Store"), "generated metadata");
+      write(join(skill, "scripts", "__pycache__", "helper.pyc"), "generated bytecode");
+    }
+    const helper = join("scripts", "helper.py");
+    write(join(source.folder, "skills", "deploy", helper), "version = 2\n");
+    await source.publish();
+
+    write(join(mirror, helper), "local edit\n");
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    write(join(mirror, helper), "version = 1\n");
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    for (const skill of [mirror, projected]) {
+      expect(read(join(skill, helper))).toBe("version = 2\n");
+      expect(read(join(skill, ".DS_Store"))).toBe("generated metadata");
+    }
+
+    rmSync(join(source.folder, "skills", "deploy"), { recursive: true });
+    await source.publish();
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(existsSync(mirror)).toBe(false);
+    expect(existsSync(projected)).toBe(false);
+  });
+
   it("retires no harness output while a mirror item has drifted", async () => {
     const root = temporaryRoot("mirror-drift-retirement");
     const source = await startSource(root, (folder) => authorFolder(folder, {}, {
@@ -1378,5 +1424,74 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     write(join(follower.folder, "AGENTS.md"), "Prefer small diffs.\n");
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
     expect(existsSync(projectedRule)).toBe(false);
+  });
+
+  it("never reports convergence for a partially applied or uncompleted revision", async () => {
+    const reportedA = { reached: true, detail: "applied revision prof:revA", revision: "prof:revA" };
+    const reportedB = { reached: true, detail: "applied revision prof:revB", revision: "prof:revB" };
+
+    // First-ever interrupted sync with no completed run.
+    expect(followerConvergence(reportedA, undefined, true).reached).toBe(false);
+    expect(followerConvergence(reportedA, undefined, false).reached).toBe(false);
+
+    // Revision A converged, then Revision B partially committed without completing.
+    const completedA = { revision: "prof:revA", outcome: "Converged" as const, completedAt: "2026-12-11T00:00:00.000Z" };
+    expect(followerConvergence(reportedB, completedA, true).reached).toBe(false);
+    expect(followerConvergence(reportedB, completedA, false).reached).toBe(false);
+
+    // Same revision with a subsequent incomplete resource commit.
+    expect(followerConvergence(reportedA, completedA, true).reached).toBe(false);
+    expect(followerConvergence(reportedA, completedA, false).reached).toBe(true);
+
+    // Verify StateRepository.hasIncompleteResourceCommits tracks uncommitted per-action runs.
+    const root = temporaryRoot("partial-convergence");
+    const source = await startSource(root, (folder) => authorFolder(folder, {}, {
+      "AGENTS.md": "Revision A\n",
+    }));
+    const follower = await enroll(root, source, { name: "Partial follower", harnesses: ["claude-code"] });
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    const repoLayer = stateRepositoryLayer(follower.state);
+    const applied = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.loadAppliedResources(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    );
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(false);
+
+    // Simulate a killed sync that committed one resource under a run id absent from synchronization_runs.
+    const interruptedRun = Schema.decodeUnknownSync(RunId)("run-killed-midway");
+    await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) =>
+        repo.recordAppliedResourceChange(follower.follower.id, interruptedRun, { kind: "applied", record: applied[0]! })
+      ).pipe(Effect.provide(repoLayer)),
+    );
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(true);
+
+    // A subsequent converged sync clears incomplete-commit tracking.
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(false);
+
+    // Removal-only partial commits (deleting an applied_resources row before run completion)
+    // must also mark the follower as having incomplete commits until a converged run reconciles it.
+    const interruptedRemovalRun = Schema.decodeUnknownSync(RunId)("run-killed-during-removal");
+    await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) =>
+        repo.recordAppliedResourceChange(follower.follower.id, interruptedRemovalRun, {
+          kind: "removed",
+          resource: applied[0]!.resource,
+        })
+      ).pipe(Effect.provide(repoLayer)),
+    );
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(true);
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repo) => repo.hasIncompleteResourceCommits(follower.follower.id)).pipe(Effect.provide(repoLayer)),
+    )).toBe(false);
   });
 });

@@ -1,13 +1,13 @@
-import { useRef, useState } from "react";
+import { useCallback, useContext, useRef, useState } from "react";
 import { Schema } from "effect";
-import { GuiArchiveDownload, GuiBackups, GuiHarnessReport, GuiLocalItems, GuiSecrets, GuiSecretSync, GuiSynchronizationResult } from "../../../../src/gui/contract/synchronization";
-import { GuiEnrollment } from "../../../../src/gui/contract/enrollment";
+import { GuiArchiveDownload, GuiBackups, GuiHarnessReport, GuiLocalItems, GuiScheduleStatus, GuiSecrets, GuiSecretSummary, GuiSecretRemoval, GuiSecretSync, GuiSynchronizationResult, GuiWatchStatus } from "../../../../src/gui/contract/synchronization";
+import { GuiEnrollment, GuiInvitationInspection } from "../../../../src/gui/contract/enrollment";
 import { GuiOperationTicket, type GuiOperation } from "../../../../src/gui/contract/operations";
-import { GuiRequestError, type GuiSession, type GuiStatus, type WorkspaceBackend } from "../../gui-client";
+import { GuiRequestError, type GuiSession, type WorkspaceBackend } from "../../gui-client";
 import { LOCAL_CATEGORIES, type LocalItem } from "../../shared/metadata";
 import type { FollowerSlice } from "../workspace-types";
 import type { FollowerCommand, FollowerCommandState, FollowerLive } from "../follower-types";
-import { requestError, resourceState, useLiveActions, useLiveResource } from "./resource";
+import { LiveResourcesContext, requestError, resourceState, useLiveActions, useLiveResource } from "./resource";
 import { WEEK } from "../schedule";
 
 export function record(value: Schema.Json | undefined): Record<string, Schema.Json> {
@@ -66,18 +66,24 @@ function commandTransition(state: FollowerCommandState, event: CommandEvent): Fo
   throw new GuiRequestError({ category: "usage-or-configuration", exitCode: 2, message: `Cannot ${event.kind.toLowerCase()} while the follower command is ${state.kind}. Resume observation before starting another command.` });
 }
 
-export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, status: GuiStatus | undefined, reload: () => void): FollowerSlice {
+export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, reload: () => void): FollowerSlice {
   const follower = session.role === "follower";
   const harnesses = useLiveResource(backend, "/api/harnesses", GuiHarnessReport, session.role !== "unconfigured");
-  const local = useLiveResource(backend, "/api/local/items", GuiLocalItems, follower);
-  const schedule = useLiveResource(backend, "/api/schedule", GuiSynchronizationResult, follower);
-  // Takeover snapshots belong to any machine Canonfig projects into, including a Source.
-  const backups = useLiveResource(backend, "/api/backups", GuiBackups, session.role !== "unconfigured");
-  const overlays = useLiveResource(backend, "/api/local/overlays", GuiSynchronizationResult, follower);
+  const local = useLiveResource(backend, "/api/local/items", GuiLocalItems, session.role !== "unconfigured");
+  const schedule = useLiveResource(backend, "/api/schedule", GuiScheduleStatus, follower);
+  const backups = useLiveResource(backend, "/api/backups", GuiBackups, true);
+
   const tunnel = useLiveResource(backend, "/api/tunnel", GuiSynchronizationResult, follower);
   const enrollment = useLiveResource(backend, "/api/enrollment", GuiEnrollment, follower);
   const secrets = useLiveResource(backend, "/api/secrets", GuiSecrets, follower);
+  const watch = useLiveResource(backend, "/api/watch", GuiWatchStatus, session.role !== "unconfigured");
+  const resources = useContext(LiveResourcesContext);
+  // Stable, so the Local sync page's refresh timer isn't restarted on every render.
+  const cache = resources?.cache;
+  const refreshWatch = useCallback(() => cache?.invalidate(["/api/watch"]), [cache]);
   const actions = useLiveActions(backend, reload);
+  // Inspection is read-only. Invalidating page resources here would unmount and erase the connection draft.
+  const inspectionActions = useLiveActions(backend, () => {});
   const [command, setCommand] = useState<FollowerCommandState>({ kind: "Idle" });
   const commandRef = useRef(command);
   const transition = (event: CommandEvent) => {
@@ -95,14 +101,16 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
   const config = local.data?.config ?? {};
   const configItem = local.data?.items.find((item) => item.path === "local.jsonc");
   const excluded = [...(harnesses.data?.excluded ?? [])];
-  const overlayItems = strings(config.overlays);
   const items = localItems(local.data);
-  const interrupted = status?.activeRecovery !== undefined && status.activeRecovery !== null;
-  const run = (action: (signal: AbortSignal) => Promise<unknown>) => actions.run(async (signal) => {
-    if (["Submitting", "Observing", "ObservationLost"].includes(commandRef.current.kind)) throw new GuiRequestError({ category: "usage-or-configuration", exitCode: 2, message: "A follower command is still active. Resume its observation before changing this machine." });
-    transition({ kind: "InvalidatePlan" });
-    await action(signal);
-  });
+  const run = async (action: (signal: AbortSignal) => Promise<unknown>) => {
+    let succeeded = false;
+    await actions.run(async (signal) => {
+      if (["Submitting", "Observing", "ObservationLost"].includes(commandRef.current.kind)) throw new GuiRequestError({ category: "usage-or-configuration", exitCode: 2, message: "A follower command is still active. Resume its observation before changing this machine." });
+      transition({ kind: "InvalidatePlan" });
+      await action(signal); succeeded = true;
+    });
+    return succeeded;
+  };
   const mutation = (path: string, method: "POST" | "PUT" | "DELETE", body: unknown) =>
     run((signal) => backend.request(path, GuiSynchronizationResult, signal, { method, body }));
   const observe = async (ticket: string, signal: AbortSignal) => {
@@ -141,11 +149,11 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
   const savePreferences: FollowerLive["savePreferences"] = (input) => run((signal) => backend.request("/api/local/preferences", GuiLocalItems, signal, {
     method: "PUT", body: input,
   }));
-  const check = () => start("/api/sync/plan", "plan", "Check for updates");
+  const check = () => start("/api/sync/plan", "plan", follower ? "Check for updates" : "Plan local changes");
+  const planDigest = command.kind === "Completed" && command.command === "plan" ? text(record(command.operation.result).planDigest) : undefined;
   const live: FollowerLive = {
-    action: { loading: actions.state.loading || uncertain, error: command.kind === "ObservationLost" ? command.error : actions.state.error }, operation, operationName, command,
-    canApply: command.kind === "Completed" && command.command === "plan", resumeObservation, local: local.data,
-    allowed: LOCAL_CATEGORIES.filter((category) => strings(record(local.data?.canonicalConfig.local).allow).includes(category)),
+    action: { loading: actions.state.loading || inspectionActions.state.loading || uncertain, error: command.kind === "ObservationLost" ? command.error : actions.state.error ?? inspectionActions.state.error }, operation, operationName, command,
+    canApply: planDigest !== undefined, resumeObservation, local: local.data,
     schedule: schedule.data, tunnel: tunnel.data, enrollment: enrollment.data, secrets: secrets.data?.secrets ?? [],
     check, createReview: () => start("/api/sync/reviews", "review", "Private adoption review"),
     saveSchedule: (draft) => mutation("/api/schedule", "PUT", draft.cadence === "default" ? { profileDefault: true } : {
@@ -153,16 +161,27 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
         { kind: "daily", localTime: draft.time, timezone: draft.timezone } :
         { kind: "weekly", localTime: draft.time, weekdays: draft.cadence === "weekdays" ? ["Mon", "Tue", "Wed", "Thu", "Fri"] : draft.days, timezone: draft.timezone },
     }),
+    removeSchedule: () => mutation("/api/schedule", "DELETE", {}),
+    watch: watch.data, watchError: watch.error, refreshWatch,
+    setWatch: (enabled) => mutation("/api/watch", enabled ? "PUT" : "DELETE", {}),
     saveItems: (input) => run((signal) => backend.request("/api/local/items", GuiLocalItems, signal, { method: "PUT", body: input })),
     savePreferences,
+    setSecret: (name, value) => run((signal) => backend.request("/api/secrets", GuiSecretSummary, signal, { method: "PUT", body: { name, value } })),
+    removeSecret: (name) => run((signal) => backend.request("/api/secrets", GuiSecretRemoval, signal, { method: "DELETE", body: { name } })),
     refreshSecrets: () => { void run(async (signal) => {
       const report = await backend.request("/api/secrets/sync", GuiSecretSync, signal, { method: "POST", body: {} });
       setSecretMessage(report.status === "synchronized" ? `Updated ${report.secrets.length} secrets.` : report.status === "not-shared" ? "This enrollment does not receive shared secrets." : "This machine is not enrolled.");
     }); },
-    toggleTunnel: () => { void mutation(`/api/tunnel/${tunnel.data?.lifecycle === "running" ? "stop" : "start"}`, "POST", {}); },
+    inspectTunnelInvitation: async (envelope) => {
+      let inspected: GuiInvitationInspection | null = null;
+      await inspectionActions.run(async (signal) => { inspected = await backend.request("/api/enrollment/inspect", GuiInvitationInspection, signal, { method: "POST", body: { envelope } }); });
+      return inspected;
+    },
+    configureTunnel: (input) => start("/api/enrollment/tunnel", "tunnel-configure", "Configure tunnel", input),
+    removeTunnel: () => mutation("/api/tunnel", "DELETE", {}),
     archive,
-    exportArchive: () => { void run(async (signal) => {
-      const download = await backend.request("/api/exports", GuiArchiveDownload, signal, { method: "POST", body: { includeHarnesses: false } });
+    exportArchive: (includeHarnesses = false) => { void run(async (signal) => {
+      const download = await backend.request("/api/exports", GuiArchiveDownload, signal, { method: "POST", body: { includeHarnesses } });
       const bytes = Uint8Array.from(atob(download.base64), (character) => character.charCodeAt(0));
       const url = URL.createObjectURL(new Blob([bytes], { type: download.mediaType }));
       const link = document.createElement("a");
@@ -174,24 +193,23 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
   const savedSchedule = record(schedule.data?.schedule);
   const kind = savedSchedule.kind;
   // Mutation progress must not remount the detail panel and discard a failed save's draft.
-  const actionError = { loading: false, error: actions.state.error };
+  const actionError = { loading: false, error: actions.state.error ?? inspectionActions.state.error };
   return {
     followerLive: live,
     followerState: resourceState([tunnel, enrollment, secrets, actionError]),
     followerStates: {
-      harnesses: resourceState([harnesses, actionError]), local: resourceState([harnesses, local, overlays, actionError]),
+      harnesses: resourceState([harnesses, actionError]), local: resourceState([harnesses, local, actionError]),
       schedule: resourceState([schedule, actionError]), backups: resourceState([backups, actionError]),
-      overlays: resourceState([overlays, actionError]), tunnel: resourceState([tunnel, actionError]),
+      tunnel: resourceState([tunnel, enrollment, actionError]),
     },
     followerSchedule: kind === "daily" || kind === "weekly" || kind === "custom" ? {
       cadence: kind === "weekly" ? "days" : kind, time: text(savedSchedule.localTime) ?? "", days: WEEK.filter((day) => strings(savedSchedule.weekdays).includes(day)),
       expression: text(savedSchedule.expression), timezone: text(savedSchedule.timezone),
     } : null,
-    tunnelUp: tunnel.data?.lifecycle === "running", secretsRefresh: { busy: actions.state.loading, updated: secretMessage },
-    serviceInstalled: false, tunnelConfigured: tunnel.data !== null && tunnel.data.lifecycle !== "not-configured",
+    secretsRefresh: { busy: actions.state.loading, updated: secretMessage },
+    serviceInstalled: false, tunnelConfigured: tunnel.data !== null && tunnel.data.configured === true,
     plan: [], targetRevision: undefined, phase: uncertain ? "running" : command.kind === "Completed" && command.command === "apply" ? "done" : "plan", progress: undefined,
-    applyPlan: () => start("/api/sync/apply", "apply", "Apply changes"), driftOpen: false, interrupted,
-    recover: () => start("/api/recovery", "recover", "Recover update"), abandon: () => start("/api/recovery/abandon", "abandon", "Abandon update"),
+    applyPlan: () => start("/api/sync/apply", "apply", "Apply changes", { planDigest }), driftOpen: false,
     runs: [], humanAction: actions.state.error?.failure.category === "human-action-required", setHumanAction: check, appliedRevision: undefined,
     excluded, setExcluded: (update) => { const next = typeof update === "function" ? update(excluded) : update; void run(async (signal) => {
       for (const harness of new Set([...excluded, ...next])) {
@@ -209,11 +227,7 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
       const changes = removed.flatMap((item) => { const file = local.data?.items.find((entry) => entry.path === item.path); return file ? [{ path: file.path, expectedDigest: file.digest, files: [] }] : []; });
       if (changes.length) await backend.request("/api/local/items", GuiLocalItems, signal, { method: "PUT", body: { changes } });
     }); },
-    overlays: overlayItems, setOverlays: (update) => { const next = typeof update === "function" ? update(overlayItems) : update; void run(async (signal) => {
-      for (const item of new Set([...overlayItems, ...next])) {
-        if (overlayItems.includes(item) !== next.includes(item)) await backend.request("/api/local/overlays", GuiSynchronizationResult, signal, { method: next.includes(item) ? "PUT" : "DELETE", body: { item } });
-      }
-    }); }, kept: [],
+    kept: [],
     unenrollOpen, setUnenrollOpen, unenrolled,
     unenroll: () => { void run(async (signal) => {
       await backend.request("/api/enrollment", Schema.Json, signal, { method: "DELETE", body: {} });

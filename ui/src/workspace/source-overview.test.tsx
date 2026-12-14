@@ -5,6 +5,8 @@ import { createServer } from "node:http";
 import { after, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { Schema } from "effect";
+import { renderToStaticMarkup } from "react-dom/server";
 import { act } from "react";
 import { request, type WorkspaceBackend } from "../gui-client";
 import { GuiOperation, GuiSession, GuiSourceServiceReport, GuiStatus } from "../../../src/gui/contract";
@@ -17,6 +19,8 @@ const { LiveWorkspaceProvider } = await import("./live-provider");
 const { createRoot } = await import("react-dom/client");
 const { SourceOverview } = await import("./source");
 const { TooltipProvider } = await import("../components/ui/tooltip");
+// This evidence component shares controls with the workspace, which require the registered DOM.
+const { PersistentStatusEvidence } = await import("./follower-evidence");
 after(async () => { await GlobalRegistrator.unregister(); });
 
 function Fixture({ backend }: { backend: WorkspaceBackend }) {
@@ -28,7 +32,10 @@ function Fixture({ backend }: { backend: WorkspaceBackend }) {
   </LiveWorkspaceProvider></TooltipProvider>;
 }
 
-const revision = (sequence: number, profileId = "fixture", publishedAt = `2026-11-1${sequence}T00:00:00Z`) => ({ id: `${profileId}-${sequence}`, profileId, sequence, digest: `digest-${sequence}`, publishedAt });
+const revision = (sequence: number, profileId = "fixture", publishedAt = `2026-11-1${sequence}T00:00:00Z`) => ({
+  id: `${profileId}-${sequence}`, profileId, sequence, digest: `digest-${sequence}`, publishedAt,
+  approval: null, resourceChanges: { previousRevision: null, added: [], changed: [], removed: [] },
+});
 const service = (serving: boolean): typeof GuiSourceServiceReport.Type => ({
   report: {
     state: serving ? "running" : "not-serving", platform: "linux", mechanism: "systemd-user-service", serviceName: "overview-fixture", endpoint: "https://127.0.0.1:17342",
@@ -122,4 +129,68 @@ it("a live Source whose revisions cannot be read says so instead of guessing", a
     assert.ok(text.includes("Canonfig could not read the published revisions"), text);
     assert.ok(!/is published|Nothing published yet|up to date/i.test(text), text);
   } finally { await page.close(); }
+});
+
+it("renders a persisted receipt and enrollment recovery without an operation ticket", () => {
+  const stage = { status: "verified", detail: "Stored verification evidence" };
+  const persisted = Schema.decodeUnknownSync(GuiStatus)({
+    machineRole: { role: "follower" }, lifecycle: {}, tunnel: null,
+    enrollmentLifecycle: "RollbackPending", enrollmentRecovery: "Retry enrollment to finish rollback",
+    completionReceipt: {
+      revision: "profile:applied-view", run: "run-completed",
+      published: stage, applied: stage, independentlyVerified: stage,
+      clientLoaded: { status: "not-verified", detail: "Check the client yourself" },
+      scheduled: { status: "not-selected", detail: "No schedule selected" },
+      secondRunNoOp: true,
+      build: { packageVersion: "7.3.0", identity: "build-digest", stateFormat: 9 },
+    },
+  });
+  // Rendering again has no session-local operation state to reconstruct.
+  for (let session = 0; session < 2; session++) {
+    const html = renderToStaticMarkup(<PersistentStatusEvidence status={persisted} />);
+    for (const expected of ["profile:applied-view", "run-completed", "Check the client yourself", "No schedule selected", "build-digest", "RollbackPending", "Retry enrollment"]) {
+      assert.ok(html.includes(expected), expected);
+    }
+  }
+});
+
+it("hides follower-only evidence on Sources and empty sections on Followers", () => {
+  for (const role of ["source", "follower"] as const) {
+    const empty = Schema.decodeUnknownSync(GuiStatus)({ ...status, machineRole: { role }, enrollmentLifecycle: "Active" });
+    assert.equal(renderToStaticMarkup(<PersistentStatusEvidence status={empty} />), "");
+  }
+});
+
+it("shows a Follower receipt without empty revision or recovery rows", () => {
+  const stage = { status: "not-reached", detail: "No completed synchronization run" };
+  const receipt = {
+    published: stage, applied: stage, independentlyVerified: stage,
+    clientLoaded: stage, scheduled: stage, secondRunNoOp: false,
+  };
+  const follower = Schema.decodeUnknownSync(GuiStatus)({
+    ...status, machineRole: { role: "follower" }, enrollmentLifecycle: "Active",
+    completionReceipt: receipt,
+  });
+  const html = renderToStaticMarkup(<PersistentStatusEvidence status={follower} />);
+  assert.ok(html.includes("Completion receipt"));
+  assert.ok(!html.includes("Applied revision"));
+  assert.ok(!html.includes('aria-label="Recovery"'));
+  assert.ok(!html.includes("Not reported"));
+  const source = Schema.decodeUnknownSync(GuiStatus)({ ...follower, machineRole: { role: "source" } });
+  assert.equal(renderToStaticMarkup(<PersistentStatusEvidence status={source} />), "");
+});
+
+const watch = (installed: boolean, active: boolean) => ({
+  state: !installed ? "not-installed" : active ? "running" : "not-running", platform: "linux", mechanism: "systemd-user-service",
+  serviceName: "canonfig-watch.service", manager: { installed, matches: installed, enabled: installed, active, state: active ? "active/running" : "inactive/dead" },
+  supportedModes: "", logs: "journalctl --user -u canonfig-watch.service", detail: "",
+});
+
+it("reports whether this Source applies its folder automatically, next to its other machine state", async () => {
+  for (const [installed, active, expected] of [[false, false, "Automatic applyOff"], [true, true, "Automatic applyOn"], [true, false, "Automatic applyNot running"]] as const) {
+    const page = await overview({ "/api/status": status, "/api/source-service": service(true), "/api/revisions": { revisions: [] }, "/api/watch": watch(installed, active) });
+    try {
+      assert.ok((await page.text(expected)).includes(expected), expected);
+    } finally { await page.close(); }
+  }
 });

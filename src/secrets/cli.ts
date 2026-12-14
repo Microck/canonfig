@@ -3,6 +3,7 @@ import type { Readable } from "node:stream";
 import { Effect, Predicate } from "effect";
 
 import type { CliIo } from "../cli/cli.ts";
+import { secretsHelpCommands } from "../cli/help.ts";
 import { renderCliResult } from "../cli/render.ts";
 import {
   CliExitCode,
@@ -10,9 +11,10 @@ import {
   type CliFailureCategory,
   type CliExitCode as CliExitCodeValue,
 } from "../cli/exit-codes.ts";
-import { resolveLinuxSessionBus } from "../machine/linux.layer.ts";
-import { MachineState } from "../machine/machine-state.service.ts";
-import type { StateRepository } from "../state/state-repository.service.ts";
+import type { MachineState } from "../machine/machine-state.service.ts";
+import { dirname, join } from "node:path";
+import { withTunnel } from "../enrollment/tunnel.ts";
+import { StateRepository } from "../state/state-repository.service.ts";
 import {
   decodeSecretName,
   listSecrets,
@@ -23,11 +25,6 @@ import {
   SecretTransferError,
   storeSecret,
 } from "./secret-store.ts";
-import {
-  type LinuxCredentialBootstrapResult,
-  machineStateBootstrapHost,
-  runLinuxCredentialBootstrap,
-} from "./linux-credential-bootstrap.ts";
 import {
   synchronizeSharedSecrets,
   type SecretSynchronizationResult,
@@ -41,7 +38,6 @@ Commands:
   list            List secret names and origins
   remove <name>   Remove a stored secret
   sync            Pull authorized secrets from the enrolled source
-  bootstrap       Verify the native credential store end to end
 
 Options:
   --json          Emit machine-readable JSON
@@ -52,8 +48,6 @@ values are stored byte for byte, trailing newlines included. At a terminal,
 entry is hidden and the Enter that ends it is not stored. Values hold at most
 ${maximumSecretBytes} bytes of UTF-8 and no NUL bytes.
 Followers must be enrolled with the ${SECRET_SHARE_GROUP} group to receive them.
-Bootstrap stores only disposable probes, removes them, and reports the
-selected credential policy with backup-encryption and persistence evidence.
 `;
 
 export const secretFailureCategory = (error: SecretTransferError): CliFailureCategory => {
@@ -355,7 +349,6 @@ export const readSecretInput = (
 type SecretCliData =
   | SharedSecretSummary
   | SecretSynchronizationResult
-  | LinuxCredentialBootstrapResult
   | { readonly commands: ReadonlyArray<string> }
   | { readonly secrets: ReadonlyArray<SharedSecretSummary> }
   | { readonly name: string; readonly removed: boolean };
@@ -388,6 +381,7 @@ const writeFailure = (
   io.writeStderr(renderCliResult({
     command,
     message: error.message,
+    code: error._tag,
     data: { category: error.category, operation: error.operation },
     exitCode,
   }, json ? "json" : "human"));
@@ -412,7 +406,7 @@ export const writeSecretsHelp = (arguments_: ReadonlyArray<string>, io: CliIo): 
     io,
     arguments_.includes("--json"),
     "secrets.help",
-    { commands: ["set", "list", "remove", "sync", "bootstrap"] },
+    { commands: secretsHelpCommands },
     secretsHelpText,
   );
 
@@ -420,6 +414,7 @@ export const runSecretsCli = (
   arguments_: ReadonlyArray<string>,
   io: CliIo,
   input: SecretInputStream = process.stdin,
+  noInput = false,
 ): Effect.Effect<void, never, MachineState | StateRepository> => {
   const json = arguments_.includes("--json");
   const positional = arguments_.filter((argument) => argument !== "--json");
@@ -435,6 +430,7 @@ export const runSecretsCli = (
       if (rest.length !== 1) return yield* usageError("usage: canonfig secrets set <name>");
       // Reject a bad name before the user pipes or types the value.
       const name = yield* decodeSecretName(rest[0]!);
+      if (noInput && input.isTTY) return yield* usageError("--no-input requires a secret piped on standard input");
       const value = yield* readSecretInput(name, input, io.writeStderr);
       const secret = yield* storeSecret(name, value, "local");
       writeSuccess(
@@ -475,7 +471,34 @@ export const runSecretsCli = (
     }
     if (command === "sync") {
       if (rest.length !== 0) return yield* usageError("usage: canonfig secrets sync");
-      const result = yield* synchronizeSharedSecrets();
+      const repository = yield* StateRepository;
+      const configuration = yield* repository.getFollowerSynchronizationConfiguration().pipe(
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      const stateFile = yield* repository.databaseFile().pipe(
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      const result = configuration === undefined || stateFile === undefined
+        ? yield* synchronizeSharedSecrets()
+        : yield* withTunnel(
+          {
+            stateDirectory: join(dirname(stateFile), "tunnel"),
+            sourceEndpoint: configuration.source.endpoint,
+            tlsFingerprint: configuration.source.tlsFingerprint,
+            sourceFingerprint: configuration.source.signingFingerprint,
+          },
+          (endpoint) => synchronizeSharedSecrets(endpoint),
+        ).pipe(
+          Effect.mapError((error) =>
+            error instanceof SecretTransferError
+              ? error
+              : new SecretTransferError({
+                category: "transport",
+                operation: "open SSH tunnel for secret transfer",
+                message: error.message,
+              })
+          ),
+        );
       const human = result.status === "not-enrolled"
         ? "This machine is not enrolled.\n"
         : result.status === "not-shared"
@@ -484,35 +507,7 @@ export const runSecretsCli = (
       writeSuccess(io, json, commandName, result, human);
       return;
     }
-    if (command === "bootstrap") {
-      if (rest.length !== 0) return yield* usageError("usage: canonfig secrets bootstrap");
-      const machine = yield* MachineState;
-      // The same bus the machine layer resolved, including the
-      // $XDG_RUNTIME_DIR/bus fallback, so bootstrap probes what runs use.
-      const sessionBus = resolveLinuxSessionBus();
-      const host = machineStateBootstrapHost(
-        machine,
-        sessionBus.kind === "missing"
-          ? []
-          : [{ name: "DBUS_SESSION_BUS_ADDRESS", value: sessionBus.address }],
-      );
-      const result = yield* runLinuxCredentialBootstrap(host);
-      const provider = result.provider === "secret-service"
-        ? `Secret Service (${result.secretTool ?? "secret-tool"})`
-        : "local file";
-      const human = [
-        "Credential bootstrap complete.",
-        `Provider: ${provider}`,
-        `Selected policy: ${result.selectedPolicy}`,
-        `Backup encryption: ${result.backupEncryption} (${result.backupEncryptionDetail})`,
-        `Round trips passed: ${result.roundTripsPassed}`,
-        `Restart persistence: ${result.restartPersistence}`,
-        `Logout and reboot persistence: ${result.logoutPersistence} (${result.persistenceDetail})`,
-        "",
-      ].join("\n");
-      writeSuccess(io, json, commandName, result, human);
-      return;
-    }
+
     return yield* usageError(`unknown secrets command: ${command}`);
   });
 

@@ -11,7 +11,6 @@ import { defaultBackupPolicy, LocalBackups, retainedSnapshots, type BackupPolicy
 import { GuiBackupList } from "../../src/gui/contract/backup.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
 
 const roots: string[] = [];
@@ -28,9 +27,9 @@ const fixture = (path = process.env.PATH ?? "") => {
   const statePath = join(folder, "state.sqlite");
   const machine = linuxMachineStateLayer({
     environment: [{ name: "HOME", value: home }, { name: "XDG_CACHE_HOME", value: join(home, ".cache") }, { name: "PATH", value: path }],
-    credentialPolicy: { kind: "local-file", path: join(home, "credentials") },
+    credentialDirectory: join(home, "credentials"),
   });
-  const layer = SynchronizationLive.pipe(Layer.provideMerge(stateRepositoryLayer(statePath)), Layer.provideMerge(machine));
+  const layer = Layer.merge(stateRepositoryLayer(statePath), machine);
   const command = (request: BackupRequest) => backupCommand({ statePath, sourceSigner: Effect.die("Standalone backups do not sign"),
     environment: name => name === "HOME" ? home : undefined }, request).pipe(Effect.provide(layer));
   const run = (request: BackupRequest) => Effect.runPromise(command(request));
@@ -286,6 +285,17 @@ describe("portable backup recovery", () => {
     expect(await machine.run({ action: "status" })).toMatchObject({ local: { disabled: ["daily"] } });
   }, 60_000);
 
+  it("rejects colliding policy names before saving and skips paused scheduled drills", async () => {
+    const machine = fixture();
+    await machine.configure();
+    expect(await machine.fail({ action: "configure", name: "DAILY", policy: machine.policy })).toMatchObject({ code: "BACKUP_INVALID" });
+    expect((await machine.run({ action: "status" })).policies).not.toHaveProperty("DAILY");
+    await machine.run({ action: "disable", name: "daily" });
+    await machine.run({ action: "run", name: "daily" });
+    expect(await machine.fail({ action: "drill", name: "daily", scheduled: true })).toMatchObject({ code: "BACKUP_INVALID", message: expect.stringContaining("paused") });
+    expect(await machine.run({ action: "drill", name: "daily" })).toMatchObject({ verified: true });
+  });
+
   it("records whose copies a restore test checked", async () => {
     const machine = fixture();
     await machine.configure();
@@ -317,7 +327,7 @@ describe("portable backup recovery", () => {
     expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { encrypted: true } });
   }, 60_000);
 
-  it("requires explicit native-store recovery and never falls back to credential files", async () => {
+  it("requires consent and restores to new private storage references", async () => {
     const machine = fixture();
     await machine.run({ action: "password", name: "recovery", value: Redacted.make("synthetic recovery credential") });
     const local = Schema.decodeUnknownSync(LocalBackups)(JSON.parse(readFileSync(join(machine.folder, "backups.json"), "utf8")));
@@ -328,9 +338,15 @@ describe("portable backup recovery", () => {
     const output = join(machine.root, "recovery");
     const credentialsBefore = readdirSync(join(machine.home, "credentials"));
     expect(await machine.fail({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: false } })).toMatchObject({ code: "BACKUP_INVALID" });
-    expect(await machine.fail({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: true } })).toMatchObject({ code: "BACKUP_CREDENTIAL_REQUIRED" });
     expect(existsSync(output)).toBe(false);
     expect(readdirSync(join(machine.home, "credentials"))).toEqual(credentialsBefore);
+    await machine.run({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: true } });
+    const manifest = readFileSync(join(output, ".canonfig", "secrets.json"), "utf8");
+    expect(manifest).not.toContain("synthetic recovery credential");
+    expect(JSON.parse(manifest).secrets[0].reference).not.toBe(local.passwords.recovery);
+    const after = readdirSync(join(machine.home, "credentials"));
+    expect(after).toEqual(expect.arrayContaining(credentialsBefore));
+    expect(after).toHaveLength(credentialsBefore.length + 1);
   }, 60_000);
 
   it("prunes only this owner's snapshots after verified publication", async () => {

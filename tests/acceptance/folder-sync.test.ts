@@ -16,6 +16,7 @@ import type { TargetId } from "../../src/projection/model.ts";
 import { CredentialReference } from "../../src/domain/brand.ts";
 import { cancelFollowerEnrollment } from "../../src/enrollment/follower-client.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
+import { windowsMachineStateLayer } from "../../src/machine/windows.layer.ts";
 
 /**
  * The folder model end to end through the CLI: a Source and its followers
@@ -63,6 +64,7 @@ interface Machine {
   readonly folder: string;
   readonly state: string;
   readonly bin: string;
+  readonly credentialStore: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly run: (arguments_: ReadonlyArray<string>, input?: string) => CliResult;
 }
@@ -83,15 +85,20 @@ const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine
     const name = adapterFor(harness).descriptor.executables[0]!;
     write(join(bin, process.platform === "win32" ? `${name}.exe` : name), "", 0o755);
   }
+  const localAppData = join(home, "AppData", "Local");
+  const xdgDataHome = join(home, ".local", "share");
+  const credentialStore = process.platform === "win32"
+    ? join(localAppData, "canonfig", "credentials")
+    : join(xdgDataHome, "canonfig", "credentials");
   const environment: NodeJS.ProcessEnv = {
     HOME: home,
     USERPROFILE: home,
+    LOCALAPPDATA: localAppData,
     PATH: bin,
     TMPDIR: process.env.TMPDIR ?? tmpdir(),
     XDG_CONFIG_HOME: join(home, ".config"),
-    XDG_DATA_HOME: join(home, ".local", "share"),
+    XDG_DATA_HOME: xdgDataHome,
     XDG_CACHE_HOME: join(home, ".cache"),
-    CANONFIG_LOCAL_CREDENTIAL_ROOT: join(root, "credentials"),
     CANONFIG_LOG: "off",
     NODE_NO_WARNINGS: "1",
   };
@@ -117,7 +124,7 @@ const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine
     return { status: result.status, stdout: result.stdout, stderr, envelope };
   };
   const folder = join(home, ".canonfig");
-  return { home, folder, state: join(folder, "state.sqlite"), bin, environment, run };
+  return { home, folder, state: join(folder, "state.sqlite"), bin, credentialStore, environment, run };
 };
 
 const succeed = (result: CliResult, label: string): CliResult => {
@@ -138,7 +145,6 @@ const authorSource = (folder: string, config: Readonly<Record<string, ConfigValu
       { id: "zeta", event: "after_tool", run: ["hooks/format.sh"] },
       { id: "alpha", event: "before_tool", run: ["hooks/format.sh"] },
     ],
-    local: { allow: ["skills"] },
     ...config,
   }, undefined, 2)}\n`);
   write(join(folder, "AGENTS.md"), "# Source instructions\n\nPrefer small diffs.\n");
@@ -263,7 +269,7 @@ describe("folder sync across a Source and its followers", () => {
     const pending = JSON.parse(String(local.prepare("SELECT configuration_json FROM follower_sync_configuration").get()?.configuration_json));
     local.close();
     expect(pending.lifecycle).toEqual({ _tag: "Finalizing" });
-    const store = String(follower.environment.CANONFIG_LOCAL_CREDENTIAL_ROOT);
+    const store = follower.credentialStore;
     const credentialFiles = readdirSync(store);
     expect(credentialFiles).toHaveLength(1);
     const server = servers[0];
@@ -320,14 +326,23 @@ describe("folder sync across a Source and its followers", () => {
     expect(pending.lifecycle._tag).toBe("Finalizing");
     // Cancel only the Source's prepared half, as restart recovery would do.
     // Transport leaves the locally owned item in place until rollback settles.
+    const machineLayer = process.platform === "win32"
+      ? windowsMachineStateLayer({
+        environment: [
+          { name: "USERPROFILE", value: follower.home },
+          { name: "LOCALAPPDATA", value: String(follower.environment.LOCALAPPDATA) },
+        ],
+        credentialDirectory: follower.credentialStore,
+      })
+      : linuxMachineStateLayer({
+        environment: [{ name: "HOME", value: follower.home }],
+        credentialDirectory: follower.credentialStore,
+      });
     await Effect.runPromise(cancelFollowerEnrollment({
       endpoint: candidate.endpoint,
       tlsFingerprint: pending.source.tlsFingerprint,
       credentialReference: Schema.decodeUnknownSync(CredentialReference)(pending.credentialReference),
-    }).pipe(Effect.provide(linuxMachineStateLayer({
-      environment: [{ name: "HOME", value: follower.home }],
-      credentialPolicy: { kind: "local-file", path: String(follower.environment.CANONFIG_LOCAL_CREDENTIAL_ROOT) },
-    }))));
+    }).pipe(Effect.provide(machineLayer)));
     const repaired = new DatabaseSync(candidate.source.state);
     repaired.exec("DROP TRIGGER interrupt_finalize");
     repaired.close();
@@ -337,7 +352,7 @@ describe("folder sync across a Source and its followers", () => {
     previousServer.kill("SIGTERM");
     await stopped;
     servers.splice(servers.indexOf(previousServer), 1);
-    const store = String(follower.environment.CANONFIG_LOCAL_CREDENTIAL_ROOT);
+    const store = follower.credentialStore;
     const retained = readdirSync(store).sort();
     expect(retained).toHaveLength(2);
     const offline = follower.run(command, envelope);
@@ -511,16 +526,16 @@ describe("folder sync across a Source and its followers", () => {
     expect(read(join(follower.home, ".claude", "CLAUDE.md"))).toBe(projected);
   }, 240_000);
 
-  it("stops with Human Action Required when local/ reuses a published name", async () => {
+  it("automatically shadows a published item when local/ reuses its name", async () => {
     const { source, endpoint } = await startSource();
     const follower = machine("laptop", ["claude-code"]);
     enroll(source, endpoint, follower, "laptop");
     write(join(follower.folder, "local", "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Mine\n---\nMine.\n");
 
-    const collided = follower.run(["sync", "--apply"]);
-    expect(collided.status, collided.stdout + collided.stderr).toBe(3);
-    expect(JSON.stringify(collided.envelope)).toContain("deploy");
-    expect(existsSync(join(follower.home, ".claude"))).toBe(false);
+    const synced = follower.run(["sync", "--apply"]);
+    expect(synced.status, synced.stdout + synced.stderr).toBe(0);
+    expect(JSON.stringify(synced.envelope)).toContain("LOCAL_SHADOWS_PUBLISHED");
+    expect(read(join(follower.home, ".claude", "skills", "deploy", "SKILL.md"))).toContain("Mine.");
     expect(read(join(follower.folder, "local", "skills", "deploy", "SKILL.md"))).toContain("Mine.");
   }, 240_000);
 
@@ -593,14 +608,13 @@ describe("folder sync across a Source and its followers", () => {
 
     // A plan made before the machine took the other role is refused at apply,
     // before any item runs and without touching setup.json.
-    const planAndApprove = (target: Machine, role: string) => {
+    const planForRole = (target: Machine, role: string) => {
       succeed(target.run(["setup", "plan", "--role", role]), `setup plan --role ${role}`);
-      succeed(target.run(["setup", "approve", "--approver", "reviewer@example.test"]), "setup approve");
       return readFileSync(join(target.folder, "setup.json"));
     };
     // A Follower plan, then source init.
     const bench = machine("bench");
-    const followerPlan = planAndApprove(bench, "follower");
+    const followerPlan = planForRole(bench, "follower");
     succeed(bench.run(["source", "init"]), "bench source init");
     const benchApply = bench.run(["setup", "apply"]);
     expect(benchApply.status, benchApply.stdout + benchApply.stderr).toBe(2);
@@ -608,7 +622,7 @@ describe("folder sync across a Source and its followers", () => {
     expect(readFileSync(join(bench.folder, "setup.json"))).toEqual(followerPlan);
     // A Source plan, then follower enroll.
     const studio = machine("studio");
-    const sourcePlan = planAndApprove(studio, "source");
+    const sourcePlan = planForRole(studio, "source");
     enroll(source, endpoint, studio, "studio");
     const studioApply = studio.run(["setup", "apply"]);
     expect(studioApply.status, studioApply.stdout + studioApply.stderr).toBe(2);

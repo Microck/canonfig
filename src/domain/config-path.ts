@@ -5,6 +5,7 @@
  * backslash sequence is rejected, so a path always has exactly one reading.
  */
 const reservedSegments = new Set(["__proto__", "constructor", "prototype"]);
+export const isReservedConfigSegment = (key: string): boolean => reservedSegments.has(key);
 
 type ParsedConfigPath =
   | { readonly segments: ReadonlyArray<string>; readonly issue?: undefined }
@@ -36,7 +37,7 @@ const parseConfigPath = (path: string): ParsedConfigPath => {
   }
   segments.push(segment);
   if (segments.some((entry) => entry.length === 0)) return { issue: "config path contains an empty segment" };
-  if (segments.some((entry) => reservedSegments.has(entry))) {
+  if (segments.some(isReservedConfigSegment)) {
     return { issue: "config path contains a reserved prototype segment" };
   }
   return { segments };

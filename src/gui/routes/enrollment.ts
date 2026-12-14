@@ -1,22 +1,20 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Effect, Schema } from "effect";
-import { FollowerCommands } from "../../cli/follower-commands.ts";
-import { SetupCommands } from "../../cli/setup-commands.ts";
-import { CliCommandFailure, SourceCommands, type CliPayload } from "../../cli/source-commands.ts";
+import { CliCommandFailure, type CliPayload } from "../../cli/source-commands.ts";
 import { readInvitationEnvelope } from "../../enrollment/invitation-envelope.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
 import {
   GuiEnrollInput, GuiEnrollmentTunnelInput, GuiInvitationInput, GuiInviteInput,
-  GuiRevokeInput, GuiSetupApplyInput, GuiSetupApproveInput, GuiSetupPlanInput,
+  GuiRevokeInput, GuiSetupApplyInput, GuiSetupPlanInput,
   GuiSetupStatus, GuiSourceLook, type GuiMachines,
 } from "../contract/enrollment.ts";
-import { GuiOperations } from "../operations.ts";
-import { GuiQueries } from "../queries.ts";
-import { commandFailure, mutationRoute, queryRoute } from "../routing.ts";
+import { commandFailure, mutationRoute, queryRoute, type GuiRouteDependencies } from "../routing.ts";
 import { fetchSourceLook } from "../../enrollment/follower-client.ts";
 import { readSourceLook, writeSourceLook } from "../../enrollment/source-look.ts";
+import { readMachineHealth } from "../../enrollment/fleet-update.ts";
+import { withTunnel } from "../../enrollment/tunnel.ts";
 import { MachineState } from "../../machine/machine-state.service.ts";
 
 const json = (value: CliPayload | GuiMachines) => Schema.decodeUnknownEffect(Schema.Json)(value).pipe(
@@ -39,13 +37,8 @@ const decodeEnvelope = (envelope: string) => withInvitationFile((path) =>
   ),
 );
 
-export const enrollmentRoutes = Effect.gen(function*() {
-  const source = yield* SourceCommands;
-  const follower = yield* FollowerCommands;
-  const setup = yield* SetupCommands;
+export const enrollmentRoutes = ({ source, follower, setup, queries, operations }: GuiRouteDependencies) => Effect.gen(function*() {
   const repository = yield* StateRepository;
-  const queries = yield* GuiQueries;
-  const operations = yield* GuiOperations;
   const machine = yield* MachineState;
   const requireRole = (roles: ReadonlyArray<string>) => queries.session().pipe(Effect.flatMap((session) =>
     roles.includes(session.role) ? Effect.void : Effect.fail(new CliCommandFailure({
@@ -69,7 +62,15 @@ export const enrollmentRoutes = Effect.gen(function*() {
       yield* requireRole(["source"]);
       const followers = yield* repository.listEnrollmentFollowers().pipe(Effect.mapError(commandFailure));
       const invitations = yield* repository.listEnrollmentInvitations().pipe(Effect.mapError(commandFailure));
-      return yield* json({ followers, invitations });
+      const state = yield* repository.databaseFile().pipe(Effect.mapError(commandFailure));
+      const health = yield* Effect.try({
+        try: () => readMachineHealth(state).machines,
+        catch: (cause) => new CliCommandFailure({ category: "internal", message: `Machine health could not be read: ${String(cause)}` }),
+      });
+      const now = Date.now();
+      return yield* json({ followers, invitations: invitations.map((invitation) => ({
+        ...invitation, remainingMilliseconds: Math.max(0, Date.parse(invitation.expiresAt) - now),
+      })), health });
     })),
     queryRoute("/api/enrollment", enrollment),
     mutationRoute("POST", "/api/invitations", GuiInviteInput, (input) => Effect.gen(function*() {
@@ -98,7 +99,7 @@ export const enrollmentRoutes = Effect.gen(function*() {
       yield* requireRole(["unconfigured", "follower"]);
       yield* decodeEnvelope(input.envelope);
       return yield* operations.start(withInvitationFile((path) => io(() => writeFile(path, input.envelope, { mode: 0o600 })).pipe(
-        Effect.andThen(follower.startTunnel({ invitationPath: path, sshHost: input.sshHost, sshUser: input.sshUser, sshPort: input.sshPort, sshHostKeyPath: input.sshHostKeyPath, localHost: "127.0.0.1", localPort: input.localPort, sshArguments: [], timeoutMilliseconds: 10_000 })),
+        Effect.andThen(follower.configureTunnel({ invitationPath: path, sshHost: input.sshHost, sshUser: input.sshUser, sshPort: input.sshPort, sshHostKeyPath: input.sshHostKeyPath, sshArguments: [], timeoutMilliseconds: input.timeoutMilliseconds })),
         Effect.flatMap(json),
       )), () => Effect.succeed(null));
     }), 202),
@@ -109,11 +110,21 @@ export const enrollmentRoutes = Effect.gen(function*() {
       if (session.role !== "follower") return { look: null };
       const configuration = yield* repository.getFollowerSynchronizationConfiguration().pipe(Effect.mapError(commandFailure));
       if (configuration === undefined) return { look: null };
-      const look = yield* fetchSourceLook({
-        endpoint: configuration.source.endpoint,
-        tlsFingerprint: configuration.source.tlsFingerprint,
-        credentialReference: configuration.credentialReference,
-      }).pipe(Effect.provideService(MachineState, machine), Effect.orElseSucceed(() => undefined));
+      const stateFile = yield* repository.databaseFile().pipe(Effect.mapError(commandFailure));
+      const look = yield* withTunnel(
+        {
+          stateDirectory: join(dirname(stateFile), "tunnel"),
+          sourceEndpoint: configuration.source.endpoint,
+          tlsFingerprint: configuration.source.tlsFingerprint,
+          sourceFingerprint: configuration.source.signingFingerprint,
+        },
+        (endpoint) =>
+          fetchSourceLook({
+            endpoint,
+            tlsFingerprint: configuration.source.tlsFingerprint,
+            credentialReference: configuration.credentialReference,
+          }).pipe(Effect.provideService(MachineState, machine)),
+      ).pipe(Effect.orElseSucceed(() => undefined));
       return { look: look ?? null };
     })),
     mutationRoute("PUT", "/api/source-look", GuiSourceLook, (input) => Effect.gen(function*() {
@@ -126,7 +137,6 @@ export const enrollmentRoutes = Effect.gen(function*() {
     })),
     queryRoute("/api/setup", () => setupStatus().pipe(Effect.flatMap(json))),
     mutationRoute("POST", "/api/setup/plan", GuiSetupPlanInput, (input) => setup.plan(input).pipe(Effect.flatMap(json))),
-    mutationRoute("POST", "/api/setup/approve", GuiSetupApproveInput, (input) => setup.approve(input).pipe(Effect.flatMap(json))),
     mutationRoute("POST", "/api/setup/apply", GuiSetupApplyInput, (input) => operations.start(
       setup.apply(input).pipe(Effect.flatMap(json)),
       () => setupStatus().pipe(Effect.flatMap((status) => json(status.planDigest === input.planDigest ? status : null))),

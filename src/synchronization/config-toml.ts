@@ -505,10 +505,14 @@ export const removeTomlValue = (text: string, path: ReadonlyArray<string>, targe
     if (!isConfigObject(configValueAt(document, path.slice(0, depth)))) return text;
   }
   let next = deleteSubtree(text, path, target);
+  let remaining: ConfigObject | undefined;
   for (let depth = path.length - 1; depth > 0; depth -= 1) {
-    const ancestor = configValueAt(readTomlDocument(next), path.slice(0, depth));
+    remaining ??= readTomlDocument(next);
+    const ancestor = configValueAt(remaining, path.slice(0, depth));
+    if (ancestor === undefined) continue;
     if (!isConfigObject(ancestor) || Object.keys(ancestor).length > 0) break;
     next = deleteSubtree(next, path.slice(0, depth), target);
+    remaining = undefined;
   }
   return next;
 };

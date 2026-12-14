@@ -3,9 +3,9 @@ import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { X509Certificate } from "node:crypto";
 import { request as httpsRequest } from "node:https";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { connect as tlsConnect } from "node:tls";
 
@@ -17,6 +17,7 @@ import {
   FollowerId,
   GroupName,
 } from "../../src/domain/brand.ts";
+import { SourceCredentialMismatchError } from "../../src/domain/identity.ts";
 import {
   DuplicateFollowerIdentityError,
   EnrollmentConfigurationError,
@@ -26,12 +27,10 @@ import {
   InvitationReplayError,
   InvalidFollowerCredentialError,
   RevokedFollowerCredentialError,
-  SourceCredentialMismatchError,
   type EnrollmentError,
 } from "../../src/enrollment/enrollment.errors.ts";
 import { CredentialStorageError } from "../../src/machine/machine-state.errors.ts";
-import { EnrollmentLive } from "../../src/enrollment/enrollment.layer.ts";
-import { Enrollment } from "../../src/enrollment/enrollment.service.ts";
+import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
 import {
   authenticateFollower,
   cancelFollowerEnrollment,
@@ -83,7 +82,7 @@ interface Fixture {
 
 interface SourceRuntime {
   readonly runPromise: <Value, Failure>(
-    effect: Effect.Effect<Value, Failure, Enrollment | MachineState>,
+    effect: Effect.Effect<Value, Failure, MachineState | StateRepository>,
   ) => Promise<Value>;
   readonly dispose: () => Promise<void>;
 }
@@ -94,20 +93,14 @@ const machineLayer = (root: string) =>
       { name: "HOME", value: join(root, "home") },
       { name: "PATH", value: join(root, "bin") },
     ],
-    credentialPolicy: {
-      kind: "local-file",
-      path: join(root, "credentials"),
-    },
+    credentialDirectory: join(root, "credentials"),
   });
 
 const sourceApplicationLayer = (
   database: string,
   machine: ReturnType<typeof linuxMachineStateLayer>,
 ) =>
-  EnrollmentLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(database)),
-    Layer.provideMerge(machine),
-  );
+  Layer.merge(stateRepositoryLayer(database), machine);
 
 const fixture = (): Fixture => {
   const root = mkdtempSync(join(tmpdir(), "canonfig-enrollment-"));
@@ -130,7 +123,7 @@ const fixture = (): Fixture => {
 
 const runSource = <Value, Failure>(
   setup: Fixture,
-  effect: Effect.Effect<Value, Failure, Enrollment | MachineState>,
+  effect: Effect.Effect<Value, Failure, MachineState | StateRepository>,
 ): Promise<Value> => setup.sourceRuntime.runPromise(effect);
 
 const runFollower = <Value, Failure>(
@@ -141,13 +134,14 @@ const runFollower = <Value, Failure>(
 const start = async (
   setup: Fixture,
   hostname = "127.0.0.1",
+  hold?: () => () => void,
 ): Promise<SourceServerHandle> => {
   const server = await runSource(
     setup,
     Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.initializeSource();
-      return yield* startSourceServer({ hostname });
+      return yield* startSourceServer({ hostname, hold });
     }),
   );
   openServers.push(server);
@@ -163,7 +157,7 @@ const invitation = (
   runSource(
     setup,
     Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       return yield* enrollment.createInvitation({
         endpoint: server.endpoint,
         expiresInMilliseconds,
@@ -238,14 +232,14 @@ describe("loopback HTTPS enrollment", () => {
 
   it("allows concurrent Source initialization to publish only one immutable identity", async () => {
     const setup = fixture();
-    const attempts = await runSource(setup, Effect.flatMap(Enrollment, (enrollment) =>
+    const attempts = await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) =>
       Effect.all([
         Effect.result(enrollment.initializeSource()),
         Effect.result(enrollment.initializeSource()),
       ], { concurrency: 2 })));
     const winners = attempts.flatMap((attempt) => attempt._tag === "Success" ? [attempt.success] : []);
     expect(winners.length).toBeGreaterThanOrEqual(1);
-    const stored = await runSource(setup, Effect.flatMap(Enrollment, (enrollment) => enrollment.source()));
+    const stored = await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.source()));
     expect(winners.every((winner) => winner.source.publicKeyFingerprint === stored.source.publicKeyFingerprint)).toBe(true);
     expect(readdirSync(join(setup.root, "source", "credentials"))).toHaveLength(3);
   });
@@ -255,7 +249,7 @@ describe("loopback HTTPS enrollment", () => {
     const valid = await runSource(
       setup,
       Effect.gen(function*() {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         yield* enrollment.initializeSource();
         return yield* startSourceServer({ hostname: "LOCALHOST" });
       }),
@@ -274,7 +268,7 @@ describe("loopback HTTPS enrollment", () => {
       const invalid = await runSource(
         setup,
         Effect.gen(function*() {
-          const enrollment = yield* Enrollment;
+          const enrollment = yield* makeEnrollment();
           yield* enrollment.initializeSource();
           return yield* startSourceServer({ hostname }).pipe(Effect.flip);
         }),
@@ -322,21 +316,20 @@ describe("loopback HTTPS enrollment", () => {
     const otherRuntime = ManagedRuntime.make(sourceApplicationLayer(setup.sourceDatabase, setup.sourceMachine));
     sourceRuntimes.push(otherRuntime);
     if (operation === "inspect") {
-      await otherRuntime.runPromise(Effect.flatMap(Enrollment, (enrollment) => enrollment.source()));
+      await otherRuntime.runPromise(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.source()));
     } else if (operation === "separate process") {
       const moduleUrl = (file: string) => JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "../../src", file)).href);
       const code = `import { Effect, Layer, ManagedRuntime } from "effect";
-        import { EnrollmentLive } from ${moduleUrl("enrollment/enrollment.layer.ts")};
-        import { Enrollment } from ${moduleUrl("enrollment/enrollment.service.ts")};
+        import { makeEnrollment } from ${moduleUrl("enrollment/enrollment.ts")};
         import { stateRepositoryLayer } from ${moduleUrl("state/state-repository.layer.ts")};
         import { linuxMachineStateLayer } from ${moduleUrl("machine/linux.layer.ts")};
         const machine = linuxMachineStateLayer({ environment: [
           {name:"HOME",value:${JSON.stringify(join(setup.root, "source", "home"))}},
           {name:"PATH",value:${JSON.stringify(join(setup.root, "source", "bin"))}}
-        ], credentialPolicy:{kind:"local-file",path:${JSON.stringify(join(setup.root, "source", "credentials"))}} });
-        const runtime = ManagedRuntime.make(EnrollmentLive.pipe(
-          Layer.provideMerge(stateRepositoryLayer(${JSON.stringify(setup.sourceDatabase)})), Layer.provideMerge(machine)));
-        try { await runtime.runPromise(Effect.flatMap(Enrollment, service => service.source())); }
+        ], credentialDirectory:${JSON.stringify(join(setup.root, "source", "credentials"))} });
+        const runtime = ManagedRuntime.make(Layer.merge(
+          stateRepositoryLayer(${JSON.stringify(setup.sourceDatabase)}), machine));
+        try { await runtime.runPromise(Effect.flatMap(makeEnrollment(), service => service.source())); }
         finally { await runtime.dispose(); }`;
       const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", code], {
         cwd: resolve(import.meta.dirname, "../.."), encoding: "utf8", timeout: 30000,
@@ -388,14 +381,14 @@ describe("loopback HTTPS enrollment", () => {
     const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
     const started = new Promise<void>((resolveStarted) => { entered = resolveStarted; });
     const server = await runSource(setup, Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.initializeSource();
       const delayed = { ...enrollment, enrollFollower: (input: Parameters<typeof enrollment.enrollFollower>[0]) => Effect.gen(function*() {
         entered();
         yield* Effect.promise(() => gate);
         return yield* enrollment.enrollFollower(input);
       }) };
-      return yield* startSourceServer().pipe(Effect.provideService(Enrollment, delayed));
+      return yield* startSourceServer({}, delayed);
     }));
     openServers.push(server);
     const pending = runFollower(setup, enrollFollower({ invitation: await invitation(setup, server), followerName: "Slow credential store", finalize: false })).then(() => "completed" as const, () => "disconnected" as const);
@@ -429,7 +422,7 @@ describe("loopback HTTPS enrollment", () => {
     const first = fixture();
     const occupied = await start(first);
     const setup = fixture();
-    await runSource(setup, Effect.flatMap(Enrollment, (enrollment) => enrollment.initializeSource()));
+    await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.initializeSource()));
     const failed = await runSource(setup, Effect.result(startSourceServer({ port: Number(new URL(occupied.endpoint).port) })));
     expect(failed._tag).toBe("Failure");
     const server = await start(setup);
@@ -460,7 +453,7 @@ describe("loopback HTTPS enrollment", () => {
     );
     const beforeRestart = await runSource(
       setup,
-      Effect.flip(Effect.flatMap(Enrollment, (enrollment) =>
+      Effect.flip(Effect.flatMap(makeEnrollment(), (enrollment) =>
         enrollment.authenticate(Redacted.value(preparedCredential))
       )),
     );
@@ -479,7 +472,7 @@ describe("loopback HTTPS enrollment", () => {
     const restartedServer = await runSource(
       restartedSetup,
       Effect.gen(function*() {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         yield* enrollment.initializeSource();
         return yield* startSourceServer({ port });
       }),
@@ -546,7 +539,7 @@ describe("loopback HTTPS enrollment", () => {
       invitation: duplicateGrant, followerName: "Primary Host",
     }).pipe(Effect.provide(setup.followerMachine)));
     expect(duplicate).toBeInstanceOf(DuplicateFollowerIdentityError);
-    const authenticated = await runSource(setup, Effect.flatMap(Enrollment, (enrollment) =>
+    const authenticated = await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) =>
       enrollment.authenticate(Redacted.value(primaryCredential))));
     expect(authenticated.follower).toEqual(primary.follower);
     // Rejection does not spend the invitation; a distinct name can use it.
@@ -607,7 +600,7 @@ describe("loopback HTTPS enrollment", () => {
           invitation: grant, followerName: "Cleanup Retry", finalize: false,
         }).pipe(Effect.result))
         : operation === "revoke"
-        ? await runSource(setup, Effect.flatMap(Enrollment, (enrollment) =>
+        ? await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) =>
           enrollment.revokeFollower(prepared.follower.id)).pipe(Effect.result))
         : await runSource(setup, startSourceServer({ hostname: "127.0.0.1" }).pipe(Effect.result));
       expect(failed._tag).toBe("Failure");
@@ -674,7 +667,7 @@ describe("loopback HTTPS enrollment", () => {
 
     await runSource(
       setup,
-      Effect.flatMap(Enrollment, (enrollment) => enrollment.revokeFollower(enrolled.follower.id)),
+      Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.revokeFollower(enrolled.follower.id)),
     );
     expect(readdirSync(sourceCredentials)).toHaveLength(3);
   });
@@ -693,7 +686,7 @@ describe("loopback HTTPS enrollment", () => {
         { name: "HOME", value: join(setup.root, "home") },
         { name: "PATH", value: join(setup.root, "bin") },
       ],
-      credentialPolicy: { kind: "secure-store" },
+      credentialAvailable: false,
     });
     const refused = await Effect.runPromise(Effect.flip(
       enrollFollower({ invitation: grant, followerName: "No Store Host" }).pipe(
@@ -718,7 +711,7 @@ describe("loopback HTTPS enrollment", () => {
         { name: "HOME", value: join(setup.root, "source-no-store-home") },
         { name: "PATH", value: join(setup.root, "bin") },
       ],
-      credentialPolicy: { kind: "secure-store" },
+      credentialAvailable: false,
     });
     const runtime = ManagedRuntime.make(
       sourceApplicationLayer(
@@ -729,7 +722,7 @@ describe("loopback HTTPS enrollment", () => {
     sourceRuntimes.push(runtime);
 
     const refused = await runtime.runPromise(Effect.flip(
-      Effect.flatMap(Enrollment, (enrollment) => enrollment.initializeSource()),
+      Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.initializeSource()),
     ));
 
     expect(refused).toBeInstanceOf(CredentialStorageError);
@@ -793,7 +786,7 @@ describe("loopback HTTPS enrollment", () => {
     await runSource(
       setup,
       Effect.gen(function*() {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         yield* enrollment.updateFollowerGroups(enrolled.follower.id, updatedGroups);
       }),
     );
@@ -810,7 +803,7 @@ describe("loopback HTTPS enrollment", () => {
     await runSource(
       setup,
       Effect.gen(function*() {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         yield* enrollment.revokeFollower(enrolled.follower.id);
       }),
     );
@@ -826,7 +819,7 @@ describe("loopback HTTPS enrollment", () => {
     const follower = await runSource(
       setup,
       Effect.gen(function*() {
-        const enrollment = yield* Enrollment;
+        const enrollment = yield* makeEnrollment();
         return yield* enrollment.getFollower(decode(FollowerId)(enrolled.follower.id));
       }),
     );
@@ -852,7 +845,7 @@ describe("loopback HTTPS enrollment", () => {
     );
     await runSource(
       setup,
-      Effect.flatMap(Enrollment, (enrollment) =>
+      Effect.flatMap(makeEnrollment(), (enrollment) =>
         enrollment.revokeFollower(first.follower.id)
       ),
     );
@@ -879,14 +872,14 @@ describe("loopback HTTPS enrollment", () => {
 
     const oldCredentialError = await runSource(
       setup,
-      Effect.flip(Effect.flatMap(Enrollment, (enrollment) =>
+      Effect.flip(Effect.flatMap(makeEnrollment(), (enrollment) =>
         enrollment.authenticate(Redacted.value(firstCredential))
       )),
     );
     expect(oldCredentialError).toBeInstanceOf(InvalidFollowerCredentialError);
     const authenticated = await runSource(
       setup,
-      Effect.flatMap(Enrollment, (enrollment) =>
+      Effect.flatMap(makeEnrollment(), (enrollment) =>
         enrollment.authenticate(Redacted.value(secondCredential))
       ),
     );
@@ -1013,8 +1006,9 @@ describe("loopback HTTPS enrollment", () => {
 
 describe("Source credentials shared by one OS account", () => {
   interface StateDirectory {
+    readonly path: string;
     readonly run: <Value, Failure>(
-      effect: Effect.Effect<Value, Failure, Enrollment | MachineState | StateRepository>,
+      effect: Effect.Effect<Value, Failure, MachineState | StateRepository>,
     ) => Promise<Value>;
   }
 
@@ -1025,13 +1019,13 @@ describe("Source credentials shared by one OS account", () => {
     temporaryDirectories.push(root);
     const machine = machineLayer(join(root, "account"));
     const stateDirectory = (name: string): StateDirectory => {
-      const runtime = ManagedRuntime.make(
-        sourceApplicationLayer(join(root, `${name}.sqlite`), machine),
-      );
+      const path = join(root, name, ".canonfig", "state.sqlite");
+      mkdirSync(dirname(path), { recursive: true });
+      const runtime = ManagedRuntime.make(sourceApplicationLayer(path, machine));
       sourceRuntimes.push(runtime);
-      return { run: (effect) => runtime.runPromise(effect) };
+      return { path, run: (effect) => runtime.runPromise(effect) };
     };
-    return { stateDirectory };
+    return { root, stateDirectory, credentialDirectory: join(root, "account", "credentials") };
   };
 
   const legacyNames = {
@@ -1044,33 +1038,40 @@ describe("Source credentials shared by one OS account", () => {
   // account-global names and a state record with no credential namespace.
   const writeLegacySource = (
     directory: StateDirectory,
-    secretsOf: SourceCredentials,
-    recordOf: SourceCredentials,
-  ) =>
-    directory.run(Effect.gen(function*() {
+    original: SourceCredentials,
+  ) => {
+    return directory.run(Effect.gen(function*() {
       const machine = yield* MachineState;
       const repository = yield* StateRepository;
       const store = (name: string, value: Redacted.Redacted<string>) =>
         machine.storeCredential({ name, value });
       const references = {
-        signingKeyReference: yield* store(legacyNames.signingKeyReference, secretsOf.signingPrivateKey),
-        tlsKeyReference: yield* store(legacyNames.tlsKeyReference, secretsOf.tlsPrivateKey),
+        signingKeyReference: yield* store(legacyNames.signingKeyReference, original.signingPrivateKey),
+        tlsKeyReference: yield* store(legacyNames.tlsKeyReference, original.tlsPrivateKey),
         tlsCertificateReference: yield* store(
           legacyNames.tlsCertificateReference,
-          secretsOf.tlsCertificate,
+          original.tlsCertificate,
         ),
       };
       yield* repository.saveEnrollmentSource({
-        identity: recordOf.material.source,
+        identity: original.material.source,
         ...references,
-        tlsFingerprint: recordOf.material.tlsFingerprint,
+        tlsFingerprint: original.material.tlsFingerprint,
+        credentialNamespace: "a".repeat(32),
       });
+      const database = new DatabaseSync(directory.path);
+      try {
+        database.prepare("UPDATE enrollment_source SET credential_namespace = NULL").run();
+      } finally {
+        database.close();
+      }
       return references;
     }));
+  };
 
   const credentialsOf = (directory: StateDirectory) =>
     directory.run(Effect.gen(function*() {
-      const enrollment = yield* Enrollment;
+      const enrollment = yield* makeEnrollment();
       yield* enrollment.initializeSource();
       return yield* enrollment.sourceCredentials();
     }));
@@ -1110,45 +1111,126 @@ describe("Source credentials shared by one OS account", () => {
     expect(served).toBe(first.material.tlsFingerprint);
   });
 
-  it("migrates legacy account-global items only when they match the recorded fingerprints", async () => {
+  it("refuses legacy Source state without copying or deleting native credentials", async () => {
     const account = accountStore();
     const original = await credentialsOf(account.stateDirectory("original"));
     const legacy = account.stateDirectory("legacy");
-    const legacyReferences = await writeLegacySource(legacy, original, original);
+    const references = await writeLegacySource(legacy, original);
+    const itemsBefore = readdirSync(account.credentialDirectory).sort();
 
-    const migrated = await legacy.run(Effect.flatMap(Enrollment, (enrollment) =>
-      enrollment.sourceCredentials()
-    ));
-    expect(migrated.material.source).toEqual(original.material.source);
-    expect(migrated.material.signingKeyReference).not.toBe(legacyReferences.signingKeyReference);
-    const record = await legacy.run(Effect.flatMap(StateRepository, (repository) =>
-      repository.getEnrollmentSource()
-    ));
-    expect(record?.credentialNamespace).toMatch(/^[0-9a-f]{32}$/u);
-    expect(record?.tlsCertificateReference).toBe(migrated.material.tlsCertificateReference);
-    expect(Redacted.value(migrated.tlsCertificate)).toBe(Redacted.value(original.tlsCertificate));
-  });
-
-  it("refuses legacy items another Source overwrote and leaves the state as it was", async () => {
-    const account = accountStore();
-    const victim = await credentialsOf(account.stateDirectory("victim"));
-    const intruder = await credentialsOf(account.stateDirectory("intruder"));
-    const legacy = account.stateDirectory("legacy");
-    // The record says "victim", but the account-global items now hold the
-    // intruder's keys, as an earlier release's second `source init` left them.
-    await writeLegacySource(legacy, intruder, victim);
-
-    const refused = await legacy.run(Effect.flip(Effect.flatMap(Enrollment, (enrollment) =>
+    const refused = await legacy.run(Effect.flip(Effect.flatMap(makeEnrollment(), (enrollment) =>
       enrollment.sourceCredentials()
     )));
     expect(refused).toBeInstanceOf(SourceCredentialMismatchError);
-    expect(refused.message).toContain(String(victim.material.source.publicKeyFingerprint));
+    expect(refused.message).toContain("predates namespaced credentials");
+    expect(refused.message).toContain("canonfig source init");
     expect(describeRuntimeError(refused).category).toBe("conflict-or-drift");
-    const record = await legacy.run(Effect.flatMap(StateRepository, (repository) =>
-      repository.getEnrollmentSource()
+    expect(await legacy.run(Effect.flip(startSourceServer()))).toBeInstanceOf(SourceCredentialMismatchError);
+    expect(readdirSync(account.credentialDirectory).sort()).toEqual(itemsBefore);
+
+    const database = new DatabaseSync(legacy.path, { readOnly: true });
+    try {
+      expect(database.prepare("SELECT signing_key_reference, credential_namespace FROM enrollment_source").get())
+        .toMatchObject({ signing_key_reference: references.signingKeyReference, credential_namespace: null });
+    } finally {
+      database.close();
+    }
+    const preserved = await legacy.run(Effect.flatMap(MachineState, (machine) =>
+      machine.loadCredential({ reference: references.tlsCertificateReference })
     ));
-    expect(record?.credentialNamespace).toBeUndefined();
-    const serve = await legacy.run(Effect.flip(startSourceServer()));
-    expect(serve).toBeInstanceOf(SourceCredentialMismatchError);
+    expect(Redacted.value(preserved)).toBe(Redacted.value(original.tlsCertificate));
+  });
+
+  it.runIf(process.platform === "linux")(
+    "reports legacy Source recovery in setup and service status before calling the credential store",
+    async () => {
+      const account = accountStore();
+      const original = await credentialsOf(account.stateDirectory("original"));
+      const legacy = account.stateDirectory("legacy");
+      await writeLegacySource(legacy, original);
+
+      const home = join(account.root, "legacy");
+      const bin = join(home, "bin");
+      const credentialCall = join(home, "credential-call");
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(
+        join(bin, "secret-tool"),
+        `#!${process.execPath}\nrequire("node:fs").writeFileSync(${JSON.stringify(credentialCall)}, process.argv[2]);\nprocess.exit(1);\n`,
+        { mode: 0o755 },
+      );
+      const invoke = (...args: ReadonlyArray<string>) => {
+        const result = spawnSync(process.execPath, [
+          "--import", "tsx", resolve(import.meta.dirname, "../../src/runtime/main.ts"), "--json", ...args,
+        ], {
+          encoding: "utf8",
+          timeout: 15_000,
+          env: {
+            HOME: home,
+            PATH: bin,
+            DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent/canonfig-test-bus",
+            CANONFIG_LOG_FILE: join(home, "command.log"),
+            CANONFIG_SYSTEMCTL: join(bin, "systemctl"),
+            CANONFIG_TAILSCALE_EXECUTABLE: join(bin, "tailscale"),
+          },
+        });
+        expect(result.status, result.stdout + result.stderr).toBeGreaterThan(0);
+        return JSON.parse(result.stdout || result.stderr);
+      };
+      const setup = invoke("setup", "plan", "--role", "source");
+      expect(setup.message).toContain("predates namespaced credentials");
+      expect(setup.message).toContain("canonfig source init");
+      expect(existsSync(credentialCall)).toBe(false);
+
+      writeFileSync(join(home, ".canonfig", "source-service.json"), JSON.stringify({
+        version: 2,
+        registration: {
+          _tag: "Removing",
+          operationId: "interrupted-removal",
+          requested: { hostname: "127.0.0.1", port: 23456 },
+        },
+      }));
+      const service = invoke("source", "service", "status");
+      expect(service.message).toContain("predates namespaced credentials");
+      expect(service.exitCode).toBe(exitCodeForFailure("conflict-or-drift"));
+      expect(service.message).toContain("canonfig source init");
+      expect(service.data).toMatchObject({
+        state: "not-installed",
+        manager: { installed: false },
+        serving: false,
+        endpoint: "https://127.0.0.1:23456",
+        detail: expect.stringContaining("removing (interrupted-removal)"),
+      });
+      expect(service.data.detail).toContain("inspect the native service and retry that operation");
+
+      const unit = join(home, ".config", "systemd", "user", "canonfig-source.service");
+      mkdirSync(dirname(unit), { recursive: true });
+      writeFileSync(unit, "[Service]\nExecStart=/unused\n");
+      writeFileSync(join(bin, "systemctl"), "#!/bin/sh\necho 'Failed to connect to bus: No medium found' >&2\nexit 1\n", {
+        mode: 0o755,
+      });
+      const unavailable = invoke("source", "service", "status");
+      expect(unavailable.exitCode).toBe(exitCodeForFailure("conflict-or-drift"));
+      expect(unavailable.message).toContain("canonfig source init");
+      expect(unavailable.message).toContain("no user session bus");
+      expect(existsSync(credentialCall)).toBe(false);
+    },
+  );
+
+  it("refuses when a namespaced Source's signing key does not match the recorded identity", async () => {
+    const account = accountStore();
+    const firstDirectory = account.stateDirectory("first");
+    const first = await credentialsOf(firstDirectory);
+    const second = await credentialsOf(account.stateDirectory("second"));
+    const database = new DatabaseSync(firstDirectory.path);
+    try {
+      database.prepare("UPDATE enrollment_source SET signing_key_reference = ?").run(second.material.signingKeyReference);
+    } finally {
+      database.close();
+    }
+    const refused = await firstDirectory.run(Effect.flip(Effect.flatMap(makeEnrollment(), (enrollment) =>
+      enrollment.sourceCredentials()
+    )));
+    expect(refused).toBeInstanceOf(SourceCredentialMismatchError);
+    expect(refused.message).toContain(String(first.material.source.publicKeyFingerprint));
   });
 });

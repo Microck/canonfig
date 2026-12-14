@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "./shadcn.css";
+@plugin "./lib/tailwind-motion.ts";
 
 /*
  * UI text: Manrope (Mikhail Sharanda, OFL), a variable font on the weight axis,
@@ -48,6 +49,10 @@
 
 @custom-variant dark (&:is(.dark *));
 
+@utility settings-group {
+  @apply grid gap-0 divide-y divide-border/70 overflow-hidden rounded-xl bg-raised/40;
+}
+
 @theme inline {
   --font-sans: "Manrope", -apple-system, system-ui, sans-serif;
   --font-mono: "Ioskeley Mono", ui-monospace, monospace;
@@ -77,12 +82,7 @@
   --text-2xl: 28px;
   --text-2xl--line-height: 1.2;
 
-  /*
-   * The one easing curve for motion that clarifies a change: ~150ms state
-   * changes, ~200ms popovers and tooltips, ~300ms overlays. Everything else
-   * is instant.
-   */
-  --ease-snap: cubic-bezier(0.175, 0.885, 0.32, 1.1);
+  --ease-snap: var(--canonfig-snap-easing);
 
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -213,6 +213,34 @@
   --dither-color-red: #ef6b6b;
   --dither-color-grey: #4d6460;
   --dither-color-gold: #f1c332;
+  --dither-track-dot: #263a3b;
+  /* StateBand midtones from the approved design: darker than the full accents so the bright crest reads. */
+  --dither-ok-mid: #5e9460;
+  --dither-warn-mid: #c79c24;
+  --dither-act-mid: #d97e42;
+  --dither-bad-mid: #cf5454;
+  /* StateBand while running (publish or sync), in any tone: the approved mint wavefront. */
+  --dither-running-dim: #1a3526;
+  --dither-running-mid: #6ca86c;
+  --dither-running-bright: #ccf5c6;
+  --dither-ok-dim: #193023;
+  --dither-ok-bright: #a9dca7;
+  --dither-warn-dim: #3c3012;
+  --dither-warn-bright: #f6d667;
+  --dither-act-dim: #472614;
+  --dither-act-bright: #ffc699;
+  --dither-bad-dim: #45181b;
+  --dither-bad-bright: #ff9e9e;
+  --dither-muted-dim: #1d2e2d;
+  --dither-muted-bright: #9ec0ba;
+  --dither-purple-dim: #2c224a;
+  --dither-purple-bright: #cbb8ff;
+  --dither-converge-dim: #192a27;
+  --dither-converge-mid: #3c6b53;
+  --dither-converge-bright: #8ac789;
+  --dither-converge-settled-dim: #1c3827;
+  --dither-converge-settled-mid: #5d9a62;
+  --dither-converge-settled-bright: #b8ebb5;
 
   color-scheme: dark;
 }

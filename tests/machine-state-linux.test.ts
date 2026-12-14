@@ -1,17 +1,16 @@
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
-  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -23,7 +22,7 @@ import { describe, expect, it } from "vitest";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { CredentialStorageError } from "../src/machine/machine-state.errors.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
-import { nativeSecretStoreLayer } from "../src/secrets/native-secret-store.ts";
+import { linuxSystemExecutable } from "../src/machine/system-executable.ts";
 import { machineStateContract } from "./contract/machine-state.contract.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
 import { StateRepository } from "../src/state/state-repository.service.ts";
@@ -43,15 +42,12 @@ machineStateContract("Linux", {
   executable: process.execPath,
   localFileLayer: (root) =>
     linuxMachineStateLayer({
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
+      credentialDirectory: join(root, "credentials"),
       environment: environment(root),
     }),
-  secureStoreLayer: (root) =>
+  unavailableCredentialLayer: (root) =>
     linuxMachineStateLayer({
-      credentialPolicy: { kind: "secure-store" },
+      credentialAvailable: false,
       environment: environment(root),
     }),
 });
@@ -69,10 +65,53 @@ describe("npm executable discovery", () => {
           name: basename(process.execPath), installMethods: [{ method: "npm" }], searchPath: [],
         });
       }).pipe(Effect.provide(linuxMachineStateLayer({
-        credentialPolicy: { kind: "local-file", path: join(root, "credentials") }, environment: environment(root),
+        credentialDirectory: join(root, "credentials"), environment: environment(root),
       }))));
       expect(found.path.absolute).toBe(process.execPath);
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe("system tool discovery", () => {
+  const installed = (...paths: string[]) => (candidate: string) => paths.includes(candidate);
+
+  it("finds systemctl in the NixOS system profile when /usr/bin has none", () => {
+    expect(linuxSystemExecutable("systemctl", "", installed("/run/current-system/sw/bin/systemctl")))
+      .toBe("/run/current-system/sw/bin/systemctl");
+  });
+
+  it("prefers system directories over PATH and ignores relative PATH entries", () => {
+    expect(linuxSystemExecutable("systemctl", "./bin:/home/u/bin", installed(
+      "/home/u/bin/systemctl", "/usr/bin/systemctl", "bin/systemctl",
+    ))).toBe("/usr/bin/systemctl");
+    expect(linuxSystemExecutable("loginctl", "./bin:/opt/systemd/bin", installed(
+      "bin/loginctl", "/opt/systemd/bin/loginctl",
+    ))).toBe("/opt/systemd/bin/loginctl");
+  });
+
+  it.skipIf(process.platform === "win32")("skips directories and non-executable files and accepts symlinked executables", () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-system-tool-"));
+    try {
+      const name = "canonfig-test-systemctl";
+      mkdirSync(join(root, "first", name), { recursive: true });
+      mkdirSync(join(root, "second"));
+      mkdirSync(join(root, "store"));
+      mkdirSync(join(root, "third"));
+      const nonExecutable = join(root, "second", name);
+      writeFileSync(nonExecutable, "#!/bin/sh\n");
+      chmodSync(nonExecutable, 0o644);
+      const target = join(root, "store", name);
+      writeFileSync(target, "#!/bin/sh\n");
+      chmodSync(target, 0o755);
+      const linked = join(root, "third", name);
+      symlinkSync(target, linked);
+      expect(linuxSystemExecutable(name, `${join(root, "first")}:${join(root, "second")}:${join(root, "third")}`))
+        .toBe(linked);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("names /usr/bin when the tool is nowhere", () => {
+    expect(linuxSystemExecutable("systemd-run", "/opt/bin", installed())).toBe("/usr/bin/systemd-run");
   });
 });
 
@@ -90,7 +129,7 @@ describe("credential staging ownership", () => {
           })),
         }));
       }).pipe(Effect.provide(linuxMachineStateLayer({
-        credentialPolicy: { kind: "local-file", path: store }, environment: environment(root),
+        credentialDirectory: store, environment: environment(root),
       }))));
       expect(error.message).toBe("ownership write failed");
       expect(existsSync(store) ? readdirSync(store) : []).toEqual([]);
@@ -127,7 +166,7 @@ describe("credential staging ownership", () => {
       }).pipe(Effect.provide(Layer.merge(
         stateRepositoryLayer(${JSON.stringify(path)}),
         linuxMachineStateLayer({
-          credentialPolicy: {kind:"local-file", path:${JSON.stringify(store)}}
+          credentialDirectory: ${JSON.stringify(store)}
         })
       ))));
     `;
@@ -151,7 +190,7 @@ describe("credential staging ownership", () => {
         const machine = yield* MachineState;
         for (const entry of owned) yield* machine.removeCredential(entry.credentialReference);
       }).pipe(Effect.provide(linuxMachineStateLayer({
-        credentialPolicy: { kind: "local-file", path: store }, environment: environment(root),
+        credentialDirectory: store, environment: environment(root),
       }))));
       expect(existsSync(store) ? readdirSync(store) : []).toEqual([]);
       const remaining = await Effect.runPromise(Effect.gen(function*() {
@@ -174,7 +213,7 @@ describe("credential staging ownership", () => {
         mkdirSync(String(reference).slice("local-file:".length));
         expect((yield* Effect.result(machine.removeCredential(reference)))._tag).toBe("Failure");
       }).pipe(Effect.provide(linuxMachineStateLayer({
-        credentialPolicy: { kind: "local-file", path: store }, environment: environment(root),
+        credentialDirectory: store, environment: environment(root),
       }))));
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
@@ -223,7 +262,7 @@ describe("portable safe-root mutation", () => {
         return yield* machine.listDirectory(path);
       }).pipe(Effect.provide(
         linuxMachineStateLayer({
-          credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+          credentialDirectory: join(root, "credentials"),
           environment: environment(root),
         }),
       )),
@@ -250,7 +289,7 @@ describe("portable safe-root mutation", () => {
         return yield* machine.listDirectory(path);
       }).pipe(Effect.provide(
         linuxMachineStateLayer({
-          credentialPolicy: { kind: "local-file", path: join(root, "credentials") },
+          credentialDirectory: join(root, "credentials"),
           environment: environment(root),
         }),
       )),
@@ -342,7 +381,6 @@ describe("portable safe-root mutation", () => {
           });
         }).pipe(Effect.provide(linuxMachineStateLayer({
           environment: environment(root),
-          safeRootMutationStrategy: "portable",
         }))),
       );
 
@@ -393,7 +431,7 @@ describe("portable safe-root mutation", () => {
         }).pipe(Effect.provide(layer)),
       );
 
-      expect(kinds).toEqual({
+      expect(kinds).toMatchObject({
         directory: { kind: "directory" },
         regular: { kind: "regular" },
       });
@@ -451,51 +489,6 @@ describe("portable safe-root mutation", () => {
           });
         }).pipe(Effect.provide(linuxMachineStateLayer({
           environment: environment(root),
-          safeRootMutationStrategy: "portable",
-        }))),
-      )).rejects.toMatchObject({
-        _tag: "MachineFilesystemError",
-        operation: "mutate managed path",
-      });
-      expect(readFileSync(outsideFile, "utf8")).toBe("outside");
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("fails closed when the managed root is swapped before isolation", async () => {
-    const root = mkdtempSync(join(tmpdir(), "canonfig-portable-safe-root-"));
-    try {
-      const managed = join(root, "managed");
-      const displaced = join(root, "displaced");
-      const outside = join(root, "outside");
-      const outsideFile = join(outside, "settings.json");
-      mkdirSync(managed);
-      mkdirSync(outside);
-      writeFileSync(outsideFile, "outside");
-
-      await expect(Effect.runPromise(
-        Effect.gen(function*() {
-          const machine = yield* MachineState;
-          const managedPath = yield* machine.normalizePath({ path: managed });
-          const targetPath = yield* machine.normalizePath({
-            path: join(managed, "settings.json"),
-          });
-          yield* machine.mutateWithinRoot({
-            root: managedPath,
-            path: targetPath,
-            mutation: {
-              kind: "write",
-              content: new TextEncoder().encode("managed"),
-            },
-          });
-        }).pipe(Effect.provide(linuxMachineStateLayer({
-          environment: environment(root),
-          safeRootMutationStrategy: "portable",
-          beforeSafeRootMutation: async () => {
-            renameSync(managed, displaced);
-            symlinkSync(outside, managed);
-          },
         }))),
       )).rejects.toMatchObject({
         _tag: "MachineFilesystemError",
@@ -538,9 +531,9 @@ describe("portable safe-root mutation", () => {
         }))),
       );
 
-      expect(result.linkKind).toEqual({ kind: "symlink" });
-      expect(result.directoryKind).toEqual({ kind: "directory" });
-      expect(result.specialKind).toEqual({ kind: "special" });
+      expect(result.linkKind).toMatchObject({ kind: "symlink" });
+      expect(result.directoryKind).toMatchObject({ kind: "directory" });
+      expect(result.specialKind).toMatchObject({ kind: "special" });
       expect(result.linkDigest._tag).toBe("Failure");
       expect(result.linkRead._tag).toBe("Failure");
       expect(result.directoryDigest._tag).toBe("Failure");
@@ -651,81 +644,6 @@ describe("bounded process cleanup", () => {
   });
 });
 
-// Behaves like libsecret 0.20's secret-tool: `store` keeps at most 8192 bytes
-// of piped input, reports "password is too long" and still exits 0; `lookup`
-// prints the stored bytes with no newline when stdout is not a terminal and
-// refuses a value that is not valid UTF-8; `clear` and `lookup` exit 1 for a
-// missing item. FAKE_SECRET_LIMIT/FAKE_SECRET_QUIET model a store that
-// truncates without saying so.
-const fakeSecretTool = `#!${process.execPath}
-const fs = require("node:fs");
-const path = require("node:path");
-const [operation, ...rest] = process.argv.slice(2);
-const attributes = operation === "store" ? rest.slice(1) : rest;
-const directory = process.env.FAKE_SECRET_STORE;
-fs.appendFileSync(path.join(directory, "..", "bus.log"), (process.env.DBUS_SESSION_BUS_ADDRESS ?? "") + "\\n");
-const item = path.join(directory, Buffer.from(attributes.join("=")).toString("hex"));
-const limit = Number(process.env.FAKE_SECRET_LIMIT ?? "8192");
-if (operation === "store") {
-  const input = fs.readFileSync(0);
-  if (input.length >= limit && process.env.FAKE_SECRET_QUIET !== "1") {
-    process.stderr.write("secret-tool: password is too long\\n");
-  }
-  fs.writeFileSync(item, input.subarray(0, limit));
-  process.exit(0);
-}
-if (!fs.existsSync(item)) process.exit(1);
-if (operation === "lookup") {
-  const bytes = fs.readFileSync(item);
-  try {
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    process.stderr.write("secret-tool: Secret does not contain a valid password.\\n");
-    process.exit(1);
-  }
-  process.stdout.write(bytes);
-  process.exit(0);
-}
-if (operation === "clear") {
-  fs.rmSync(item);
-  process.exit(0);
-}
-process.exit(2);
-`;
-
-const secretServiceFixture = (
-  options: {
-    readonly limit?: number;
-    readonly quiet?: boolean;
-    readonly bus?: { readonly name: string; readonly value: string } | undefined;
-  } = {},
-) => {
-  const root = mkdtempSync(join(tmpdir(), "canonfig-secret-service-"));
-  const bin = join(root, "bin");
-  const store = join(root, "store");
-  mkdirSync(bin);
-  mkdirSync(store);
-  writeFileSync(join(bin, "secret-tool"), fakeSecretTool, { mode: 0o755 });
-  const entries = [
-    ...environment(root).filter((entry) => entry.name !== "PATH"),
-    { name: "PATH", value: `${bin}:${dirnameOfExecutable}` },
-    { name: "FAKE_SECRET_STORE", value: store },
-    { name: "FAKE_SECRET_LIMIT", value: String(options.limit ?? 8192) },
-    ...(options.quiet === true ? [{ name: "FAKE_SECRET_QUIET", value: "1" }] : []),
-    ...(options.bus === undefined
-      ? [{ name: "DBUS_SESSION_BUS_ADDRESS", value: "unix:path=/nonexistent/canonfig-test-bus" }]
-      : [options.bus]),
-  ];
-  return {
-    root,
-    store,
-    layer: nativeSecretStoreLayer(linuxMachineStateLayer({
-      credentialPolicy: { kind: "secure-store" },
-      environment: entries,
-    })),
-  };
-};
-
 const roundTrip = (value: string) =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
@@ -737,108 +655,55 @@ const roundTrip = (value: string) =>
     return { reference: String(reference), value: Redacted.value(loaded) };
   });
 
-describe("Secret Service credential storage", () => {
-  it("round-trips a 12000-byte secret exactly although secret-tool keeps 8192 bytes per item", async () => {
-    const fixture = secretServiceFixture();
+describe("Autonomous outside-folder private credential storage", () => {
+  it("defaults outside ~/.canonfig/ under XDG_DATA_HOME or ~/.local/share", async () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-linux-cred-dir-"));
     try {
-      // Multibyte characters at odd offsets make every part boundary land
-      // inside a UTF-8 sequence unless the split respects code points.
-      const value = `a${"é".repeat(5999)}z`;
-      expect(Buffer.byteLength(value, "utf8")).toBe(12000);
-      const stored = await Effect.runPromise(roundTrip(value).pipe(Effect.provide(fixture.layer)));
-
-      expect(stored.value).toBe(value);
-      expect(stored.reference).toMatch(/^secret-service:[0-9a-f]{64}:2$/u);
-      const items = readdirSync(fixture.store);
-      expect(items).toHaveLength(2);
-      for (const item of items) {
-        expect(statSync(join(fixture.store, item)).size).toBeLessThan(8192);
-      }
-    } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
-  });
-
-  it("refuses, and removes, a credential the store truncates without reporting it", async () => {
-    const fixture = secretServiceFixture({ limit: 4000, quiet: true });
-    try {
-      const error = await Effect.runPromise(
-        Effect.flip(roundTrip("x".repeat(12000))).pipe(Effect.provide(fixture.layer)),
+      const home = join(root, "home");
+      const defaultCap = await Effect.runPromise(
+        Effect.flatMap(MachineState, (m) => m.credentialCapability()).pipe(
+          Effect.provide(linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }] })),
+        ),
       );
+      expect(defaultCap).toEqual({
+        kind: "local-file",
+        path: { platform: "linux", absolute: join(home, ".local", "share", "canonfig", "credentials") },
+      });
 
-      expect(error).toBeInstanceOf(CredentialStorageError);
-      expect(error.message).toContain("for a 12000-byte credential");
-      expect(readdirSync(fixture.store)).toEqual([]);
+      const xdgCap = await Effect.runPromise(
+        Effect.flatMap(MachineState, (m) => m.credentialCapability()).pipe(
+          Effect.provide(linuxMachineStateLayer({
+            environment: [{ name: "HOME", value: home }, { name: "XDG_DATA_HOME", value: join(root, "xdg-data") }],
+          })),
+        ),
+      );
+      expect(xdgCap).toEqual({
+        kind: "local-file",
+        path: { platform: "linux", absolute: join(root, "xdg-data", "canonfig", "credentials") },
+      });
     } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("keeps leading BOM and newlines byte-exact", async () => {
-    const fixture = secretServiceFixture();
+  it("round-trips 12000-byte UTF-8 secrets, BOM, and newlines byte-exact with 0700/0600 permissions", async () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-linux-creds-"));
+    const store = join(root, "xdg-data", "canonfig", "credentials");
+    const layer = linuxMachineStateLayer({
+      environment: [{ name: "HOME", value: join(root, "home") }, { name: "XDG_DATA_HOME", value: join(root, "xdg-data") }],
+    });
     try {
-      for (const value of ["\uFEFFleading BOM", "X\n\n", "value\r\n", "\n\nleading", "single\n"]) {
-        const stored = await Effect.runPromise(roundTrip(value).pipe(Effect.provide(fixture.layer)));
+      const big = `a${"é".repeat(5999)}z`;
+      expect(Buffer.byteLength(big, "utf8")).toBe(12000);
+      for (const value of [big, "\uFEFFleading BOM", "X\n\n", "value\r\n", "\n\nleading", "single\n"]) {
+        const stored = await Effect.runPromise(roundTrip(value).pipe(Effect.provide(layer)));
         expect(stored.value).toBe(value);
+        const filePath = stored.reference.slice("local-file:".length);
+        expect(statSync(store).mode & 0o777).toBe(0o700);
+        expect(statSync(filePath).mode & 0o777).toBe(0o600);
       }
     } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
-  });
-
-  it("reaches the user bus at $XDG_RUNTIME_DIR/bus when DBUS_SESSION_BUS_ADDRESS is unset", async () => {
-    const runtime = mkdtempSync(join(tmpdir(), "cf-run-"));
-    const socket = join(runtime, "bus");
-    const server: Server = createServer();
-    await new Promise<void>((resolveListen) => server.listen(socket, resolveListen));
-    const fixture = secretServiceFixture({
-      bus: { name: "XDG_RUNTIME_DIR", value: runtime },
-    });
-    try {
-      const result = await Effect.runPromise(
-        Effect.gen(function*() {
-          const machine = yield* MachineState;
-          const capability = yield* machine.credentialCapability();
-          const stored = yield* roundTrip("bus-value");
-          return { capability, stored };
-        }).pipe(Effect.provide(fixture.layer)),
-      );
-
-      expect(result.capability.kind).toBe("secure-noninteractive");
-      expect(result.stored.value).toBe("bus-value");
-      const buses = new Set(
-        readFileSync(join(fixture.root, "bus.log"), "utf8").split("\n").filter((line) => line !== ""),
-      );
-      expect([...buses]).toEqual([`unix:path=${socket}`]);
-    } finally {
-      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
-      rmSync(runtime, { recursive: true, force: true });
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
-  });
-
-  it("names the missing bus and a headless remedy instead of dbus-run-session", async () => {
-    const runtime = mkdtempSync(join(tmpdir(), "cf-run-"));
-    const fixture = secretServiceFixture({
-      bus: { name: "XDG_RUNTIME_DIR", value: runtime },
-    });
-    try {
-      const capability = await Effect.runPromise(
-        Effect.gen(function*() {
-          const machine = yield* MachineState;
-          return yield* machine.credentialCapability();
-        }).pipe(Effect.provide(fixture.layer)),
-      );
-
-      expect(capability.kind).toBe("unavailable");
-      if (capability.kind !== "unavailable") return;
-      expect(capability.recovery).toContain(`${join(runtime, "bus")} is not a D-Bus socket`);
-      expect(capability.recovery).toContain(`export XDG_RUNTIME_DIR=/run/user/${process.getuid?.() ?? 0}`);
-      expect(capability.recovery).toContain("loginctl enable-linger");
-      expect(capability.recovery).toContain("Do not use dbus-run-session");
-    } finally {
-      rmSync(runtime, { recursive: true, force: true });
-      rmSync(fixture.root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

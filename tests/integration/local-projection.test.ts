@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -16,22 +16,19 @@ import { loadCanonicalFolder } from "../../src/projection/folder.ts";
 import { TARGET_IDS, type TargetId } from "../../src/projection/model.ts";
 import { planFolder, rootContext } from "../../src/projection/plan.ts";
 import {
-  abandonLocal,
   harnessesLocal,
-  overlaysLocal,
-  recoverLocal,
   restoreLocal,
   synchronizeLocal,
   writeAdoptionReviews,
 } from "../../src/projection/sync.ts";
-import { listSnapshots, pruneSnapshots, readSnapshot, writeTakeoverSnapshot, type TakeoverUnit } from "../../src/projection/takeover.ts";
+import { discardSnapshotStaging, listSnapshots, pruneSnapshots, readSnapshot, writeTakeoverSnapshot, type TakeoverUnit } from "../../src/projection/takeover.ts";
 import { RunId } from "../../src/domain/brand.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
 import type { ConfigValue } from "../../src/domain/resource.ts";
 import { localProjectionFollower } from "../../src/domain/synchronization.ts";
+import { executeFolderScaffold, executeHarnessImport, planSourceFolder } from "../../src/setup/setup.folder.ts";
 import { withRunLock } from "../../src/synchronization/run-lock.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
 
 /**
  * Local projection end to end: a real temporary HOME, real SQLite and the
@@ -94,14 +91,11 @@ const fixture = (harnesses: ReadonlyArray<TargetId>, extra: Readonly<Record<stri
 const machineLayer = (value: Fixture) =>
   linuxMachineStateLayer({
     environment: Object.entries(value.environment).map(([name, entry]) => ({ name, value: entry })),
-    credentialPolicy: { kind: "local-file", path: join(value.home, "credentials") },
+    credentialDirectory: join(value.home, "credentials"),
   });
 
 const layer = (value: Fixture, machine: Layer.Layer<MachineState> = machineLayer(value)) =>
-  SynchronizationLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(value.statePath)),
-    Layer.provideMerge(machine),
-  );
+  Layer.merge(stateRepositoryLayer(value.statePath), machine);
 
 const environmentOf = (value: Fixture) => (name: string) => value.environment[name];
 
@@ -130,7 +124,7 @@ const snapshots = (value: Fixture): ReadonlyArray<string> => {
 const takeoverRows = (value: Fixture) => {
   const database = new DatabaseSync(value.statePath, { readOnly: true });
   try {
-    return database.prepare("SELECT harness, surface, root, snapshot FROM harness_takeovers ORDER BY harness, surface").all();
+    return database.prepare("SELECT harness, surface, root, snapshot, phase FROM harness_takeovers ORDER BY harness, surface").all();
   } finally {
     database.close();
   }
@@ -186,60 +180,96 @@ const claudeJson = {
 };
 
 describe("local projection", () => {
-  it("recovers a takeover captured before the engine starts without adopting untouched bytes", async () => {
-    const value = fixture(["codex"], { surfaces: { codex: ["instructions"] } });
-    const target = join(value.home, ".codex", "AGENTS.md");
-    write(target, "original instructions\n");
-    const captured = Effect.runSync(Deferred.make<void>());
-    const pausedMachine = Layer.effect(MachineState, Effect.gen(function*() {
-      const service = yield* MachineState;
-      return MachineState.of({
-        ...service,
-        ensureDirectory: (input) => input.path.absolute.includes("/canonfig/projection/")
-          ? Deferred.succeed(captured, undefined).pipe(Effect.andThen(Effect.never))
-          : service.ensureDirectory(input),
-      });
-    })).pipe(Layer.provide(machineLayer(value)));
-    const fiber = Effect.runFork(synchronizeLocal(value.statePath, "apply", {
-      noBackup: false, environment: environmentOf(value),
-    }).pipe(Effect.provide(layer(value, pausedMachine))));
-    await Effect.runPromise(Deferred.await(captured));
-    await Effect.runPromise(Fiber.interrupt(fiber));
-    const recovery = await Effect.runPromise(Effect.gen(function*() {
-      const repository = yield* StateRepository;
-      const open = yield* repository.loadRecovery(localProjectionFollower);
-      expect((yield* repository.loadHarnessTakeovers()).every((entry) => entry._tag === "Reserved")).toBe(true);
-      return open;
-    }).pipe(Effect.provide(stateRepositoryLayer(value.statePath))));
-    expect(recovery?.run.lifecycle._tag).toBe("Preparing");
-    expect(readFileSync(target, "utf8")).toBe("original instructions\n");
-    expect(snapshots(value)).toHaveLength(1);
-    const recovered = await Effect.runPromise(recoverLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    expect(recovered.outcome.outcome).toBe("Failed");
-    expect(takeoverRows(value)).toEqual([]);
-    expect(snapshots(value)).toEqual([]);
-    expect((await sync(value, "apply")).outcome?.outcome).toBe("Converged");
+  it("projects MCP server allowlists and removes a server from a harness when its scope narrows", async () => {
+    const git = { transport: "stdio", command: "uvx", args: ["mcp-server-git"] };
+    const docs = { transport: "streamable-http", url: "https://example.invalid/mcp", harnesses: ["codex"] };
+    const value = fixture(["codex", "claude-code"], { mcp: { docs, git } });
+    const codex = join(value.home, ".codex", "config.toml");
+    const claude = join(value.home, ".claude.json");
+    write(claude, JSON.stringify({ oauthAccount: claudeJson.oauthAccount }));
+
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(Object.keys(parseToml(readFileSync(codex, "utf8")).mcp_servers ?? {})).toEqual(["docs", "git"]);
+    expect(JSON.parse(readFileSync(claude, "utf8"))).toEqual({
+      oauthAccount: claudeJson.oauthAccount,
+      mcpServers: { git: { type: "stdio", command: "uvx", args: ["mcp-server-git"] } },
+    });
+
+    editFolderConfig(value, { mcp: { docs, git: { ...git, harnesses: ["codex"] } } });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(JSON.parse(readFileSync(claude, "utf8"))).toEqual({ oauthAccount: claudeJson.oauthAccount });
+
+    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({
+      mcp: { git: { ...git, harnesses: ["claude-code"] } },
+    }));
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(Object.keys(parseToml(readFileSync(codex, "utf8")).mcp_servers ?? {})).toEqual(["docs"]);
+    expect(Object.keys(JSON.parse(readFileSync(claude, "utf8")).mcpServers)).toEqual(["git"]);
   });
 
-  it("recovers restore finalization before allowing another takeover", async () => {
-    const value = fixture(["codex"], { surfaces: { codex: ["instructions"] } });
-    const target = join(value.home, ".codex", "AGENTS.md");
-    write(target, "original instructions\n");
-    expect((await sync(value, "apply")).outcome?.outcome).toBe("Converged");
-    const localConfig = join(value.folder, "local", "local.jsonc");
-    mkdirSync(localConfig, { recursive: true });
-    await expect(restore(value)).rejects.toBeDefined();
-    expect(readFileSync(target, "utf8")).toBe("original instructions\n");
-    const recovery = await Effect.runPromise(Effect.gen(function*() {
-      return yield* (yield* StateRepository).loadRecovery(localProjectionFollower);
-    }).pipe(Effect.provide(stateRepositoryLayer(value.statePath))));
-    expect(recovery).toBeDefined();
-    rmSync(localConfig, { recursive: true });
-    const recovered = await Effect.runPromise(recoverLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    expect(recovered.outcome.outcome).toBe("Converged");
-    expect(JSON.parse(readFileSync(localConfig, "utf8")).excludeHarnesses).toEqual(["codex"]);
-    expect((await sync(value, "apply")).outcome?.outcome).toBe("Converged");
-    expect(readFileSync(target, "utf8")).toBe("original instructions\n");
+  it("preserves only selected native MCP maps and releases ownership before checking app updates", async () => {
+    const value = fixture(["codex", "claude-code", "pi", "oh-my-pi", "factory-droid", "antigravity"]);
+    const codex = join(value.home, ".codex", "config.toml");
+    const claude = join(value.home, ".claude.json");
+    const local = join(value.folder, "local", "local.jsonc");
+    const native = '[mcp_servers.node_repl]\ncommand = "codex-app-v1"\nstartup_timeout_sec = 120\n';
+    write(codex, native);
+    write(local, '{"exclusions":{"mcp":["codex"]}}');
+    await sync(value, "apply");
+    expect(readFileSync(codex, "utf8")).toBe(native);
+    expect(JSON.parse(readFileSync(claude, "utf8")).mcpServers.docs.url).toBe("https://example.invalid/mcp");
+    expect(takeoverRows(value).some((row) => row.harness === "codex" && row.surface === "config")).toBe(false);
+
+    // Return Codex to projection, then let its app replace the owned map.
+    write(local, '{"exclusions":{"mcp":false}}');
+    await sync(value, "apply");
+    expect(parseToml(readFileSync(codex, "utf8")).mcp_servers).toHaveProperty("docs");
+    const updated = native.replace("v1", "v2");
+    write(codex, updated);
+    write(local, '{"exclusions":{"mcp":["codex"]}}');
+    await sync(value, "apply");
+    expect(readFileSync(codex, "utf8")).toBe(updated);
+    expect(appliedRecord(value, "harness:codex:config")?.ownedKeys).toEqual([]);
+
+    // Retirement must release a preserved map even if no surface is projected for it.
+    editFolderConfig(value, { mcp: {}, harnesses: ["claude-code"] });
+    await sync(value, "apply");
+    expect(readFileSync(codex, "utf8")).toBe(updated);
+    expect(JSON.parse(readFileSync(claude, "utf8")).mcpServers).toBeUndefined();
+  });
+
+  it.each([
+    {},
+    { exclusions: { mcp: ["opencode"] } },
+  ])("retains subagent permissions for MCP servers in an unmanaged native map (%j)", async (local) => {
+    const value = fixture(["codex", "opencode"], {
+      mcp: { docs: { transport: "stdio", command: "docs-server", harnesses: ["codex"] } },
+    });
+    const opencode = join(value.home, ".config", "opencode");
+    const config = join(opencode, "opencode.json");
+    const native = '{"mcp":{"docs":{"type":"local","command":["docs-server"],"enabled":true}}}\n';
+    write(config, native);
+    write(join(value.folder, "local", "local.jsonc"), JSON.stringify(local));
+
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(config, "utf8")).toBe(native);
+    expect(readFileSync(join(opencode, "agents", "reviewer.md"), "utf8")).toContain("docs_*: deny");
+  });
+
+  it("retains subagent permissions when drift blocks removal of a scoped-out MCP server", async () => {
+    const docs = { transport: "stdio", command: "docs-server" };
+    const git = { transport: "stdio", command: "git-server" };
+    const value = fixture(["codex", "opencode"], { mcp: { docs, git } });
+    const opencode = join(value.home, ".config", "opencode");
+    const config = join(opencode, "opencode.json");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    const edited = readFileSync(config, "utf8").replace('"docs-server"', '"edited-docs-server"');
+    write(config, edited);
+    editFolderConfig(value, { mcp: { docs: { ...docs, harnesses: ["codex"] }, git } });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    expect(readFileSync(config, "utf8")).toBe(edited);
+    expect(readFileSync(join(opencode, "agents", "reviewer.md"), "utf8")).toContain("docs_*: deny");
   });
 
   it("keeps the old registry usable while a renamed hook's consumer is drifted", async () => {
@@ -320,6 +350,243 @@ describe("local projection", () => {
     expect(appliedRecord(value, "harness:agents:skills")).toBeUndefined();
   });
 
+  it("projects command-only selections through shared and private skills and retires them normally", async () => {
+    const value = fixture(["codex", "amp", "devin", "kimi", "copilot-cli", "antigravity", "hermes"], {
+      surfaces: { codex: ["commands"], amp: ["commands"], devin: ["commands"], kimi: ["commands"], "copilot-cli": ["commands", "skills"], hermes: ["commands", "skills"] },
+    });
+    write(join(value.folder, "commands", "ship.md"), '---\ndescription: "Release: check it"\nargumentHint: "<branch>"\n---\nShip the change.\n');
+    const sameNameSkill = "---\nname: ship\ndescription: Authored shipping skill\n---\nRead the shipping guide.\n";
+    write(join(value.folder, "skills", "ship", "SKILL.md"), sameNameSkill);
+    const shared = join(value.home, ".agents", "skills");
+    const previousSkill = join(shared, "previous", "SKILL.md");
+    write(previousSkill, "previous local skill\n");
+    const skillRoots = [shared, join(value.home, ".copilot", "skills"), join(value.home, ".gemini", "config", "skills"), join(value.home, ".hermes", "skills")];
+    expect((await sync(value, "plan")).diagnostics ?? []).not.toContainEqual(expect.objectContaining({ code: "FEATURE_UNSUPPORTED" }));
+    expect(readFileSync(previousSkill, "utf8")).toBe("previous local skill\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    for (const root of skillRoots) {
+      expect(readFileSync(join(root, "command-ship", "SKILL.md"), "utf8")).toBe(
+        "---\nname: command-ship\ndescription: \"Release: check it\"\n---\nShip the change.\n\nArgument hint: <branch>\n",
+      );
+    }
+    expect(readdirSync(shared)).toEqual(["command-ship"]);
+    expect(existsSync(previousSkill)).toBe(false);
+    expect(existsSync(join(value.home, ".config", "amp", "plugins", "canonfig.ts"))).toBe(false);
+    expect(existsSync(join(value.home, ".copilot", "skills", "deploy", "SKILL.md"))).toBe(true);
+    expect(readFileSync(join(value.home, ".copilot", "skills", "ship", "SKILL.md"), "utf8")).toBe(sameNameSkill);
+    expect(takeoverRows(value).filter((row) => row.harness === "agents").map((row) => row.surface)).toEqual(["skills"]);
+    expect(takeoverRows(value)).toContainEqual(expect.objectContaining({ harness: "hermes", surface: "skill.command-ship" }));
+
+    editFolderConfig(value, { surfaces: { codex: [], amp: [], devin: ["skills"], kimi: ["skills"], "copilot-cli": ["skills"], antigravity: ["skills"], hermes: ["skills"] } });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    for (const root of skillRoots) {
+      expect(existsSync(join(root, "command-ship"))).toBe(false);
+      expect(existsSync(join(root, "deploy", "SKILL.md"))).toBe(true);
+    }
+  });
+
+  it("refuses a generated name that collides across shared skill consumers", async () => {
+    const value = fixture(["codex", "kilo"], { surfaces: { codex: ["commands"], kilo: ["skills"] } });
+    write(join(value.folder, "skills", "command-ship", "SKILL.md"), "---\nname: command-ship\ndescription: Authored skill\n---\nKeep this.\n");
+    await expect(sync(value, "apply")).rejects.toThrow(/commands\/ship\.md and skills\/command-ship both project to skill 'command-ship'/u);
+    expect(existsSync(join(value.home, ".agents", "skills"))).toBe(false);
+  });
+
+  it.each([
+    { harness: "codex", root: ".agents" },
+    { harness: "hermes", root: ".hermes" },
+  ] as const)("ignores command skill collisions on skills excluded from $harness projection", async ({ harness, root }) => {
+    const value = fixture([harness], {
+      surfaces: { [harness]: ["skills", "commands"] },
+      local: { appendLocal: ["skills"] },
+    });
+    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ exclusions: { skills: ["command-ship"] } }));
+    write(join(value.folder, "local", "skills", "command-ship", "SKILL.md"), "---\nname: command-ship\ndescription: Local skill\n---\nUse the local guide.\n");
+    const skills = join(value.home, root, "skills");
+    const machineSkill = join(skills, "command-ship", "SKILL.md");
+    write(machineSkill, "Existing machine-owned skill.\n");
+
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(machineSkill, "utf8")).toBe("Existing machine-owned skill.\n");
+    expect(existsSync(join(skills, "deploy", "SKILL.md"))).toBe(true);
+  });
+
+  it.each([
+    { commandIn: "folder", skillIn: "harness", folderItem: "commands/release.md" },
+    { commandIn: "harness", skillIn: "folder", folderItem: "skills/command-release" },
+    { commandIn: "harness", skillIn: "harness", folderItem: undefined },
+    { commandIn: "local", skillIn: "harness", folderItem: "local/commands/release.md" },
+    { commandIn: "harness", skillIn: "local", folderItem: "local/skills/command-release" },
+  ] as const)("reports a $commandIn command and $skillIn skill sharing a projected name during Source setup", async ({
+    commandIn, skillIn, folderItem,
+  }) => {
+    const value = fixture(["claude-code", "codex"]);
+    const roots = { folder: value.folder, local: join(value.folder, "local") };
+    const commandPath = join(commandIn === "harness" ? join(value.home, ".claude") : roots[commandIn], "commands", "release.md");
+    const skillPath = join(skillIn === "harness" ? join(value.home, ".codex") : roots[skillIn], "skills", "command-release", "SKILL.md");
+    write(commandPath, "---\ndescription: Prepare the release\n---\nCheck the changelog.\n");
+    write(skillPath, "---\nname: command-release\ndescription: Release guide\n---\nRead the release guide.\n");
+    const candidates = [
+      ...(commandIn === "harness" ? [{ id: "claude-code/commands/release", source: "claude-code", path: "~/.claude/commands/release.md" }] : []),
+      ...(skillIn === "harness" ? [{ id: "codex/skills/command-release", source: "codex", path: "~/.codex/skills/command-release" }] : []),
+    ];
+    const input = { folder: value.folder, environment: environmentOf(value), harnesses: ["claude-code", "codex"] };
+
+    await Effect.runPromise(Effect.gen(function*() {
+      for (const imports of [
+        { kind: "offer" },
+        { kind: "all" },
+        { kind: "some", requested: candidates.map(({ id }) => id) },
+      ] as const) {
+        const plan = yield* planSourceFolder({ ...input, imports });
+        expect(plan.imports.collisions).toEqual([{
+          kind: "projected-skill",
+          target: "skills/command-release",
+          candidates,
+          folderItems: folderItem === undefined ? undefined : [folderItem],
+        }]);
+        expect(plan.items.map(({ kind }) => kind)).toEqual(["folder-scaffold"]);
+      }
+    }).pipe(Effect.provide(layer(value))));
+  });
+
+  it("imports one of two competing items and refuses a stale plan for the other", async () => {
+    const value = fixture(["claude-code", "codex"]);
+    const command = "claude-code/commands/release";
+    const skill = "codex/skills/command-release";
+    const nativeSkill = "---\nname: command-release\ndescription: Release guide\n---\nRead the release guide.\n";
+    write(join(value.home, ".claude", "commands", "release.md"), "Prepare the release.\n");
+    write(join(value.home, ".codex", "skills", "command-release", "SKILL.md"), nativeSkill);
+    const environment = environmentOf(value);
+    const input = { folder: value.folder, environment, harnesses: ["claude-code", "codex"] };
+
+    await Effect.runPromise(Effect.gen(function*() {
+      const commandOnly = yield* planSourceFolder({ ...input, imports: { kind: "some", requested: [command] } });
+      expect(commandOnly.imports.collisions).toEqual([]);
+      const commandImport = commandOnly.items.find((item) => item.kind === "harness-import");
+      expect(commandImport?.detail.items).toEqual([expect.objectContaining({ id: command })]);
+
+      const skillOnly = yield* planSourceFolder({ ...input, imports: { kind: "some", requested: [skill] } });
+      expect(skillOnly.imports.collisions).toEqual([]);
+      for (const item of skillOnly.items) {
+        if (item.kind === "folder-scaffold") yield* executeFolderScaffold(item);
+        if (item.kind === "harness-import") yield* executeHarnessImport(item, environment);
+      }
+      const stale = yield* Effect.flip(executeHarnessImport(commandImport!, environment));
+      expect(stale.message).toContain(`${command} and skills/command-release project to skills/command-release`);
+    }).pipe(Effect.provide(layer(value))));
+
+    expect(readFileSync(join(value.folder, "skills", "command-release", "SKILL.md"), "utf8")).toBe(nativeSkill);
+    expect(existsSync(join(value.folder, "commands", "release.md"))).toBe(false);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+  });
+
+  it("reports a local command override conflict and skips its previously projected skill", async () => {
+    const value = fixture(["codex"], {
+      surfaces: { codex: ["instructions", "commands"] },
+    });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(takeoverRows(value)).toContainEqual(expect.objectContaining({ harness: "codex" }));
+    const sharedSkills = join(value.home, ".agents", "skills");
+    const generated = join(sharedSkills, "command-ship", "SKILL.md");
+    const publishedSkill = readFileSync(generated, "utf8");
+    expect(publishedSkill).toContain("Ship the change.");
+    const nativeSkill = "---\nname: command-review\ndescription: Review changes\n---\nRead the diff.\n";
+    write(join(value.home, ".kimi-code", "skills", "command-review", "SKILL.md"), nativeSkill);
+    write(join(value.home, ".kimi-code", "skills", "command-ship", "SKILL.md"),
+      "---\nname: command-ship\ndescription: Native shipping skill\n---\nRead the native shipping guide.\n");
+    const environment = environmentOf(value);
+    write(join(value.folder, "local", "commands", "ship.md"), "---\ndescription: Local procedure\n---\nFollow the machine-local procedure.\n");
+    expect(readFileSync(generated, "utf8")).toBe(publishedSkill);
+
+    await Effect.runPromise(Effect.gen(function*() {
+      const input = { folder: value.folder, environment, harnesses: ["codex", "kimi"] };
+      const review = yield* planSourceFolder({ ...input, imports: { kind: "all" } });
+      expect(review.imports.offered.map((candidate) => candidate.target)).toEqual(["skills/command-review", "skills/command-ship"]);
+      expect(review.imports.collisions).toEqual([{
+        kind: "projected-skill", target: "skills/command-ship", folderItems: ["local/commands/ship.md"],
+        candidates: [{ id: "kimi/skills/command-ship", source: "kimi", path: "~/.kimi-code/skills/command-ship" }],
+      }]);
+      expect(review.imports.skipped).toContainEqual({
+        source: "agents", path: "~/.agents/skills/command-ship", reason: "Canonfig already projected this skill.",
+      });
+      const plan = yield* planSourceFolder({
+        ...input, imports: { kind: "some", requested: ["kimi/skills/command-review"] },
+      });
+      expect(plan.imports.collisions).toEqual([]);
+      for (const item of plan.items) {
+        if (item.kind === "folder-scaffold") yield* executeFolderScaffold(item);
+        if (item.kind === "harness-import") yield* executeHarnessImport(item, environment);
+      }
+    }).pipe(Effect.provide(layer(value))));
+
+    expect(readFileSync(join(value.folder, "skills", "command-review", "SKILL.md"), "utf8")).toBe(nativeSkill);
+    expect(existsSync(join(value.folder, "skills", "command-ship"))).toBe(false);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(generated, "utf8")).toContain("Follow the machine-local procedure.");
+  });
+
+  it.each([
+    { kind: "a local command", id: "inspect", change: "none" },
+    { kind: "a local command shadowing a published command", id: "ship", change: "none" },
+    { kind: "a local command edited since sync", id: "inspect", change: "edit" },
+    { kind: "a local command deleted since sync", id: "inspect", change: "delete" },
+  ])("skips skills projected from $kind during Source setup", async ({ id, change }) => {
+    const value = fixture(["codex"], {
+      surfaces: { codex: ["instructions", "commands", "skills"] },
+    });
+    const command = join(value.folder, "local", "commands", `${id}.md`);
+    const localSkill = "private-guide";
+    write(join(value.folder, "local", "skills", localSkill, "SKILL.md"),
+      "---\nname: private-guide\ndescription: Machine-local guide\n---\nRead the private guide.\n");
+    write(command, "---\ndescription: Local procedure\n---\nFollow the machine-local procedure.\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const skill = `command-${id}`;
+    const generated = join(value.home, ".agents", "skills", skill, "SKILL.md");
+    expect(readFileSync(generated, "utf8")).toContain("Follow the machine-local procedure.");
+    if (change === "edit") write(command, "---\ndescription: Revised procedure\n---\nFollow the revised procedure.\n");
+    if (change === "delete") rmSync(command);
+
+    const environment = environmentOf(value);
+    await Effect.runPromise(Effect.gen(function*() {
+      const plan = yield* planSourceFolder({
+        folder: value.folder, environment, harnesses: ["codex", "kimi"], imports: { kind: "all" },
+      });
+      expect(plan.imports.offered).toEqual([]);
+      for (const projected of [skill, localSkill]) {
+        expect(plan.imports.skipped).toContainEqual({
+          source: "agents", path: `~/.agents/skills/${projected}`, reason: "Canonfig already projected this skill.",
+        });
+      }
+      for (const item of plan.items) {
+        if (item.kind === "folder-scaffold") yield* executeFolderScaffold(item);
+        if (item.kind === "harness-import") yield* executeHarnessImport(item, environment);
+      }
+    }).pipe(Effect.provide(layer(value))));
+
+    expect(existsSync(join(value.folder, "skills", skill))).toBe(false);
+    expect(existsSync(join(value.folder, "skills", localSkill))).toBe(false);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    if (change === "edit") expect(readFileSync(generated, "utf8")).toContain("Follow the revised procedure.");
+    if (change === "delete") expect(existsSync(generated)).toBe(false);
+  });
+
+  it("projects Cursor and Grok commands only to their native directories", async () => {
+    const value = fixture(["cursor", "grok-build"], { surfaces: { cursor: ["commands"], "grok-build": ["commands"] } });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(value.home, ".cursor", "commands", "ship.md"), "utf8")).toBe("Ship the change.\n");
+    expect(readFileSync(join(value.home, ".grok", "commands", "ship.md"), "utf8")).toBe("---\ndescription: Ship it\n---\nShip the change.\n");
+    expect(existsSync(join(value.home, ".agents", "skills"))).toBe(false);
+  });
+
+  it("refuses commands whose IDs normalize to the same private skill name", async () => {
+    const value = fixture(["hermes"], { surfaces: { hermes: ["commands"] } });
+    for (const id of ["review-pr", "review_PR"]) {
+      write(join(value.folder, "commands", `${id}.md`), "---\ndescription: Review the PR\n---\nCheck the changes.\n");
+    }
+    await expect(sync(value, "plan")).rejects.toThrow(/both project to skill 'command-review-pr' in hermes/u);
+  });
+
   it("refuses a surface selection for a harness that is not listed", async () => {
     const value = fixture(["codex"], { surfaces: { "claude-code": ["mcp"] } });
     await expect(sync(value, "plan")).rejects.toThrow(/surfaces names claude-code/u);
@@ -327,7 +594,7 @@ describe("local projection", () => {
 
   it("refuses a category the harness cannot take", async () => {
     const value = fixture(["codex", "hermes"], { surfaces: { hermes: ["mcp", "rules"] } });
-    await expect(sync(value, "plan")).rejects.toThrow("surfaces.hermes: Hermes Agent does not support rules; it supports skills, hooks, mcp");
+    await expect(sync(value, "plan")).rejects.toThrow("surfaces.hermes: Hermes Agent does not support rules; it supports skills, commands, hooks, mcp");
   });
 
   it("protects drift when a revision replaces every owned config key", async () => {
@@ -346,26 +613,6 @@ describe("local projection", () => {
     expect(readFileSync(config, "utf8")).toContain('approval_policy = "on-request"');
     expect(readFileSync(config, "utf8")).not.toContain("model =");
     expect(appliedRecord(value, "harness:codex:config")?.ownedKeys).toEqual(["approval_policy"]);
-  });
-
-  it("keeps a claimed key the machine edited when the claim covers every key of the settings file", async () => {
-    const value = fixture(["codex"], { mcp: {}, settings: { codex: { model: "managed" } } });
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    const config = join(value.home, ".codex", "config.toml");
-    const edited = readFileSync(config, "utf8").replace('"managed"', '"local-choice"');
-    write(config, edited);
-    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ overlays: ["settings/codex#model"] }));
-    // The run gives the key back untouched: Canonfig keeps a record of no keys...
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(config, "utf8")).toBe(edited);
-    expect(appliedRecord(value, "harness:codex:config")?.ownedKeys).toEqual([]);
-    // ...which the next run retires without touching the file.
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(config, "utf8")).toBe(edited);
-    expect(appliedRecord(value, "harness:codex:config")).toBeUndefined();
-    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ overlays: [] }));
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(config, "utf8")).toContain('model = "managed"');
   });
 
   it("keeps hook runtime until a drifted active plugin can be rewritten", async () => {
@@ -411,7 +658,7 @@ describe("local projection", () => {
     const runner = runtimePath(value, "hook-runner.");
     const registry = runtimePath(value, "hooks.");
     const before = [plugin, runner, registry].map((path) => readFileSync(path, "utf8"));
-    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ excludeHarnesses: ["amp"] }));
+    write(join(value.folder, "local", "local.jsonc"), JSON.stringify({ exclusions: { harnesses: ["amp"] } }));
     editFolderConfig(value, { hooks: [] });
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     expect([plugin, runner, registry].map((path) => readFileSync(path, "utf8"))).toEqual(before);
@@ -421,6 +668,7 @@ describe("local projection", () => {
     const value = fixture(["amp", "claude-code"]);
     write(join(value.home, ".claude.json"), "{ invalid JSON\n");
     const result = await sync(value, "apply", true);
+    expect(readFileSync(join(value.home, ".claude.json"), "utf8")).toBe("{ invalid JSON\n");
     expect(result.outcome).toMatchObject({ outcome: "HumanActionRequired" });
     expect(existsSync(join(value.home, ".config", "amp", "plugins", "canonfig.ts"))).toBe(true);
     expect(readFileSync(runtimePath(value, "hook-runner."), "utf8")).toContain("spawnSync");
@@ -509,7 +757,7 @@ describe("local projection", () => {
     for (const path of neverTouch) expect(readFileSync(path, "utf8"), path).toBe(before[path]);
     expect(takeoverRows(value)).toEqual([]);
     const local = JSON.parse(readFileSync(join(value.folder, "local", "local.jsonc"), "utf8"));
-    expect([...local.excludeHarnesses].sort()).toEqual([...TARGET_IDS].sort());
+    expect([...local.exclusions.harnesses].sort()).toEqual([...TARGET_IDS].sort());
 
     const afterRestore = await sync(value, "plan");
     expect(afterRestore.takeovers).toEqual([]);
@@ -524,6 +772,11 @@ describe("local projection", () => {
     const [id] = snapshots(value);
     const snapshot = join(value.folder, ".backups", id!);
     const manifest = JSON.parse(readFileSync(join(snapshot, "manifest.json"), "utf8"));
+    expect(takeoverRows(value)).toContainEqual(expect.objectContaining({
+      harness: "claude-code",
+      surface: "mcp#mcpServers",
+      phase: "Owned",
+    }));
     const claudeEntries = manifest.entries.filter((entry: { target: string }) => entry.target === join(value.home, ".claude.json"));
     expect(claudeEntries.map((entry: { kind: string; key: string }) => [entry.kind, entry.key])).toEqual([["config", "mcpServers"]]);
     expect(JSON.parse(readFileSync(join(snapshot, "claude-code", "keys.json"), "utf8"))).toEqual({
@@ -553,130 +806,145 @@ describe("local projection", () => {
     expect(harnessesOf(kept[4]!)).toContain("cursor");
   }, 120_000);
 
-  it("rolls back every surface and deletes the snapshot when a run fails", async () => {
-    const value = fixture(["claude-code", "qwen"], { settings: { qwen: { "general.vimMode": true } } });
-    write(join(value.home, ".claude", "CLAUDE.md"), "old instructions\n");
-    write(join(value.home, ".qwen", "settings.json"), "{ \"general\": \"not an object\" }\n");
-    const claudeBefore = tree(join(value.home, ".claude"));
-    const result = await sync(value, "apply");
-    expect(result.outcome).toMatchObject({ outcome: "Failed" });
-    expect(tree(join(value.home, ".claude"))).toEqual(claudeBefore);
-    expect(existsSync(join(value.home, ".agents", "skills"))).toBe(false);
-    expect(existsSync(join(value.home, ".claude.json"))).toBe(false);
-    expect(readFileSync(join(value.home, ".qwen", "settings.json"), "utf8")).toBe("{ \"general\": \"not an object\" }\n");
-    expect(snapshots(value)).toEqual([]);
-    expect(takeoverRows(value)).toEqual([]);
-    expect(appliedCount(value)).toBe(0);
-  }, 60_000);
-
-  it("keeps the original takeover snapshot when rollback cannot restore a written surface", async () => {
+  it("keeps takeover snapshots for applied surfaces and releases unapplied ones when a run fails partway", async () => {
     const value = fixture(["claude-code", "qwen"], { settings: { qwen: { "general.vimMode": true } } });
     const instructions = join(value.home, ".claude", "CLAUDE.md");
-    write(instructions, "original instructions\n");
+    write(instructions, "old instructions\n");
     write(join(value.home, ".qwen", "settings.json"), "{ \"general\": \"not an object\" }\n");
-    let writes = 0;
-    const failingRollback = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
-      ...service,
-      atomicWrite: (input: Parameters<typeof service.atomicWrite>[0]) => {
-        if (input.path.absolute === instructions && ++writes > 1) {
-          return Effect.fail(new MachineFilesystemError({
-            operation: "restore instructions", path: instructions, message: "fixture rollback write refused",
-          }));
-        }
-        return service.atomicWrite(input);
-      },
-    }))).pipe(Layer.provide(machineLayer(value)));
-    const result = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
-      noBackup: false, environment: environmentOf(value),
-    }).pipe(Effect.provide(layer(value, failingRollback))));
-    expect(result.outcome).toMatchObject({ outcome: "Failed", rollbackIncomplete: true });
-    expect(readFileSync(instructions, "utf8")).toContain("Prefer small diffs.");
+    const result = await sync(value, "apply");
+    expect(result.outcome).toMatchObject({ outcome: "Failed" });
+    expect(readFileSync(join(value.home, ".qwen", "settings.json"), "utf8")).toBe("{ \"general\": \"not an object\" }\n");
+    expect(takeoverRows(value).some((row) => row.harness === "qwen" && row.surface === "settings")).toBe(false);
     expect(snapshots(value)).toHaveLength(1);
     const snapshot = snapshots(value)[0]!;
     expect(readFileSync(join(value.folder, ".backups", snapshot, "claude-code", ".claude", "CLAUDE.md"), "utf8"))
-      .toBe("original instructions\n");
-    expect(takeoverRows(value).some((row) => row.harness === "claude-code" && row.snapshot === snapshot)).toBe(true);
-    await expect(restore(value, snapshot)).rejects.toMatchObject({ _tag: "ActiveRunExistsError" });
-    const recovered = await Effect.runPromise(recoverLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    expect(recovered.outcome).toMatchObject({ outcome: "Failed", rollbackIncomplete: false });
-    expect(readFileSync(instructions, "utf8")).toBe("original instructions\n");
-  }, 60_000);
-
-  it("keeps a restored surface's original takeover backup when another rollback fails and recovery replays it", async () => {
-    const value = fixture(["claude-code", "codex"], {
-      surfaces: { "claude-code": ["instructions"], codex: ["instructions"] },
-      mcp: {}, hooks: [],
-    });
-    const restoredTarget = join(value.home, ".claude", "CLAUDE.md");
-    const blockedTarget = join(value.home, ".codex", "AGENTS.md");
-    write(restoredTarget, "Original Claude instructions before Canonfig.\n");
-    write(blockedTarget, "Original Codex instructions before Canonfig.\n");
-    let blockedWrites = 0;
-    const partialRollback = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
-      ...service,
-      atomicWrite: (input: Parameters<typeof service.atomicWrite>[0]) => {
-        if (input.path.absolute !== blockedTarget) return service.atomicWrite(input);
-        blockedWrites += 1;
-        const failure = new MachineFilesystemError({
-          operation: blockedWrites === 1 ? "apply after publication" : "restore instructions",
-          path: blockedTarget, message: "fixture target unavailable until recovery",
-        });
-        return blockedWrites === 1
-          ? service.atomicWrite(input).pipe(Effect.andThen(Effect.fail(failure)))
-          : Effect.fail(failure);
-      },
-    }))).pipe(Layer.provide(machineLayer(value)));
-    const failed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
-      noBackup: false, environment: environmentOf(value),
-    }).pipe(Effect.provide(layer(value, partialRollback))));
-    expect(failed.outcome).toMatchObject({ outcome: "Failed", rollbackIncomplete: true });
-    expect(readFileSync(restoredTarget, "utf8")).toBe("Original Claude instructions before Canonfig.\n");
-    expect(readFileSync(blockedTarget, "utf8")).toContain("Prefer small diffs.");
-    const snapshot = snapshots(value)[0];
-    if (snapshot === undefined) throw new Error("first-takeover snapshot is missing");
-
-    const recovered = await Effect.runPromise(recoverLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    expect(recovered.outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(restoredTarget, "utf8")).toContain("Prefer small diffs.");
-    expect(readFileSync(blockedTarget, "utf8")).toContain("Prefer small diffs.");
+      .toBe("old instructions\n");
     expect((await restore(value, snapshot)).outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(restoredTarget, "utf8")).toBe("Original Claude instructions before Canonfig.\n");
-    expect(readFileSync(blockedTarget, "utf8")).toBe("Original Codex instructions before Canonfig.\n");
+    expect(readFileSync(instructions, "utf8")).toBe("old instructions\n");
   }, 60_000);
 
-  it("recovers an interrupted run through recover", async () => {
-    const value = fixture(["claude-code"]);
-    const blocked = join(value.home, ".claude", "CLAUDE.md");
-    const { promise: started, resolve: notify } = Promise.withResolvers<void>();
-    const holding = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
-      ...service,
-      atomicWrite: (input: Parameters<typeof service.atomicWrite>[0]) => {
-        if (input.path.absolute !== blocked) return service.atomicWrite(input);
-        notify();
-        return Effect.never;
-      },
-    }))).pipe(Layer.provide(machineLayer(value)));
-    const fiber = Effect.runFork(synchronizeLocal(value.statePath, "apply", { noBackup: false, environment: environmentOf(value) }).pipe(
-      Effect.provide(layer(value, holding)),
-    ));
-    await started;
-    await Effect.runPromise(Fiber.interrupt(fiber));
-    const database = new DatabaseSync(value.statePath, { readOnly: true });
-    const row = database.prepare("SELECT phase FROM synchronization_runs").get();
-    database.close();
-    expect(row?.phase).toBe("Interrupted");
-    expect(snapshots(value)).toHaveLength(1);
-
-    const blockedRun = await syncFailure(value);
-    expect(blockedRun._tag).toBe("ActiveRunExistsError");
-
-    const recovered = await Effect.runPromise(recoverLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    expect(recovered.outcome).toMatchObject({ outcome: "Converged" });
-    expect(readFileSync(blocked, "utf8")).toContain("Prefer small diffs.");
-    expect(snapshots(value)).toHaveLength(1);
-    expect(takeoverRows(value).length).toBeGreaterThan(0);
+  it.each([false, true])("updates skills with generated Python caches (append-local: %s)", async (appendLocal) => {
+    const value = fixture(["claude-code"], appendLocal ? { local: { appendLocal: ["skills"] } } : {});
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-  }, 60_000);
+    const target = join(value.home, ".claude", "skills", "deploy");
+    const artifacts = [
+      join(target, "scripts", "__pycache__", "helper.cpython-311.pyc"),
+      join(target, "scripts", "helper.pyc"),
+      join(target, "scripts", "helper.pyo"),
+      join(target, ".DS_Store"),
+    ];
+    for (const path of artifacts) write(path, "generated");
+    write(join(value.folder, "skills", "deploy", "scripts", "run.sh"), "#!/bin/sh\necho updated\n", 0o755);
+
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(target, "scripts", "run.sh"), "utf8")).toContain("echo updated");
+    for (const path of artifacts) expect(readFileSync(path, "utf8")).toBe("generated");
+    expect((await sync(value, "plan")).plan.actions.every((action) => action.kind === "no-op")).toBe(true);
+    const record = appliedRecord(value, "harness:claude-code:skills");
+    expect(record?.ownership).toBe("DirectoryEntries");
+    if (record?.ownership !== "DirectoryEntries") throw new Error("missing skill ownership");
+    expect(record.ownedFiles.map((file) => file.path).sort()).toEqual([
+      "deploy",
+      "deploy/SKILL.md",
+      "deploy/scripts",
+      "deploy/scripts/run.sh",
+    ]);
+
+    write(join(target, "scripts", "__pycache__", "notes.txt"), "local notes");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+  });
+
+  it.each([
+    { harness: "claude-code", root: ".claude" },
+    { harness: "hermes", root: ".hermes" },
+  ] as const)("preserves a skill-root Python cache on $harness", async ({ harness, root }) => {
+    const value = fixture([harness]);
+    const module = join("skills", "deploy", "helper.py");
+    write(join(value.folder, module), "version = 1\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const cache = join(value.home, root, "skills", "deploy", "__pycache__", "helper.cpython-311.pyc");
+    write(cache, "generated bytecode");
+    write(join(value.folder, module), "version = 2\n");
+
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(value.home, root, module), "utf8")).toBe("version = 2\n");
+    expect(readFileSync(cache, "utf8")).toBe("generated bytecode");
+  });
+
+  it.each(["remove", "replace"] as const)("can %s a skill's cached script directory", async (operation) => {
+    const value = fixture(["claude-code"]);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const scripts = join(value.home, ".claude", "skills", "deploy", "scripts");
+    const source = join(value.folder, "skills", "deploy", "scripts");
+    write(join(scripts, "__pycache__", "helper.pyc"), "generated bytecode");
+    write(join(scripts, ".DS_Store"), "generated metadata");
+
+    rmSync(source, { recursive: true });
+    if (operation === "replace") write(source, "replacement");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    if (operation === "replace") expect(readFileSync(scripts, "utf8")).toBe("replacement");
+    else expect(existsSync(scripts)).toBe(false);
+  });
+
+  it.each([false, true])("restores a cached skill (append-local: %s)", async (appendLocal) => {
+    const value = fixture(["claude-code"], appendLocal ? { local: { appendLocal: ["skills"] } } : {});
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const skill = join(value.home, ".claude", "skills", "deploy");
+    write(join(skill, "scripts", "__pycache__", "helper.pyc"), "generated bytecode");
+
+    expect((await restore(value)).outcome).toMatchObject({ outcome: "Converged" });
+    expect(existsSync(skill)).toBe(false);
+  });
+
+  it("ignores artifacts in a projected files/ tree and reports unmanaged files", async () => {
+    const value = fixture(["claude-code"], {
+      resources: { notes: { kind: "directory", target: "~/notes", source: "files/notes" } },
+    });
+    const source = join(value.folder, "files", "notes", "readme.md");
+    write(source, "Source notes");
+    write(join(value.folder, "files", "notes", ".DS_Store"), "source metadata");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    const target = join(value.home, "notes");
+    const finderMetadata = join(target, ".DS_Store");
+    expect(existsSync(finderMetadata)).toBe(false);
+    write(finderMetadata, "local metadata");
+    write(join(target, "__pycache__", "helper.pyc"), "local bytecode");
+    write(source, "Updated notes");
+    const local = join(target, "local.md");
+    write(local, "Local notes");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    expect(readFileSync(local, "utf8")).toBe("Local notes");
+
+    rmSync(local);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(target, "readme.md"), "utf8")).toBe("Updated notes");
+    expect(readFileSync(finderMetadata, "utf8")).toBe("local metadata");
+  });
+
+  it("protects an explicitly declared bytecode file from local edits", async () => {
+    const value = fixture(["claude-code"], {
+      resources: { bytecode: { kind: "file", target: "~/helper.pyc", source: "files/helper.pyc" } },
+    });
+    write(join(value.folder, "files", "helper.pyc"), "managed bytecode");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const target = join(value.home, "helper.pyc");
+    expect(readFileSync(target, "utf8")).toBe("managed bytecode");
+    write(target, "local edit");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+  });
+
+  it("reports a symlink inside a Python cache as drift without following it", async () => {
+    const value = fixture(["claude-code"]);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const outside = join(value.home, "outside.pyc");
+    write(outside, "untouched");
+    const cache = join(value.home, ".claude", "skills", "deploy", "__pycache__");
+    mkdirSync(cache);
+    symlinkSync(outside, join(cache, "helper.pyc"));
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    expect(readFileSync(outside, "utf8")).toBe("untouched");
+  });
 
   it("reports a foreign skill added after takeover as drift and keeps it", async () => {
     const value = fixture(["claude-code"]);
@@ -797,84 +1065,10 @@ describe("local projection", () => {
     expect(takeoverRows(value).map((row) => row.harness)).not.toContain("opencode");
   }, 60_000);
 
-  it.each([
-    ["before its write lands", false],
-    ["after its write lands, as a killed process leaves it", true],
-  ] as const)("releases takeovers an abandoned first run never applied, stopped at CLAUDE.md %s", async (_, landed) => {
-    const value = fixture(["amp", "claude-code", "qwen"]);
-    const instructions = join(value.home, ".claude", "CLAUDE.md");
-    write(join(value.home, ".config", "amp", "AGENTS.md"), "old amp\n");
-    write(instructions, "old instructions\n");
-    write(join(value.home, ".qwen", "QWEN.md"), "old qwen\n");
-    // The run is interrupted at CLAUDE.md: amp (and the shared skills) sort
-    // before it and are applied, qwen sorts after it and never starts. With
-    // `landed` the write goes through and the rollback the interruption runs
-    // fails, so the file keeps Canonfig's content and its action stays
-    // journaled running, as after a kill. Otherwise the first write is held
-    // and the rollback restores the file.
-    const { promise: started, resolve: notify } = Promise.withResolvers<void>();
-    let writes = 0;
-    const holding = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
-      ...service,
-      atomicWrite: (input: Parameters<typeof service.atomicWrite>[0]) => {
-        if (input.path.absolute !== instructions) return service.atomicWrite(input);
-        writes += 1;
-        if (writes === 1) {
-          const hold = Effect.sync(notify).pipe(Effect.andThen(Effect.never));
-          return landed ? service.atomicWrite(input).pipe(Effect.andThen(hold)) : hold;
-        }
-        return landed
-          ? Effect.fail(new MachineFilesystemError({ operation: "write", path: input.path.absolute, message: "the process was killed" }))
-          : service.atomicWrite(input);
-      },
-    }))).pipe(Layer.provide(machineLayer(value)));
-    const fiber = Effect.runFork(synchronizeLocal(value.statePath, "apply", { noBackup: false, environment: environmentOf(value) }).pipe(
-      Effect.provide(layer(value, holding)),
-    ));
-    await started;
-    await Effect.runPromise(Fiber.interrupt(fiber));
-    const database = new DatabaseSync(value.statePath, { readOnly: true });
-    const run = database.prepare("SELECT phase FROM synchronization_runs").get();
-    const lastAction = database.prepare("SELECT state FROM action_journal ORDER BY sequence DESC LIMIT 1").get();
-    database.close();
-    expect(run?.phase).toBe("Interrupted");
-    expect(lastAction?.state).toBe(landed ? "running" : "interrupted");
-    const interruptedInstructions = readFileSync(instructions, "utf8");
-    if (landed) expect(interruptedInstructions).toContain("Prefer small diffs.");
-    else expect(interruptedInstructions).toBe("old instructions\n");
-    const [interruptedSnapshot] = snapshots(value);
-
-    await Effect.runPromise(abandonLocal(value.statePath).pipe(Effect.provide(layer(value))));
-    const rowsAfterAbandon = takeoverRows(value);
-    const kept = join(value.folder, ".backups", interruptedSnapshot!);
-    const keptTree = tree(kept);
-
-    const retried = await sync(value, "apply");
-    expect(retried.outcome).toMatchObject({ outcome: "Converged" });
-    expect(retried.takeovers.map((entry) => entry.harness)).toEqual(expect.arrayContaining(["claude-code", "qwen"]));
-    expect(readFileSync(instructions, "utf8")).toContain("Prefer small diffs.");
-    expect(readFileSync(join(value.home, ".qwen", "QWEN.md"), "utf8")).toContain("Prefer small diffs.");
-    const retrySnapshot = join(value.folder, ".backups", snapshots(value).at(-1)!);
-    expect(retrySnapshot).not.toBe(kept);
-    expect(readFileSync(join(retrySnapshot, "qwen", ".qwen", "QWEN.md"), "utf8")).toBe("old qwen\n");
-    expect(readFileSync(join(retrySnapshot, "claude-code", ".claude", "CLAUDE.md"), "utf8")).toBe(interruptedInstructions);
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-
-    expect(rowsAfterAbandon.map((row) => row.harness)).toContain("amp");
-    expect(rowsAfterAbandon.map((row) => row.harness)).not.toContain("qwen");
-    expect(rowsAfterAbandon.some((row) => row.harness === "claude-code" && row.surface === "instructions")).toBe(false);
-    expect([...keptTree.keys()].some((path) => path.startsWith("qwen/"))).toBe(false);
-    expect(keptTree.get("amp/.config/amp/AGENTS.md")).toBe("old amp\n");
-    // CLAUDE.md's action started, so the abandoned run's snapshot keeps the
-    // only copy of its original content, even after the retry took it over.
-    expect(keptTree.get("claude-code/.claude/CLAUDE.md")).toBe("old instructions\n");
-    expect(readFileSync(join(kept, "claude-code", ".claude", "CLAUDE.md"), "utf8")).toBe("old instructions\n");
-  }, 120_000);
-
-  it("refuses overlay and harness exclusion edits while the run lock is held", async () => {
+  it("refuses harness exclusion edits while the run lock is held", async () => {
     const value = fixture(["codex"]);
     const localPath = join(value.folder, "local", "local.jsonc");
-    write(localPath, "// this machine's own\n{ \"overlays\": [\"skills/deploy\"] }\n");
+    write(localPath, "// this machine's own\n{ \"backups\": true }\n");
     const before = readFileSync(localPath, "utf8");
     // A restore (or another edit) holds the lock for as long as `release` is open.
     const acquired = Effect.runSync(Deferred.make<void>());
@@ -884,23 +1078,19 @@ describe("local projection", () => {
     )));
     await Effect.runPromise(Deferred.await(acquired));
 
-    const overlay = await Effect.runPromise(overlaysLocal(value.statePath, environmentOf(value), { action: "set", item: "mcp/docs" }).pipe(
-      Effect.flip,
-      Effect.provide(layer(value)),
-    ));
     const exclusion = await Effect.runPromise(harnessesLocal(value.statePath, environmentOf(value), { action: "exclude", harness: "codex" }).pipe(
       Effect.flip,
       Effect.provide(layer(value)),
     ));
-    expect([overlay._tag, exclusion._tag]).toEqual(["RunLockHeldError", "RunLockHeldError"]);
+    expect(exclusion._tag).toBe("RunLockHeldError");
     expect(readFileSync(localPath, "utf8")).toBe(before);
 
     await Effect.runPromise(Deferred.succeed(release, undefined));
     await Effect.runPromise(Fiber.join(holder));
-    const edited = await Effect.runPromise(overlaysLocal(value.statePath, environmentOf(value), { action: "set", item: "mcp/docs" }).pipe(
+    const edited = await Effect.runPromise(harnessesLocal(value.statePath, environmentOf(value), { action: "exclude", harness: "codex" }).pipe(
       Effect.provide(layer(value)),
     ));
-    expect(edited).toMatchObject({ overlays: ["mcp/docs", "skills/deploy"] });
+    expect(edited).toMatchObject({ excluded: ["codex"] });
     expect(readFileSync(localPath, "utf8")).toContain("// this machine's own");
   });
 
@@ -949,7 +1139,7 @@ describe("takeover snapshots", () => {
     expect(readFileSync(target, "utf8")).toBe("keep this outside home\n");
   });
 
-  it("leaves nothing in .backups when capturing a takeover fails", async () => {
+  it("retains an incomplete capture until its run reconciles it", async () => {
     const value = fixture(["claude-code"]);
     const backups = join(value.folder, ".backups");
     write(join(value.home, ".claude", "CLAUDE.md"), "old instructions\n");
@@ -960,6 +1150,8 @@ describe("takeover snapshots", () => {
       { harness: "claude-code", surface: "mcp#mcpServers", root: value.home, kind: "config", target: join(value.home, ".claude.json"), format: "json", key: "mcpServers" },
     ]).pipe(Effect.flip, Effect.provide(machineLayer(value))));
     expect(failure._tag).toBe("TakeoverSnapshotError");
+    expect(readdirSync(backups)).toHaveLength(1);
+    await Effect.runPromise(discardSnapshotStaging(backups, runId("failed")));
     expect(readdirSync(backups)).toEqual([]);
   }, 60_000);
 
@@ -987,7 +1179,7 @@ describe("takeover snapshots", () => {
     expect(await Effect.runPromise(pruneSnapshots(backups))).toEqual([ids[1]]);
     expect(await Effect.runPromise(listSnapshots(backups))).toEqual([ids[0], ...ids.slice(2)]);
     expect(readFileSync(join(backups, ids[0]!, "claude-code", ".claude", "CLAUDE.md"), "utf8")).toBe("original\n");
-    expect(existsSync(join(backups, `.tmp-${ids[0]}`))).toBe(false);
+    expect(existsSync(join(backups, `.tmp-${ids[0]}`))).toBe(true);
   }, 60_000);
 
   it("captures and restores a config key whose prior value is null", async () => {
@@ -1003,5 +1195,240 @@ describe("takeover snapshots", () => {
 
     expect((await restore(value)).outcome).toMatchObject({ outcome: "Converged" });
     expect(JSON.parse(readFileSync(claudeJsonPath, "utf8"))).toEqual({ mcpServers: null, theme: "dark" });
+  }, 60_000);
+
+  it("preserves original takeover snapshot when a multi-file first takeover fails partway and reuses it on retry", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "canonical notes\n");
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    write(join(targetDir, "SKILL.md"), "original pre-canonfig skill\n");
+    write(join(targetDir, "zeta.md"), "original pre-canonfig notes\n");
+    let failSecond = true;
+    const partialFailMachine = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) => {
+        if (failSecond && input.path.absolute.endsWith("zeta.md") && input.mutation.kind === "write") {
+          return Effect.fail(new MachineFilesystemError({
+            operation: "write skill file",
+            path: input.path.absolute,
+            message: "fixture file locked",
+          }));
+        }
+        return service.mutateWithinRoot(input);
+      },
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const first = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, partialFailMachine))));
+    expect(first.outcome).toMatchObject({ outcome: "Failed" });
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("original pre-canonfig notes\n");
+    expect(snapshots(value)).toHaveLength(1);
+    const [originalSnapshot] = snapshots(value);
+    expect(readFileSync(join(value.folder, ".backups", originalSnapshot!, "claude-code", ".claude", "skills", "deploy", "SKILL.md"), "utf8"))
+      .toBe("original pre-canonfig skill\n");
+    expect(takeoverRows(value)).toEqual([
+      expect.objectContaining({ harness: "claude-code", surface: "skills", snapshot: originalSnapshot, phase: "Reserved" }),
+    ]);
+
+    // Retrying finishes the takeover without capturing a second corrupted snapshot.
+    failSecond = false;
+    const retried = await sync(value, "apply");
+    expect(retried.outcome).toMatchObject({ outcome: "Converged" });
+    expect(snapshots(value)).toEqual([originalSnapshot]);
+    expect(takeoverRows(value)).toEqual([
+      expect.objectContaining({ harness: "claude-code", surface: "skills", snapshot: originalSnapshot, phase: "Owned" }),
+    ]);
+    expect((await restore(value, originalSnapshot)).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toBe("original pre-canonfig skill\n");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("original pre-canonfig notes\n");
+  }, 60_000);
+
+  it("resumes an interrupted directory update from partial per-entry progress without disabling drift detection", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v1\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    // Update two files in the already-owned skill directory, failing on the second.
+    write(join(value.folder, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy v2\n---\nDeploy v2.\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v2\n");
+    let failSecond = true;
+    const partialUpdateMachine = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) => {
+        if (failSecond && input.path.absolute.endsWith("zeta.md") && input.mutation.kind === "write") {
+          return Effect.fail(new MachineFilesystemError({
+            operation: "write skill file",
+            path: input.path.absolute,
+            message: "fixture partial failure",
+          }));
+        }
+        return service.mutateWithinRoot(input);
+      },
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const failed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, partialUpdateMachine))));
+    expect(failed.outcome).toMatchObject({ outcome: "Failed" });
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy v2.");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v1\n");
+
+    // Retrying converges cleanly from the partial state instead of reporting drift.
+    failSecond = false;
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v2\n");
+
+    // Genuine user edits are still caught as FollowerDrift.
+    write(join(targetDir, "zeta.md"), "user local edit\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v3\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+  }, 60_000);
+
+  it("resumes cleanly when killed after a directory file replacement lands but before its progress commit", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v1\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    // Publish v2 touching both SKILL.md and zeta.md. Allow SKILL.md to land on
+    // disk AFTER pendingEntry is persisted, then abort BEFORE the post-write
+    // progress commit runs.
+    write(join(value.folder, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy v2\n---\nDeploy v2.\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v2\n");
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    const abortAfterDiskWrite = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) =>
+        input.path.absolute.endsWith("SKILL.md") && input.mutation.kind === "write"
+          ? service.mutateWithinRoot(input).pipe(
+            Effect.andThen(Effect.fail(new MachineFilesystemError({
+              operation: "simulated kill after disk write before commit",
+              path: input.path.absolute,
+              message: "killed before progress commit",
+            }))),
+          )
+          : service.mutateWithinRoot(input),
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const killed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, abortAfterDiskWrite))));
+    expect(killed.outcome).toMatchObject({ outcome: "Failed" });
+    // SKILL.md already landed as v2 on disk while applied_resources still holds v1 + pendingEntry(SKILL.md -> v2).
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy v2.");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v1\n");
+
+    // Even if Source advances to v3 before retry, pendingEntry lets retry converge cleanly.
+    write(join(value.folder, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy v3\n---\nDeploy v3.\n");
+    write(join(value.folder, "skills", "deploy", "zeta.md"), "notes v3\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy v3.");
+    expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v3\n");
+  }, 60_000);
+
+  it("resumes cleanly when killed after creating intermediate parent directories for a pending nested file", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+
+    // Add a nested file docs/readme.md; simulate being killed after mkdir(docs)
+    // and before docs/readme.md lands on disk.
+    write(join(value.folder, "skills", "deploy", "docs", "readme.md"), "nested docs\n");
+    const targetDir = join(value.home, ".claude", "skills", "deploy");
+    const abortAfterParentMkdir = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) =>
+        input.path.absolute.endsWith("readme.md") && input.mutation.kind === "write"
+          ? Effect.sync(() => {
+            mkdirSync(dirname(input.path.absolute), { recursive: true });
+          }).pipe(
+            Effect.andThen(Effect.fail(new MachineFilesystemError({
+              operation: "simulated kill after parent directory creation",
+              path: input.path.absolute,
+              message: "killed before nested leaf landed",
+            }))),
+          )
+          : service.mutateWithinRoot(input),
+    }))).pipe(Layer.provide(machineLayer(value)));
+
+    const killed = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, abortAfterParentMkdir))));
+    expect(killed.outcome).toMatchObject({ outcome: "Failed" });
+    expect(existsSync(join(targetDir, "docs"))).toBe(true);
+    expect(existsSync(join(targetDir, "docs", "readme.md"))).toBe(false);
+
+    // An extra user file inside docs/ still triggers FollowerDrift.
+    write(join(targetDir, "docs", "local.md"), "user file\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    rmSync(join(targetDir, "docs", "local.md"));
+
+    // Even if Source adds a shallower file (notes.md) before retry and that
+    // retry fails after writing notes.md and before reaching docs/readme.md,
+    // reconciled ownership of docs/ is retained so the next retry converges.
+    write(join(value.folder, "skills", "deploy", "notes.md"), "top-level notes\n");
+    const failBeforeNested = Layer.effect(MachineState, Effect.map(MachineState, (service) => ({
+      ...service,
+      mutateWithinRoot: (input: Parameters<typeof service.mutateWithinRoot>[0]) =>
+        input.path.absolute.endsWith("readme.md") && input.mutation.kind === "write"
+          ? Effect.fail(new MachineFilesystemError({
+            operation: "simulated kill before nested write after shallower write",
+            path: input.path.absolute,
+            message: "killed after notes.md landed",
+          }))
+          : service.mutateWithinRoot(input),
+    }))).pipe(Layer.provide(machineLayer(value)));
+    const secondInterrupted = await Effect.runPromise(synchronizeLocal(value.statePath, "apply", {
+      noBackup: false,
+      environment: environmentOf(value),
+    }).pipe(Effect.provide(layer(value, failBeforeNested))));
+    expect(secondInterrupted.outcome).toMatchObject({ outcome: "Failed" });
+    expect(readFileSync(join(targetDir, "notes.md"), "utf8")).toBe("top-level notes\n");
+    expect(existsSync(join(targetDir, "docs", "readme.md"))).toBe(false);
+
+    // Without foreign files, the final retry finishes creating docs/readme.md cleanly.
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(targetDir, "notes.md"), "utf8")).toBe("top-level notes\n");
+    expect(readFileSync(join(targetDir, "docs", "readme.md"), "utf8")).toBe("nested docs\n");
+  }, 60_000);
+
+  it("cleans abandoned staging files inside managed directories on retry instead of reporting drift", async () => {
+    const value = fixture(["claude-code"], {
+      surfaces: { "claude-code": ["skills"] },
+      mcp: {},
+      hooks: [],
+    });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const strayStaging = join(value.home, ".claude", "skills", "deploy", ".cf-0123456789ab.tmp");
+    write(strayStaging, "abandoned staged write\n");
+
+    const planned = await sync(value, "plan");
+    expect(planned.plan?.actions.some((action) => action.kind === "drift-conflict")).toBe(false);
+    expect(existsSync(strayStaging)).toBe(true);
+
+    const applied = await sync(value, "apply");
+    expect(applied.outcome).toMatchObject({ outcome: "Converged" });
+    expect(existsSync(strayStaging)).toBe(false);
   }, 60_000);
 });

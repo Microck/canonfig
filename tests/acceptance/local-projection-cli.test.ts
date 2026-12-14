@@ -51,7 +51,7 @@ const folderHome = (): string => {
 };
 
 describe("local projection CLI", () => {
-  it("plans, applies, and restores a takeover", () => {
+  it("plans, applies, and restores a takeover cleanly", () => {
     const home = folderHome();
     const plan = invoke(home, ["--json", "sync", "--plan"]);
     expect(plan.status, plan.stdout + plan.stderr).toBe(0);

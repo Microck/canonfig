@@ -15,6 +15,7 @@ import {
   ResourceKind as ResourceKindSchema,
   AgentInstallBounds,
   ConfigValue,
+  ToolEnvironment,
   ToolRecipeRef,
   policyCompatibleWithKind,
   type Platform,
@@ -25,13 +26,10 @@ import {
   type ApplyPolicy,
 } from "./resource.ts";
 import {
-  McpQualificationInput as McpQualificationInputSchema,
-  type McpQualificationInput,
-} from "./mcp-qualification.ts";
-import {
   canonicalRecipeIndexUrl,
   isMissingAutomaticRecipeVersion,
   recipeValidationIssue,
+  type RecipeVersionPolicy,
 } from "./recipe-versions.ts";
 import {
   BlobId,
@@ -124,7 +122,7 @@ export type ResourceSpecInput =
   | { readonly kind: "file"; readonly source: string; readonly executable?: boolean | undefined; readonly mode?: number | undefined }
   | { readonly kind: "config"; readonly format: "toml" | "json" | "yaml"; readonly keys: ReadonlyArray<{ readonly path: string; readonly value: ConfigValue }> }
   | { readonly kind: "skill"; readonly name: string; readonly files: ReadonlyArray<ManagedFileInput> }
-  | { readonly kind: "tool"; readonly toolId: string; readonly recipes: ReadonlyArray<{ readonly platform: Platform; readonly method: RecipeMethod; readonly package: string; readonly version?: string | undefined; readonly indexPolicy?: RecipeIndexPolicy | undefined; readonly buildPolicy?: Schema.Schema.Type<typeof BuildPolicySchema> | undefined; readonly source?: RecipeSource | undefined; readonly upstream?: string | undefined; readonly architecture?: string | undefined; readonly artifactDigest?: string | undefined; readonly entrypoint?: string | undefined; readonly dependencyPolicy?: string | undefined; readonly executionContext?: string | undefined }>; readonly login?: { readonly required: boolean; readonly howTo?: string | undefined } | undefined; readonly agentInstall?: { readonly paths: ReadonlyArray<string>; readonly origins?: ReadonlyArray<string> | undefined } | undefined }
+  | { readonly kind: "tool"; readonly toolId: string; readonly env?: ToolEnvironment | undefined; readonly recipes: ReadonlyArray<{ readonly platform: Platform; readonly method: RecipeMethod; readonly package: string; readonly version?: string | undefined; readonly versionPolicy?: RecipeVersionPolicy | undefined; readonly indexPolicy?: RecipeIndexPolicy | undefined; readonly buildPolicy?: Schema.Schema.Type<typeof BuildPolicySchema> | undefined; readonly source?: RecipeSource | undefined; readonly upstream?: string | undefined; readonly architecture?: string | undefined; readonly artifactDigest?: string | undefined; readonly entrypoint?: string | undefined; readonly dependencyPolicy?: string | undefined; readonly executionContext?: string | undefined }>; readonly login?: { readonly required: boolean; readonly howTo?: string | undefined } | undefined; readonly agentInstall?: { readonly paths: ReadonlyArray<string>; readonly origins?: ReadonlyArray<string> | undefined } | undefined }
   | { readonly kind: "credential"; readonly reference: string };
 
 export type VerificationInput =
@@ -133,7 +131,7 @@ export type VerificationInput =
   | { readonly method: "executable-present"; readonly executable: string }
   | { readonly method: "credential-present"; readonly reference: string }
   | { readonly method: "symlink"; readonly target: string }
-  | McpQualificationInput;
+;
 
 /**
  * Verification before publication. A digest-verified resource (file,
@@ -172,7 +170,7 @@ export type PublishedResourceSpec =
   | { readonly kind: "file"; readonly blob: BlobId; readonly bytes: number; readonly executable: boolean; readonly mode?: number | undefined }
   | { readonly kind: "config"; readonly format: "toml" | "json" | "yaml"; readonly keys: ReadonlyArray<{ readonly path: string; readonly value: ConfigValue }> }
   | { readonly kind: "skill"; readonly name: string; readonly files: ReadonlyArray<PublishedSkillFile> }
-  | { readonly kind: "tool"; readonly toolId: string; readonly recipes: Extract<ResourceSpecInput, { readonly kind: "tool" }>["recipes"]; readonly login?: Extract<ResourceSpecInput, { readonly kind: "tool" }>["login"]; readonly agentInstall?: Extract<ResourceSpecInput, { readonly kind: "tool" }>["agentInstall"] }
+  | { readonly kind: "tool"; readonly toolId: string; readonly env?: ToolEnvironment | undefined; readonly recipes: Extract<ResourceSpecInput, { readonly kind: "tool" }>["recipes"]; readonly login?: Extract<ResourceSpecInput, { readonly kind: "tool" }>["login"]; readonly agentInstall?: Extract<ResourceSpecInput, { readonly kind: "tool" }>["agentInstall"] }
   | { readonly kind: "credential"; readonly reference: string };
 
 export interface PublishedResource {
@@ -230,6 +228,7 @@ export const ResourceSpecInputSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("tool"),
     toolId: ToolId,
+    env: Schema.optional(ToolEnvironment),
     recipes: Schema.Array(ToolRecipeRef),
     login: Schema.optional(AuthoringLoginSchema),
     agentInstall: Schema.optional(AgentInstallBounds),
@@ -266,7 +265,6 @@ export const VerificationInputSchema = Schema.Union([
   ExecutablePresentVerificationSchema,
   CredentialPresentVerificationSchema,
   SymlinkVerificationSchema,
-  McpQualificationInputSchema,
 ]);
 
 /** Authored verification: see {@link AuthoredVerificationInput}. */
@@ -279,7 +277,6 @@ export const AuthoredVerificationInputSchema = Schema.Union([
   ExecutablePresentVerificationSchema,
   CredentialPresentVerificationSchema,
   SymlinkVerificationSchema,
-  McpQualificationInputSchema,
 ]);
 
 export const ProfileResourceInputSchema = Schema.Struct({
@@ -357,6 +354,7 @@ export const PublishedResourceSpecSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("tool"),
     toolId: ToolId,
+    env: Schema.optional(ToolEnvironment),
     recipes: Schema.Array(ToolRecipeRef),
     login: Schema.optional(AuthoringLoginSchema),
     agentInstall: Schema.optional(AgentInstallBounds),
@@ -464,8 +462,8 @@ export interface ResourcePathResource {
   }>;
 }
 
-export class InvalidScheduleError extends TaggedError<InvalidScheduleError>()(
-  "InvalidScheduleError",
+export class InvalidProfileScheduleError extends TaggedError<InvalidProfileScheduleError>()(
+  "InvalidProfileScheduleError",
   { id: Schema.String, reason: Schema.String },
 ) {}
 
@@ -526,7 +524,7 @@ export type ProfileValidationError =
   | PolicyKindMismatchError
   | InvalidTargetError
   | ConflictingResourceTargetError
-  | InvalidScheduleError
+  | InvalidProfileScheduleError
   | DuplicateGroupError
   | MissingGroupReferenceError
   | ResourceSpecKindMismatchError
@@ -693,25 +691,7 @@ const validateRecipes = (
       ?? (isMissingAutomaticRecipeVersion(recipe)
         ? `installer ${recipe.method} requires an exact "version" so every follower installs the same build`
         : undefined);
-    const qualificationReason = resource.verify.method !== "mcp-qualification"
-      ? undefined
-      : recipe.version === undefined
-      ? "qualified MCP recipes require an exact version"
-      : recipe.upstream === undefined
-      ? "qualified MCP recipes require an upstream identity"
-      : recipe.architecture === undefined
-      ? "qualified MCP recipes require a target architecture"
-      : recipe.artifactDigest === undefined
-      ? "qualified MCP recipes require an artifact digest"
-      : recipe.entrypoint === undefined
-        || !/^(?:\/|[A-Za-z]:[\\/])/u.test(recipe.entrypoint)
-      ? "qualified MCP recipes require an exact absolute entrypoint"
-      : recipe.dependencyPolicy === undefined
-      ? "qualified MCP recipes require an explicit dependency policy"
-      : recipe.executionContext === undefined
-      ? "qualified MCP recipes require an execution context"
-      : undefined;
-    const reason = genericReason ?? qualificationReason;
+    const reason = genericReason;
     return reason === undefined
       ? []
       : [new InvalidRecipeError({
@@ -796,7 +776,7 @@ const verificationAllowed = (
     case "skill":
       return method === "digest" || method === "command";
     case "tool":
-      return method === "executable-present" || method === "command" || method === "mcp-qualification";
+      return method === "executable-present" || method === "command";
     case "credential":
       return method === "credential-present" || method === "command";
   }
@@ -1085,29 +1065,29 @@ const dayNames = new Set(["mon", "tue", "wed", "thu", "fri", "sat", "sun"]);
 
 const validateScheduleDefault = (
   schedule: ScheduleDefault,
-): InvalidScheduleError | null => {
+): InvalidProfileScheduleError | null => {
   if (schedule.type === "daily" && !timePattern.test(schedule.at)) {
-    return new InvalidScheduleError({
+    return new InvalidProfileScheduleError({
       id: "$scheduleDefault",
       reason: `invalid daily time ${schedule.at}`,
     });
   }
   if (schedule.type === "weekly") {
     if (!timePattern.test(schedule.at)) {
-      return new InvalidScheduleError({
+      return new InvalidProfileScheduleError({
         id: "$scheduleDefault",
         reason: `invalid weekly time ${schedule.at}`,
       });
     }
     if (schedule.days.length === 0) {
-      return new InvalidScheduleError({
+      return new InvalidProfileScheduleError({
         id: "$scheduleDefault",
         reason: "weekly schedule needs at least one day",
       });
     }
     for (const day of schedule.days) {
       if (!dayNames.has(day)) {
-        return new InvalidScheduleError({
+        return new InvalidProfileScheduleError({
           id: "$scheduleDefault",
           reason: `unknown day ${day}`,
         });
@@ -1212,12 +1192,13 @@ const normalizeResourceSpec = (spec: ResourceSpecInput): ResourceSpecInput => {
         }),
         login: spec.login ?? { required: false },
       };
-      if (spec.agentInstall === undefined) return normalized;
+      const withEnvironment = spec.env === undefined ? normalized : { ...normalized, env: spec.env };
+      if (spec.agentInstall === undefined) return withEnvironment;
       const paths = uniqueSorted(spec.agentInstall.paths);
       const agentInstall = spec.agentInstall.origins === undefined
         ? { paths }
         : { paths, origins: uniqueSorted(spec.agentInstall.origins) };
-      return { ...normalized, agentInstall };
+      return { ...withEnvironment, agentInstall };
     }
     case "credential":
       return { kind: spec.kind, reference: spec.reference };

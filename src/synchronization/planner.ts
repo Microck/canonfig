@@ -4,7 +4,6 @@ import {
   ActionId,
   AgentTaskId,
   BlobId,
-  ResourceId,
 } from "../domain/brand.ts";
 import {
   validateResourcePathConflicts,
@@ -19,7 +18,7 @@ import type {
   ObservedResourceState,
   PlannedAction,
 } from "../domain/synchronization.ts";
-import { canonicalJson, sha256Hex } from "../profile/profile-codec.ts";
+import { asJson, canonicalJson, sha256Hex } from "../profile/profile-codec.ts";
 import {
   DuplicatePlannerInputError,
   MissingBlobMetadataError,
@@ -53,6 +52,7 @@ import type {
   PlannedAgentTask,
   PlannedSynchronization,
   SynchronizationPlannerInput,
+  SynchronizationAgentConfiguration,
 } from "./synchronization.types.ts";
 
 const compareText = (left: string, right: string): number => {
@@ -411,15 +411,7 @@ const planTransfers = (
         }),
       };
     }
-    const id = actionId(`transfer:${blob}`);
-    byBlob.set(blob, id);
-    actions.push({
-      id,
-      resource: Schema.decodeUnknownSync(ResourceId)(owner),
-      kind: "transfer-blob",
-      detail: { kind: "transfer-blob", blob: metadata.id, bytes: metadata.bytes },
-      before: [],
-    });
+    // Plain revision bundles deliver all blobs ahead of execution; no transfer action is emitted.
   }
   return {
     ok: true,
@@ -546,6 +538,7 @@ const buildPlan = (
       : removed(target) ? { state: "absent" }
       : observed.state === "directory" ? { ...observed,
         files: observed.files.filter((file) => !removed(normalize(`${target}/${file.path}`))),
+        runtimeArtifacts: observed.runtimeArtifacts?.filter((path) => !removed(normalize(`${target}/${path}`))),
       } : observed;
     const context = {
       resource,
@@ -652,3 +645,14 @@ export const planSynchronization = (
       transferResult.transfer,
     ));
   });
+
+/** Bind executable actions and write policy, not transport counters or agent proposal timing. */
+export const synchronizationReviewDigest = (
+  plan: PlannedSynchronization,
+  backup: boolean,
+  agent?: Pick<SynchronizationAgentConfiguration, "policy" | "harness">,
+) => sha256Hex(canonicalJson(asJson({
+  plan: plan.digest,
+  backup,
+  agent: plan.agentTasks.length === 0 || agent === undefined ? null : { policy: agent.policy, harness: agent.harness ?? null },
+})));

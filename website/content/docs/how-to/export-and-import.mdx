@@ -11,6 +11,35 @@ a large edit, or to give an auditor the exact files that left a machine.
 
 Export and import use archive format version 2, shared with [Portable Backups](/docs/how-to/back-up-and-restore). Version-1 archives are not accepted. Before upgrading a recovery machine, create a fresh export with the updated Canonfig on the original machine.
 
+## Use the browser
+
+Run `canonfig ui`. On Source **Profile** or follower **Local settings**, choose
+**Export** and optionally **Include managed harness files**. Import verifies those
+files but never writes them back to the harnesses.
+
+To import, choose **Import archive** on Source **Profile** or in the header of the setup
+role-choice screen on an unconfigured machine. An enrolled Follower cannot import its Source's
+mirror. Select the `.tar.gz` and enter an expected signing key fingerprint obtained
+independently from your trusted Source. Without that field, import checks integrity
+but accepts unsigned archives and does not establish the signer's identity.
+
+If the folder already holds entries, choose **Allow replacement of existing folder
+entries** only after reading its warning. Matching files or whole directories are
+snapshotted under `~/.canonfig/.backups/` before replacement. Entries absent from
+the archive remain.
+
+Choose **Verify and preview**, inspect the plan, then confirm **Import verified
+archive**. Verification writes no folder entries. The completed import reports its
+fingerprints and any recovery snapshot. It does not publish a revision, create a
+Source identity, enroll this machine or apply harness files.
+
+If observation fails after the browser receives an operation ID, choose
+**Resume observation** to check the same operation. If there is no operation ID
+after you confirm the import, inspect `canonfig status` before trying again. To
+undo a replacement, use `canonfig restore <snapshot>` with the reported
+snapshot.
+
+
 ## Export the folder
 
 ```bash
@@ -19,9 +48,9 @@ canonfig export --output ~/canonfig-setup.tar.gz
 
 The archive holds `canonfig.jsonc`, `AGENTS.md`, `rules/`, `skills/`,
 `agents/`, `commands/`, `hooks/`, `files/` and `local/`, so authored
-`resources` with their files, and this machine's local items, Local Overlays
-and key claims, travel with it. It never holds `state.sqlite`,
-takeover snapshots, the hook runtime, logs, installer bindings or credentials,
+`resources` with their files, and this machine's local items and exclusions,
+travel with it. It never holds `state.sqlite`,
+takeover snapshots, the hook runtime, logs, or credentials,
 because export reads nothing else in `~/.canonfig/`. MCP secrets stay
 `{ "fromEnv": "NAME" }` references: export refuses a literal credential in
 `canonfig.jsonc` or `local/local.jsonc` with the same check publication uses,
@@ -102,9 +131,8 @@ canonfig import ~/canonfig-setup.tar.gz --dry-run --expect-key 3f1c0a9e6b2d4f8a7
    canonfig import ~/canonfig-setup.tar.gz
    ```
 
-   Import runs as one journaled Synchronization Run. If an action fails it
-   rolls back, and if the process stops part way, `canonfig recover` finishes
-   or rolls back the run. The result ends with `outcome: Converged`. If the
+   Import writes the folder entries atomically and snapshots replaced entries
+   first when `--replace` is used. The result ends with `outcome: Converged`. If the
    archive came from your Source Machine, add `--expect-key` with its
    fingerprint, as above.
 
@@ -184,12 +212,13 @@ files for the harnesses installed on that machine.
 
 ## Find past exports and imports
 
-Every export, and every import except `--dry-run`, adds a row to the
-`archive_events` table in `~/.canonfig/state.sqlite`, apart from
-Synchronization Runs, so `canonfig status` keeps reporting the last sync. Each
-row holds the time, the command, the outcome (`Exported`, the import run's
-outcome, or `Error`), the archive path, its SHA-256 and the signer. Rows are
-never changed or deleted. To list them:
+Canonfig records exports and imports in the `archive_events` table in
+`~/.canonfig/state.sqlite`. Imports with `--dry-run` skip this history. A row
+holds the time, command, outcome (`Exported`, the import run's outcome, or
+`Error`), and archive path. The SHA-256 and signer are recorded when available.
+If Canonfig also fails to record an archive error, it reports that separately
+and preserves the original error and its exit category. To list the recorded
+events:
 
 ```bash
 sqlite3 ~/.canonfig/state.sqlite "SELECT * FROM archive_events"

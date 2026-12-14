@@ -40,12 +40,13 @@ import {
 import { Kbd } from "@/components/ui/kbd";
 import { AnimatedNumber, Logo, StatusMark } from "@/shared/shared";
 import { DEMO, PLAIN } from "@/shared/metadata";
+import { IssueReporting } from "@/shared/issue-reporting";
 import { DemoSwitcher } from "@/shared/demo-switcher";
 import { useWorkspace, type View } from "./store";
 import { copy } from "./kit";
 import { useSelfUpdate } from "./settings";
 import { focusPageHeading, followLink, workspaceHref } from "./routes";
-import { navigationForRole, type NavItem } from "./nav";
+import { navigationForRole, navTourTarget, type NavItem } from "./nav";
 
 /** ⌘ on Apple platforms, Ctrl elsewhere; the palette listens for both. */
 const MOD = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl ";
@@ -67,7 +68,7 @@ function NavButton({ item, active, badge, onNavigate }: { item: NavItem; active:
   return (
     <a
       href={workspaceHref(ws.role, item.view)}
-      data-tour={`nav-${item.view}`}
+      data-tour={navTourTarget(item.view)}
       onClick={(event) => followLink(event, (href) => {
         onNavigate?.();
         ws.navigate(href);
@@ -129,13 +130,14 @@ export function Sidebar({ className, onNavigate, onOpenTours }: { className?: st
     menuNavigated.current = true;
     ws.setView(view);
   };
-  useEffect(() => {
+  const [prevInSettings, setPrevInSettings] = useState(inSettings);
+  if (inSettings !== prevInSettings) {
+    setPrevInSettings(inSettings);
     if (inSettings) setOpen(true);
-  }, [inSettings]);
+  }
 
   const attention = ws.followers.filter((f) => f.state !== undefined && f.state !== "converged").length;
   const serviceInstalled = ws.serviceInstalled;
-  const tunnelUp = ws.tunnelUp;
   const [selfUpdate] = useSelfUpdate();
   const newer = selfUpdate.latest !== null && selfUpdate.latest !== ws.version ? selfUpdate.latest : null;
   const badges: Partial<Record<View, React.ReactNode>> =
@@ -261,6 +263,9 @@ export function Sidebar({ className, onNavigate, onOpenTours }: { className?: st
           <FoldedMap className="size-3.5" />
           Take the tour
         </button>
+        {!DEMO && (
+          <IssueReporting className="flex h-10 w-full items-center gap-[6px] rounded text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:h-11" />
+        )}
         {role === "source" ? (
           <button type="button" onClick={() => ws.setView("service")} className="flex h-7 w-full items-center gap-[6px] rounded text-left text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:h-11">
             <StatusMark kind={ws.capabilities.simulatedTelemetry ? serviceInstalled ? "ok" : "off" : ws.admin.service.data?.state === "running" ? "ok" : "off"} />
@@ -268,8 +273,8 @@ export function Sidebar({ className, onNavigate, onOpenTours }: { className?: st
           </button>
         ) : (
           <button type="button" onClick={() => ws.setView("tunnel")} className="flex h-7 w-full items-center gap-[6px] rounded text-left text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 pointer-coarse:h-11">
-            <StatusMark kind={!ws.tunnelConfigured ? "off" : tunnelUp ? "ok" : "offline"} />
-            <span>{!ws.capabilities.simulatedTelemetry ? "SSH tunnel settings" : !ws.tunnelConfigured ? "No SSH tunnel set up" : tunnelUp ? "Tunnel connected to atlas" : "Tunnel stopped"}</span>
+            <StatusMark kind={!ws.tunnelConfigured ? "off" : "ok"} />
+            <span>{!ws.capabilities.simulatedTelemetry ? "SSH tunnel settings" : !ws.tunnelConfigured ? "No SSH tunnel set up" : "On-demand SSH tunnel"}</span>
           </button>
         )}
       </div>

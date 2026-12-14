@@ -39,60 +39,49 @@ export const proveCredentialStorage = (
   );
 
 /**
- * Presence is not permission: a provider that is only present passes once a
- * disposable write in this session proved it (`session-probe`). The caller
- * runs `proveCredentialStorage` and passes its failure as `probeFailure`.
+ * Verifies private outside-folder credential storage with a disposable write
+ * probe. The caller runs `proveCredentialStorage` and passes any failure as
+ * `probeFailure`.
  */
 export const credentialReadiness = (
   capability: CredentialStorageCapability,
   probeFailure?: string,
 ): DoctorProbe => {
   switch (capability.kind) {
-    case "secure-noninteractive": {
-      if (capability.verification === "session-probe") {
+    case "local-file": {
+      if (probeFailure === undefined) {
         return {
           name: "credentials",
           status: "pass",
-          message: "native credential provider verified with a disposable write probe in this session",
+          message: "private credential storage verified with a disposable write probe",
           details: {
             kind: capability.kind,
-            provider: capability.provider,
             verification: "session-probe",
             writeAccessVerified: true,
             unattendedAccessVerified: true,
           },
         };
       }
-      // One readable sentence with what to do; the provider's raw error goes to `details.reason`.
-      const recovery = "Canonfig could not save a test value in this machine's credential store. Start and unlock "
-        + "this user's keyring, then run the checks again.";
+      const recovery = "Canonfig could not save a test value in this machine's private credential directory. "
+        + "Ensure the outside-folder credentials directory is writable by this user, then run the checks again.";
       return {
         name: "credentials",
         status: "warning",
         message: recovery,
         details: {
           kind: capability.kind,
-          provider: capability.provider,
           verification: "session-probe-failed",
           writeAccessVerified: false,
           unattendedAccessVerified: false,
-          reason: probeFailure ?? "the test write was not attempted",
+          reason: probeFailure,
           recovery,
         },
       };
     }
-    case "local-file":
-      return {
-        name: "credentials",
-        status: "warning",
-        message: "credential storage uses an explicitly configured local file",
-        details: { kind: capability.kind, verification: "configuration" },
-      };
     case "unavailable":
       return {
         name: "credentials",
         status: "warning",
-        // The probe name already says this is credential storage; the recovery says what is missing and what to do.
         message: capability.recovery,
         details: {
           kind: capability.kind,
@@ -111,6 +100,7 @@ export interface ScheduleFireEvidence {
   readonly outcome: string;
   /** Why a `failed` run failed: its failure category and message. */
   readonly reason?: string | undefined;
+  readonly deferredFleetCheck?: string | undefined;
 }
 
 /** Historical or unbound receipts cannot prove that this installation fired. */
@@ -146,8 +136,9 @@ export const describeUnattendedRuns = (
   if (latest === undefined) {
     return { completed: false, text: "the native scheduler has not been observed starting a run yet" };
   }
+  const deferred = latest.deferredFleetCheck === undefined ? "" : `. Fleet Update check deferred: ${latest.deferredFleetCheck}`;
   if (latest.outcome === "completed") {
-    return { completed: true, text: `the last unattended run completed at ${latest.at}` };
+    return { completed: true, text: `the last unattended run completed at ${latest.at}${deferred}` };
   }
   const lastCompleted = ordered.filter((fire) => fire.outcome === "completed").at(-1);
   const previous = lastCompleted === undefined
@@ -156,7 +147,7 @@ export const describeUnattendedRuns = (
   const text = latest.outcome === "failed"
     ? `the last unattended run failed at ${latest.at}: ${latest.reason ?? "no reason was recorded"}; ${previous}`
     : `an unattended run started at ${latest.at} and recorded no outcome (still running, or killed); ${previous}`;
-  return { completed: false, text };
+  return { completed: false, text: text + deferred };
 };
 
 /** The probe details a recorded fire contributes; none without one. */
@@ -166,6 +157,7 @@ const lastFireDetails = (lastFire: ScheduleFireEvidence | undefined) => {
   details.lastFiredAt = lastFire.at;
   details.lastFiredOutcome = lastFire.outcome;
   if (lastFire.reason !== undefined) details.lastFiredReason = lastFire.reason;
+  if (lastFire.deferredFleetCheck !== undefined) details.deferredFleetCheck = lastFire.deferredFleetCheck;
   return details;
 };
 

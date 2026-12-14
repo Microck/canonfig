@@ -64,7 +64,7 @@ function whenLabel(schedule: BackupPolicy["schedule"]) {
   if (schedule === undefined) return "Only when you run it";
   if (schedule.kind === "daily") return `Every day at ${schedule.localTime}`;
   if (schedule.kind === "custom") return "On a custom schedule";
-  return `Every ${("weekdays" in schedule ? schedule.weekdays : [schedule.weekday]).join(", ")} at ${schedule.localTime}`;
+  return `Every ${schedule.weekdays.join(", ")} at ${schedule.localTime}`;
 }
 
 function whatLabel(policy: BackupPolicy) {
@@ -128,7 +128,7 @@ function WhenFields({ value, onChange, id }: { value: BackupPolicy["schedule"]; 
   const kind = value === undefined ? "manual" : value.kind;
   const time = value !== undefined && "localTime" in value ? value.localTime : "03:00";
   const timezone = value?.timezone;
-  const saved: ReadonlyArray<Day> = value?.kind === "weekly" ? ("weekdays" in value ? value.weekdays : [value.weekday]) : [];
+  const saved: ReadonlyArray<Day> = value?.kind === "weekly" ? value.weekdays : [];
   const days: ReadonlyArray<Day> = saved.length > 0 ? saved : ["Sun"];
   const several = days.length > 1 ? days.join(", ") : null;
   const set = (next: string, nextTime = time, nextDays = days): void => onChange(next === "manual" ? undefined
@@ -196,7 +196,6 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
     : !policy.folder && policy.harnesses.mode === "none" && !policy.sourceIdentity && !policy.sharedSecrets ? "Choose what to back up."
     : policy.harnesses.mode !== "none" && policy.harnesses.targets.length === 0 ? "Choose at least one harness."
     : encrypted && savedAlias === undefined && password.length < 8 ? "Enter a password of at least 8 characters." : null;
-  // The form is locked for the whole save (password, configure, then pause), so what is saved is what the sheet shows.
   const [saving, setSaving] = useState(false);
   const busy = saving || backup.action.loading;
   const save = async () => {
@@ -503,7 +502,6 @@ function BeforeCanonfig({ reduced }: { reduced: boolean }) {
       </div>
       {!ws.backups && <p className="flex items-center gap-2 rounded-lg bg-warn/10 px-3 py-2 text-sm"><StatusMark kind="warn" />Off on this machine: <Mono>local/local.jsonc</Mono> sets <Mono>"backups": false</Mono>.</p>}
       {/* Restore runs as a sync run, so Canonfig refuses it while an earlier run still needs recovering. */}
-      {ws.interrupted && <p className="flex items-center gap-2 rounded-lg bg-warn/10 px-3 py-2 text-sm"><StatusMark kind="warn" />Recover or abandon the interrupted sync before putting anything back.</p>}
       {shown.length === 0 ? <p className="py-8 text-center text-sm text-muted-foreground">Canonfig saves one the first time it writes to a harness here.</p> : (
         <ul aria-label="Before Canonfig" className="grid">
           {shown.map((snapshot) => {
@@ -517,7 +515,7 @@ function BeforeCanonfig({ reduced }: { reduced: boolean }) {
                 <AnimatePresence mode="wait" initial={false}>
                   {done
                     ? <motion.span key="done" initial={{ opacity: 0 }} animate={{ opacity: 1, transition: ENTER }} className="text-muted-foreground">Restored</motion.span>
-                    : <motion.span key="restore" exit={{ opacity: 0, transition: EXIT }}><Button size="xs" variant="outline" disabled={ws.interrupted || ws.followerLive?.action.loading} onClick={() => setRestoring(snapshot)}>Restore…</Button></motion.span>}
+                    : <motion.span key="restore" exit={{ opacity: 0, transition: EXIT }}><Button size="xs" variant="outline" disabled={ws.followerLive?.action.loading} onClick={() => setRestoring(snapshot)}>Restore…</Button></motion.span>}
                 </AnimatePresence>
               </motion.li>
             );

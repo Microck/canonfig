@@ -84,7 +84,7 @@ export class MachineState extends Context.Service<MachineState, {
   ) => Effect.Effect<void, MachineStateError>;
   readonly mutateWithinRoot: (
     input: SafeRootMutationInput,
-  ) => Effect.Effect<void, MachineStateError>;
+  ) => Effect.Effect<FileIdentity | void, MachineStateError>;
   readonly replaceSymlink: (
     input: SymlinkInput,
   ) => Effect.Effect<void, MachineStateError>;
@@ -112,7 +112,6 @@ export class MachineState extends Context.Service<MachineState, {
   readonly permissions: (
     path: MachinePath,
   ) => Effect.Effect<FilePermissions, MachineStateError>;
-  /** Capture rollback permissions without paying native ACL inspection costs during planning. */
   readonly snapshotPermissions: (
     path: MachinePath,
   ) => Effect.Effect<FilePermissionSnapshot, MachineStateError>;
@@ -144,6 +143,9 @@ export class MachineState extends Context.Service<MachineState, {
     expected: RenderedSchedulerJob,
   ) => Effect.Effect<SchedulerInspection, MachineStateError>;
   readonly installSchedulerJob: (
+    definition: RenderedSchedulerJob,
+  ) => Effect.Effect<void, MachineStateError>;
+  readonly startSchedulerJob: (
     definition: RenderedSchedulerJob,
   ) => Effect.Effect<void, MachineStateError>;
   readonly removeSchedulerJob: (

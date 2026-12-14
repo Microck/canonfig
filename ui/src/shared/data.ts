@@ -1,4 +1,5 @@
-import { APP_VERSION, HARNESS_NAMES, skillManifest, type LocalItem, type KeptSurface, type SkillSource, type UpstreamSkill, type LocalCategory, type AppendLocalCategory, type FollowerState, type Resource, type Follower, type Revision, type HarnessId, type Harness, type Snapshot } from "./metadata";
+import { APP_VERSION, HARNESS_NAMES, skillManifest, type LocalItem, type KeptSurface, type SkillSource, type UpstreamSkill, type AppendLocalCategory, type FollowerState, type Resource, type Follower, type Revision, type HarnessId, type Harness, type Snapshot } from "./metadata";
+import type { MachineHarness } from "./machine-map/harnesses";
 export * from "./metadata";
 
 // Demo data. Shapes follow the Canonical Folder (src/projection/folder.ts), the harness
@@ -53,8 +54,6 @@ export const profile = {
     { name: "gpu", description: "Machines with a CUDA GPU" },
     { name: "canonfig:secrets", description: "May receive shared secrets" },
   ],
-  /** canonfig.jsonc `local.allow`: what a follower's ~/.canonfig/local/ may add. */
-  localAllow: ["instructions", "rules", "skills", "mcp", "settings"] as LocalCategory[],
   /** canonfig.jsonc `local.appendLocal`: harness outputs every machine keeps its own content in. */
   appendLocal: ["instructions", "skills"] as AppendLocalCategory[],
 };
@@ -275,6 +274,95 @@ export const followers: Follower[] = [
   },
 ];
 
+/** Demo harness inventories per follower, including studio's skills/code-review drift diff and gaming-pc's sign-in prompt. */
+export const demoFollowerHarnesses: Record<string, MachineHarness[]> = {
+  f_8c21: [
+    { id: "codex", installed: true, listed: true, excluded: false, preserveMcp: false, root: "~/.codex", snapshot: snapshots[0].id, state: "converged" },
+    { id: "claude-code", installed: true, listed: true, excluded: false, preserveMcp: false, root: "~/.claude", snapshot: snapshots[0].id, state: "converged" },
+    { id: "opencode", installed: true, listed: true, excluded: false, preserveMcp: true, root: "~/.config/opencode", snapshot: snapshots[1].id, state: "converged" },
+    { id: "copilot-cli", installed: true, listed: true, excluded: false, preserveMcp: false, root: "~/.copilot", snapshot: snapshots[2].id, state: "converged" },
+    { id: "cursor", installed: true, listed: false, excluded: false, preserveMcp: false, root: null, snapshot: null },
+  ],
+  f_3b90: [
+    { id: "codex", installed: true, listed: true, excluded: false, preserveMcp: false, root: "~/.codex", snapshot: snapshots[0].id, state: "converged" },
+    {
+      id: "claude-code",
+      installed: true,
+      listed: true,
+      excluded: false,
+      preserveMcp: false,
+      root: "~/.claude",
+      snapshot: snapshots[0].id,
+      state: "drift",
+      issueNote: "Local edit to skills/code-review/SKILL.md is held on studio.",
+      issue: {
+        category: "skills",
+        title: "Local edit held on studio",
+        fileLabel: "skills/code-review/SKILL.md",
+        fullPath: "~/.claude/skills/code-review/SKILL.md",
+        summary: "Someone edited this skill directly on studio. Canonfig kept the local edit and held this file at revision 7 while other surfaces continued syncing.",
+        editedAgo: "2 h ago",
+        diff: [
+          { kind: "ctx", oldLine: 1, newLine: 1, text: "---" },
+          { kind: "ctx", oldLine: 2, newLine: 2, text: "name: code-review" },
+          { kind: "ctx", oldLine: 3, newLine: 3, text: "description: Review a diff for correctness, tests and clarity." },
+          { kind: "ctx", oldLine: 4, newLine: 4, text: "---" },
+          {
+            kind: "hunk",
+            text: "@@ -8,6 +8,8 @@ ## Review checklist",
+            hiddenLines: [
+              { kind: "ctx", oldLine: 5, newLine: 5, text: "" },
+              { kind: "ctx", oldLine: 6, newLine: 6, text: "# Code review" },
+              { kind: "ctx", oldLine: 7, newLine: 7, text: "Read the diff twice before commenting." },
+            ],
+          },
+          { kind: "ctx", oldLine: 8, newLine: 8, text: "## Review checklist" },
+          { kind: "del", oldLine: 9, text: "- Check TypeScript strictness and test coverage." },
+          { kind: "add", newLine: 9, text: "- Check TypeScript strictness, design tokens, and contrast." },
+          { kind: "add", newLine: 10, text: "- Flag raw hex colors or spacing outside the 4px scale." },
+          { kind: "ctx", oldLine: 10, newLine: 11, text: "- Look for risky input handling with references/security.md." },
+        ],
+      },
+    },
+    { id: "opencode", installed: true, listed: true, excluded: false, preserveMcp: false, root: "~/.config/opencode", snapshot: snapshots[1].id, state: "converged" },
+    { id: "oh-my-pi", installed: true, listed: true, excluded: true, preserveMcp: false, root: "~/.omp/agent", snapshot: snapshots[3].id },
+  ],
+  f_d417: [
+    { id: "codex", installed: true, listed: true, excluded: false, preserveMcp: false, root: "~/.codex", snapshot: snapshots[0].id, state: "converged" },
+    { id: "claude-code", installed: true, listed: true, excluded: false, preserveMcp: false, root: "~/.claude", snapshot: snapshots[0].id, state: "converged" },
+    {
+      id: "copilot-cli",
+      installed: true,
+      listed: true,
+      excluded: false,
+      preserveMcp: false,
+      root: "~/.copilot",
+      snapshot: snapshots[2].id,
+      state: "human-action",
+      issueNote: "GitHub sign-in expired on gaming-pc.",
+      issue: {
+        category: "mcp",
+        title: "Sign-in required",
+        fileLabel: "GitHub Copilot CLI account",
+        fullPath: "~/.copilot/hosts.json",
+        summary: "Authentication expired on gaming-pc before MCP verification could finish. Other synced surfaces remain up to date.",
+        editedAgo: "Yesterday",
+        facts: [
+          { label: "Account", value: "GitHub CLI (gh)" },
+          { label: "Machine", value: "gaming-pc" },
+          { label: "Other surfaces", value: "Up to date on revision 7" },
+        ],
+      },
+    },
+    { id: "amp", installed: false, listed: true, excluded: false, preserveMcp: false, root: null, snapshot: null },
+  ],
+  f_71ea: [
+    { id: "codex", installed: true, listed: true, excluded: false, preserveMcp: false, root: "~/.codex", snapshot: snapshots[0].id, state: "offline" },
+    { id: "claude-code", installed: true, listed: true, excluded: false, preserveMcp: false, root: "~/.claude", snapshot: snapshots[0].id, state: "offline" },
+    { id: "opencode", installed: true, listed: true, excluded: false, preserveMcp: false, root: "~/.config/opencode", snapshot: snapshots[1].id, state: "offline" },
+  ],
+};
+
 export const revisions: Revision[] = [
   { id: "demo-revision-7", sequence: 7, digest: "sha256:4f1c…a09e", publishedAt: "Today 08:41", reviewer: "maria", changes: "+agents/researcher, ~instructions" },
   { id: "demo-revision-6", sequence: 6, digest: "sha256:91de…77b2", publishedAt: "Oct 24", reviewer: "maria", changes: "~skills/code-review" },
@@ -291,13 +379,15 @@ export const secrets = [
 export const doctor = [
   { check: "Node.js runtime", result: "ok", detail: "v24.11.0" },
   { check: "State database", result: "ok", detail: "~/.canonfig/state.sqlite healthy" },
-  { check: "Credential storage", result: "ok", detail: "Secret Service unlocked" },
+  { check: "Credential storage", result: "ok", detail: "Private credential files ready" },
   { check: "Native scheduler", result: "ok", detail: "systemd user manager" },
   { check: "Source service", result: "ok", detail: "Listening on 127.0.0.1:17342" },
   { check: "Linger", result: "warn", detail: "Off: service stops when you log out" },
   { check: "Package managers", result: "ok", detail: "npm, uv and apt found" },
   { check: "Configuration Agent", result: "ok", detail: "codex 0.62 found" },
   { check: "Harnesses", result: "ok", detail: "Every listed harness is installed" },
+  { check: "MCP servers", result: "ok", detail: "12 MCP servers started and listed their tools" },
+  { check: "MCP configuration", result: "ok", detail: "No MCP overlay, preservation, or command issues found" },
 ] as const;
 
 export const agentPolicy = {
@@ -308,12 +398,6 @@ export const agentPolicy = {
   maxInputKb: 64,
 };
 
-export const installers = [
-  { name: "npm", path: "/usr/bin/npm", status: "bound" },
-  { name: "brew", path: "-", status: "not on this platform" },
-  { name: "apt", path: "/usr/bin/apt-get", status: "bound" },
-  { name: "winget", path: "-", status: "not on this platform" },
-];
 
 
 /** The only Git repository the demo can fetch from. It's made up, like everything in the demo. */
@@ -375,13 +459,6 @@ export const skillSources: SkillSource[] = [
 /** The demo registry offers one newer stable patch, eligible for manual updates. */
 export const LATEST_PATCH = APP_VERSION.replace(/\d+$/, (patch) => String(Number(patch) + 1));
 
-/** Each demo machine's self-update opt-in: the official npm-cli.js it uses, or null before opting in. */
-export const selfUpdateSeed = {
-  source: { npmCli: "/home/ubuntu/.npm-global/lib/node_modules/npm/bin/npm-cli.js" as string | null },
-  follower: { npmCli: null as string | null },
-};
-
-
 export const followerSelf = {
   name: "laptop",
   /** Its home folder, which rule links in instructions files name (rules are linked by absolute path). */
@@ -390,8 +467,8 @@ export const followerSelf = {
   revision: 7,
   state: "converged" as FollowerState,
   /**
-   * Its ~/.canonfig/local/. commands/standup sits outside the Source's local.allow, so projection ignores it.
-   * mcp/docs shares a published server's name; the overlay below lets it replace that server here.
+   * Its ~/.canonfig/local/. Local items always apply; mcp/docs shares a published server's name,
+   * so it automatically overrides the published server on this machine with a shadowing notice.
    */
   local: [
     { id: "instructions", category: "instructions", path: "AGENTS.md", summary: "3 lines", detail: { Body: "## On this laptop\n\nRepositories live in ~/src." } },
@@ -401,11 +478,6 @@ export const followerSelf = {
     { id: "settings/codex", category: "settings", path: "local.jsonc settings.codex", summary: "1 key", keys: { model: '"gpt-5.5"' } },
     { id: "commands/standup", category: "commands", path: "commands/standup.md", summary: "/standup", detail: { Description: "Summarize yesterday's commits." } },
   ] as LocalItem[],
-  /**
-   * local.jsonc `overlays`: published items this machine's local item of the same name replaces, and key claims
-   * (`settings/<harness>#<key>`) that keep one key of a harness's settings file this machine's own.
-   */
-  overlays: ["mcp/docs", "settings/claude-code#includeCoAuthoredBy"],
   /** What appendLocal keeps of this machine's own, as of the revision it applied. */
   kept: [
     { category: "instructions", target: "~/.codex/AGENTS.md", text: "# Laptop notes\n\nUse fish, not bash.\n" },

@@ -22,7 +22,7 @@ export type MirrorItem =
    */
   | { readonly kind: "entry"; readonly key: string; readonly value: ConfigValue; readonly position?: number }
   /** A tool or credential the follower applies as published. */
-  | { readonly kind: "apply" };
+  | { readonly kind: "apply"; readonly entry?: MirrorEntry };
 
 export type MirrorEntry = Extract<MirrorItem, { readonly kind: "entry" }>;
 
@@ -94,8 +94,15 @@ export const mirrorItem = (
     case "resources":
     case "backupPolicies":
       return entryOf(resource.spec, `${category}.${rest}`);
-    case "tools":
-      return resource.kind === "tool" && resource.spec.kind === "tool" ? { kind: "apply" } : undefined;
+    case "tools": {
+      if (resource.kind !== "tool" || resource.spec.kind !== "tool") return undefined;
+      const { recipes, env } = resource.spec;
+      if (env === undefined) return { kind: "apply" };
+      return Option.match(Schema.decodeUnknownOption(ConfigValue)({ executable: resource.target, recipes, env }), {
+        onNone: () => undefined,
+        onSome: (value): MirrorItem => ({ kind: "apply", entry: { kind: "entry", key: `tools.${rest}`, value } }),
+      });
+    }
     case "credentials":
       return resource.kind === "credential" && resource.spec.kind === "credential" ? { kind: "apply" } : undefined;
     default:

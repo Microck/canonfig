@@ -5,14 +5,14 @@ import { gunzipSync, gzipSync } from "node:zlib";
 
 import { Effect, Schema } from "effect";
 
-import { ContentDigest, ResourceId, Timestamp, type FollowerId, type SourceSignature } from "../domain/brand.ts";
+import { ContentDigest, parseSurfaceResourceId, ResourceId, resourcesOwner, Timestamp, type FollowerId, type SourceSignature } from "../domain/brand.ts";
 import { ConfigValue } from "../domain/resource.ts";
 import { localProjectionFollower, type AppliedResourceRecord } from "../domain/synchronization.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
 import type { CredentialStorageError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { MachinePath } from "../machine/machine-state.types.ts";
-import type { SourceCredentialMismatchError } from "../enrollment/enrollment.errors.ts";
+import type { SourceCredentialMismatchError } from "../domain/identity.ts";
 import type { PublicationSigningError } from "../profile/profile-catalog.errors.ts";
 import { asJson, sha256BytesHex } from "../profile/profile-codec.ts";
 import { literalCredentialLocation } from "../profile/publication-credentials.ts";
@@ -38,9 +38,7 @@ import { decodeTar, encodeTar } from "./archive-tar.ts";
 import {
   directoryResource,
   fileResource,
-  parseSurfaceResourceId,
   planBuilt,
-  resourcesOwner,
   sharedSkillsOwner,
   type BuiltResource,
   type LocalRevisionPlan,
@@ -131,7 +129,7 @@ const MAXIMUM_PATH_BYTES = 1024;
  * so a crafted archive cannot expand without limit.
  */
 const archiveBytesFor = (maximumFiles: number) => MAXIMUM_CONTENT_BYTES + maximumFiles * 4096;
-const MAXIMUM_ARCHIVE_BYTES = archiveBytesFor(MAXIMUM_FILES);
+export const MAXIMUM_ARCHIVE_BYTES = archiveBytesFor(MAXIMUM_FILES);
 /** The largest harness file export reads, as for takeover snapshots. */
 const MAXIMUM_HARNESS_FILE_BYTES = 8 * 1024 * 1024;
 
@@ -492,12 +490,11 @@ const overBudget = (path: string) =>
  * rather than waited on, the size checked before reading and enforced while
  * reading against the budget. Undefined when the file does not exist.
  */
-const readBudgeted = (anchor: string, path: string, budget: ContentBudget, limit = budget.remaining) =>
+const readBudgeted = (_anchor: string, path: string, budget: ContentBudget, limit = budget.remaining) =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
     const content = yield* machine.readFile({
       path: yield* machine.normalizePath({ path }),
-      anchor: yield* machine.normalizePath({ path: anchor }),
       maximumBytes: Math.min(limit, budget.remaining),
     }).pipe(
       Effect.map((bytes): Uint8Array | undefined => bytes),
@@ -876,21 +873,32 @@ export interface ExportInput {
   readonly sourceSigner: Effect.Effect<ArchiveSigner, ArchiveSignerError>;
 }
 
-/**
- * Journal an export or import that stopped with an error in
- * `archive_events`, with what the request says (the outcome itself is
- * journaled where it is known). Journaling the error is best effort: when the
- * state database fails too, the command's own error is still the one
- * reported, since it says what happened and what to do, where a state error
- * would hide it.
- */
+/** Keep the operation's failure and report which follow-up step also failed. */
+export class ArchiveSecondaryError extends TaggedError<ArchiveSecondaryError>()(
+  "ArchiveSecondaryError",
+  { primary: Schema.instanceOf(Error), secondary: Schema.String },
+) {}
+
+export const onArchiveError = <Failure, Requirements>(
+  attempt: Effect.Effect<void, Failure, Requirements>,
+  secondary: string,
+) =>
+<Success, Primary extends Error, Services>(effect: Effect.Effect<Success, Primary, Services>) =>
+  effect.pipe(Effect.catch((primary): Effect.Effect<never, Primary | ArchiveSecondaryError, Requirements> =>
+    Effect.gen(function*() {
+      if (yield* Effect.isFailure(attempt)) return yield* new ArchiveSecondaryError({ primary, secondary });
+      return yield* Effect.fail(primary);
+    })
+  ));
+
+/** Record a failed export or import. The database error may contain private data. */
 export const journalError = (command: ArchiveEvent["command"], archive: string) =>
-<A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  effect.pipe(Effect.tapError(() =>
+  onArchiveError(
     Effect.flatMap(StateRepository, (repository) =>
       repository.recordArchiveEvent({ occurredAt: new Date().toISOString(), command, outcome: "Error", archive })
-    ).pipe(Effect.ignore)
-  ));
+    ),
+    "Canonfig could not record this failure in the archive history",
+  );
 
 /**
  * `canonfig export`: write the folder (and with `includeHarnesses` the
@@ -904,7 +912,7 @@ export const exportFolder = Effect.fn("Archive.export")(function*(input: ExportI
   const repository = yield* StateRepository;
   const identity = yield* machineIdentity;
   const home = (yield* machine.userDirectories()).home.absolute;
-  const { destination, realHome } = yield* archiveWork(input.output ?? input.cwd, () => destinationOf(input, home));
+  const { destination } = yield* archiveWork(input.output ?? input.cwd, () => destinationOf(input, home));
   const { folderFiles, harnesses } = yield* collectArchiveConfiguration({
     folder: input.folder, includeFolder: true, includeHarnesses: input.includeHarnesses,
   });
@@ -958,15 +966,10 @@ export const exportFolder = Effect.fn("Archive.export")(function*(input: ExportI
     ...files,
   ]));
   const archiveSha256 = sha256BytesHex(archive);
-  // The checked parent is real and below the real home, and the write is
-  // anchored there: it publishes only into that directory, reached without
-  // links (see `anchored-directory.ts` for the weaker macOS and Windows
-  // guarantee), so a parent swapped since the checks cannot move the archive
-  // out of home or into the folder. Without --force it publishes by hard
-  // link, which refuses a file even when one appeared after the checks.
+  // Publish atomically into the checked parent directory. Without --force,
+  // noReplace publishes by hard link so an existing file is never overwritten.
   yield* machine.atomicWrite({
     path: yield* machine.normalizePath({ path: destination }),
-    anchor: yield* machine.normalizePath({ path: realHome }),
     noReplace: !input.force,
     content: archive,
     mode: 0o600,

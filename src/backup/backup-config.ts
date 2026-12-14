@@ -38,7 +38,7 @@ export const writeLocalBackups = (folder: string, configuration: LocalBackups) =
   const machine = yield* MachineState;
   const anchor = yield* machine.normalizePath({ path: folder });
   yield* machine.ensureDirectory({ path: anchor, mode: 0o700 });
-  yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: localBackupPath(folder) }), anchor,
+  yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: localBackupPath(folder) }),
     content: new TextEncoder().encode(`${JSON.stringify(configuration, undefined, 2)}\n`), mode: 0o600 });
 });
 
@@ -60,8 +60,7 @@ export const readBackupRuns = (folder: string) => backupWork("Read backup run hi
 export const recordBackupOutcome = (folder: string, name: string, kind: "run" | "drill", outcome: BackupOutcome) => Effect.gen(function*() {
   const machine = yield* MachineState;
   const runs = yield* readBackupRuns(folder);
-  const anchor = yield* machine.normalizePath({ path: folder });
-  yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: backupRunsPath(folder) }), anchor,
+  yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: backupRunsPath(folder) }),
     content: new TextEncoder().encode(`${JSON.stringify({ ...runs, [name]: { ...runs[name], [kind]: outcome } }, undefined, 2)}\n`), mode: 0o600 });
 });
 
@@ -126,6 +125,6 @@ export const backupOwner = (folder: string) => Effect.gen(function*() {
   yield* backupWork("Create backup directory", () => mkdir(folder, { recursive: true, mode: 0o700 }));
   const owner = randomUUID();
   yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path }),
-    anchor: yield* machine.normalizePath({ path: folder }), content: new TextEncoder().encode(`${owner}\n`), mode: 0o600, noReplace: true });
+    content: new TextEncoder().encode(`${owner}\n`), mode: 0o600, noReplace: true });
   return owner;
 });

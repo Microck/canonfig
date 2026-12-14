@@ -1,8 +1,8 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { createServer, type AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it } from "vitest";
@@ -24,7 +24,7 @@ function fixture() {
     XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"),
     XDG_STATE_HOME: join(home, ".state"), XDG_RUNTIME_DIR: runtime,
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${runtime}/bus`,
-    CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"), CANONFIG_LOG: "off" };
+    XDG_DATA_HOME: join(home, "credentials"), CANONFIG_LOG: "off" };
   return { home, env, invoke: (args: string[], input?: string) => spawnSync(process.execPath,
     ["--import", "tsx", entry, "--json", ...args], { env, input, encoding: "utf8", timeout: 30_000 }) };
 }
@@ -107,44 +107,40 @@ it("enforces Source role and keeps unsupported operations absent", async () => {
     expect(response.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }
   expect((await api("/api/source-service/restart", "POST")).status).toBe(404);
-  for (const path of ["/api/self-update/enable", "/api/self-update/disable", "/api/self-update/apply"]) {
+  for (const path of ["/api/update/check", "/api/update/apply"]) {
     expect((await api(path, "POST", { extra: true })).body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }
 }, 60_000);
 
-it("adds, lists, checks and removes real installer bindings and preserves doctor failure evidence", async () => {
+it("preserves doctor failure evidence and update defaults", async () => {
   const machine = fixture();
-  const npmCli = process.platform === "win32"
-    ? join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js")
-    : realpathSync(join(dirname(process.execPath), "npm"));
   const api = await start(machine.env);
-  // A relative path is refused before anything is written.
-  expect((await api("/api/installers", "POST", { method: "npm", executable: "node", arguments: [] })).body)
-    .toMatchObject({ category: "human-action-required", exitCode: 3 });
-  expect((await api("/api/installers")).body.bindings).toEqual([]);
-  const added = await api("/api/installers", "POST", { method: "npm", executable: process.execPath, arguments: [npmCli] });
-  expect(added.status, JSON.stringify(added.body)).toBe(200);
-  expect(added.body).toMatchObject({ binding: { method: "npm", executable: process.execPath } });
-  const listed = (await api("/api/installers")).body;
-  expect(listed).toMatchObject({ bindings: [{ method: "npm", executable: process.execPath }] });
-  // A bound method is no longer offered as a detected choice.
-  expect(listed.detected.map((choice: { method: string }) => choice.method)).not.toContain("npm");
-  // The CLI reads the binding the GUI wrote.
-  expect(JSON.parse(machine.invoke(["installer", "list"]).stdout).data.bindings).toMatchObject([{ method: "npm" }]);
-  expect((await api("/api/installers/npm/check", "POST")).body).toMatchObject({ verified: true, scope: "current-process" });
-  expect((await api("/api/installers/brew/check", "POST")).body).toMatchObject({ category: "human-action-required", exitCode: 3 });
-  expect((await api("/api/installers/npm/check", "POST", { extra: true })).body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
-  expect((await api("/api/installers/npm", "DELETE")).body).toEqual({ removed: true });
-  expect((await api("/api/installers")).body.bindings).toEqual([]);
-  expect((await api("/api/installers/npm/check", "POST")).body).toMatchObject({ category: "human-action-required", exitCode: 3 });
-  expect((await api("/api/installers/npm", "DELETE")).body).toEqual({ removed: false });
   const doctor = await api("/api/doctor", "POST");
   expect(doctor.status).toBe(200);
   expect(doctor.body).toMatchObject({ schema: "canonfig.doctor/v1", noInput: true });
   expect(doctor.body.probes.length).toBeGreaterThan(0);
-  expect((await api("/api/self-update")).body).toMatchObject({ enabled: false, pending: false, settings: null });
-  expect((await api("/api/self-update/check", "POST")).body).toMatchObject({ category: "human-action-required", exitCode: 3 });
+  expect((await api("/api/update")).body).toMatchObject({ supported: false, pending: false });
+  expect((await api("/api/update/check", "POST")).body).toMatchObject({ category: "human-action-required", exitCode: 3 });
 }, 90_000);
+
+it("uses the CLI doctor timeout default and validates advanced timeouts before probing", async () => {
+  const machine = fixture();
+  const api = await start(machine.env);
+  const defaults = await api("/api/doctor", "POST");
+  expect(defaults.status).toBe(200);
+  expect(defaults.body).toMatchObject({ timeoutMilliseconds: 5_000, noInput: true });
+  for (const timeoutMilliseconds of [1, 300_000]) {
+    const checked = await api("/api/doctor", "POST", { timeoutMilliseconds });
+    expect(checked.status).toBe(200);
+    expect(checked.body).toMatchObject({ timeoutMilliseconds, noInput: true });
+  }
+  for (const timeoutMilliseconds of [0, -1, 300_001, 1.5, "5000"]) {
+    expect((await api("/api/doctor", "POST", { timeoutMilliseconds })).body)
+      .toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
+  }
+  expect((await api("/api/doctor", "POST", { noInput: false })).body)
+    .toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
+}, 60_000);
 
 it.runIf(process.platform === "linux")("reads real Source service evidence and preserves native installation failures", async () => {
   const machine = fixture();
@@ -202,35 +198,41 @@ it("reads fresh enrolled Follower settings, saves them, and preserves malformed 
   const enrolled = follower.invoke(["follower", "enroll", "--stdin", "--name", "admin-follower"], readFileSync(invitation, "utf8"));
   expect(enrolled.status, enrolled.stderr).toBe(0);
   const api = await start(follower.env);
-  expect(await api("/api/local/overlays")).toEqual({
-    status: 200, body: { configured: false, overlays: [], pending: [] },
+  expect(await api("/api/local/items")).toMatchObject({
+    status: 200, body: { items: [], config: {}, canonicalConfig: {}, settingsFiles: { codex: { owned: ["mcp_servers"] } } },
   });
-  expect(await api("/api/local/items")).toEqual({
-    status: 200, body: { items: [], config: {}, canonicalConfig: {} },
-  });
-  const localDirectory = join(follower.home, ".canonfig", "local");
-  mkdirSync(localDirectory, { recursive: true });
-  const localConfig = join(localDirectory, "local.jsonc");
-  writeFileSync(localConfig, JSON.stringify({ overlays: ["rules/pending"] }));
-  expect(await api("/api/local/overlays")).toEqual({
-    status: 200, body: { configured: false, overlays: [], pending: ["rules/pending"] },
-  });
-  writeFileSync(localConfig, "{");
-  expect((await api("/api/local/overlays")).status).not.toBe(200);
-  rmSync(localConfig);
   const mirror = join(follower.home, ".canonfig", "canonfig.jsonc");
   writeFileSync(mirror, "{");
-  for (const path of ["/api/local/overlays", "/api/local/items"]) {
-    const failed = await api(path);
-    expect(failed.status).not.toBe(200);
-    expect(failed.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
-  }
+  const failed = await api("/api/local/items");
+  expect(failed.status).not.toBe(200);
+  expect(failed.body).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   writeFileSync(mirror, JSON.stringify({ version: 1, harnesses: [] }));
-  expect(await api("/api/local/overlays")).toEqual({ status: 200, body: { overlays: [] } });
   expect(await api("/api/agent/policy")).toEqual({ status: 200, body: "deterministic-only" });
   const initialHarness = await api("/api/agent/harness");
   expect(initialHarness).toEqual({ status: 200, body: { configured: false } });
   expect(Schema.decodeUnknownSync(GuiAgentHarnessRead)(initialHarness.body)).toEqual(initialHarness.body);
+  const prepared = { kind: "codex", executable: "codex", model: "test-model", maximumInputBytes: 4096,
+    allowedPaths: [follower.home], allowedExecutables: ["printf"], executableAuthorizations: [{ executable: "printf", behavior: "leaf" }],
+    secretBindings: [{ name: "GITHUB_TOKEN", secret: "github-token" }],
+    allowedOrigins: ["https://api.github.com"], allowedCapabilities: ["elevation", "login", "restart", "reboot"] };
+  expect(await api("/api/agent/harness", "PUT", prepared)).toEqual({ status: 200, body: prepared });
+  for (const model of ["two words", "-flag"]) {
+    expect((await api("/api/agent/harness", "PUT", { ...prepared, model })).body)
+      .toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
+  }
+  expect(await api("/api/agent/policy")).toEqual({ status: 200, body: "deterministic-only" });
+  for (const origin of ["http://example.com", "https://example.com/", "https://example.com/path", "https://user:password@example.com"]) {
+    expect((await api("/api/agent/harness", "PUT", { ...prepared, allowedOrigins: [origin] })).status).not.toBe(200);
+  }
+  for (const executable of ["env", "/usr/bin/git", "xargs", "tsx", "sudo"]) {
+    expect((await api("/api/agent/harness", "PUT", { ...prepared, allowedExecutables: [executable], executableAuthorizations: [{ executable, behavior: "leaf" }] })).body)
+      .toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
+  }
+  for (const binding of [{ name: "NOT AN ENV", secret: "token" }, { name: "TOKEN", secret: "not/a/name" }]) {
+    expect((await api("/api/agent/harness", "PUT", { ...prepared, secretBindings: [binding] })).status).not.toBe(200);
+  }
+  expect((await api("/api/agent/harness", "PUT", { ...prepared, allowedCapabilities: ["anything"] })).status).not.toBe(200);
+  expect((await api("/api/agent/harness")).body).toEqual({ configured: true, value: prepared });
   expect(await api("/api/agent/policy", "PUT", "agent-propose")).toEqual({ status: 200, body: "agent-propose" });
   expect(await api("/api/agent/policy")).toEqual({ status: 200, body: "agent-propose" });
   const harness = { kind: "custom", executable: process.execPath, arguments: ["--version"], maximumInputBytes: 4096,

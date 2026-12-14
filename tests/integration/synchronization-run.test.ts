@@ -13,20 +13,17 @@ import {
   statSync,
   symlinkSync,
   writeFileSync,
-  watch,
 } from "node:fs";
-import { createHash } from "node:crypto";
 import { access, mkdir, readFile, writeFile, type statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { gzipSync } from "node:zlib";
+import { dirname, join, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { Effect, Fiber, Layer, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { AgentResolution } from "../../src/agent/agent-resolution.service.ts";
 import { describeRuntimeError } from "../../src/cli/failure-taxonomy.ts";
+import { temporaryEntryName } from "../../src/machine/temporary-entries.ts";
 import {
   ActionId,
   AgentTaskId,
@@ -36,6 +33,8 @@ import {
   ProfileRevisionId,
   ResourceId,
   RunId,
+  resourcesOwner,
+  surfaceResourceId,
 } from "../../src/domain/brand.ts";
 import { FollowerIdentity } from "../../src/domain/identity.ts";
 import type { ProfileRevision, PublishedResource } from "../../src/domain/profile.ts";
@@ -49,7 +48,7 @@ import type {
   SynchronizationOutcome,
 } from "../../src/domain/synchronization.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
-import { MachineFilesystemError, UnconfirmedPublicationError } from "../../src/machine/machine-state.errors.ts";
+import { ExecutableNotFoundError, FileSizeLimitError, MachineFilesystemError, UnconfirmedPublicationError } from "../../src/machine/machine-state.errors.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
 import {
   canonicalJson,
@@ -82,9 +81,7 @@ import {
   verifyResource,
   type ResourceExecutionContext,
 } from "../../src/synchronization/resource-executors.ts";
-import type { NpmArtifactTransport } from "../../src/synchronization/npm-artifact.ts";
-import { SynchronizationLive } from "../../src/synchronization/synchronization.layer.ts";
-import { Synchronization } from "../../src/synchronization/synchronization.service.ts";
+import { runSynchronization } from "../../src/synchronization/synchronization.ts";
 import type {
   DesiredResource,
   PlanningProfileRevision,
@@ -171,6 +168,7 @@ const fileFixture = (
           ? { state: "absent" }
           : {
             state: "present",
+            objectKind: "regular",
             digest: decode(ContentDigest)(observedDigest),
             executable: false,
             mode: 0o600,
@@ -346,20 +344,14 @@ const machineLayer = (root: string) =>
       { name: "HOME", value: join(root, "home") },
       { name: "PATH", value: join(root, "bin") },
     ],
-    credentialPolicy: {
-      kind: "local-file",
-      path: join(root, "credentials"),
-    },
+    credentialDirectory: join(root, "credentials"),
   });
 
 const applicationLayer = (
   fixture: Fixture,
   machine = machineLayer(fixture.root),
 ) =>
-  SynchronizationLive.pipe(
-    Layer.provideMerge(stateRepositoryLayer(fixture.database)),
-    Layer.provideMerge(machine),
-  );
+  Layer.merge(stateRepositoryLayer(fixture.database), machine);
 
 const seedAndRun = (
   fixture: Fixture,
@@ -376,8 +368,7 @@ const seedAndRun = (
         ...persistableRevision
       } = fixture.revision;
       yield* repository.publishRevision({ revision: persistableRevision });
-      const synchronization = yield* Synchronization;
-      return yield* synchronization.run(fixture.input);
+      return yield* runSynchronization(fixture.input);
     }).pipe(
       Effect.provide(applicationLayer(fixture, machine)),
     ),
@@ -403,6 +394,110 @@ const decorateMachine = (
     Effect.map(MachineState, transform),
   ).pipe(Layer.provide(machineLayer(root)));
 
+const windowsNativeShim = '@ECHO off\r\n"%~dp0node_modules\\agent-browser\\bin\\agent-browser-win32-x64.exe" %*\r\n';
+
+const windowsVerifierFixture = (
+  shim: string,
+  options: {
+    readonly object?: "symlink" | "reparse-point" | "directory";
+    readonly objectPath?: string;
+    readonly exitCode?: number;
+    readonly output?: string;
+    readonly shimDirectory?: string;
+  } = {},
+) => {
+  const home = "C:\\Users\\fixture";
+  const prefix = win32.join(home, "AppData", "Roaming", "npm");
+  const node = "C:\\Program Files\\nodejs\\node.exe";
+  const npmCli = "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js";
+  const packagePrefix = options.shimDirectory ?? prefix;
+  const launcher = win32.join(packagePrefix, "agent-browser.cmd");
+  const native = win32.join(packagePrefix, "node_modules", "agent-browser", "bin", "agent-browser-win32-x64.exe");
+  const npmCmd = "C:\\Program Files\\nodejs\\npm.cmd";
+  const files = new Map([
+    [npmCmd, "@echo off\r\n"],
+    [node, "native Node fixture"],
+    [npmCli, "npm entrypoint fixture"],
+    [launcher, shim],
+    [native, "native verifier fixture"],
+  ]);
+  const invocations: Array<{ readonly executable: string; readonly arguments: ReadonlyArray<string> }> = [];
+  const machine = decorateMachine(temporaryDirectory(), (service) => ({
+    ...service,
+    userDirectories: () => Effect.succeed({
+      home: { platform: "windows", absolute: home },
+      config: { platform: "windows", absolute: win32.join(home, "AppData", "Roaming") },
+      data: { platform: "windows", absolute: win32.join(home, "AppData", "Local") },
+      cache: { platform: "windows", absolute: win32.join(home, "AppData", "Local", "Cache") },
+    }),
+    normalizePath: ({ path, base }) => Effect.succeed({
+      platform: "windows",
+      absolute: win32.resolve(base?.absolute ?? home, path),
+    }),
+    inspectPath: (path) => {
+      if (options.object !== undefined && path.absolute === (options.objectPath ?? native)) {
+        return Effect.succeed({ kind: options.object });
+      }
+      if (files.has(path.absolute)) return Effect.succeed({ kind: "regular" });
+      if ([...files.keys()].some((file) => file.startsWith(`${path.absolute}\\`))) {
+        return Effect.succeed({ kind: "directory" });
+      }
+      return Effect.fail(new MachineFilesystemError({
+        operation: "inspect fixture path", path: path.absolute, message: "ENOENT",
+      }));
+    },
+    readFile: ({ path, maximumBytes, prefixBytes }) => {
+      const text = files.get(path.absolute);
+      if (text === undefined) return Effect.fail(new MachineFilesystemError({
+        operation: "read fixture file", path: path.absolute, message: "ENOENT",
+      }));
+      const bytes = new TextEncoder().encode(text);
+      if (bytes.length > maximumBytes) return Effect.fail(new FileSizeLimitError({
+        path: path.absolute, maximumBytes,
+      }));
+      return Effect.succeed(prefixBytes === undefined ? bytes : bytes.slice(0, prefixBytes));
+    },
+    findExecutable: (query) => {
+      if (query.name === "npm") {
+        return Effect.succeed({ name: "npm", path: { platform: "windows", absolute: npmCmd } });
+      }
+      expect(["agent-browser", "agent-browser.cmd"]).toContain(query.name);
+      expect(query.installMethods).toEqual([{ method: "npm", installer: { platform: "windows", absolute: node } }]);
+      if (query.searchPath !== undefined && packagePrefix !== prefix) {
+        return Effect.fail(new ExecutableNotFoundError({ executable: query.name, searched: [prefix] }));
+      }
+      return Effect.succeed({ name: query.name, path: { platform: "windows", absolute: launcher } });
+    },
+    runProcess: (input) => {
+      invocations.push({ executable: input.executable.absolute, arguments: input.arguments });
+      // Only model the package's native verifier or its bound Node interpreter.
+      // Running a shell, the shim, or a PATH shadow is a fixture failure.
+      expect([native, node]).toContain(input.executable.absolute);
+      return Effect.succeed({
+        exitCode: options.exitCode ?? 0, signal: null,
+        standardOutput: new TextEncoder().encode(options.output ?? "agent-browser 1.2.3"),
+        standardError: new Uint8Array(),
+      });
+    },
+  }));
+  const id = decode(ResourceId)("agent-browser");
+  const context: ResourceExecutionContext = {
+    run: decode(RunId)("run-windows-native-verifier"),
+    action: {
+      id: decode(ActionId)("action:agent-browser:0"), resource: id, kind: "no-op",
+      detail: { kind: "no-op", reason: "tool already present" }, before: [],
+    },
+    resource: { id, kind: "tool", policy: "ensure", target: "agent-browser", dependsOn: [], blobs: [] },
+    desired: {
+      kind: "tool", toolId: "agent-browser", loginRequired: false,
+      recipes: [{ platform: "windows", method: "npm", package: "agent-browser", version: "1.2.3" }],
+    },
+    verification: { method: "command", command: ["agent-browser", "--version"], expectContains: "1.2.3" },
+    artifacts: new Map(), limits: defaultSynchronizationExecutionLimits,
+  };
+  return { context, machine, invocations, native, node };
+};
+
 const reencodePlan = (
   plan: SynchronizationRunInput["plan"],
 ): SynchronizationRunInput["plan"] => {
@@ -418,27 +513,6 @@ const reencodePlan = (
   return { ...plan, encoded, digest: sha256Hex(encoded) };
 };
 
-const npmTarballBytes = (
-  manifest: JsonValue,
-): Buffer => {
-  const content = Buffer.from(JSON.stringify(manifest));
-  const header = Buffer.alloc(512);
-  header.write("package/package.json", 0, 100, "utf8");
-  header.write("0000644\0", 100, 8, "ascii");
-  header.write("0000000\0", 108, 8, "ascii");
-  header.write("0000000\0", 116, 8, "ascii");
-  header.write(`${content.byteLength.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
-  header.write("00000000000\0", 136, 12, "ascii");
-  header.fill(0x20, 148, 156);
-  header[156] = 0x30;
-  header.write("ustar\0", 257, 6, "ascii");
-  header.write("00", 263, 2, "ascii");
-  const checksum = header.reduce((total, byte) => total + byte, 0);
-  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
-  const padding = Buffer.alloc((512 - (content.byteLength % 512)) % 512);
-  return gzipSync(Buffer.concat([header, content, padding, Buffer.alloc(1024)]));
-};
-
 const installerInvocation = async (
   method: string,
   packageName: string,
@@ -446,7 +520,7 @@ const installerInvocation = async (
   onInvocation?: () => void,
   onLookup?: () => void,
   source?: RecipeSource | undefined,
-  npmArtifactTransport?: ((root: string) => NpmArtifactTransport) | undefined,
+  _unused?: undefined,
   indexPolicy?: RecipeIndexPolicy | undefined,
 ) => {
   const root = temporaryDirectory();
@@ -526,7 +600,6 @@ const installerInvocation = async (
     verification: { method: "executable-present", executable: "tool" },
     artifacts: new Map(),
     limits: defaultSynchronizationExecutionLimits,
-    npmArtifactTransport: npmArtifactTransport?.(root),
   };
   await Effect.runPromise(
     Effect.gen(function*() {
@@ -583,163 +656,6 @@ const realUvInstallerContext = (
 };
 
 describe("synchronization apply run", () => {
-  it("refuses incompatible prepared Python metadata before exposing a managed tool and removes preparation", async () => {
-    const root = temporaryDirectory();
-    const bin = join(root, "bin");
-    const managed = join(root, "managed-tool");
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(join(bin, "uv"), `#!${process.execPath}
-const fs = require("node:fs");
-const path = require("node:path");
-const args = process.argv.slice(2);
-if (args[0] === "python" && args[1] === "find") {
-  process.stdout.write(process.execPath + "\\n");
-} else if (args[0] === "venv") {
-  fs.mkdirSync(args[1], { recursive: true });
-} else if (args[0] === "pip" && args[1] === "install") {
-  const python = args[args.indexOf("--python") + 1];
-  fs.writeFileSync(path.join(path.dirname(path.dirname(python)), "METADATA"), "Requires-Python: <3.11,>=3.7\\n");
-} else if (args[0] === "pip" && args[1] === "check") {
-  process.stderr.write("pyinstaller==5.2 requires Python <3.11,>=3.7, but the interpreter is Python 3.12.3\\n");
-  process.exit(1);
-} else if (args[0] === "tool" && args[1] === "install") {
-  fs.writeFileSync(${JSON.stringify(managed)}, "incompatible managed tool");
-} else {
-  process.exit(42);
-}
-`);
-    chmodSync(join(bin, "uv"), 0o755);
-    const home = join(root, "home");
-    const layer = linuxMachineStateLayer({
-      environment: [{ name: "HOME", value: home }, { name: "PATH", value: bin }],
-    });
-    await Effect.runPromise(Effect.gen(function*() {
-      const prepared = yield* prepareResourceAction(realUvInstallerContext(root, "pyinstaller"));
-      return yield* prepared.execute;
-    }).pipe(Effect.provide(layer), Effect.flip));
-    expect(existsSync(managed)).toBe(false);
-    expect(readdirSync(join(home, ".cache", "canonfig", "uv-preparation"))).toEqual([]);
-  });
-
-  it("reinstalls a uv tool whose executable was deleted while uv still lists it", async () => {
-    const root = temporaryDirectory();
-    const bin = join(root, "bin");
-    const toolBin = join(root, "tool-bin");
-    const state = join(root, "uv-state.json");
-    mkdirSync(bin, { recursive: true });
-    mkdirSync(toolBin, { recursive: true });
-    // A stateful stand-in with uv's own semantics: `tool install` of a tool it
-    // already lists at that version is a no-op that exits 0 and leaves a
-    // deleted entrypoint missing, unless --reinstall (or --force) is passed.
-    writeFileSync(join(bin, "uv"), `#!${process.execPath}
-const fs = require("node:fs");
-const path = require("node:path");
-const args = process.argv.slice(2);
-const state = ${JSON.stringify(state)};
-const entrypoint = path.join(${JSON.stringify(toolBin)}, "uv-tool");
-const installed = fs.existsSync(state) ? JSON.parse(fs.readFileSync(state, "utf8")) : {};
-if (args[0] === "python" && args[1] === "find") {
-  process.stdout.write(process.execPath + "\\n");
-} else if (args[0] === "venv") {
-  fs.mkdirSync(args[1], { recursive: true });
-} else if (args[0] === "pip") {
-  if (args[1] === "freeze") process.stdout.write("pyinstaller==1.2.3\\n");
-} else if (args[0] === "tool" && args[1] === "list") {
-  for (const [name, version] of Object.entries(installed)) process.stdout.write(name + " v" + version + "\\n- uv-tool\\n");
-} else if (args[0] === "tool" && args[1] === "install") {
-  const [name, version] = args[2].split("==");
-  if (installed[name] === version && !args.includes("--reinstall") && !args.includes("--force")) {
-    process.stderr.write("\`" + args[2] + "\` is already installed\\n");
-  } else {
-    installed[name] = version;
-    fs.writeFileSync(state, JSON.stringify(installed));
-    fs.writeFileSync(entrypoint, "#!/bin/sh\\n", { mode: 0o755 });
-  }
-} else {
-  process.exit(42);
-}
-`);
-    chmodSync(join(bin, "uv"), 0o755);
-    const home = join(root, "home");
-    const layer = linuxMachineStateLayer({
-      environment: [{ name: "HOME", value: home }, { name: "PATH", value: `${bin}:${toolBin}` }],
-    });
-    const context = realUvInstallerContext(root, "pyinstaller");
-    const install = Effect.gen(function*() {
-      const prepared = yield* prepareResourceAction(context);
-      yield* prepared.execute;
-      return yield* verifyResource(context);
-    }).pipe(Effect.provide(layer));
-
-    expect((await Effect.runPromise(install)).passed).toBe(true);
-    rmSync(join(toolBin, "uv-tool"));
-    expect(JSON.parse(readFileSync(state, "utf8"))).toEqual({ pyinstaller: "1.2.3" });
-    expect((await Effect.runPromise(verifyResource(context).pipe(Effect.provide(layer)))).passed).toBe(false);
-
-    // The repair the planner schedules for the missing executable.
-    expect((await Effect.runPromise(install)).passed).toBe(true);
-    expect(existsSync(join(toolBin, "uv-tool"))).toBe(true);
-  });
-
-  it("recovers a killed Python preparation without touching another run's live preparation", async () => {
-    const root = temporaryDirectory();
-    const home = join(root, "home");
-    const context = realUvInstallerContext(root, "pyinstaller");
-    const cache = join(home, ".cache", "canonfig", "uv-preparation");
-    const abandoned = join(cache, sha256Hex(context.run));
-    const other = join(cache, sha256Hex("another-live-run"), ".cf-111111111111.tmp");
-    mkdirSync(join(abandoned, ".cf-222222222222.tmp", "venv"), { recursive: true });
-    writeFileSync(join(abandoned, ".cf-222222222222.tmp", "venv", "METADATA"), "Requires-Python: <3.11\n");
-    mkdirSync(other, { recursive: true });
-    writeFileSync(join(other, "METADATA"), "another run's installed metadata");
-    const layer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }] });
-    await Effect.runPromise(
-      removeRunTemporaryEntries([context.action], context.run).pipe(Effect.provide(layer)),
-    );
-    expect(existsSync(abandoned)).toBe(false);
-    expect(readFileSync(join(other, "METADATA"), "utf8")).toBe("another run's installed metadata");
-  });
-
-  it("waits for a bounded preparation process to close before cancellation removes its venv", async () => {
-    const root = temporaryDirectory();
-    const bin = join(root, "bin");
-    mkdirSync(bin);
-    writeFileSync(join(bin, "uv"), `#!${process.execPath}
-const fs = require("node:fs");
-const args = process.argv.slice(2);
-if (args[0] === "python") process.stdout.write(process.execPath + "\\n");
-else if (args[0] === "venv") fs.mkdirSync(args[1], { recursive: true });
-else if (args[0] === "pip" && args[1] === "install") {
-  fs.writeFileSync(${JSON.stringify(join(root, "started"))}, String(process.pid));
-  setInterval(() => {}, 1000);
-} else process.exit(42);
-`);
-    chmodSync(join(bin, "uv"), 0o755);
-    const home = join(root, "home");
-    const context = realUvInstallerContext(root, "pyinstaller");
-    const bounded = { ...context, limits: { ...context.limits, processTimeoutMilliseconds: 500 } };
-    let signalReady!: () => void;
-    const ready = new Promise<void>((resolve) => { signalReady = resolve; });
-    const watcher = watch(root, (_event, filename) => {
-      if (filename === "started") signalReady();
-    });
-    try {
-      await Effect.runPromise(Effect.gen(function*() {
-        const prepared = yield* prepareResourceAction(bounded);
-        const fiber = yield* Effect.forkChild(prepared.execute);
-        yield* Effect.promise(() => ready);
-        yield* Fiber.interrupt(fiber);
-      }).pipe(Effect.provide(linuxMachineStateLayer({
-        environment: [{ name: "HOME", value: home }, { name: "PATH", value: bin }],
-      }))));
-    } finally {
-      watcher.close();
-    }
-    const pid = Number(readFileSync(join(root, "started"), "utf8"));
-    expect(() => process.kill(pid, 0)).toThrow();
-    expect(readdirSync(join(home, ".cache", "canonfig", "uv-preparation"))).toEqual([]);
-  });
-
   it("reports the installer's own last output lines, redacted, when it fails", async () => {
     const root = temporaryDirectory();
     const bin = join(root, "bin");
@@ -869,126 +785,6 @@ process.exit(1);
     expect(spawned).toBe(false);
   });
 
-  it("journals agent-apply before mutation and recovers an interrupted task", async () => {
-    const fixture = agentFixture(temporaryDirectory());
-    const bin = join(fixture.root, "bin");
-    mkdirSync(bin, { recursive: true });
-    const executable = join(bin, "agent-tool");
-    writeFileSync(executable, "#!/bin/sh\nexit 0\n");
-    chmodSync(executable, 0o755);
-
-    const harness = {
-      harness: "codex" as const,
-      executable: process.execPath,
-      maximumInputBytes: 4096,
-      allowedPaths: [fixture.target],
-      allowedExecutables: ["agent-tool"],
-      executableAuthorizations: [{
-        executable: "agent-tool",
-        behavior: "leaf" as const,
-      }],
-      allowedOrigins: [],
-      allowedCapabilities: [],
-      environment: [{ name: "PATH", value: bin }],
-    };
-    let resolutions = 0;
-    let releaseInterrupted: (() => void) | undefined;
-    const interrupted = new Promise<void>((resolve) => {
-      releaseInterrupted = resolve;
-    });
-    const task = fixture.input.plan.agentTasks[0]!;
-    const applied = (): AgentResolutionOutcome => ({
-      outcome: "applied",
-      task,
-      proposal: { summary: "Install agent tool", actions: [] },
-      harness: {
-        executable: process.execPath,
-        arguments: [],
-        exitCode: 0,
-        signal: null,
-        stdout: "",
-        stderr: "",
-      },
-      executions: [],
-      verification: {
-        command: task.verification.command,
-        exitCode: 0,
-        stdout: "agent-tool 1.0",
-        stderr: "",
-        matched: true,
-      },
-    });
-    const agentResolution = AgentResolution.of({
-      resolve: () => {
-        resolutions += 1;
-        if (resolutions === 1) {
-          releaseInterrupted?.();
-          return Effect.never;
-        }
-        return Effect.succeed(applied());
-      },
-    });
-    const agent = {
-      policy: "agent-apply" as const,
-      harness,
-    };
-    const layer = applicationLayer(fixture);
-    const run = Effect.gen(function*() {
-      const repository = yield* StateRepository;
-      const {
-        desired: _desired,
-        blobs: _blobs,
-        ...persistableRevision
-      } = fixture.revision;
-      yield* repository.registerFollower({ follower });
-      yield* repository.publishRevision({ revision: persistableRevision });
-      const synchronization = yield* Synchronization;
-      return yield* synchronization.run({
-        ...fixture.input,
-        agent,
-        agentResolution,
-      });
-    }).pipe(Effect.provide(layer));
-
-    const fiber = Effect.runFork(run);
-    await interrupted;
-    await Effect.runPromise(Fiber.interrupt(fiber));
-
-    const interruptedDatabase = new DatabaseSync(fixture.database, { readOnly: true });
-    const interruptedRow = interruptedDatabase.prepare(
-      "SELECT phase FROM synchronization_runs WHERE id = ?",
-    ).get(fixture.input.id);
-    interruptedDatabase.close();
-    expect(interruptedRow?.phase).toBe("Interrupted");
-    expect(await readFile(fixture.target).catch(() => undefined)).toBeUndefined();
-
-    const recovered = await Effect.runPromise(
-      Effect.gen(function*() {
-        const synchronization = yield* Synchronization;
-        return yield* synchronization.recover({
-          follower: follower.id,
-          revision: fixture.revision,
-          artifacts: [],
-          agent,
-          agentResolution,
-        });
-      }).pipe(Effect.provide(layer)),
-    );
-    expect(recovered).toEqual({
-      outcome: "Converged",
-      run: fixture.input.id,
-      verified: ["agent-tool"],
-    });
-    expect(resolutions).toBe(2);
-    expect(actionRows(fixture.database).map((row) => row.state)).toEqual([
-      "pending",
-      "running",
-      "interrupted",
-      "running",
-      "succeeded",
-    ]);
-  });
-
   it("bounds a command verification by the local process limit, not the transport timeout", async () => {
     // The follower used to pass scheduledInvocation.timeoutMilliseconds here,
     // a 10 second HTTP timeout, so any installer or `command` verification that
@@ -1035,6 +831,102 @@ process.exit(1);
       }).pipe(Effect.provide(machineLayer(root))),
     ));
     expect(timedOut._tag).toBe("ProcessTimeoutError");
+  });
+
+  it("verifies a standard Windows npm native shim without a shell and preserves argument boundaries", async () => {
+    const fixture = windowsVerifierFixture(windowsNativeShim);
+    const arguments_ = ["--version", "two words", "", "literal&|<>^", "%PATH%", '"quoted"', "trailing\\"];
+    const result = await Effect.runPromise(verifyResource({
+      ...fixture.context,
+      verification: { method: "command", command: ["agent-browser", ...arguments_], expectContains: "1.2.3" },
+    }).pipe(Effect.provide(fixture.machine)));
+    expect(result.passed).toBe(true);
+    expect(fixture.invocations).toEqual([{ executable: fixture.native, arguments: arguments_ }]);
+  });
+
+  it.each([
+    ["conflicting native entrypoints", windowsNativeShim + '"%~dp0node_modules\\agent-browser\\other.exe" %*\r\n'],
+    ["mixed native and Node entrypoints", windowsNativeShim + 'node "%~dp0\\node_modules\\agent-browser\\cli.js" %*\r\n'],
+    ["shell prelude", "echo unexpected\r\n" + windowsNativeShim],
+    ["shell suffix", windowsNativeShim.trimEnd() + " & calc.exe\r\n"],
+    ["fixed extra arguments", windowsNativeShim.replace(" %*", " --unsafe %*")],
+    ["environment expansion", windowsNativeShim.replace("bin\\", "%PAYLOAD%\\")],
+    ["delayed expansion", windowsNativeShim.replace("bin\\", "!PAYLOAD!\\")],
+    ["parent traversal", windowsNativeShim.replace("bin\\", "bin\\..\\..\\..\\")],
+    ["absolute entrypoint", '@ECHO off\r\n"C:\\outside\\tool.exe" %*\r\n'],
+    ["different package", windowsNativeShim.replace("node_modules\\agent-browser\\", "node_modules\\other-package\\")],
+    ["package prefix collision", windowsNativeShim.replace("node_modules\\agent-browser\\", "node_modules\\agent-browser-extra\\")],
+    ["alternate data stream", windowsNativeShim.replace("bin\\", "bin:stream\\")],
+    ["unsupported batch script", windowsNativeShim.replace(".exe", ".bat")],
+    ["unsupported launcher variable", '@ECHO off\r\n"%NATIVE%" %*\r\n'],
+  ])("rejects a Windows npm native shim with %s before spawning", async (_reason, shim) => {
+    const fixture = windowsVerifierFixture(shim);
+    await expect(Effect.runPromise(verifyResource(fixture.context).pipe(Effect.provide(fixture.machine))))
+      .rejects.toMatchObject({ _tag: "InvalidExecutionPlanError" });
+    expect(fixture.invocations).toEqual([]);
+  });
+
+  it("rejects a Windows npm native shim whose shell suffix is beyond the bounded header", async () => {
+    const fixture = windowsVerifierFixture(windowsNativeShim + "\r\n".repeat(2048) + "calc.exe\r\n");
+    await expect(Effect.runPromise(verifyResource(fixture.context).pipe(Effect.provide(fixture.machine))))
+      .rejects.toMatchObject({ _tag: "FileSizeLimitError" });
+    expect(fixture.invocations).toEqual([]);
+  });
+
+  it("rejects a Windows npm shim with a native launch beyond the bounded Node prefix", async () => {
+    const fixture = windowsVerifierFixture(
+      'node "%~dp0\\node_modules\\agent-browser\\cli.js" %*\r\n' + "\r\n".repeat(2048) + windowsNativeShim,
+    );
+    await expect(Effect.runPromise(verifyResource(fixture.context).pipe(Effect.provide(fixture.machine))))
+      .rejects.toMatchObject({ _tag: "FileSizeLimitError" });
+    expect(fixture.invocations).toEqual([]);
+  });
+
+  it("rejects a Windows npm native package from an unrelated PATH directory", async () => {
+    const fixture = windowsVerifierFixture(windowsNativeShim, { shimDirectory: "C:\\unrelated" });
+    await expect(Effect.runPromise(verifyResource(fixture.context).pipe(Effect.provide(fixture.machine))))
+      .rejects.toMatchObject({ _tag: "InvalidExecutionPlanError" });
+    expect(fixture.invocations).toEqual([]);
+  });
+
+  it.each(["symlink", "reparse-point", "directory"] as const)(
+    "rejects a Windows npm native entrypoint that is a %s",
+    async (object) => {
+      const fixture = windowsVerifierFixture(windowsNativeShim, { object });
+      await expect(Effect.runPromise(verifyResource(fixture.context).pipe(Effect.provide(fixture.machine))))
+        .rejects.toMatchObject({ _tag: "InvalidExecutionPlanError" });
+      expect(fixture.invocations).toEqual([]);
+    },
+  );
+
+  it("rejects a Windows npm native package directory that redirects outside its tree", async () => {
+    const fixture = windowsVerifierFixture(windowsNativeShim, {
+      object: "reparse-point",
+      objectPath: "C:\\Users\\fixture\\AppData\\Roaming\\npm\\node_modules\\agent-browser",
+    });
+    await expect(Effect.runPromise(verifyResource(fixture.context).pipe(Effect.provide(fixture.machine))))
+      .rejects.toMatchObject({ _tag: "InvalidExecutionPlanError" });
+    expect(fixture.invocations).toEqual([]);
+  });
+
+  it.each([
+    { exitCode: 1, output: "agent-browser 1.2.3" },
+    { exitCode: 0, output: "agent-browser wrong-version" },
+  ])("keeps Windows npm native verifier failure visible: %j", async (options) => {
+    const fixture = windowsVerifierFixture(windowsNativeShim, options);
+    const result = await Effect.runPromise(verifyResource(fixture.context).pipe(Effect.provide(fixture.machine)));
+    expect(result.passed).toBe(false);
+    expect(fixture.invocations).toEqual([{ executable: fixture.native, arguments: ["--version"] }]);
+  });
+
+  it("keeps Windows npm Node-script verification bound to the approved Node executable", async () => {
+    const fixture = windowsVerifierFixture('@ECHO off\r\nnode "%~dp0\\node_modules\\agent-browser\\cli.js" %*\r\n');
+    const result = await Effect.runPromise(verifyResource(fixture.context).pipe(Effect.provide(fixture.machine)));
+    expect(result.passed).toBe(true);
+    expect(fixture.invocations).toEqual([{
+      executable: fixture.node,
+      arguments: ["C:\\Users\\fixture\\AppData\\Roaming\\npm\\node_modules\\agent-browser\\cli.js", "--version"],
+    }]);
   });
 
   it("verifies an executable-present check that names a path", async () => {
@@ -1152,75 +1044,6 @@ process.exit(1);
     expect(await readFile(outsideFile, "utf8")).toBe("outside content");
   });
 
-  it("restores changed symlinks even when another absent child has a symlink ancestor", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    mkdirSync(managed);
-    for (const name of ["d", "e"]) {
-      mkdirSync(join(root, `outside-${name}`));
-      symlinkSync(`../outside-${name}`, join(managed, name));
-    }
-    const base = mirrorContext(root, managed, "d/f", "synthetic");
-    if (base.desired.kind !== "directory" || base.action.detail.kind !== "mirror-directory") throw new Error("invalid mirror fixture");
-    const context = { ...base,
-      desired: { ...base.desired, directories: [{ path: "d", mode: 0o700 }],
-        files: [...base.desired.files, { ...base.desired.files[0]!, path: "e/g" }] },
-      action: { ...base.action, detail: { ...base.action.detail, adds: ["d", "d/f", "e/g"] } },
-    };
-    const layer = machineLayer(root);
-    const prepared = await Effect.runPromise(prepareResourceAction(context).pipe(Effect.provide(layer)));
-    await expect(Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)))).rejects.toMatchObject({ _tag: "MachineFilesystemError" });
-    if (prepared.rollbackReference === undefined) throw new Error("missing rollback material");
-    await Effect.runPromise(restoreRollbackReference(context, prepared.rollbackReference).pipe(Effect.provide(layer)));
-    for (const name of ["d", "e"]) {
-      expect(readlinkSync(join(managed, name))).toBe(`../outside-${name}`);
-      expect(readdirSync(join(root, `outside-${name}`))).toEqual([]);
-    }
-  });
-
-  it("restores a tree that was absent without needing the root to exist", async () => {
-    // Interrupting a mirror-directory rolls the action back, which removes the
-    // tree, and then `canonfig recover` restored the same material again.
-    // Every non-root entry goes through the managed root, which is opened with
-    // O_DIRECTORY, so this threw ENOENT with the run still open: recover kept
-    // exiting 1 and apply kept exiting 4 until the operator created the
-    // directory by hand.
-    // The managed root does not exist yet, so the captured state records the
-    // whole tree as absent and the action is what creates it.
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const context = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "desired content",
-    );
-
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(machineLayer(root))),
-    );
-    expect(prepared.rollbackReference).toBeDefined();
-    await Effect.runPromise(
-      prepared.execute.pipe(Effect.provide(machineLayer(root))),
-    );
-
-    // Roll back once, which takes the whole tree away because the captured
-    // state recorded it as absent.
-    await Effect.runPromise(
-      restoreRollbackReference(context, prepared.rollbackReference!).pipe(
-        Effect.provide(machineLayer(root)),
-      ),
-    );
-
-    // Restoring the same material again is what recovery does, and it has to
-    // succeed rather than trip over the root it just removed.
-    await Effect.runPromise(
-      restoreRollbackReference(context, prepared.rollbackReference!).pipe(
-        Effect.provide(machineLayer(root)),
-      ),
-    );
-  });
-
   it("writes nested mirror files in-root and replaces only a final symlink", async () => {
     const root = temporaryDirectory();
     const managed = join(root, "managed");
@@ -1245,62 +1068,6 @@ process.exit(1);
 
     expect(await readFile(target, "utf8")).toBe("managed content");
     expect(await readFile(outside, "utf8")).toBe("outside content");
-  });
-
-  it("captures rollback when a mirror root is a regular file", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const target = join(managed, "nested", "settings.json");
-    writeFileSync(managed, "original root file");
-    const context = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    const layer = machineLayer(root);
-
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(layer)),
-    );
-    await Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)));
-    expect(await readFile(target, "utf8")).toBe("managed content");
-
-    await Effect.runPromise(prepared.rollback!.pipe(Effect.provide(layer)));
-    expect(await readFile(managed, "utf8")).toBe("original root file");
-  });
-
-  it("restores persisted mirror rollback material for unchanged desired directories", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const empty = join(managed, "empty");
-    mkdirSync(empty, { recursive: true });
-    chmodSync(empty, 0o750);
-    const baseContext = mirrorContext(root, managed, "new.txt", "managed content");
-    if (baseContext.desired.kind !== "directory") throw new Error("expected directory context");
-    const context: ResourceExecutionContext = {
-      ...baseContext,
-      desired: {
-        ...baseContext.desired,
-        directories: [{ path: "empty", mode: 0o750 }],
-      },
-    };
-    const layer = machineLayer(root);
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(layer)),
-    );
-    if (prepared.rollbackReference === undefined) throw new Error("expected rollback reference");
-
-    await Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)));
-    await Effect.runPromise(
-      restoreRollbackReference(context, prepared.rollbackReference).pipe(
-        Effect.provide(layer),
-      ),
-    );
-
-    await expect(access(join(managed, "new.txt"))).rejects.toMatchObject({ code: "ENOENT" });
-    expect(statSync(empty).isDirectory()).toBe(true);
-    expect(statSync(empty).mode & 0o7777).toBe(0o750);
   });
 
   it("removes managed descendants before replacing their directory with a leaf", async () => {
@@ -1329,9 +1096,6 @@ process.exit(1);
     );
     await Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)));
     expect(await readFile(join(managed, "entry"), "utf8")).toBe("replacement leaf");
-
-    await Effect.runPromise(prepared.rollback!.pipe(Effect.provide(layer)));
-    expect(await readFile(child, "utf8")).toBe("previous child");
   });
 
   it.each(["regular", "executable", "symlink"] as const)(
@@ -1372,10 +1136,6 @@ process.exit(1);
           .toBe(kind === "executable" ? 0o700 : 0o600);
         expect(readFileSync(join(managed, "entry"), "utf8")).toBe("replacement leaf");
       }
-      await Effect.runPromise(prepared.rollback!.pipe(Effect.provide(layer)));
-      expect(readFileSync(child, "utf8")).toBe("previous child");
-      expect(statSync(dirname(child)).mode & 0o7777).toBe(0o755);
-      expect(statSync(outside).mode & 0o7777).toBe(0o600);
     },
   );
 
@@ -1762,87 +1522,6 @@ process.exit(1);
     },
   );
 
-  it("recovers a skill apply killed with its own temporary files inside the new tree", async () => {
-    // A kill during a skill apply left `.file-000.md.canonfig-<hex>` in a
-    // directory the run had created. Rolling that directory back failed with
-    // ENOTEMPTY on every `recover`, so the follower stayed stuck until someone
-    // deleted the partial tree by hand.
-    const root = temporaryDirectory();
-    const base = fileFixture(root, "run-skill-killed");
-    const target = join(root, "managed-skill");
-    const resource: PublishedResource = {
-      id: decode(ResourceId)("managed-skill"),
-      kind: "skill",
-      policy: "replace-if-unmodified",
-      target,
-      dependsOn: [],
-      blobs: [],
-    };
-    const files = ["SKILL.md", "group-12/nested-2/file-000.md"].map((path) => ({
-      path,
-      digest: base.artifact.digest,
-      executable: false,
-      mode: 0o600,
-    }));
-    const desired: DesiredResource = {
-      kind: "skill",
-      digest: directoryEntriesDigest(files.map((file) => ({ ...file, objectKind: "regular" as const }))),
-      mode: 0o700,
-      directories: [],
-      files,
-    };
-    const revision: PlanningProfileRevision = {
-      ...base.revision,
-      resources: [resource],
-      desired: [{
-        resource: resource.id,
-        desired,
-        verification: { method: "digest", digest: directoryVerificationDigest(files) },
-      }],
-    };
-    const plan = Effect.runSync(planSynchronization({
-      revision,
-      follower: follower.id,
-      observedState: {
-        platform: "linux",
-        resources: [{ resource: resource.id, observed: { state: "absent" } }],
-        availableBlobs: [],
-      },
-      appliedResources: [],
-    }));
-    const fixture: Fixture = { ...base, target, revision, input: { ...base.input, revision, plan } };
-    const unrelated = join(root, "notes.txt");
-    writeFileSync(unrelated, "keep me");
-    const { desired: _, blobs: __, ...persistable } = revision;
-    await Effect.runPromise(Effect.gen(function*() {
-      const repository = yield* StateRepository;
-      yield* repository.registerFollower({ follower });
-      yield* repository.publishRevision({ revision: persistable });
-      yield* repository.startRun({ id: fixture.input.id, follower: follower.id, revision: revision.id,
-        plan, startedAt: "2026-09-07T00:00:00Z" });
-      const states = yield* executionContexts(fixture.input, defaultSynchronizationExecutionLimits);
-      const state = states.find((entry) => entry.action.kind === "mirror-directory");
-      if (state === undefined) throw new Error("missing mirror action");
-      const prepared = yield* prepareResourceAction(state.context);
-      yield* repository.journalAction({ run: fixture.input.id, action: state.action.id,
-        state: "running", recordedAt: "2026-09-07T00:00:01Z", attempt: 1,
-        rollbackReference: prepared.rollbackReference });
-      yield* prepared.execute;
-    }).pipe(Effect.provide(applicationLayer(fixture))));
-    const nested = join(target, "group-12", "nested-2");
-    writeFileSync(join(nested, ".cf-0123456789ab.tmp"), "partial");
-    writeFileSync(join(nested, `.file-000.md.canonfig-${"c".repeat(24)}`), "partial, older release");
-
-    const outcome = await Effect.runPromise(Effect.flatMap(Synchronization, (synchronization) =>
-      synchronization.recover({ follower: follower.id, revision, artifacts: [base.artifact] })
-    ).pipe(Effect.provide(applicationLayer(fixture))));
-
-    expect(outcome.outcome).toBe("Converged");
-    expect(readdirSync(nested)).toEqual(["file-000.md"]);
-    expect(await readFile(join(nested, "file-000.md"), "utf8")).toBe("canonical content");
-    expect(readFileSync(unrelated, "utf8")).toBe("keep me");
-  });
-
   it("refuses a run that cannot fit before recording it", async () => {
     const fixture = fileFixture(temporaryDirectory(), "run-disk-full");
     // Larger than any filesystem the suite runs on. Only the preflight reads it.
@@ -1855,7 +1534,7 @@ process.exit(1);
       yield* repository.registerFollower({ follower });
       const { desired: _, blobs: __, ...persistable } = fixture.revision;
       yield* repository.publishRevision({ revision: persistable });
-      return yield* (yield* Synchronization).run(input);
+      return yield* runSynchronization(input);
     }).pipe(Effect.provide(applicationLayer(fixture)))));
 
     expect(error).toMatchObject({ _tag: "InsufficientDiskError", path: fixture.target });
@@ -1864,11 +1543,11 @@ process.exit(1);
     const described = describeRuntimeError(error);
     expect(described.category).toBe("verification-or-apply-failure");
     expect(described.message).toContain(`the filesystem holding ${fixture.target} needs`);
-    const open = await Effect.runPromise(
-      Effect.flatMap(StateRepository, (repository) => repository.loadRecovery(follower.id))
+    const latest = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.latestCompletedRun(follower.id))
         .pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
     );
-    expect(open).toBeUndefined();
+    expect(latest).toBeUndefined();
     await expect(access(fixture.target)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
@@ -1914,74 +1593,9 @@ process.exit(1);
     },
   );
 
-  it("rolls back a newly-created directory root to missing", async () => {
+  it("retires an authored read-only directory and restores the surviving parent mode", async () => {
     const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const context = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(machineLayer(root))),
-    );
-
-    await Effect.runPromise(prepared.execute.pipe(Effect.provide(machineLayer(root))));
-    expect(await readFile(join(managed, "nested", "settings.json"), "utf8"))
-      .toBe("managed content");
-
-    await Effect.runPromise(prepared.rollback!.pipe(Effect.provide(machineLayer(root))));
-    await expect(access(managed)).rejects.toThrow();
-  });
-
-  it("keeps managed directories writable until a rollback restores their descendants", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const nested = join(managed, "nested");
-    const target = join(nested, "settings.json");
-    mkdirSync(nested, { recursive: true });
-    writeFileSync(target, "original content");
-    chmodSync(nested, 0o500);
-    chmodSync(managed, 0o500);
-    const baseContext = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    if (baseContext.desired.kind !== "directory") throw new Error("expected directory context");
-    const context: ResourceExecutionContext = {
-      ...baseContext,
-      desired: {
-        ...baseContext.desired,
-        mode: 0o500,
-        directories: [{ path: "nested", mode: 0o500 }],
-      },
-    };
-    const layer = machineLayer(root);
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(layer)),
-    );
-
-    await Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)));
-    expect(await readFile(target, "utf8")).toBe("managed content");
-
-    await Effect.runPromise(prepared.rollback!.pipe(Effect.provide(layer)));
-    const restoredContent = await readFile(target, "utf8");
-    const nestedMode = statSync(nested).mode & 0o777;
-    const managedMode = statSync(managed).mode & 0o777;
-    // Leave the temporary fixture removable after proving exact restoration.
-    chmodSync(managed, 0o700);
-    chmodSync(nested, 0o700);
-    expect(restoredContent).toBe("original content");
-    expect(nestedMode).toBe(0o500);
-    expect(managedMode).toBe(0o500);
-  });
-
-  it("temporarily makes restrictive managed parents writable during removal", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
+    const managed = join(root, "home", "managed");
     const nested = join(managed, "nested");
     const target = join(nested, "settings.json");
     mkdirSync(nested, { recursive: true });
@@ -1998,10 +1612,13 @@ process.exit(1);
       "owned content",
     );
     if (baseContext.desired.kind !== "directory") throw new Error("expected directory context");
+    const resource = surfaceResourceId(resourcesOwner, "managed-directory");
     const context: ResourceExecutionContext = {
       ...baseContext,
+      resource: { ...baseContext.resource, id: resource },
       action: {
         ...baseContext.action,
+        resource,
         kind: "remove-resource",
         detail: {
           kind: "remove-resource",
@@ -2030,154 +1647,6 @@ process.exit(1);
     chmodSync(managed, 0o700);
   });
 
-  it("keeps outside paths untouched when an ancestor is swapped during a mirror write", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const nested = join(managed, "nested");
-    const displaced = join(managed, "displaced");
-    const outside = join(root, "outside");
-    const outsideFile = join(outside, "settings.json");
-    mkdirSync(nested, { recursive: true });
-    mkdirSync(outside, { recursive: true });
-    writeFileSync(outsideFile, "outside content");
-    const context = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(machineLayer(root))),
-    );
-    const adversarialLayer = linuxMachineStateLayer({
-      environment: [
-        { name: "HOME", value: join(root, "home") },
-        { name: "PATH", value: join(root, "bin") },
-      ],
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
-      beforeSafeRootMutation: async () => {
-        renameSync(nested, displaced);
-        symlinkSync(outside, nested);
-      },
-    });
-
-    await expect(
-      Effect.runPromise(prepared.execute.pipe(Effect.provide(adversarialLayer))),
-    ).rejects.toMatchObject({
-      _tag: "MachineFilesystemError",
-      operation: "mutate managed path",
-    });
-    expect(await readFile(outsideFile, "utf8")).toBe("outside content");
-  });
-
-  it("keeps outside paths untouched when an ancestor is swapped during a mirror removal", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const nested = join(managed, "nested");
-    const displaced = join(managed, "displaced");
-    const outside = join(root, "outside");
-    const outsideFile = join(outside, "settings.json");
-    mkdirSync(nested, { recursive: true });
-    mkdirSync(outside, { recursive: true });
-    writeFileSync(join(nested, "settings.json"), "managed content");
-    writeFileSync(outsideFile, "outside content");
-    const base = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    const context: ResourceExecutionContext = {
-      ...base,
-      action: {
-        ...base.action,
-        detail: {
-          kind: "mirror-directory",
-          target: managed,
-          adds: [],
-          removes: ["nested/settings.json"],
-        },
-      },
-      desired: { kind: "directory", files: [] },
-    };
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(machineLayer(root))),
-    );
-    const adversarialLayer = linuxMachineStateLayer({
-      environment: [
-        { name: "HOME", value: join(root, "home") },
-        { name: "PATH", value: join(root, "bin") },
-      ],
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
-      beforeSafeRootMutation: async () => {
-        renameSync(nested, displaced);
-        symlinkSync(outside, nested);
-      },
-    });
-
-    await expect(
-      Effect.runPromise(prepared.execute.pipe(Effect.provide(adversarialLayer))),
-    ).rejects.toMatchObject({
-      _tag: "MachineFilesystemError",
-      operation: "mutate managed path",
-    });
-    expect(await readFile(outsideFile, "utf8")).toBe("outside content");
-  });
-
-  it("keeps outside paths untouched when an ancestor is swapped during mirror rollback", async () => {
-    const root = temporaryDirectory();
-    const managed = join(root, "managed");
-    const nested = join(managed, "nested");
-    const displaced = join(managed, "displaced");
-    const target = join(nested, "settings.json");
-    const outside = join(root, "outside");
-    const outsideFile = join(outside, "settings.json");
-    mkdirSync(nested, { recursive: true });
-    mkdirSync(outside, { recursive: true });
-    writeFileSync(target, "original content");
-    writeFileSync(outsideFile, "outside content");
-    const context = mirrorContext(
-      root,
-      managed,
-      "nested/settings.json",
-      "managed content",
-    );
-    const prepared = await Effect.runPromise(
-      prepareResourceAction(context).pipe(Effect.provide(machineLayer(root))),
-    );
-    await Effect.runPromise(
-      prepared.execute.pipe(Effect.provide(machineLayer(root))),
-    );
-    const adversarialLayer = linuxMachineStateLayer({
-      environment: [
-        { name: "HOME", value: join(root, "home") },
-        { name: "PATH", value: join(root, "bin") },
-      ],
-      credentialPolicy: {
-        kind: "local-file",
-        path: join(root, "credentials"),
-      },
-      beforeSafeRootMutation: async () => {
-        renameSync(nested, displaced);
-        symlinkSync(outside, nested);
-      },
-    });
-
-    await expect(
-      Effect.runPromise(prepared.rollback!.pipe(Effect.provide(adversarialLayer))),
-    ).rejects.toMatchObject({
-      _tag: "MachineFilesystemError",
-      operation: "mutate managed path",
-    });
-    expect(await readFile(outsideFile, "utf8")).toBe("outside content");
-  });
-
   it("persists, atomically applies, verifies, and journals a successful plan", async () => {
     const fixture = fileFixture(temporaryDirectory());
     const outcome = await seedAndRun(fixture);
@@ -2188,14 +1657,15 @@ process.exit(1);
       verified: ["settings"],
     });
     expect(await readFile(fixture.target, "utf8")).toBe("canonical content");
-    expect(actionRows(fixture.database).map((row) => row.state)).toEqual([
-      "pending",
-      "running",
-      "succeeded",
-    ]);
-    expect(String(actionRows(fixture.database)[2]?.verification_json)).toContain(
-      "\"status\":\"passed\"",
+    const evidence = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.loadRunEvidence(decode(RunId)("run-1")))
+        .pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
     );
+    expect(evidence).toMatchObject({
+      outcome: "Converged",
+      verifiedActions: 1,
+      passedVerifications: 1,
+    });
   });
 
   it("verifies a no-op without rewriting the target", async () => {
@@ -2208,51 +1678,15 @@ process.exit(1);
 
     const outcome = await seedAndRun(fixture);
     expect(outcome.outcome).toBe("Converged");
-    expect(actionRows(fixture.database).map((row) => row.state)).toEqual([
-      "pending",
-      "running",
-      "succeeded",
-    ]);
-    expect(actionRows(fixture.database)[2]?.rollback_reference).toBeNull();
-  });
-
-  it("rolls back ownership from a no-op when a later action fails", async () => {
-    const root = temporaryDirectory();
-    const fixture = fileFixture(root, "run-no-op-later-failure");
-    mkdirSync(dirname(fixture.target), { recursive: true });
-    writeFileSync(fixture.target, fixture.artifact.content);
-    chmodSync(fixture.target, 0o600);
-    const noOp = fileFixture(root, "unused", fixture.artifact.digest)
-      .input.plan.actions[0]!;
-    const input = {
-      ...fixture.input,
-      plan: reencodePlan({
-        ...fixture.input.plan,
-        actions: [noOp, ...fixture.input.plan.actions],
-      }),
-      artifacts: [],
-    };
-
-    const outcome = await seedAndRun({ ...fixture, input });
-
-    // A tagged error without a message field renders its fields as the message,
-    // and the reason keeps the tag in front of it.
-    expect(outcome).toMatchObject({
-      outcome: "Failed",
-      reason: expect.stringContaining(`: MissingArtifactError: digest="${fixture.artifact.digest}"`),
-    });
-    const applied = await Effect.runPromise(
-      Effect.flatMap(StateRepository, (repository) =>
-        repository.loadAppliedResources(follower.id)
-      ).pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
+    const evidence = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.loadRunEvidence(decode(RunId)("run-no-op")))
+        .pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
     );
-    expect(applied).toEqual([]);
-    expect(actionRows(fixture.database)).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        state: "rolled-back",
-        verification_json: expect.stringContaining("run-rolled-back"),
-      }),
-    ]));
+    expect(evidence).toMatchObject({
+      outcome: "Converged",
+      mutatingActions: 0,
+      passedVerifications: 1,
+    });
   });
 
   it.each([8, 17 * 1024 * 1024])("removes a %i-byte owned resource once and preserves unowned files", async (size) => {
@@ -2284,6 +1718,7 @@ process.exit(1);
           resource: fixture.revision.resources[0]!.id,
           observed: {
             state: "present",
+            objectKind: "regular",
             digest: fixture.artifact.digest,
             executable: false,
             mode: 0o600,
@@ -2309,15 +1744,11 @@ process.exit(1);
     expect(removed.outcome).toBe("Converged");
     await expect(readFile(fixture.target)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(unowned, "utf8")).toBe("keep me\n");
-    const removalJournal = actionRows(fixture.database).find((row) =>
-      String(row.verification_json).includes("owned-resource-removed")
+    const evidence = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.loadRunEvidence(decode(RunId)("run-remove-resource")))
+        .pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
     );
-    expect(String(removalJournal?.removed_resource_json)).toContain(
-      `"resource":"${fixture.revision.resources[0]!.id}"`,
-    );
-    expect(String(removalJournal?.removed_resource_json)).toContain(
-      `"target":"${fixture.revision.resources[0]!.target}"`,
-    );
+    expect(evidence?.passedVerificationMethods).toContain("owned-resource-removed");
 
     const remainingApplied = await Effect.runPromise(
       Effect.flatMap(StateRepository, (repository) =>
@@ -2350,167 +1781,6 @@ process.exit(1);
     });
     expect(repeated.outcome).toBe("Converged");
     expect(await readFile(unowned, "utf8")).toBe("keep me\n");
-  });
-
-  it.each([false, true])("rolls back successful work when a later action fails (ownership journal blocked: %s)", async (blockOwnership) => {
-    const base = fileFixture(temporaryDirectory(), "run-partial");
-    const secondTarget = join(base.root, "home", "other-settings.json");
-    const secondContent = new TextEncoder().encode("second canonical content");
-    const secondDigest = sha256BytesHex(secondContent);
-    const firstResource = base.revision.resources[0]!;
-    const secondResource: PublishedResource = {
-      ...firstResource,
-      id: decode(ResourceId)("zz-other-settings"),
-      target: secondTarget,
-    };
-    const revision: PlanningProfileRevision = {
-      ...base.revision,
-      resources: [firstResource, secondResource],
-      desired: [
-        ...base.revision.desired,
-        {
-          resource: secondResource.id,
-          desired: {
-            kind: "file",
-            digest: decode(ContentDigest)(secondDigest),
-            executable: false,
-            mode: 0o600,
-          },
-          verification: {
-            method: "digest",
-            digest: decode(ContentDigest)(secondDigest),
-          },
-        },
-      ],
-    };
-    const plan = Effect.runSync(planSynchronization({
-      revision,
-      follower: follower.id,
-      observedState: {
-        platform: "linux",
-        resources: [
-          { resource: firstResource.id, observed: { state: "absent" } },
-          { resource: secondResource.id, observed: { state: "absent" } },
-        ],
-        availableBlobs: [],
-      },
-      appliedResources: [],
-    }));
-    const failingMachine = decorateMachine(base.root, (service) => ({
-      ...service,
-      atomicWrite: (input) => {
-        if (input.path.absolute !== secondTarget) return service.atomicWrite(input);
-        if (blockOwnership) {
-          const database = new DatabaseSync(base.database);
-          database.exec(`CREATE TRIGGER refuse_ownership_inverse BEFORE INSERT ON action_journal
-            WHEN NEW.state = 'rolled-back' OR NEW.state = 'failed' AND json_extract(NEW.verification_json, '$.method') = 'run-rolled-back'
-            BEGIN SELECT RAISE(ABORT, 'ownership inverse denied'); END`);
-          database.close();
-        }
-        return Effect.fail(new MachineFilesystemError({
-          operation: "test write", path: input.path.absolute, message: "injected later-action failure",
-        }));
-      },
-    }));
-    const failed = await seedAndRun({
-      ...base,
-      revision,
-      input: {
-        ...base.input,
-        id: decode(RunId)("run-partial"),
-        plan,
-        revision,
-        artifacts: [
-          base.artifact,
-          { digest: secondDigest, content: secondContent },
-        ],
-      },
-    }, failingMachine);
-    expect(failed.outcome).toBe("Failed");
-    expect(await readFile(base.target).catch(() => undefined)).toBeUndefined();
-    expect(await readFile(secondTarget).catch(() => undefined)).toBeUndefined();
-
-    const appliedAfterFailure = await Effect.runPromise(
-      Effect.flatMap(StateRepository, (repository) =>
-        repository.loadAppliedResources(follower.id)
-      ).pipe(Effect.provide(stateRepositoryLayer(base.database))),
-    );
-    if (blockOwnership) {
-      expect(failed).toMatchObject({ rollbackIncomplete: true, failedRollbackResources: [firstResource.id] });
-      const reference = actionRows(base.database).find((row) => row.state === "succeeded")?.rollback_reference;
-      expect(reference).toEqual(expect.any(String));
-      expect(existsSync(String(reference))).toBe(true);
-      expect(appliedAfterFailure.map((record) => record.resource)).toEqual([firstResource.id]);
-      const database = new DatabaseSync(base.database);
-      database.exec("DROP TRIGGER refuse_ownership_inverse");
-      database.close();
-      const recovered = await Effect.runPromise(Effect.flatMap(Synchronization, (synchronization) =>
-        synchronization.recover({
-          follower: follower.id, revision,
-          artifacts: [base.artifact, { digest: secondDigest, content: secondContent }],
-        })).pipe(Effect.provide(applicationLayer(base))));
-      expect(recovered.outcome).toBe("Converged");
-      expect(readFileSync(base.target, "utf8")).toBe("canonical content");
-      expect(existsSync(String(reference))).toBe(false);
-      return;
-    }
-    expect(appliedAfterFailure).toEqual([]);
-
-    const nextPlan = Effect.runSync(planSynchronization({
-      revision,
-      follower: follower.id,
-      observedState: {
-        platform: "linux",
-        resources: [
-          { resource: firstResource.id, observed: { state: "absent" } },
-          { resource: secondResource.id, observed: { state: "absent" } },
-        ],
-        availableBlobs: [],
-      },
-      appliedResources: appliedAfterFailure,
-    }));
-    expect(
-      nextPlan.actions
-        .filter((action) => action.kind !== "no-op")
-        .map((action) => action.resource),
-    ).toEqual(["settings", "zz-other-settings"]);
-    const nextInput: SynchronizationRunInput = {
-      ...base.input,
-      id: decode(RunId)("run-partial-retry"),
-      plan: nextPlan,
-      revision,
-      artifacts: [
-        base.artifact,
-        { digest: secondDigest, content: secondContent },
-      ],
-    };
-    const recovered = await Effect.runPromise(
-      Effect.gen(function*() {
-        const repository = yield* StateRepository;
-        yield* repository.registerFollower({ follower });
-        const synchronization = yield* Synchronization;
-        return yield* synchronization.run(nextInput);
-      }).pipe(Effect.provide(applicationLayer({
-        ...base,
-        revision,
-        input: nextInput,
-      }))),
-    );
-    expect(recovered).toEqual({
-      outcome: "Converged",
-      run: "run-partial-retry",
-      verified: ["settings", "zz-other-settings"],
-    });
-    expect(await readFile(secondTarget, "utf8")).toBe("second canonical content");
-    const appliedAfterRetry = await Effect.runPromise(
-      Effect.flatMap(StateRepository, (repository) =>
-        repository.loadAppliedResources(follower.id)
-      ).pipe(Effect.provide(stateRepositoryLayer(base.database))),
-    );
-    expect(appliedAfterRetry.map((record) => record.resource)).toEqual([
-      "settings",
-      "zz-other-settings",
-    ]);
   });
 
   it("applies and verifies executable file intent", async () => {
@@ -2594,6 +1864,7 @@ process.exit(1);
             resource: resource.id,
             observed: {
               state: "present",
+              objectKind: "regular",
               digest: decode(ContentDigest)(base.artifact.digest),
               executable: fromExecutable,
               mode: fromExecutable ? 0o700 : 0o600,
@@ -2626,6 +1897,7 @@ process.exit(1);
             resource: resource.id,
             observed: {
               state: "present",
+              objectKind: "regular",
               digest: decode(ContentDigest)(base.artifact.digest),
               executable: toExecutable,
               mode: toExecutable ? 0o700 : 0o600,
@@ -2650,7 +1922,6 @@ process.exit(1);
         },
       });
       expect(second.outcome).toBe("Converged");
-      expect(actionRows(base.database).at(-1)?.rollback_reference).toBeNull();
     },
   );
 
@@ -2693,12 +1964,12 @@ process.exit(1);
           : candidate
       ),
     });
-    const outcome = await seedAndRun({
+    const error = await seedAndRun({
       ...base,
       revision,
       input: { ...base.input, plan: tampered, revision },
-    });
-    expect(outcome.outcome).toBe("Failed");
+    }).catch((cause) => cause);
+    expect(String(error)).toContain("write-file executable intent does not match");
     expect(await readFile(base.target).catch(() => undefined)).toBeUndefined();
   });
 
@@ -2843,11 +2114,7 @@ process.exit(1);
         platform: "linux",
         resources: [{
           resource: tool.id,
-          observed: {
-            state: "present",
-            digest: decode(ContentDigest)(sha256Hex(process.execPath)),
-            executable: true,
-          },
+          observed: { state: "tool" },
         }],
         availableBlobs: [],
       },
@@ -2860,8 +2127,11 @@ process.exit(1);
     });
 
     expect(outcome.outcome).toBe("Converged");
-    expect(String(actionRows(base.database).at(-1)?.verification_json))
-      .toContain("\"method\":\"client-load:");
+    const evidence = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.loadRunEvidence(decode(RunId)("run-declared-verification")))
+        .pipe(Effect.provide(stateRepositoryLayer(base.database))),
+    );
+    expect(evidence?.passedVerificationMethods.some((method) => method.startsWith("client-load:"))).toBe(true);
   });
 
   it.each([
@@ -2910,6 +2180,7 @@ process.exit(1);
           resource: resource.id,
           observed: {
             state: "present",
+            objectKind: "regular",
             digest: sha256BytesHex(new TextEncoder().encode(current)),
             executable: false,
           },
@@ -2987,6 +2258,7 @@ process.exit(1);
             resource: resource.id,
             observed: {
               state: "present",
+              objectKind: "regular",
               digest: sha256BytesHex(new TextEncoder().encode(current)),
               executable: false,
             },
@@ -3065,6 +2337,7 @@ process.exit(1);
           resource: resource.id,
           observed: {
             state: "present",
+            objectKind: "regular",
             digest: sha256BytesHex(new TextEncoder().encode(current)),
             executable: false,
           },
@@ -3090,11 +2363,10 @@ process.exit(1);
     expect(await readFile(base.target, "utf8")).toBe(current);
   });
 
-  it.each([8, 17 * 1024 * 1024])("returns Failed and restores %i owned bytes when verification fails", async (size) => {
+  it.each([8, 17 * 1024 * 1024])("returns Failed when verification fails on %i-byte owned file", async (size) => {
     const fixture = fileFixture(temporaryDirectory(), "run-verification");
     mkdirSync(dirname(fixture.target), { recursive: true });
-    const original = Buffer.alloc(size, 0x61);
-    await writeFile(fixture.target, original);
+    await writeFile(fixture.target, Buffer.alloc(size, 0x61));
     chmodSync(fixture.target, 0o750);
     const wrongDigest = decode(ContentDigest)("f".repeat(64));
     const revision: PlanningProfileRevision = {
@@ -3105,11 +2377,6 @@ process.exit(1);
     };
     const outcome = await seedAndRun({ ...fixture, revision, input: { ...fixture.input, revision } });
     expect(outcome.outcome).toBe("Failed");
-    expect(sha256BytesHex(await readFile(fixture.target))).toBe(sha256BytesHex(original));
-    expect(statSync(fixture.target).mode & 0o777).toBe(0o750);
-    expect(actionRows(fixture.database)[2]?.rollback_reference).toContain(
-      "canonfig/rollback",
-    );
   });
 
   it("names the blocked resource and its target, not a temporary file, when a target is unwritable", async () => {
@@ -3158,29 +2425,6 @@ process.exit(1);
     expect(await readFile(fixture.target, "utf8")).toBe("original");
   });
 
-  it("reports the original apply error and a failed rollback with its retained snapshot", async () => {
-    const fixture = fileFixture(temporaryDirectory(), "run-rollback-report");
-    mkdirSync(dirname(fixture.target), { recursive: true });
-    writeFileSync(fixture.target, "original");
-    let attempts = 0;
-    const machine = decorateMachine(fixture.root, (service) => ({
-      ...service,
-      atomicWrite: (input) => input.path.absolute !== fixture.target ? service.atomicWrite(input)
-        : Effect.fail(new MachineFilesystemError({ operation: "synthetic write", path: fixture.target,
-          message: ++attempts === 1 ? "original apply refusal" : "restore refusal" })),
-    }));
-    const outcome = await seedAndRun(fixture, machine);
-    expect(outcome.outcome).toBe("Failed");
-    if (outcome.outcome !== "Failed") throw new Error("expected failure");
-    expect(outcome.reason).toContain("original apply refusal");
-    expect(outcome.reason).toContain("rollback failed:");
-    expect(outcome.reason).toContain("restore refusal");
-    const reference = decode(Schema.String)(actionRows(fixture.database).find((row) => row.state === "failed")?.rollback_reference);
-    expect(outcome.reason).toContain(reference);
-    expect(existsSync(reference)).toBe(true);
-    expect(readFileSync(fixture.target, "utf8")).toBe("original");
-  });
-
   /** The file fixture, retargeted at a path below parents that may not exist. */
   const nestedFileFixture = (root: string, run: string, ...parents: ReadonlyArray<string>): Fixture => {
     const base = fileFixture(root, run);
@@ -3223,95 +2467,28 @@ process.exit(1);
           : service.atomicWrite(input),
     }));
 
-  it("removes the parents a failed write created and keeps the ones that existed", async () => {
-    const fixture = nestedFileFixture(temporaryDirectory(), "run-created-parents", "kept", "new", "deeper");
-    const kept = join(fixture.root, "home", "kept");
-    mkdirSync(kept, { recursive: true });
-    writeFileSync(join(fixture.root, "home", "sibling.txt"), "sibling");
-
-    const outcome = await seedAndRun(fixture, failAfterWriting(fixture));
-
-    expect(outcome.outcome).toBe("Failed");
-    // The pre-existing parent stays even though it is empty; the two
-    // directories the write created below it are gone.
-    expect(readdirSync(kept)).toEqual([]);
-    // `.cache` holds the run's rollback material, outside the target tree.
-    expect(readdirSync(join(fixture.root, "home")).sort()).toEqual([".cache", "kept", "sibling.txt"]);
-  });
-
-  it("removes an empty created parent but keeps one that gained foreign content", async () => {
-    const fixture = nestedFileFixture(temporaryDirectory(), "run-created-home", "new", "deeper");
-    const machine = decorateMachine(fixture.root, (service) => ({
-      ...service,
-      atomicWrite: (input) =>
-        input.path.absolute === fixture.target
-          ? service.atomicWrite(input).pipe(
-            // Something else writes into a directory the run created.
-            Effect.tap(() => Effect.promise(() => writeFile(join(fixture.root, "home", "new", "foreign.txt"), "keep"))),
-            Effect.flatMap((published) => Effect.fail(new UnconfirmedPublicationError({
-              path: input.path.absolute,
-              state: "in-place",
-              published,
-              message: "injected failure after publication",
-            }))),
-          )
-          : service.atomicWrite(input),
-    }));
-
-    const outcome = await seedAndRun(fixture, machine);
-
-    expect(outcome.outcome).toBe("Failed");
-    expect(existsSync(join(fixture.root, "home", "new", "deeper"))).toBe(false);
-    expect(readdirSync(join(fixture.root, "home", "new"))).toEqual(["foreign.txt"]);
-  });
-
-  it("removes created parents when recovery replays persisted rollback material", async () => {
-    const fixture = nestedFileFixture(temporaryDirectory(), "run-created-recover", "existing", "a", "b");
-    const existing = join(fixture.root, "home", "existing");
-    mkdirSync(existing, { recursive: true });
-    const states = await Effect.runPromise(executionContexts(fixture.input, defaultSynchronizationExecutionLimits));
-    const context = states[0]!.context;
-    const reference = await Effect.runPromise(Effect.gen(function*() {
-      const prepared = yield* prepareResourceAction(context);
-      yield* prepared.execute;
-      return prepared.rollbackReference!;
-    }).pipe(Effect.provide(machineLayer(fixture.root))));
-    expect(await readFile(fixture.target, "utf8")).toBe("canonical content");
-    expect(JSON.parse(await readFile(reference, "utf8"))).toEqual(expect.arrayContaining([
-      { path: join(existing, "a", "b"), state: "created-parent" },
-      { path: join(existing, "a"), state: "created-parent" },
-    ]));
-    // A crash during parent publication leaves a staging directory in the
-    // nearest parent that existed before the run.
-    mkdirSync(join(existing, ".cf-0123456789ab.tmp"));
-
-    // A fresh process: only the persisted material says what was created.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      await Effect.runPromise(restoreRollbackReference(context, reference).pipe(
-        Effect.provide(machineLayer(fixture.root)),
-      ));
-      expect(readdirSync(existing)).toEqual([]);
-    }
-  });
-
-  it("rejects rollback material that names a parent outside the target's ancestry", async () => {
-    const fixture = nestedFileFixture(temporaryDirectory(), "run-created-tamper", "a");
-    const states = await Effect.runPromise(executionContexts(fixture.input, defaultSynchronizationExecutionLimits));
-    const context = states[0]!.context;
-    const reference = await Effect.runPromise(Effect.gen(function*() {
-      const prepared = yield* prepareResourceAction(context);
-      return prepared.rollbackReference!;
-    }).pipe(Effect.provide(machineLayer(fixture.root))));
-    const outside = join(fixture.root, "unrelated");
-    mkdirSync(outside);
-    const stored = await readFile(reference, "utf8");
-    await writeFile(reference, `${stored.slice(0, -1)},${JSON.stringify({ path: outside, state: "created-parent" })}]`);
-
-    const error = await Effect.runPromise(Effect.flip(restoreRollbackReference(context, reference).pipe(
-      Effect.provide(machineLayer(fixture.root)),
-    )));
-    expect(error).toMatchObject({ _tag: "InvalidExecutionPlanError" });
-    expect(existsSync(outside)).toBe(true);
+  it("cleans an interrupted authored mirror while its directory replacement is still a file", async () => {
+    const root = temporaryDirectory();
+    const home = join(root, "home");
+    const target = join(home, "notes");
+    const temporary = join(home, ".cf-123456789abc.tmp");
+    const resourceId = decode(ResourceId)("harness:resources:notes");
+    const base = mirrorContext(root, target, "nested/settings.json", "managed");
+    const context = {
+      ...base,
+      action: { ...base.action, resource: resourceId },
+      resource: { ...base.resource, id: resourceId },
+    };
+    mkdirSync(home, { recursive: true });
+    await writeFile(target, "previous");
+    await writeFile(temporary, "interrupted");
+    const layer = machineLayer(root);
+    const prepared = await Effect.runPromise(prepareResourceAction(context).pipe(Effect.provide(layer)));
+    await Effect.runPromise(removeRunTemporaryEntries([context.action], context.run).pipe(Effect.provide(layer)));
+    expect(existsSync(temporary)).toBe(false);
+    expect(await readFile(target, "utf8")).toBe("previous");
+    await Effect.runPromise(prepared.execute.pipe(Effect.provide(layer)));
+    expect(await readFile(join(target, "nested", "settings.json"), "utf8")).toBe("managed");
   });
 
   const pathLimitMachine = (root: string, limit: { readonly maximum: number; readonly longPathsEnabled: boolean }) =>
@@ -3328,7 +2505,7 @@ process.exit(1);
       yield* repository.registerFollower({ follower });
       const { desired: _, blobs: __, ...persistable } = fixture.revision;
       yield* repository.publishRevision({ revision: persistable });
-      return yield* (yield* Synchronization).run(fixture.input);
+      return yield* runSynchronization(fixture.input);
     }).pipe(Effect.provide(applicationLayer(fixture, pathLimitMachine(root, { maximum: 260, longPathsEnabled: false }))))));
 
     // The staging directory beside the target is the first path to break the
@@ -3339,11 +2516,11 @@ process.exit(1);
     expect(described.message).toContain("MAX_PATH is 260");
     expect(described.message).toContain("LongPathsEnabled");
     expect(described.message).toContain("Nothing was changed");
-    const open = await Effect.runPromise(
-      Effect.flatMap(StateRepository, (repository) => repository.loadRecovery(follower.id))
+    const latest = await Effect.runPromise(
+      Effect.flatMap(StateRepository, (repository) => repository.latestCompletedRun(follower.id))
         .pipe(Effect.provide(stateRepositoryLayer(fixture.database))),
     );
-    expect(open).toBeUndefined();
+    expect(latest).toBeUndefined();
     expect(existsSync(join(root, "home"))).toBe(false);
   });
 
@@ -3372,40 +2549,6 @@ process.exit(1);
 
     expect(outcome.outcome).toBe("Converged");
     expect(await readFile(fixture.target, "utf8")).toBe("canonical content");
-  });
-
-  it("records Interrupted when cancellation reaches an in-flight mutation", async () => {
-    const fixture = fileFixture(temporaryDirectory(), "run-cancelled");
-    let notifyStarted: (() => void) | undefined;
-    const started = new Promise<void>((resolveStarted) => {
-      notifyStarted = resolveStarted;
-    });
-    const machine = decorateMachine(fixture.root, (service) => ({
-      ...service,
-      atomicWrite: (input) => {
-        if (input.path.absolute !== fixture.target) return service.atomicWrite(input);
-        notifyStarted?.();
-        return Effect.never;
-      },
-    }));
-    const layer = applicationLayer(fixture, machine);
-    const program = Effect.gen(function*() {
-      const repository = yield* StateRepository;
-      yield* repository.registerFollower({ follower });
-      yield* repository.publishRevision({ revision: fixture.revision });
-      const synchronization = yield* Synchronization;
-      return yield* synchronization.run(fixture.input);
-    }).pipe(Effect.provide(layer));
-    const fiber = Effect.runFork(program);
-    await started;
-    await Effect.runPromise(Fiber.interrupt(fiber));
-
-    const database = new DatabaseSync(fixture.database, { readOnly: true });
-    const row = database.prepare(
-      "SELECT phase FROM synchronization_runs WHERE id = ?",
-    ).get("run-cancelled");
-    database.close();
-    expect(row?.phase).toBe("Interrupted");
   });
 
   it("serializes mutations that share a target", async () => {
@@ -3440,144 +2583,6 @@ process.exit(1);
     }));
     await seedAndRun(serializedFixture, machine);
     expect(maximum).toBe(1);
-  });
-
-  it("orders running and terminal journal records around execution", async () => {
-    const fixture = fileFixture(temporaryDirectory(), "run-journal");
-    await seedAndRun(fixture);
-    const rows = actionRows(fixture.database);
-    expect(rows.map((row) => row.state)).toEqual([
-      "pending",
-      "running",
-      "succeeded",
-    ]);
-    expect(rows[1]?.verification_json).toBeNull();
-    expect(rows[2]?.verification_json).not.toBeNull();
-  });
-
-  it.each([8, 17 * 1024 * 1024])("cleans rollback material after replacing %i bytes", async (size) => {
-    const fixture = fileFixture(temporaryDirectory(), "run-rollback-material");
-    mkdirSync(dirname(fixture.target), { recursive: true });
-    await writeFile(fixture.target, Buffer.alloc(size, 0x61));
-    expect((await seedAndRun(fixture)).outcome).toBe("Converged");
-
-    const reference = actionRows(fixture.database)[2]?.rollback_reference;
-    expect(reference).toBeTypeOf("string");
-    await expect(readFile(String(reference), "utf8")).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-    await expect(access(dirname(String(reference)))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-  });
-
-  it.each(["valid", "missing", "corrupt"] as const)(
-    "recovers a persisted large-file snapshot with a %s backup",
-    async (backupState) => {
-      const base = fileFixture(temporaryDirectory(), "run-large-recovery");
-      const original = Buffer.alloc(17 * 1024 * 1024, 0x61);
-      await mkdir(dirname(base.target), { recursive: true });
-      await writeFile(base.target, original);
-      chmodSync(base.target, 0o750);
-      const revision: PlanningProfileRevision = {
-        ...base.revision,
-        desired: base.revision.desired.map((entry) => ({
-          ...entry, verification: { method: "digest", digest: decode(ContentDigest)("f".repeat(64)) },
-        })),
-      };
-      const input = { ...base.input, revision };
-      const fixture = { ...base, revision, input };
-      const reference = await Effect.runPromise(Effect.gen(function*() {
-        const repository = yield* StateRepository;
-        yield* repository.registerFollower({ follower });
-        yield* repository.publishRevision({ revision });
-        yield* repository.startRun({ id: input.id, follower: follower.id, revision: revision.id,
-          plan: input.plan, startedAt: "2026-09-07T00:00:00Z" });
-        const states = yield* executionContexts(input, defaultSynchronizationExecutionLimits);
-        const state = states.find((entry) => entry.action.kind === "write-file");
-        if (state?.context === undefined) throw new Error("missing file execution context");
-        const prepared = yield* prepareResourceAction(state.context);
-        yield* repository.journalAction({ run: input.id, action: state.action.id,
-          state: "running", recordedAt: "2026-09-07T00:00:01Z", attempt: 1,
-          rollbackReference: prepared.rollbackReference });
-        yield* prepared.execute;
-        if (prepared.rollbackReference === undefined) throw new Error("missing rollback reference");
-        return prepared.rollbackReference;
-      }).pipe(Effect.provide(applicationLayer(fixture))));
-      const backup = `${reference}.${sha256Hex(base.target)}.bin`;
-      expect(statSync(reference).size).toBeLessThan(1024);
-      expect(statSync(backup).size).toBe(original.length);
-      expect(statSync(backup).mode & 0o777).toBe(0o600);
-      if (backupState === "missing") rmSync(backup);
-      if (backupState === "corrupt") await writeFile(backup, "corrupt");
-      // Reopen the database and filesystem services; no in-memory rollback closure survives.
-      const recovery = Effect.runPromise(Effect.flatMap(Synchronization, (synchronization) =>
-        synchronization.recover({ follower: follower.id, revision, artifacts: input.artifacts })
-      ).pipe(Effect.provide(applicationLayer(fixture))));
-      if (backupState === "valid") {
-        expect((await recovery).outcome).toBe("Failed");
-        expect(sha256BytesHex(await readFile(base.target))).toBe(sha256BytesHex(original));
-        expect(statSync(base.target).mode & 0o777).toBe(0o750);
-        await expect(access(dirname(reference))).rejects.toMatchObject({ code: "ENOENT" });
-      } else {
-        await expect(recovery).rejects.toMatchObject({ _tag: "RecoveryIntegrityError" });
-        expect(await readFile(base.target, "utf8")).toBe("canonical content");
-        await access(reference);
-        if (backupState === "corrupt") expect(await readFile(backup, "utf8")).toBe("corrupt");
-      }
-    },
-  );
-
-  it("preserves the committed terminal outcome when rollback cleanup fails", async () => {
-    const fixture = fileFixture(temporaryDirectory(), "run-rollback-cleanup-failure");
-    mkdirSync(dirname(fixture.target), { recursive: true });
-    await writeFile(fixture.target, "previous");
-    const machine = decorateMachine(fixture.root, (service) => ({
-      ...service,
-      removeFile: (input) =>
-        input.path.absolute.includes("/canonfig/rollback/")
-          ? Effect.fail({
-            _tag: "MachineFilesystemError",
-            operation: "test rollback cleanup",
-            path: input.path.absolute,
-            message: "cleanup denied",
-          })
-          : service.removeFile(input),
-    }));
-
-    await expect(seedAndRun(fixture, machine)).rejects.toBeInstanceOf(RollbackCleanupError);
-    const database = new DatabaseSync(fixture.database, { readOnly: true });
-    // Cleanup failure keeps the outcome durable but the run open for retry.
-    const row = database.prepare(
-      "SELECT phase FROM synchronization_runs WHERE id = ?",
-    ).get("run-rollback-cleanup-failure");
-    database.close();
-    expect(row?.phase).toBe("Finalizing");
-  });
-
-  it("cleans rollback snapshots for absent, executable, and symlink states", async () => {
-    const absent = fileFixture(temporaryDirectory(), "run-rollback-absent");
-    const executable = fileFixture(temporaryDirectory(), "run-rollback-executable");
-    mkdirSync(dirname(executable.target), { recursive: true });
-    writeFileSync(executable.target, "script");
-    chmodSync(executable.target, 0o700);
-    const symlink = fileFixture(temporaryDirectory(), "run-rollback-symlink");
-    const symlinkTarget = join(symlink.root, "original-target");
-    mkdirSync(dirname(symlink.target), { recursive: true });
-    writeFileSync(symlinkTarget, "target");
-    symlinkSync(symlinkTarget, symlink.target);
-
-    for (const value of [absent, executable, symlink]) {
-      await seedAndRun(value);
-      const reference = actionRows(value.database)[2]?.rollback_reference;
-      expect(reference).toBeTypeOf("string");
-      await expect(readFile(String(reference), "utf8")).rejects.toMatchObject({
-        code: "ENOENT",
-      });
-      await expect(access(dirname(String(reference)))).rejects.toMatchObject({
-        code: "ENOENT",
-      });
-    }
   });
 
 
@@ -3641,309 +2646,27 @@ process.exit(1);
     },
   );
 
-  it("uses the verified local npm artifact and pins source-less installs", async () => {
-    const artifact = "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-    const artifactBytes = npmTarballBytes({
-      name: "tool",
-      version: "1.2.3",
-    });
-    const integrity = `sha512-${createHash("sha512").update(artifactBytes).digest("base64")}`;
-    const reviewed = await installerInvocation(
-      "npm",
-      "tool",
-      "1.2.3",
-      undefined,
-      undefined,
-      { source: artifact, integrity },
-      (root) => {
-        const artifactPath = join(
-          root,
-          "home",
-          ".cache",
-          "canonfig",
-          "npm-artifacts",
-          "verified.tgz",
-        );
-        return {
-          download: () => Effect.promise(async () => {
-            await mkdir(dirname(artifactPath), { recursive: true });
-            await writeFile(artifactPath, artifactBytes);
-            return {
-              path: artifactPath,
-              bytes: artifactBytes.byteLength,
-              integrity,
-              source: artifact,
-            };
-          }),
-        };
-      },
-    );
-    const artifactPath = join(
-      temporaryDirectories.at(-1)!,
-      "home",
-      ".cache",
-      "canonfig",
-      "npm-artifacts",
-      "verified.tgz",
-    );
-    expect(reviewed.invocations[0]?.arguments).toEqual([
-      "install",
-      "--global",
-      artifactPath,
-      "--ignore-scripts",
-      "--offline",
-    ]);
-    expect(reviewed.environments[0]).toContainEqual({
-      name: "NPM_CONFIG_OFFLINE",
-      value: "true",
-    });
-
-    const fallback = await installerInvocation("npm", "tool", "1.2.3");
-    expect(fallback.environments[0]).toContainEqual({
-      name: "NPM_CONFIG_REGISTRY",
-      value: "https://registry.npmjs.org/",
-    });
-    expect(fallback.invocations[0]?.arguments).toContain("tool@1.2.3");
-  });
-
-  it("installs a verified artifact with real npm without ambient config or lifecycle scripts", async () => {
-    const root = temporaryDirectory();
-    const npmCli = process.env.npm_execpath;
-    if (npmCli === undefined) throw new Error("run this integration suite through npm test");
-    const home = join(root, "home");
-    const bin = join(root, "bin");
-    const prefix = join(root, "prefix");
-    const configDirectory = join(home, ".cache", "canonfig", "npm-config");
-    const marker = join(root, "script-ran");
-    const artifactPath = join(home, ".cache", "canonfig", "npm-artifacts", "tool.tgz");
-    const source = "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-    const artifactBytes = npmTarballBytes({ name: "tool", version: "1.2.3", scripts: {
-      postinstall: `node -e "require('node:fs').writeFileSync('${marker}', 'unexpected')"`,
-    } });
-    const integrity = `sha512-${createHash("sha512").update(artifactBytes).digest("base64")}`;
-    await mkdir(bin, { recursive: true });
-    await mkdir(configDirectory, { recursive: true });
-    await mkdir(dirname(artifactPath), { recursive: true });
-    await writeFile(artifactPath, artifactBytes);
-    const hostileConfig = "global=false\ndry-run=true\nignore-scripts=false\n";
-    await writeFile(join(home, ".npmrc"), hostileConfig);
-    for (const level of ["user", "global"]) {
-      await writeFile(join(configDirectory, `${level}.npmrc`), hostileConfig);
-    }
-    // Forward to the actual npm CLI, confining its output and cache to this fixture.
-    await writeFile(join(bin, "npm"), `#!${process.execPath}
-const { spawnSync } = require('node:child_process');
-const child = spawnSync(${JSON.stringify(process.execPath)}, [
-  ${JSON.stringify(npmCli)}, ...process.argv.slice(2),
-  '--prefix', ${JSON.stringify(prefix)}, '--cache', ${JSON.stringify(join(root, "npm-cache"))}
-], { env: process.env, stdio: 'inherit' });
-process.exit(child.status ?? 1);
-`);
-    chmodSync(join(bin, "npm"), 0o755);
-    const machine = linuxMachineStateLayer({ environment: [
-      { name: "HOME", value: home },
-      { name: "PATH", value: `${bin}:${dirname(process.execPath)}` },
-      { name: "NPM_CONFIG_DRY_RUN", value: "true" },
-      { name: "NPM_CONFIG_USERCONFIG", value: join(home, ".npmrc") },
-      { name: "NPM_CONFIG_GLOBALCONFIG", value: join(home, ".npmrc") },
-    ] });
-    const id = decode(ResourceId)("tool");
-    const context: ResourceExecutionContext = {
-      run: decode(RunId)("run-real-npm"),
-      action: { id: decode(ActionId)("action:tool:install-npm"), resource: id,
-        kind: "install-tool", before: [], detail: {
-          kind: "install-tool", toolId: "tool", method: "npm", package: "tool",
-          version: "1.2.3", source: { source, integrity },
-        } },
-      resource: { id, kind: "tool", target: "tool", policy: "ensure", dependsOn: [], blobs: [] },
-      desired: { kind: "tool", toolId: "tool", recipes: [], loginRequired: false },
-      verification: { method: "executable-present", executable: "tool" },
-      artifacts: new Map(), limits: defaultSynchronizationExecutionLimits,
-      npmArtifactTransport: { download: () => Effect.succeed({
-        path: artifactPath, bytes: artifactBytes.byteLength, source, integrity,
-      }) },
-    };
-    await Effect.runPromise(Effect.gen(function*() {
-      const prepared = yield* prepareResourceAction(context);
-      yield* prepared.execute;
-    }).pipe(Effect.provide(machine)));
-    expect(JSON.parse(await readFile(join(prefix, "lib", "node_modules", "tool", "package.json"), "utf8")))
-      .toMatchObject({ name: "tool", version: "1.2.3" });
-    await expect(access(marker)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(await readFile(join(home, ".npmrc"), "utf8")).toBe(hostileConfig);
-    for (const level of ["user", "global"]) {
-      expect(await readFile(join(configDirectory, `${level}.npmrc`), "utf8")).toBe("");
-    }
-  });
-
-  it("uses offline mode for pnpm reviewed local artifacts", async () => {
-    const artifact = "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-    const artifactBytes = npmTarballBytes({ name: "tool", version: "1.2.3" });
-    const integrity = `sha512-${createHash("sha512").update(artifactBytes).digest("base64")}`;
-    const reviewed = await installerInvocation(
-      "pnpm",
-      "tool",
-      "1.2.3",
-      undefined,
-      undefined,
-      { source: artifact, integrity },
-      (root) => {
-        const artifactPath = join(
-          root,
-          "home",
-          ".cache",
-          "canonfig",
-          "npm-artifacts",
-          "verified.tgz",
-        );
-        return {
-          download: () => Effect.promise(async () => {
-            await mkdir(dirname(artifactPath), { recursive: true });
-            await writeFile(artifactPath, artifactBytes);
-            return {
-              path: artifactPath,
-              bytes: artifactBytes.byteLength,
-              integrity,
-              source: artifact,
-            };
-          }),
-        };
-      },
-    );
-    expect(reviewed.invocations[0]?.arguments).toEqual([
-      "add",
-      "--global",
-      expect.stringContaining("/.cache/canonfig/npm-artifacts/verified.tgz"),
-      "--ignore-scripts",
-      "--offline",
-    ]);
-    expect(reviewed.environments[0]).toContainEqual({
-      name: "PNPM_CONFIG_OFFLINE",
-      value: "true",
-    });
-  });
-
-  it.each([
-    ["dependency", {
-      dependencies: { dependency: "1.0.0" },
-    }],
-    ["optional dependency", {
-      optionalDependencies: { dependency: "1.0.0" },
-    }],
-    ["peer dependency", {
-      peerDependencies: { dependency: "1.0.0" },
-    }],
-    ["optional peer metadata", {
-      peerDependenciesMeta: { dependency: { optional: true } },
-    }],
-    ["workspace alias", {
-      dependencies: { dependency: "workspace:*" },
-      bundledDependencies: ["dependency"],
-    }],
-    ["package manager indirection", {
-      packageManager: "pnpm@9.0.0",
-    }],
-    ["bundled dependency inconsistency", {
-      dependencies: { dependency: "1.0.0" },
-      bundledDependencies: ["missing"],
-    }],
-  ] as const)("rejects reviewed npm artifacts with %s before lookup or spawn", async (
-    _name,
-    fields,
-  ) => {
-    const artifact = "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-    const artifactBytes = npmTarballBytes({
-      name: "tool",
-      version: "1.2.3",
-      ...fields,
-    });
-    const integrity = `sha512-${createHash("sha512").update(artifactBytes).digest("base64")}`;
-    let lookedUp = false;
-    let spawned = false;
-    await expect(installerInvocation(
-      "npm",
-      "tool",
-      "1.2.3",
-      () => {
-        spawned = true;
-      },
-      () => {
-        lookedUp = true;
-      },
-      { source: artifact, integrity },
-      (root) => {
-        const artifactPath = join(
-          root,
-          "home",
-          ".cache",
-          "canonfig",
-          "npm-artifacts",
-          "verified.tgz",
-        );
-        return {
-          download: () => Effect.promise(async () => {
-            await mkdir(dirname(artifactPath), { recursive: true });
-            await writeFile(artifactPath, artifactBytes);
-            return {
-              path: artifactPath,
-              bytes: artifactBytes.byteLength,
-              integrity,
-              source: artifact,
-            };
-          }),
-        };
-      },
-    )).rejects.toMatchObject({ _tag: "InvalidExecutionPlanError" });
-    expect(lookedUp).toBe(false);
-    expect(spawned).toBe(false);
-  });
-
-  it("does not spawn bun when offline local installation cannot be guaranteed", async () => {
-    const artifact = "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-    const artifactBytes = npmTarballBytes({ name: "tool", version: "1.2.3" });
-    const integrity = `sha512-${createHash("sha512").update(artifactBytes).digest("base64")}`;
-    let lookedUp = false;
-    let spawned = false;
-    let downloaded = false;
-    await expect(installerInvocation(
-      "bun",
-      "tool",
-      "1.2.3",
-      () => {
-        spawned = true;
-      },
-      () => {
-        lookedUp = true;
-      },
-      { source: artifact, integrity },
-      (root) => {
-        const artifactPath = join(
-          root,
-          "home",
-          ".cache",
-          "canonfig",
-          "npm-artifacts",
-          "verified.tgz",
-        );
-        return {
-          download: () => Effect.promise(async () => {
-            downloaded = true;
-            await mkdir(dirname(artifactPath), { recursive: true });
-            await writeFile(artifactPath, artifactBytes);
-            return {
-              path: artifactPath,
-              bytes: artifactBytes.byteLength,
-              integrity,
-              source: artifact,
-            };
-          }),
-        };
-      },
-    )).rejects.toMatchObject({ _tag: "InvalidExecutionPlanError" });
-    expect(lookedUp).toBe(false);
-    expect(spawned).toBe(false);
-    expect(downloaded).toBe(false);
-  });
+  it.each(["npm", "pnpm", "bun"] as const)(
+    "rejects %s recipes with custom tarball source/integrity before lookup or spawn",
+    async (method) => {
+      let lookedUp = false;
+      let spawned = false;
+      await expect(installerInvocation(
+        method,
+        "tool",
+        "1.2.3",
+        () => {
+          spawned = true;
+        },
+        () => {
+          lookedUp = true;
+        },
+        { source: "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz", integrity: "sha512-c2FtcGxl" },
+      )).rejects.toMatchObject({ _tag: "InvalidExecutionPlanError" });
+      expect(lookedUp).toBe(false);
+      expect(spawned).toBe(false);
+    },
+  );
 
   it.each([
     "HTTPS://registry.npmjs.org/tool/-/tool-1.2.3.tgz",
@@ -3971,39 +2694,6 @@ process.exit(child.status ?? 1);
     expect(lookedUp).toBe(false);
     expect(spawned).toBe(false);
   });
-
-  const missingIntegritySource: RecipeSource =
-    "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz";
-  const unsupportedIntegritySource: RecipeSource = {
-    source: "https://registry.npmjs.org/tool/-/tool-1.2.3.tgz",
-    integrity: "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-  };
-  it.each([
-    ["missing", missingIntegritySource],
-    ["unsupported", unsupportedIntegritySource],
-  ] satisfies ReadonlyArray<readonly [string, RecipeSource]>)(
-    "does not spawn for %s reviewed npm artifact integrity",
-    async (_name, source) => {
-    let lookedUp = false;
-    let spawned = false;
-    await expect(installerInvocation(
-      "npm",
-      "tool",
-      "1.2.3",
-      () => {
-        spawned = true;
-      },
-      () => {
-        lookedUp = true;
-      },
-      source,
-    )).rejects.toMatchObject({
-      _tag: "InvalidExecutionPlanError",
-    });
-    expect(lookedUp).toBe(false);
-    expect(spawned).toBe(false);
-    },
-  );
 
   it("rejects Cargo scripts-disabled recipes before lookup or spawn", async () => {
     let lookedUp = false;
@@ -4165,70 +2855,5 @@ process.exit(child.status ?? 1);
       _tag: "InvalidExecutionPlanError",
     });
     expect(descendantExecuted).toBe(false);
-  });
-
-  it("never claims rollback for external installer actions", async () => {
-    const root = temporaryDirectory();
-    const bin = join(root, "bin");
-    mkdirSync(bin, { recursive: true });
-    const installer = join(bin, "apt-get");
-    writeFileSync(installer, "#!/bin/sh\nexit 9\n");
-    chmodSync(installer, 0o755);
-    const base = fileFixture(root, "run-installer");
-    const tool: PublishedResource = {
-      id: decode(ResourceId)("tool"),
-      kind: "tool",
-      policy: "ensure",
-      target: "ripgrep",
-      dependsOn: [],
-      blobs: [],
-    };
-    const desired: DesiredResource = {
-      kind: "tool",
-      toolId: "rg",
-      recipes: [{
-        platform: "linux",
-        method: "apt",
-        package: "ripgrep",
-        version: "14.1.0",
-      }],
-      loginRequired: false,
-    };
-    const revision: PlanningProfileRevision = {
-      ...base.revision,
-      resources: [tool],
-      desired: [{
-        resource: tool.id,
-        desired,
-        verification: {
-          method: "executable-present",
-          executable: "rg",
-        },
-      }],
-    };
-    const plan = Effect.runSync(planSynchronization({
-      revision,
-      follower: follower.id,
-      observedState: {
-        platform: "linux",
-        resources: [{ resource: tool.id, observed: { state: "absent" } }],
-        availableBlobs: [],
-      },
-      appliedResources: [],
-    }));
-    const fixture: Fixture = {
-      ...base,
-      revision,
-      input: {
-        id: decode(RunId)("run-installer"),
-        plan,
-        revision,
-        artifacts: [],
-      },
-    };
-
-    const outcome = await seedAndRun(fixture);
-    expect(outcome.outcome).toBe("Failed");
-    expect(actionRows(fixture.database)[2]?.rollback_reference).toBeNull();
   });
 });

@@ -7,7 +7,7 @@ import { Effect, Fiber, Layer, Redacted } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
-  HumanActionRequiredError,
+  CredentialStorageError,
   InvalidSchedulerJobError,
   ProcessOutputLimitError,
   ProcessTimeoutError,
@@ -17,7 +17,7 @@ import { MachineState } from "../../src/machine/machine-state.service.ts";
 export interface MachineStateContractAdapter {
   readonly platform: "linux" | "macos" | "windows";
   readonly localFileLayer: (root: string) => Layer.Layer<MachineState>;
-  readonly secureStoreLayer: (root: string) => Layer.Layer<MachineState>;
+  readonly unavailableCredentialLayer: (root: string) => Layer.Layer<MachineState>;
   readonly executable: string;
   readonly nativeOperations?: boolean | undefined;
   readonly pathJoin?: ((...parts: ReadonlyArray<string>) => string) | undefined;
@@ -126,6 +126,25 @@ export const machineStateContract = (
         data: { platform: adapter.platform, absolute: expectedDirectories.data },
         cache: { platform: adapter.platform, absolute: expectedDirectories.cache },
       });
+    });
+
+    it.skipIf(!nativeOperations)("writes, reads, snapshots, and removes files with mode 0600", async () => {
+      const root = temporaryDirectory();
+      const home = pathJoin(root, "home");
+      await mkdir(home, { recursive: true });
+      const check = await runWith(adapter.localFileLayer(root), Effect.gen(function*() {
+        const machine = yield* MachineState;
+        const path = yield* machine.normalizePath({ path: pathJoin(home, "profiles", "profile") });
+        const content = new TextEncoder().encode("inside");
+        yield* machine.atomicWrite({ path, content, mode: 0o600 });
+        const saved = yield* machine.readFile({ path, maximumBytes: 100 });
+        const snapshot = yield* machine.snapshotPermissions(path);
+        yield* machine.removeFile({ path });
+        return { saved: new TextDecoder().decode(saved), snapshot };
+      }));
+      expect(check.saved).toBe("inside");
+      expect(check.snapshot.mode).toBe(0o600);
+      await expect(access(pathJoin(home, "profiles", "profile"))).rejects.toMatchObject({ code: "ENOENT" });
     });
 
     it.skipIf(!nativeOperations)(
@@ -519,10 +538,10 @@ export const machineStateContract = (
       },
     );
 
-    it("requires human action unless local-file credentials are explicit", async () => {
+    it("reports unavailable private credential storage without leaking secret bytes", async () => {
       const root = temporaryDirectory();
       const unavailable = await runWith(
-        adapter.secureStoreLayer(root),
+        adapter.unavailableCredentialLayer(root),
         Effect.gen(function*() {
           const machine = yield* MachineState;
           const capability = yield* machine.credentialCapability();
@@ -535,7 +554,7 @@ export const machineStateContract = (
       );
 
       expect(unavailable.capability.kind).toBe("unavailable");
-      expect(unavailable.error).toBeInstanceOf(HumanActionRequiredError);
+      expect(unavailable.error).toBeInstanceOf(CredentialStorageError);
       expect(JSON.stringify(unavailable)).not.toContain("must-not-appear");
     });
 
