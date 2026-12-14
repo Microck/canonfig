@@ -1356,26 +1356,30 @@ function MapCanvas({
     setFlightDir("out");
     setActiveIdSynced(null);
 
-    const fleetVp = computeFleetViewport();
-    savedFleetVpRef.current = fleetVp;
-    const curVp = liveVpRef.current ?? getViewport();
-    zoomRangeRef.current = {
-      fleetZoom: fleetVp.zoom,
-      interiorZoom: Math.max(curVp.zoom, fleetVp.zoom * 2.2),
-    };
+    // Wait one frame so unmounting a docked IssueInspectorPanel restores full stage width before measuring fleetVp.
+    prepRafRef.current = requestAnimationFrame(() => {
+      prepRafRef.current = null;
+      const fleetVp = computeFleetViewport();
+      savedFleetVpRef.current = fleetVp;
+      const curVp = liveVpRef.current ?? getViewport();
+      zoomRangeRef.current = {
+        fleetZoom: fleetVp.zoom,
+        interiorZoom: Math.max(curVp.zoom, fleetVp.zoom * 2.2),
+      };
 
-    flyTo(fleetVp, {
-      durationMs: FLIGHT_MS,
-      fromOverride: curVp,
-      forceFleetEdgesVisible: true,
-      onComplete: () => {
-        focusedIdRef.current = null;
-        setFocusedId(null);
-        requestAnimationFrame(() => {
-          syncRestingOpacities(0);
-          stageRef.current?.querySelector<HTMLElement>(`[data-map-node="${CSS.escape(departingId)}"]`)?.focus();
-        });
-      },
+      flyTo(fleetVp, {
+        durationMs: FLIGHT_MS,
+        fromOverride: curVp,
+        forceFleetEdgesVisible: true,
+        onComplete: () => {
+          focusedIdRef.current = null;
+          setFocusedId(null);
+          requestAnimationFrame(() => {
+            syncRestingOpacities(0);
+            stageRef.current?.querySelector<HTMLElement>(`[data-map-node="${CSS.escape(departingId)}"]`)?.focus();
+          });
+        },
+      });
     });
   }, [cancelFlight, computeFleetViewport, flyTo, getViewport, setActiveIdSynced, syncRestingOpacities]);
 
@@ -1391,58 +1395,68 @@ function MapCanvas({
       panHintDismissedRef.current = false;
       downWheelHitsRef.current = [];
 
-      const fleetVp = savedFleetVpRef.current ?? computeFleetViewport();
-      const targetVp = computeInteriorViewport(nextId);
+      const startSwitch = () => {
+        const fleetVp = computeFleetViewport();
+        savedFleetVpRef.current = fleetVp;
+        const targetVp = computeInteriorViewport(nextId);
 
-      if (reduced) {
-        focusedIdRef.current = nextId;
-        setFocusedId(nextId);
-        setActiveIdSynced(nextId);
-        zoomRangeRef.current = { fleetZoom: fleetVp.zoom, interiorZoom: targetVp.zoom };
-        liveVpRef.current = targetVp;
-        void setViewport(targetVp, { duration: 0 });
-        requestAnimationFrame(() => syncRestingOpacities(1));
-        return;
-      }
-
-      const stage = stageRef.current;
-      const viewW = stage?.clientWidth || window.innerWidth;
-      const viewH = stage?.clientHeight || window.innerHeight;
-      const fromPos = fleetPositions[activeIdRef.current ?? ""] ?? { x: 0, y: 0 };
-      const toPos = fleetPositions[nextId] ?? { x: 0, y: 0 };
-      const midWorldX = (fromPos.x + toPos.x) / 2 + NODE_W / 2;
-      const midWorldY = (fromPos.y + toPos.y) / 2 + NODE_H / 2;
-      const midZoom = Math.max(fleetVp.zoom * 1.06, Math.min(fleetVp.zoom * 1.24, targetVp.zoom * 0.34));
-      const midVp: Viewport = {
-        x: viewW / 2 - midWorldX * midZoom,
-        y: viewH / 2 - midWorldY * midZoom,
-        zoom: midZoom,
-      };
-
-      setFlightDir("out");
-      flyTo(midVp, {
-        durationMs: HOP_LEG1_MS,
-        onComplete: () => {
-          clearTrackedFlightLayers();
-          setFlightDir("in");
+        if (reduced) {
           focusedIdRef.current = nextId;
           setFocusedId(nextId);
           setActiveIdSynced(nextId);
-          zoomRangeRef.current = {
-            fleetZoom: Math.min(fleetVp.zoom, targetVp.zoom * 0.45),
-            interiorZoom: targetVp.zoom,
-          };
-          prepRafRef.current = requestAnimationFrame(() => {
+          zoomRangeRef.current = { fleetZoom: fleetVp.zoom, interiorZoom: targetVp.zoom };
+          liveVpRef.current = targetVp;
+          void setViewport(targetVp, { duration: 0 });
+          requestAnimationFrame(() => syncRestingOpacities(1));
+          return;
+        }
+
+        const stage = stageRef.current;
+        const viewW = stage?.clientWidth || window.innerWidth;
+        const viewH = stage?.clientHeight || window.innerHeight;
+        const fromPos = fleetPositions[activeIdRef.current ?? ""] ?? { x: 0, y: 0 };
+        const toPos = fleetPositions[nextId] ?? { x: 0, y: 0 };
+        const midWorldX = (fromPos.x + toPos.x) / 2 + NODE_W / 2;
+        const midWorldY = (fromPos.y + toPos.y) / 2 + NODE_H / 2;
+        const midZoom = Math.max(fleetVp.zoom * 1.06, Math.min(fleetVp.zoom * 1.24, targetVp.zoom * 0.34));
+        const midVp: Viewport = {
+          x: viewW / 2 - midWorldX * midZoom,
+          y: viewH / 2 - midWorldY * midZoom,
+          zoom: midZoom,
+        };
+
+        setFlightDir("out");
+        flyTo(midVp, {
+          durationMs: HOP_LEG1_MS,
+          onComplete: () => {
+            clearTrackedFlightLayers();
+            setFlightDir("in");
+            focusedIdRef.current = nextId;
+            setFocusedId(nextId);
+            setActiveIdSynced(nextId);
             prepRafRef.current = requestAnimationFrame(() => {
-              prepRafRef.current = null;
-              flyTo(targetVp, {
-                durationMs: HOP_LEG2_MS,
-                fromOverride: midVp,
-                onComplete: () => syncRestingOpacities(1),
+              prepRafRef.current = requestAnimationFrame(() => {
+                prepRafRef.current = null;
+                const freshTargetVp = computeInteriorViewport(nextId);
+                zoomRangeRef.current = {
+                  fleetZoom: Math.min(fleetVp.zoom, freshTargetVp.zoom * 0.45),
+                  interiorZoom: freshTargetVp.zoom,
+                };
+                flyTo(freshTargetVp, {
+                  durationMs: HOP_LEG2_MS,
+                  fromOverride: midVp,
+                  onComplete: () => syncRestingOpacities(1),
+                });
               });
             });
-          });
-        },
+          },
+        });
+      };
+
+      // Wait one frame so closing a docked IssueInspectorPanel restores full stage width before computing viewports.
+      prepRafRef.current = requestAnimationFrame(() => {
+        prepRafRef.current = null;
+        startSwitch();
       });
     },
     [cancelFlight, clearTrackedFlightLayers, computeFleetViewport, computeInteriorViewport, fleetPositions, flyTo, reduced, setActiveIdSynced, setViewport, syncRestingOpacities],
