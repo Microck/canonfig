@@ -30,6 +30,8 @@ const nativeSettings = new Map<string, Record<string, string | boolean>>([
   ["oh-my-pi", { hideThinkingBlock: true }],
   ["grok-build", { "compat.claude.skills": false }],
   ["copilot-cli", { banner: "never" }],
+  ["factory-droid", { model: "check-model" }],
+  ["kimi", { default_model: "check-model" }],
 ]);
 
 export function sampleFiles(adapter: HarnessAdapter) {

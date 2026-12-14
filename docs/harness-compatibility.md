@@ -2,7 +2,7 @@
 
 A release or documentation change is a reason to check a harness. It does not prove that sync broke.
 
-The scheduled check follows each adapter's documentation links and compares two stable Linux releases for nine harnesses. Each CLI runs without external network access in a disposable home. The monitor also fingerprints configuration and discovery code in the Codex, Qwen, Pi, Oh My Pi, Hermes, OpenCode, Kilo and Kimi repositories. Source changes alone never trigger repairs.
+The scheduled check follows each adapter's documentation links, compares two stable Linux releases for twelve harnesses, and runs single-version live CLI checks for the remaining four harnesses (Kimi Code CLI, Devin CLI, Cursor CLI and Antigravity CLI). Each CLI runs without external network access in a disposable home. The monitor also fingerprints configuration and discovery code in the Codex, Qwen, Pi, Oh My Pi, Hermes, OpenCode, Kilo and Kimi repositories. Source changes alone never trigger repairs.
 
 Only a working previous version and a reproducible rejection by the current version qualify for repair. The current CLI must also pass the same check with a known-good native fixture. An installation failure, timeout, or change to the inspection command needs investigation. A passing MCP check says nothing about other surfaces.
 
@@ -42,18 +42,26 @@ The report separates local contract checks from independent evidence. A failed l
 
 The Agent Skills reference validator reads projected skill metadata, including commands translated into skills. Codex and OpenCode publish configuration schemas. SchemaStore supplies additional checks for Claude Code, Codex hooks and Qwen. Missing keys in a community schema count as unverifiable.
 
-| Harness | Checks on both releases |
+| Harness | Checks |
 | --- | --- |
-| Codex | MCP lookup, `CODEX_HOME` path override, preserved `model`, instructions, translated rule link and agent description in the model request |
-| Claude Code | MCP lookup, `CLAUDE_CONFIG_DIR` path override, instructions, skill and agent descriptions, slash command expansion, conditional rule, hook execution and preserved `env` |
-| OpenCode and Kilo | Config directory, agent prompt, command template, skill discovery, MCP argument, projected `model` and preserved `username` through native debug commands |
-| Pi | Agent directory, instructions, translated rule link, skill, prompt template, extension loading, MCP schema validation, projected `defaultModel` and preserved `theme` through Pi's modules |
-| Qwen | MCP argument and `QWEN_HOME` path override, plus instructions, translated rule link, slash command expansion, hook execution and preserved `model.name` against a loopback endpoint |
-| Oh My Pi | Agent directory, instructions, rules, skill, agent, slash command, extension loading, MCP config, projected `hideThinkingBlock` and preserved `defaultThinkingLevel` through Oh My Pi's Bun modules |
-| Grok Build | Config path and `GROK_HOME` override, instructions, translated rule link, skill, command, agent, hook, MCP server, projected and preserved `[compat]` settings with zero warnings through `grok inspect --json` and `grok mcp list` |
-| GitHub Copilot CLI | Instructions, conditional rules, skill and translated command discovery, MCP argument, `COPILOT_HOME` path override, projected `banner` and preserved `theme` through Copilot CLI commands |
+| Codex | Two releases: MCP lookup, `CODEX_HOME` path override, preserved `model`, instructions, translated rule link and agent description in the model request |
+| Claude Code | Two releases: MCP lookup, `CLAUDE_CONFIG_DIR` path override, instructions, skill and agent descriptions, slash command expansion, conditional rule, hook execution and preserved `env` |
+| OpenCode | Two releases: config directory, agent prompt, command template, skill discovery, MCP argument, projected `model`, preserved `username` via `debug config`, plus instructions and translated rule link via `--pure` loopback |
+| Kilo | Two releases: config directory, agent prompt, command template, skill discovery, MCP argument, projected `model` and preserved `username` through native debug commands |
+| Pi | Two releases: agent directory, instructions, translated rule link, skill, prompt template, extension loading, MCP schema validation, projected `defaultModel` and preserved `theme` through Pi's modules |
+| Qwen | Two releases: MCP argument and `QWEN_HOME` path override, plus instructions, translated rule link, slash command expansion, hook execution and preserved `model.name` against a loopback endpoint |
+| Oh My Pi | Two releases: agent directory, instructions, rules, skill, agent, slash command, extension loading, MCP config, projected `hideThinkingBlock` and preserved `defaultThinkingLevel` through Oh My Pi's Bun modules |
+| Grok Build | Two releases: config path and `GROK_HOME` override, instructions, translated rule link, skill, command, agent, hook, MCP server, projected and preserved `[compat]` settings with zero warnings through `grok inspect --json` and `grok mcp list` |
+| GitHub Copilot CLI | Two releases: instructions, conditional rules, skill and translated command discovery, MCP argument, `COPILOT_HOME` path override, projected `banner`, preserved `theme`, plus custom agent prompt and `postToolUse` hook execution via loopback |
+| Factory Droid | Two releases: `droid mcp list` and `droid doctor` for config directory, MCP server, `PostToolUse` hook and settings validation |
+| Hermes Agent | Two releases: `HERMES_HOME` default and override, `mcp_servers`, `hooks`, and preserved keys through Hermes's Python config loader |
+| Amp | Two releases: `amp mcp list` for global config path and `amp.mcpServers` |
+| Kimi Code CLI | Latest binary: `kimi doctor` and `KIMI_CODE_HOME` override for config path, hooks and settings validation |
+| Devin CLI | Latest binary: `devin mcp list`, `devin rules list` and `devin skills list` for config paths, instructions, rules, skills, translated commands and MCP |
+| Cursor CLI | Latest binary: `cursor-agent mcp list` for global config path and MCP server discovery |
+| Antigravity CLI | Latest binary: `agy agents` for global agent directory and custom agent discovery |
 
-The remaining harnesses have no versioned Linux reader in this job (Cursor, Devin and Antigravity are desktop or cloud products; Kimi's legacy PyPI CLI is deprecated; Amp uses non-semver versions; Factory Droid and Hermes are not yet packaged in this runner). A listed agent, hook or skill proves discovery only. Desktop-only behavior, OpenCode/Kilo plugin execution and instructions, Qwen agent discovery, and Copilot CLI agents/hooks still need separate verification. The OpenCode and Kilo readers omit plugins during `debug config`.
+Single-version live targets (Kimi Code CLI, Devin CLI, Cursor CLI, Antigravity CLI) verify projected files against the latest binary and fail the monitor on rejection, but do not queue automated two-version Copilot repairs. A listed agent, hook or skill proves discovery only. Remaining unverifiable surfaces (such as OpenCode/Kilo external plugin execution offline, Qwen user agent injection, and cloud/auth-gated subcommands) stay explicitly marked `unverifiable`. The OpenCode and Kilo readers omit plugins during `debug config`.
 
 ## What the checks prove
 

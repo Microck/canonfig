@@ -7,7 +7,7 @@ const api = (path: string, body: string, token = process.env.GH_TOKEN) => execFi
   { encoding: "utf8", input: body, env: { ...process.env, GH_TOKEN: token } });
 
 export const controlled = {
-  opencode: ["agents", "commands", "skills", "paths", "mcp", "settings", "preservation"],
+  opencode: ["instructions", "rules", "agents", "commands", "skills", "paths", "mcp", "settings", "preservation"],
   kilo: ["agents", "commands", "skills", "paths", "mcp", "settings", "preservation"],
   pi: ["paths", "instructions", "rules", "skills", "commands", "hooks", "mcp", "settings", "preservation"],
   qwen: ["mcp", "instructions", "rules", "commands", "hooks", "paths", "preservation"],
@@ -15,7 +15,17 @@ export const controlled = {
   "claude-code": ["mcp", "instructions", "rules", "agents", "commands", "skills", "hooks", "paths", "preservation"],
   "oh-my-pi": ["paths", "instructions", "rules", "skills", "agents", "commands", "hooks", "mcp", "settings", "preservation"],
   "grok-build": ["paths", "instructions", "rules", "skills", "agents", "commands", "hooks", "mcp", "settings", "preservation"],
-  "copilot-cli": ["paths", "instructions", "rules", "skills", "commands", "mcp", "settings", "preservation"],
+  "copilot-cli": ["paths", "instructions", "rules", "skills", "commands", "agents", "hooks", "mcp", "settings", "preservation"],
+  "factory-droid": ["paths", "hooks", "mcp", "settings"],
+  hermes: ["paths", "mcp", "hooks", "preservation"],
+  amp: ["paths", "mcp"],
+};
+
+export const liveFeatures = {
+  kimi: ["paths", "hooks", "settings"],
+  devin: ["paths", "instructions", "rules", "skills", "commands", "mcp"],
+  cursor: ["paths", "mcp"],
+  antigravity: ["paths", "agents"],
 };
 
 export function hasControl(id: string): id is keyof typeof controlled {
@@ -24,7 +34,7 @@ export function hasControl(id: string): id is keyof typeof controlled {
 
 export function repairRequest(id: string, previous: string, latest: string, feature: string) {
   if (!hasControl(id) || !controlled[id].includes(feature) ||
-    ![previous, latest].every(v => String(v) === v && /^\d+\.\d+\.\d+$/.test(v))) {
+    ![previous, latest].every(v => String(v) === v && /^\d+\.\d+\.\d+(?:-g[0-9a-f]+)?$/.test(v))) {
     throw new Error("Invalid regression evidence");
   }
   return {
