@@ -1,6 +1,6 @@
 import { Fragment, type ReactNode } from 'react';
 import type { Metadata } from 'next';
-import { loadChangelog, type ChangelogRelease } from '@/lib/changelog';
+import { loadChangelog, type ChangelogBlock, type ChangelogRelease } from '@/lib/changelog';
 import { shareImage } from '@/lib/site';
 import { REPO, SiteFooter, SiteNav } from '../chrome';
 import '../page.css';
@@ -28,8 +28,17 @@ export const metadata: Metadata = {
   },
 };
 
+function resolveHref(rawHref: string, version: string): string | null {
+  if (rawHref.startsWith('https://') || rawHref.startsWith('http://') || rawHref.startsWith('/')) {
+    return rawHref;
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(rawHref)) return null;
+  const cleaned = rawHref.replace(/^\.\//, '');
+  return `${REPO}/blob/v${version}/${cleaned}`;
+}
+
 /** Renders inline code spans, bold text, and Markdown links safely as React nodes. */
-function renderInline(text: string): ReactNode {
+function renderInline(text: string, version: string): ReactNode {
   const tokenPattern = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\))/g;
   const parts = text.split(tokenPattern);
   return parts.map((part, index) => {
@@ -42,18 +51,40 @@ function renderInline(text: string): ReactNode {
     if (part.startsWith('[')) {
       const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
       if (linkMatch?.[1] && linkMatch[2]) {
-        const href = linkMatch[2].startsWith('http') || linkMatch[2].startsWith('/')
-          ? linkMatch[2]
-          : `${REPO}/blob/main/${linkMatch[2]}`;
-        return (
-          <a key={index} href={href}>
-            {linkMatch[1]}
-          </a>
-        );
+        const href = resolveHref(linkMatch[2], version);
+        if (href) {
+          return (
+            <a key={index} href={href}>
+              {linkMatch[1]}
+            </a>
+          );
+        }
+        return <Fragment key={index}>{linkMatch[1]}</Fragment>;
       }
     }
     return <Fragment key={index}>{part}</Fragment>;
   });
+}
+
+function renderBlock(block: ChangelogBlock, blockIndex: number, version: string): ReactNode {
+  switch (block.type) {
+    case 'paragraph':
+      return <p key={blockIndex}>{renderInline(block.text, version)}</p>;
+    case 'list':
+      return (
+        <ul key={blockIndex}>
+          {block.items.map((item, itemIndex) => (
+            <li key={itemIndex}>{renderInline(item, version)}</li>
+          ))}
+        </ul>
+      );
+    case 'code':
+      return (
+        <pre key={blockIndex} className="cl-code">
+          <code>{block.code}</code>
+        </pre>
+      );
+  }
 }
 
 function ReleaseEntry({ release }: { release: ChangelogRelease }) {
@@ -73,14 +104,10 @@ function ReleaseEntry({ release }: { release: ChangelogRelease }) {
         </a>
       </div>
       <div className="cl-body">
-        {release.sections.map((section) => (
-          <div key={section.heading} className="cl-group">
-            <h3>{section.heading}</h3>
-            <ul>
-              {section.items.map((item, itemIndex) => (
-                <li key={itemIndex}>{renderInline(item)}</li>
-              ))}
-            </ul>
+        {release.sections.map((section, sectionIndex) => (
+          <div key={section.heading ?? `intro-${sectionIndex}`} className="cl-group">
+            {section.heading ? <h3>{section.heading}</h3> : null}
+            {section.blocks.map((block, blockIndex) => renderBlock(block, blockIndex, release.version))}
           </div>
         ))}
       </div>

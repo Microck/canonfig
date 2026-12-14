@@ -1,9 +1,14 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+export type ChangelogBlock =
+  | { readonly type: 'paragraph'; readonly text: string }
+  | { readonly type: 'list'; readonly items: ReadonlyArray<string> }
+  | { readonly type: 'code'; readonly lang: string; readonly code: string };
+
 export interface ChangelogSection {
-  readonly heading: string;
-  readonly items: ReadonlyArray<string>;
+  readonly heading: string | null;
+  readonly blocks: ReadonlyArray<ChangelogBlock>;
 }
 
 export interface ChangelogRelease {
@@ -39,53 +44,119 @@ function parseReleaseHeader(line: string): { version: string; major: number; dat
   };
 }
 
+interface MutableSection {
+  heading: string | null;
+  blocks: Array<ChangelogBlock>;
+}
+
 function parseSections(lines: ReadonlyArray<string>): ReadonlyArray<ChangelogSection> {
-  const sections: Array<{ heading: string; items: Array<string> }> = [];
-  let current: { heading: string; items: Array<string> } | null = null;
-  let fence: string | null = null;
+  const sections: Array<MutableSection> = [];
+  let current: MutableSection | null = null;
+  let paragraphLines: Array<string> = [];
+  let listItems: Array<string> = [];
+  let fence: { marker: string; lang: string; lines: Array<string> } | null = null;
+
+  const ensureSection = (): MutableSection => {
+    if (current === null) {
+      current = { heading: null, blocks: [] };
+      sections.push(current);
+    }
+    return current;
+  };
+
+  const flushParagraph = (): void => {
+    if (paragraphLines.length === 0) return;
+    ensureSection().blocks.push({ type: 'paragraph', text: paragraphLines.join(' ') });
+    paragraphLines = [];
+  };
+
+  const flushList = (): void => {
+    if (listItems.length === 0) return;
+    ensureSection().blocks.push({ type: 'list', items: listItems });
+    listItems = [];
+  };
 
   for (const rawLine of lines) {
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(rawLine);
+    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(rawLine);
     if (fenceMatch?.[1]) {
       const marker = fenceMatch[1];
       if (fence === null) {
-        fence = marker;
-      } else if (marker[0] === fence[0] && marker.length >= fence.length) {
-        fence = null;
+        flushParagraph();
+        flushList();
+        fence = { marker, lang: (fenceMatch[2] ?? '').trim(), lines: [] };
+        continue;
       }
+      if (marker[0] === fence.marker[0] && marker.length >= fence.marker.length) {
+        ensureSection().blocks.push({
+          type: 'code',
+          lang: fence.lang,
+          code: fence.lines.join('\n'),
+        });
+        fence = null;
+        continue;
+      }
+    }
+
+    if (fence !== null) {
+      fence.lines.push(rawLine);
       continue;
     }
-    if (fence !== null) continue;
+
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+
+    if (/^---+$/.test(trimmed)) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
 
     if (rawLine.startsWith('### ')) {
-      current = { heading: rawLine.slice(4).trim(), items: [] };
+      flushParagraph();
+      flushList();
+      current = { heading: rawLine.slice(4).trim(), blocks: [] };
       sections.push(current);
       continue;
     }
 
-    if (rawLine.startsWith('- ')) {
-      if (current === null) {
-        current = { heading: 'Changes', items: [] };
-        sections.push(current);
-      }
-      current.items.push(rawLine.slice(2).trim());
+    if (/^[-*] /.test(rawLine)) {
+      flushParagraph();
+      listItems.push(rawLine.slice(2).trim());
       continue;
     }
 
-    // Continuation lines of a wrapped Markdown bullet in CHANGELOG.md.
-    if (current !== null && current.items.length > 0 && /^\s+\S/.test(rawLine)) {
-      const lastIndex = current.items.length - 1;
-      const previous = current.items[lastIndex] ?? '';
-      current.items[lastIndex] = `${previous} ${rawLine.trim()}`;
+    // Continuation lines of a wrapped Markdown bullet stay attached to that bullet.
+    if (listItems.length > 0 && /^\s+\S/.test(rawLine)) {
+      const lastIndex = listItems.length - 1;
+      const previous = listItems[lastIndex] ?? '';
+      listItems[lastIndex] = `${previous} ${trimmed}`;
+      continue;
     }
+
+    flushList();
+    paragraphLines.push(trimmed);
   }
 
-  return sections.filter((section) => section.items.length > 0);
+  flushParagraph();
+  flushList();
+  if (fence !== null && fence.lines.length > 0) {
+    ensureSection().blocks.push({
+      type: 'code',
+      lang: fence.lang,
+      code: fence.lines.join('\n'),
+    });
+  }
+
+  return sections.filter((section) => section.blocks.length > 0);
 }
 
 /**
  * Parses shipped releases from root CHANGELOG.md at build time.
- * Skips the Unreleased section and ignores headings inside fenced code blocks.
+ * Skips the Unreleased section and preserves prose, bullet lists, and code blocks.
  */
 export function loadChangelog(): ReadonlyArray<ChangelogRelease> {
   const text = readFileSync(locateChangelog(), 'utf8');
@@ -140,6 +211,17 @@ function stripInlineMarkdown(value: string): string {
     .replace(/\*\*([^*]+)\*\*/g, '$1');
 }
 
+function formatBlockForRss(block: ChangelogBlock): string {
+  switch (block.type) {
+    case 'paragraph':
+      return stripInlineMarkdown(block.text);
+    case 'list':
+      return block.items.map((item) => `- ${stripInlineMarkdown(item)}`).join('\n');
+    case 'code':
+      return block.code;
+  }
+}
+
 /** Generates an RSS 2.0 XML feed for the latest Canonfig releases. */
 export function buildChangelogRss(releases: ReadonlyArray<ChangelogRelease>, origin: string): string {
   const base = origin.endsWith('/') ? origin.slice(0, -1) : origin;
@@ -150,7 +232,10 @@ export function buildChangelogRss(releases: ReadonlyArray<ChangelogRelease>, ori
   const items = recent.map((release) => {
     const link = `${changelogUrl}#${release.slug}`;
     const summary = release.sections
-      .map((section) => `${section.heading}: ${section.items.map(stripInlineMarkdown).join(' ')}`)
+      .map((section) => {
+        const body = section.blocks.map(formatBlockForRss).join('\n\n');
+        return section.heading ? `${section.heading}:\n${body}` : body;
+      })
       .join('\n\n');
     const pubDate = release.date ? new Date(`${release.date}T00:00:00Z`).toUTCString() : '';
     return [

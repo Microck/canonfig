@@ -95,11 +95,28 @@
   min-width: 0;
 }
 
+.cl-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
 .cl-group h3 {
   font-size: var(--step-0);
   font-weight: 600;
   color: var(--sa-12);
-  margin-block-end: var(--space-3xs);
+}
+
+.cl-group p {
+  font-size: var(--step--1);
+  line-height: 1.6;
+  color: var(--sa-10);
+  overflow-wrap: anywhere;
+}
+
+.cl-group strong {
+  color: var(--sa-11);
+  font-weight: 600;
 }
 
 .cl-group ul {
@@ -121,6 +138,27 @@
   color: var(--sa-11);
   font-size: 0.875em;
   overflow-wrap: anywhere;
+}
+
+.cl-code {
+  margin: 0;
+  padding: 0.75rem 0.9rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--sa-6);
+  background: var(--sa-2);
+  overflow-x: auto;
+  font-size: var(--step--2);
+  line-height: 1.55;
+}
+
+.cl-code code {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: inherit;
+  overflow-wrap: normal;
+  white-space: pre;
 }
 
 .cl-group a {

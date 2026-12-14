@@ -222,7 +222,7 @@ const FAQ_ITEMS: ReadonlyArray<FaqItem> = [
     question: 'How do MCP API keys and shared secrets work?',
     answer: (
       <>
-        Literal credentials in <code>~/.canonfig/</code> block publication before anything is signed. Reference environment variables with <code>{'{ "fromEnv": "NAME" }'}</code>, or store named secrets in owner-only local credential files with <code>canonfig secrets set</code> and reference them with <code>fromSecret</code>. Shared secrets are transferred only to followers enrolled in the <code>canonfig:secrets</code> group over the pinned HTTPS connection. See{' '}
+        Structured configuration in <code>canonfig.jsonc</code> is checked for recognizable literal credentials and blocks publication before anything is signed; keep secrets out of authored files such as <code>AGENTS.md</code> and hook scripts. Reference environment variables with <code>{'{ "fromEnv": "NAME" }'}</code>, or store named secrets in owner-only local credential files with <code>canonfig secrets set</code> and reference them with <code>fromSecret</code>. Shared secrets are transferred only to followers enrolled in the <code>canonfig:secrets</code> group over the pinned HTTPS connection. See{' '}
         <a href="/docs/how-to/share-mcp-credentials/">Share MCP credentials</a>.
       </>
     ),
@@ -239,7 +239,7 @@ const FAQ_ITEMS: ReadonlyArray<FaqItem> = [
     question: 'What happens if I edit a managed file directly on a follower?',
     answer: (
       <>
-        Canonfig detects the edit as Follower Drift, keeps your hand-edited file intact, and pauses updates to that file instead of overwriting your work. Unrelated resources still sync normally, and you can inspect the diff in <code>canonfig ui</code> or run <code>canonfig sync --plan</code> to choose whether to keep the local change or take the Source&apos;s version. See{' '}
+        Canonfig detects the edit as Follower Drift, keeps your hand-edited file intact, and stops the sync at that resource instead of overwriting your work. Resources applied before the conflict stay applied; later resources are skipped until you resolve it. You can inspect the diff in <code>canonfig ui</code> or run <code>canonfig sync --plan</code> to choose whether to keep the local change or take the Source&apos;s version. See{' '}
         <a href="/docs/how-to/recover/#resolve-follower-drift">Resolve Follower Drift</a>.
       </>
     ),
