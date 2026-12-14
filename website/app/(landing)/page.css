@@ -1,6 +1,6 @@
-/* Landing page shell: a hero holding its diagram, a band of harness chips,
-   picture cards, the product screenshot, a does/doesn't strip, a centered call
-   to action, and a footer. Diagram-specific CSS lives beside each component. */
+/* Landing page shell: sticky nav, hero with install switcher and machine map,
+   harness strip, projection explorer, safety cards, publish window, capabilities,
+   FAQ disclosures, closing install band, and footer. */
 
 /* ------------------------------------------------------------------- nav --- */
 
@@ -28,6 +28,7 @@
   align-items: center;
   gap: var(--space-2xs);
   letter-spacing: -0.01em;
+  flex: none;
 }
 
 .nav-version {
@@ -35,19 +36,42 @@
   color: var(--sa-9);
 }
 
-/* A phone has room for the brand and both buttons, not the version too. */
-@media (max-width: 30rem) {
-  .nav-version {
+/* Narrow viewports drop secondary links so the brand and primary action stay on one line. */
+@media (max-width: 44rem) {
+  .nav-version,
+  .nav-link-desktop,
+  .nav-gh {
     display: none;
   }
 }
 
-/* Two pill buttons here rather than a row of text links. */
+@media (max-width: 32rem) {
+  .nav-link-demo {
+    display: none;
+  }
+
+  .nav-links {
+    gap: var(--space-xs);
+  }
+}
+
 .nav-links {
   display: flex;
   align-items: center;
-  gap: var(--space-3xs);
+  gap: var(--space-s);
   margin-inline-start: auto;
+}
+
+.nav-link {
+  font-size: var(--step--1);
+  color: var(--sa-10);
+  white-space: nowrap;
+  transition: color var(--mo-state) var(--mo-ease-flat);
+}
+
+.nav-link:hover,
+.nav-link[aria-current='page'] {
+  color: var(--sa-12);
 }
 
 .nav-links .sa-btn {
@@ -74,17 +98,17 @@
 
 /* ------------------------------------------------------------------ hero --- */
 
-/* The hero holds a short headline, one line under it, and the map. */
+/* The hero holds a short headline, lead copy, the install switcher, actions, and the map. */
 .hero {
-  padding-block-start: var(--space-xl);
-  row-gap: var(--space-m);
+  padding-block-start: var(--space-l);
+  row-gap: var(--space-s);
 }
 
 .hero-inner {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: var(--space-xs);
+  gap: var(--space-s);
   max-width: var(--measure-hero);
 }
 
@@ -103,6 +127,16 @@
 .hero-lead {
   font-size: var(--step-1);
   color: var(--sa-10);
+  max-width: 56ch;
+}
+
+.hero-lead code {
+  color: var(--sa-12);
+}
+
+.hero-install {
+  width: 100%;
+  max-width: 44rem;
 }
 
 .hero-actions {
@@ -110,7 +144,6 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2xs);
-  margin-block-start: var(--space-2xs);
   width: 100%;
 }
 
@@ -122,8 +155,8 @@
 
 /* The hero's entrance, once per session (layout.tsx). Split, then stagger:
    each headline word rises 8px out of a 2px blur, 80ms apart, then the lead,
-   the buttons and the map, with delays set in page.tsx. The map only fades:
-   a blur across that much area costs more than it gives. */
+   the install block, the buttons, and the map, with delays set in page.tsx.
+   The map only fades: a blur across that much area costs more than it gives. */
 .intro-word {
   display: inline-block;
 }
@@ -157,28 +190,6 @@
   }
 }
 
-/* --------------------------------------------------------------- reveal --- */
-
-/* Every section below the hero rises into view once, the first time it is
-   scrolled to (RevealOnScroll in demos/offscreen.tsx sets data-revealed).
-   Its pieces (`.rv`) fade up 8px, 400ms, each after its own `--rv` delay.
-   The heading goes first, then cards 60ms apart, chips 40ms apart.
-   Hidden only when the script that reveals them can run (data-js, set in
-   layout.tsx) and motion is allowed; otherwise everything is simply there.
-   Transitions, so a reveal that starts mid-scroll never restarts. */
-@media (prefers-reduced-motion: no-preference) {
-  [data-js] [data-reveal] .rv {
-    transition:
-      opacity 400ms var(--mo-ease-out) var(--rv, 0ms),
-      translate 400ms var(--mo-ease-out) var(--rv, 0ms);
-  }
-
-  [data-js] [data-reveal]:not([data-revealed]) .rv {
-    opacity: 0;
-    translate: 0 8px;
-  }
-}
-
 /* Full bleed, so the dithered ground runs to both window edges; the map stays
    in the content column. */
 .hero-map {
@@ -187,7 +198,7 @@
   grid-template-columns: subgrid;
   position: relative;
   isolation: isolate;
-  padding-block: var(--space-m) var(--space-2xl);
+  padding-block: var(--space-s) var(--space-xl);
 }
 
 .hero-stage {
@@ -222,63 +233,131 @@
   image-rendering: pixelated;
 }
 
-/* -------------------------------------------------------- copy a command --- */
+/* ---------------------------------------------------------- section head --- */
 
-.copycmd {
+.sa-head-lead {
+  max-width: 62ch;
+  font-size: var(--step-0);
+  color: var(--sa-10);
+}
+
+/* ----------------------------------------------------------- install box --- */
+
+.install {
   display: flex;
-  align-items: stretch;
-  min-width: 0;
-  max-width: 100%;
+  flex-direction: column;
+  gap: var(--space-3xs);
+  width: 100%;
+}
+
+.install[data-align='center'] {
+  align-items: center;
+}
+
+.install-card {
+  width: 100%;
   border: 1px solid var(--sa-6);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-lg);
   background: var(--sa-0);
   overflow: hidden;
+  text-align: left;
 }
 
-.copycmd-text {
-  flex: 1;
-  min-width: 0;
-  padding: 0.375rem var(--space-xs);
-  font-size: var(--step--1);
-  color: var(--sa-11);
-  overflow-wrap: anywhere;
+.install-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2xs);
+  padding: 0.35rem 0.5rem;
+  border-block-end: 1px solid var(--sa-6);
+  background: var(--sa-2);
 }
 
-/* Wide enough for one line, so keep it on one line and let the pill be a pill. */
-@media (min-width: 40rem) {
-  .copycmd-text {
-    white-space: nowrap;
-  }
+.install-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
 }
 
-/* Narrow, the command wraps rather than hiding two thirds of itself behind a
-   scroller with no scrollbar. A wrapped command is not pill-shaped. */
-@media (max-width: 39.999rem) {
-  .copycmd {
-    border-radius: var(--radius-lg);
-  }
-}
-
-.copycmd-btn {
-  flex: none;
-  padding-inline: var(--space-xs);
-  border-inline-start: 1px solid var(--sa-6);
-  background: var(--sa-3);
+.install-tab {
+  padding: 0.3rem 0.65rem;
+  border-radius: var(--radius-sm);
   font-size: var(--step--2);
-  font-family: var(--font-mono);
-  color: var(--sa-11);
+  font-weight: 500;
+  color: var(--sa-10);
   transition:
     background var(--mo-state) var(--mo-ease-flat),
-    scale 160ms var(--mo-ease-out);
+    color var(--mo-state) var(--mo-ease-flat);
 }
 
-.copycmd-btn:hover {
-  background: var(--sa-5);
+.install-tab:hover {
   color: var(--sa-12);
 }
 
-.copycmd-btn:active {
+.install-tab[data-active] {
+  background: var(--sa-4);
+  color: var(--sa-12);
+}
+
+.install-copy {
+  flex: none;
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--sa-7);
+  border-radius: var(--radius-sm);
+  background: var(--sa-3);
+  font-family: var(--font-mono);
+  font-size: var(--step--2);
+  color: var(--sa-11);
+  transition:
+    background var(--mo-state) var(--mo-ease-flat),
+    border-color var(--mo-state) var(--mo-ease-flat),
+    color var(--mo-state) var(--mo-ease-flat),
+    scale 160ms var(--mo-ease-out);
+}
+
+.install-copy:hover {
+  background: var(--sa-5);
+  border-color: var(--sa-8);
+  color: var(--sa-12);
+}
+
+.install-copy[data-copied] {
+  border-color: var(--sa-ok);
+  color: var(--sa-ok);
+}
+
+.install-copy:active {
   scale: 0.97;
+}
+
+.install-body {
+  padding: 0.75rem var(--space-s);
+}
+
+.install-line {
+  display: block;
+  font-size: var(--step--1);
+  color: var(--sa-12);
+  overflow-wrap: anywhere;
+}
+
+.install-prompt {
+  margin: 0;
+  font-size: var(--step--2);
+  line-height: 1.55;
+  color: var(--sa-11);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.install-note {
+  font-size: var(--step--2);
+  color: var(--sa-10);
+  max-width: 64ch;
+}
+
+.install[data-align='center'] .install-note {
+  text-align: center;
 }
 
 /* ---------------------------------------------------------- publish scene --- */
@@ -331,19 +410,18 @@
 .check-list {
   list-style: none;
   padding: 0;
-  margin-block-start: var(--space-2xs) !important;
+  margin-block-start: var(--space-xs) !important;
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2xs);
+  flex-direction: column;
+  border-block-start: 1px solid var(--sa-6);
 }
 
 .check-list li {
   display: flex;
-  align-items: center;
-  gap: 0.5em;
-  padding: 0.4rem 0.85rem;
-  border-radius: var(--radius-full);
-  background: var(--sa-2);
+  align-items: baseline;
+  gap: 0.65rem;
+  padding-block: 0.65rem;
+  border-block-end: 1px solid var(--sa-6);
   font-size: var(--step--1);
   color: var(--sa-11);
 }
@@ -372,12 +450,99 @@
   }
 }
 
+/* -------------------------------------------------------------------- faq --- */
+
+.faq {
+  display: flex;
+  flex-direction: column;
+  border-block-start: 1px solid var(--sa-6);
+  max-width: 56rem;
+}
+
+.faq-item {
+  border-block-end: 1px solid var(--sa-6);
+}
+
+.faq-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-s);
+  padding-block: var(--space-s);
+  font-size: var(--step-0);
+  font-weight: 500;
+  color: var(--sa-12);
+  list-style: none;
+  cursor: pointer;
+  transition: color var(--mo-state) var(--mo-ease-flat);
+}
+
+.faq-summary::-webkit-details-marker {
+  display: none;
+}
+
+.faq-summary:hover {
+  color: var(--sa-accent-text);
+}
+
+.faq-icon {
+  position: relative;
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--sa-9);
+}
+
+.faq-icon::before,
+.faq-icon::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: 1.5px;
+  background: currentColor;
+  translate: 0 -50%;
+}
+
+.faq-icon::after {
+  rotate: 90deg;
+  transition: opacity var(--mo-state) var(--mo-ease-flat);
+}
+
+.faq-item[open] .faq-icon::after {
+  opacity: 0;
+}
+
+.faq-answer {
+  padding-block-end: var(--space-s);
+  max-width: 68ch;
+  font-size: var(--step--1);
+  line-height: 1.6;
+  color: var(--sa-10);
+}
+
+.faq-answer code {
+  padding: 0.1em 0.35em;
+  border-radius: var(--radius-sm);
+  background: var(--sa-2);
+  border: 1px solid var(--sa-6);
+  color: var(--sa-11);
+  font-size: 0.875em;
+}
+
+.faq-answer a {
+  color: var(--sa-accent-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.faq-answer a:hover {
+  color: var(--sa-12);
+}
 
 /* --------------------------------------------------------------- closing --- */
 
-/* A tinted full-bleed band above the footer, not a section inside main. The
-   reference's closing band sits about 8 of 255 off its page ground, enough to
-   read as a separate register without becoming another panel. */
+/* A tinted full-bleed band above the footer, not a section inside main. */
 .closing {
   padding-block: var(--space-xl);
   /* A step away from the footer, or the call to action reads as footer furniture. */
@@ -391,6 +556,11 @@
   align-items: center;
   gap: var(--space-s);
   text-align: center;
+}
+
+.closing-install {
+  width: 100%;
+  max-width: 44rem;
 }
 
 .closing-actions {

@@ -65,7 +65,13 @@ function Edges() {
   useEffect(() => {
     const svg = svgRef.current;
     if (!svg) return;
-    const observer = new ResizeObserver(() => setSize({ width: svg.clientWidth, height: svg.clientHeight }));
+    const measure = () => {
+      const width = svg.clientWidth;
+      const height = svg.clientHeight;
+      if (width > 0 && height > 0) setSize({ width, height });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
     observer.observe(svg);
     return () => observer.disconnect();
   }, []);
@@ -79,7 +85,7 @@ function Edges() {
             const d = `M${width / 2} 0 C${width / 2} ${height * 0.55} ${x} ${height * 0.45} ${x} ${height}`;
             return (
               <g key={machine.name}>
-                <path className="hm-edge" d={d} />
+                <path className="hm-edge" d={d} pathLength={100} />
                 <path className="hm-pulse" d={d} pathLength={100} style={{ '--animation-delay': pulseDelay(index) }} />
               </g>
             );

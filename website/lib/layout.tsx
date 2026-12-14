@@ -23,6 +23,12 @@ export const baseOptions: BaseLayoutProps = {
       active: "nested-url",
     },
     {
+      text: "Changelog",
+      url: "/changelog/",
+      external: true,
+      active: "none",
+    },
+    {
       // The demo is a separate app under /demo/. Use a plain <a>, not a Next link.
       text: "Try the demo",
       url: "/demo/",

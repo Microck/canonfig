@@ -4,16 +4,15 @@ import { FOLLOWERS, IconTile } from './machine';
 import { Offscreen } from './offscreen';
 import './publish.css';
 
-// The Overview header's states in order, in the GUI's words
-// (ui/src/workspace/source.tsx).
-const TITLES = ['1 unpublished change', 'Publishing revision 8…', 'Sending revision 8', 'Everything is published'];
+// The Overview header's states in order: publish on the Source, then followers
+// pull revision 8 on their next sync check.
+const TITLES = ['1 unpublished change', 'Publishing revision 8…', 'Revision 8 published', 'All machines on rev 8'];
 
 /**
  * A publish, drawn as the GUI's Overview and played on a 10s loop
  * (publish.css): a pointer presses Publish revision 8, the header runs through
- * the GUI's states while its dithered band turns from amber to green, and each
- * follower's row fills a dithered progress bar and lands on revision 8. Real
- * followers take it at their next check; the scene compresses that wait.
+ * publishing while its dithered band shifts from amber to green, and each
+ * follower's row fills a dithered progress bar as it pulls revision 8.
  * An illustration, so it is one image to assistive tech and takes no pointer
  * events; the frame around it is the link into the interactive demo.
  */
@@ -23,7 +22,7 @@ export function PublishScene() {
       <div
         className="pub-window"
         role="img"
-        aria-label="The canonfig workspace on atlas publishing revision 8: the header goes from 1 unpublished change to Everything is published, and laptop, studio, gaming-pc and build-box each move from revision 7 to revision 8."
+        aria-label="The Canonfig browser workspace on atlas publishing revision 8: the header moves from 1 unpublished change to Revision 8 published, and laptop, studio, gaming-pc, and build-box each pull revision 8."
       >
         <div className="pub-chrome" aria-hidden="true">
           <span className="pub-lights">
