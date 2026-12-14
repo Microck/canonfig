@@ -706,4 +706,77 @@ describe("Autonomous outside-folder private credential storage", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("loads and removes default-store credentials when XDG_DATA_HOME is overridden", async () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-linux-xdg-override-"));
+    try {
+      const home = join(root, "home");
+      const defaultLayer = linuxMachineStateLayer({ environment: [{ name: "HOME", value: home }] });
+      const overriddenLayer = linuxMachineStateLayer({
+        environment: [
+          { name: "HOME", value: home },
+          { name: "XDG_DATA_HOME", value: join(root, "wrapper-data") },
+        ],
+      });
+      const reference = await Effect.runPromise(
+        Effect.flatMap(MachineState, (m) => m.storeCredential({
+          name: "canonfig-shared-secret:xdg-override",
+          value: Redacted.make("stored-under-default-home"),
+        })).pipe(Effect.provide(defaultLayer)),
+      );
+      const loaded = await Effect.runPromise(
+        Effect.flatMap(MachineState, (m) => m.loadCredential({ reference })).pipe(Effect.provide(overriddenLayer)),
+      );
+      expect(Redacted.value(loaded)).toBe("stored-under-default-home");
+
+      await Effect.runPromise(
+        Effect.flatMap(MachineState, (m) => m.removeCredential(reference)).pipe(Effect.provide(overriddenLayer)),
+      );
+      const afterRemove = await Effect.runPromise(
+        Effect.flatMap(MachineState, (m) => m.loadCredential({ reference })).pipe(
+          Effect.provide(defaultLayer),
+          Effect.flip,
+        ),
+      );
+      expect(afterRemove._tag).toBe("CredentialStorageError");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects credentials outside both XDG_DATA_HOME and the platform default directory with a path-mismatch diagnostic", async () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-linux-xdg-outside-"));
+    try {
+      const home = join(root, "home");
+      const otherLayer = linuxMachineStateLayer({
+        environment: [
+          { name: "HOME", value: home },
+          { name: "XDG_DATA_HOME", value: join(root, "other-xdg") },
+        ],
+      });
+      const overriddenLayer = linuxMachineStateLayer({
+        environment: [
+          { name: "HOME", value: home },
+          { name: "XDG_DATA_HOME", value: join(root, "wrapper-data") },
+        ],
+      });
+      const reference = await Effect.runPromise(
+        Effect.flatMap(MachineState, (m) => m.storeCredential({
+          name: "canonfig-shared-secret:foreign-xdg",
+          value: Redacted.make("stored-under-other-xdg"),
+        })).pipe(Effect.provide(otherLayer)),
+      );
+      const failure = await Effect.runPromise(
+        Effect.flatMap(MachineState, (m) => m.loadCredential({ reference })).pipe(
+          Effect.provide(overriddenLayer),
+          Effect.flip,
+        ),
+      );
+      expect(failure._tag).toBe("CredentialStorageError");
+      expect(failure.message).toContain("outside the private credential directory");
+      expect(failure.message).toContain("XDG_DATA_HOME");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
