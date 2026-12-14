@@ -8,6 +8,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 - Shield can redirect supported harness installs into the Canonical Folder on a Source or the local folder on a Follower and hold native plugins for review.
 
+### Shared secrets
+
+- Reading and removing existing credentials on Linux and macOS now still accepts the default credential directory (`~/.local/share/canonfig/credentials` or `~/Library/Application Support/canonfig/credentials`) when a harness or wrapper overrides `XDG_DATA_HOME`, and failed reads now report the underlying credential-store reason instead of only suggesting a permissions check.
+
 ### Machine map
 
 - Exiting or entering a machine room on the Machines map no longer leaves surface routing cables briefly visible over the machine card.

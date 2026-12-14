@@ -984,11 +984,19 @@ export const linuxMachineStateLayer = (
       const dataDirectory = xdgData !== undefined && xdgData.length > 0
         ? xdgData
         : join(home, ".local", "share");
+      const defaultCredentialDirectory = join(home, ".local", "share", "canonfig", "credentials");
       const credentialDirectory = options.credentialDirectory
         ?? join(dataDirectory, "canonfig", "credentials");
+      // Accept existing references from the platform default store when a parent
+      // wrapper (such as an isolated harness launcher, Flatpak, or Nix) overrides
+      // XDG_DATA_HOME. Explicit credentialDirectory overrides stay strictly isolated.
+      const additionalDirectories = options.credentialDirectory === undefined
+        ? [defaultCredentialDirectory]
+        : [];
       const credentials = createPrivateCredentialStore({
         platform: "linux",
         directory: credentialDirectory,
+        additionalDirectories,
         available: options.credentialAvailable,
         unavailableRecovery: `Ensure ${credentialDirectory} is writable by this user, then retry.`,
       });

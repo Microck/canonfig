@@ -232,11 +232,16 @@ export const macosMachineStateLayer = (
   const dataDirectory = xdgData !== undefined && xdgData.length > 0
     ? xdgData
     : join(home, "Library", "Application Support");
+  const defaultCredentialDirectory = join(home, "Library", "Application Support", "canonfig", "credentials");
   const credentialDirectory = options.credentialDirectory
     ?? join(dataDirectory, "canonfig", "credentials");
+  const additionalDirectories = options.credentialDirectory === undefined
+    ? [defaultCredentialDirectory]
+    : [];
   const credentials = createPrivateCredentialStore({
     platform: "macos",
     directory: credentialDirectory,
+    additionalDirectories,
     available: options.credentialAvailable,
     unavailableRecovery: `Ensure ${credentialDirectory} is writable by this user, then retry.`,
   });

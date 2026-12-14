@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { ConfigValue } from "../src/domain/resource.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
+import { macosMachineStateLayer } from "../src/machine/macos.layer.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
 import { literalCredentialLocation } from "../src/profile/publication-credentials.ts";
 import { BUILTIN_ADAPTERS } from "../src/projection/adapters/index.ts";
@@ -320,6 +321,36 @@ describe("canonfig mcp run", () => {
     expect(child.status).toBe(LAUNCH_EXIT.storage);
     expect(child.stdout).toBe("");
     expect(child.stderr).toContain("Secret github.token could not be read");
+    expect(child.stderr).not.toContain(f.token);
+  });
+
+  it.skipIf(process.platform === "win32")("loads default-store secrets when a harness wrapper overrides XDG_DATA_HOME", async () => {
+    const f = await fixture();
+    const defaultMachine = process.platform === "darwin"
+      ? macosMachineStateLayer({ environment: [{ name: "HOME", value: f.home }] })
+      : linuxMachineStateLayer({ environment: [{ name: "HOME", value: f.home }] });
+    const reference = await Effect.runPromise(Effect.gen(function*() {
+      const state = yield* MachineState;
+      return yield* state.storeCredential({ name: "github.token", value: Redacted.make(f.token) });
+    }).pipe(Effect.provide(defaultMachine)));
+    writeFileSync(join(f.folder, "secrets.json"), JSON.stringify({
+      schemaVersion: 1, secrets: [{ name: "github.token", reference, origin: "source" }], retiredReferences: [],
+    }));
+    f.writeConfig({ echo: hashServer });
+    const child = invoke({ ...f.env, XDG_DATA_HOME: join(f.root, "isolated-harness-data") });
+    expect(child.status).toBe(7);
+    expect(child.stderr).toBe(createHash("sha256").update(`${f.token}:eu`).digest("hex"));
+  });
+
+  it.skipIf(process.platform === "win32")("surfaces the credential directory mismatch when XDG_DATA_HOME points away from a custom store", async () => {
+    const f = await fixture();
+    f.writeConfig({ echo: hashServer });
+    const child = invoke({ ...f.env, XDG_DATA_HOME: join(f.root, "different-data") });
+    expect(child.status).toBe(LAUNCH_EXIT.storage);
+    expect(child.stdout).toBe("");
+    expect(child.stderr).toContain("Secret github.token could not be read");
+    expect(child.stderr).toContain("outside the private credential directory");
+    expect(child.stderr).toContain("XDG_DATA_HOME");
     expect(child.stderr).not.toContain(f.token);
   });
 

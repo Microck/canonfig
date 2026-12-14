@@ -1,6 +1,6 @@
 import { Effect, Redacted } from "effect";
 
-import { credentialFailureDetail } from "../machine/machine-state.errors.ts";
+import { credentialFailureDetail, type MachineStateError } from "../machine/machine-state.errors.ts";
 import type { ProcessEnvironmentEntry } from "../machine/machine-state.types.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import {
@@ -22,20 +22,21 @@ export const loadNamedSecret = (
 ): Effect.Effect<Redacted.Redacted<string> | undefined, SecretTransferError, MachineState> =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
-    const unreadable = new SecretTransferError({
-      category: "storage",
-      operation: "load shared secret",
-      message: `shared secret ${name} could not be read from secure credential storage`,
-    });
+    const unreadable = (error: MachineStateError) =>
+      new SecretTransferError({
+        category: "storage",
+        operation: "load shared secret",
+        message: `shared secret ${name} could not be read from secure credential storage: ${credentialFailureDetail(error)}`,
+      });
     const reference = yield* findSecretReference(name);
     if (reference === undefined) return undefined;
-    return yield* machine.loadCredential({ reference }).pipe(Effect.catch(() =>
+    return yield* machine.loadCredential({ reference }).pipe(Effect.catch((firstError) =>
       findSecretReference(name).pipe(Effect.flatMap((current) =>
         current === undefined
           ? Effect.succeed(undefined)
           : current === reference
-          ? Effect.fail(unreadable)
-          : machine.loadCredential({ reference: current }).pipe(Effect.mapError(() => unreadable))
+          ? Effect.fail(unreadable(firstError))
+          : machine.loadCredential({ reference: current }).pipe(Effect.mapError(unreadable))
       ))
     ));
   });

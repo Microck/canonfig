@@ -327,9 +327,7 @@ describe("production follower orchestration", () => {
       { path: "package/skills/native/SKILL.md", content: new TextEncoder().encode("---\nname: native\ndescription: Native skill\n---\nUse the native command.\n"), executable: false },
     ];
     const manifest = JSON.stringify({ ...declaration, review: { reviewer: "fixture", digest: nativePluginDigest(declaration, payload) } });
-    const source = await startSource(root, (folder) => authorFolder(folder, {
-      local: { allow: ["skills", "plugins"] },
-    }, {
+    const source = await startSource(root, (folder) => authorFolder(folder, {}, {
       "plugins/native-proof/plugin.jsonc": manifest,
       ...Object.fromEntries(payload.map((file) => [`plugins/native-proof/${file.path}`, new TextDecoder().decode(file.content)])),
     }));
@@ -340,7 +338,7 @@ describe("production follower orchestration", () => {
     const mirroredConfig = read(join(follower.folder, "canonfig.jsonc"));
     const foreign = "---\nname: local-proof\ndescription: Local skill\n---\nKeep this on the follower.\n";
     write(join(follower.folder, "local", "local.jsonc"), JSON.stringify({
-      shield: { enabled: true, hard: false }, excludePlugins: ["native-proof"],
+      shield: { enabled: true, hard: false }, exclusions: { plugins: ["native-proof"] },
     }));
     write(join(follower.home, ".claude", "skills", "local-proof", "SKILL.md"), foreign);
 
