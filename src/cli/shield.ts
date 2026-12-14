@@ -63,20 +63,14 @@ export const shieldStatus = Effect.fn("Shield.status")(function*(statePath: stri
       return false;
     }, catch: (error) => new CanonicalFolderError({ path: folder, message: `Cannot read Shield hook registry: ${String(error)}` }),
   });
-  // Every hooked harness's output depends on the shared registry, so a harness carries the Shield hook once the
-  // registry has it, that harness has been applied, and its `surfaces` selection keeps hooks: modelFor empties hooks
-  // for a harness whose selection leaves them out, so the guard never runs there. A harness listed since the last
-  // sync has no applied output.
-  const selections = new Map(Object.entries(registered
-    ? (yield* Effect.tryPromise({ try: () => loadCanonicalFolder(folder), catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }) })).model.surfaces
-    : {}));
-  // Only real harnesses run hooks; the shared skills owner ("agents") has applied output but no hook surface.
-  const hooked = (harness: string) => {
-    if (!TARGET_IDS.some((id) => id === harness)) return false;
-    const selected = selections.get(harness);
-    return selected === undefined || selected.includes("hooks");
-  };
-  const projected = registered ? [...new Set(applied.flatMap((record) => parseSurfaceResourceId(record.resource)?.harness ?? []))].filter(hooked).sort() : [];
+  // The selected categories may have changed since sync. Count only applied hook outputs.
+  const projected = registered ? [...new Set(applied.flatMap(record => {
+    const owner = parseSurfaceResourceId(record.resource);
+    if (!owner || !TARGET_IDS.some(id => id === owner.harness)) return [];
+    const hooked = record.ownership === "ConfigKeys" ? record.ownedKeys.includes("hooks")
+      : ["hooks", "plugin", "extension"].includes(owner.surface);
+    return hooked ? [owner.harness] : [];
+  }))].sort() : [];
   return { enabled: policy.shield?.enabled ?? false, hard: policy.shield?.hard ?? false,
     scope: configuration === undefined ? "canonical" as const : "local" as const,
     destination: configuration === undefined ? folder : join(folder, "local"),
@@ -195,12 +189,16 @@ process.exit(result.status ?? 1);
       // Skills this machine keeps with excludeSkills stay writable, as the hook allows: bubblewrap applies mounts in
       // order, so a writable bind of the skill's own folder after its directory's read-only bind keeps only that
       // folder writable. A missing one is not created, and a symlinked one keeps the read-only view of its target.
-      for (const path of shieldExemptPaths(loaded.model, context, loaded.local.excludeSkills)) {
-        const directory = yield* Effect.tryPromise({ try: () => lstat(path).then((info) => info.isDirectory(), (error) => {
+      const exemptions = yield* Effect.tryPromise({
+        try: () => shieldExemptPaths(loaded.model, context, loaded.local.excludeSkills),
+        catch: (error) => new CanonicalFolderError({ path: loaded.model.folder, message: String(error) }),
+      });
+      for (const path of exemptions) {
+        const writable = yield* Effect.tryPromise({ try: () => lstat(path).then((info) => info.isDirectory() || info.isFile(), (error) => {
           if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
           throw error;
         }), catch: (error) => new CanonicalFolderError({ path, message: String(error) }) });
-        if (directory) mounts.push("--bind", path, path);
+        if (writable) mounts.push("--bind", path, path);
       }
       // `--bind / /` remounts the host /dev nodev, which makes /dev/null and the terminal unusable; `--dev` mounts a fresh one.
       args = ["--die-with-parent", "--unshare-pid", "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--cap-drop", "ALL", ...mounts, "--", program.executable.absolute, ...args];

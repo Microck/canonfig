@@ -11,7 +11,7 @@ import { CanonicalFolderError, type LoadedFolder } from "./folder.ts";
 import type { RootContext } from "./harness.ts";
 import { scanImports, readImportContent, type ImportCandidate } from "./import.ts";
 import { NativePluginManifest, nativePluginDigest } from "./native-plugin.ts";
-import { nativeInstallChange, scanNativeInstalls } from "./shield-plugins.ts";
+import { AmbiguousPiExtension, nativeInstallChange, scanNativeInstalls } from "./shield-plugins.ts";
 import { homeRelative, recordShieldLog } from "./shield-log.ts";
 
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message: `Shield: ${message}` });
@@ -21,7 +21,7 @@ const wasManaged = (candidate: ImportCandidate, records: ReadonlyArray<AppliedRe
   if (candidate.category === "mcp") return loaded.model.mcp.some(([name]) => name === candidate.name)
     || records.some((record) => record.target === candidate.path && record.ownership === "ConfigKeys" && record.mcpNames?.includes(candidate.name));
   return records.some((record) => {
-    if (candidate.path === record.target) return record.ownership !== "DirectoryEntries";
+    if (candidate.path === record.target) return record.ownership !== "DirectoryEntries" || record.ownedFiles.length > 0;
     if (record.ownership !== "DirectoryEntries") return false;
     const part = relative(record.target, candidate.path).split(sep).join("/");
     return record.ownedFiles.some((entry) => entry.path === part || entry.path.startsWith(`${part}/`));
@@ -36,6 +36,8 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
   readonly applied: ReadonlyArray<AppliedResourceRecord>;
   /** Installer staging homes are also admitted through this same reader. */
   readonly installer?: boolean;
+  /** A Follower must defer admission until the new policy is on disk, but still check for destructive conversions. */
+  readonly projection?: "apply" | "inspect";
   /** Digests of MCP entries earlier installer runs admitted; their config stays in the staging home, so skip them. */
   readonly unchanged?: ReadonlySet<string>;
 }) {
@@ -63,15 +65,25 @@ export const ingestShield = Effect.fn("Shield.ingest")(function*(input: {
     && !(input.unchanged?.has(candidate.digest) && candidate.category === "mcp" && loaded.model.mcp.some(([name]) => name === candidate.name)))
     .map((candidate) => [`${candidate.path}\0${candidate.name}`, candidate])).values()];
   for (const candidate of candidates) {
-    if (candidate.notes.length > 0) warnings.push(`${candidate.path}: left in place for manual import. ${candidate.notes.join(" ")}`);
+    if (candidate.notes.length === 0) continue;
+    if (input.projection) return yield* failure(candidate.path, `Review this native item and move it outside the managed directory before syncing. ${candidate.notes.join(" ")}`);
+    warnings.push(`${candidate.path}: left in place for manual import. ${candidate.notes.join(" ")}`);
   }
-  if (candidates.length === 0 && native.installs.length === 0) return { imported: [], digests: [], warnings };
+  if (input.projection === "inspect" || (candidates.length === 0 && native.installs.length === 0)) return { imported: [], digests: [], warnings };
   const items = yield* readAuthoringItems(target);
   const changes = new Map<string, AuthoringChange>();
   const sources: Array<ImportCandidate> = [];
   const plugins: Array<{ install: typeof native.installs[number]; digest: string; target: string }> = [];
   for (const install of native.installs) {
-    const admission = yield* Effect.tryPromise({ try: () => nativeInstallChange(install, context.platform, "move"), catch: (error) => failure(install.path, String(error)) });
+    const admission = yield* Effect.tryPromise({
+      try: () => nativeInstallChange(install, context.platform, "move").catch((error) => {
+        if (!(error instanceof AmbiguousPiExtension)) throw error;
+        warnings.push(error.message);
+        return undefined;
+      }),
+      catch: (error) => failure(install.path, String(error)),
+    });
+    if (!admission) continue;
     const previous = changes.get(admission.change.path) ?? items.find((item) => item.path === admission.change.path);
     if (previous !== undefined) {
       const priorDigest = yield* Effect.try({

@@ -456,8 +456,8 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }),
   });
   const policyCurrent = diskConfig !== undefined && Buffer.from(configContent).equals(diskConfig);
-  if (ingest && loaded.local.shield?.enabled && policyCurrent) {
-    const report = yield* ingestShield({ target: { folder, scope: "local", statePath: configuration.stateLocation }, context, loaded, applied: appliedResources });
+  if (ingest && loaded.local.shield?.enabled) {
+    const report = yield* ingestShield({ target: { folder, scope: "local", statePath: configuration.stateLocation }, context, loaded, applied: appliedResources, projection: policyCurrent ? "apply" : "inspect" });
     if (report.imported.length > 0) loaded = yield* Effect.tryPromise({
       try: () => loadCanonicalFolder(folder, mirrorFiles),
       catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }),

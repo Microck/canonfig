@@ -7,6 +7,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 ### Shield
 
 - Shield can redirect supported harness installs into the Canonical Folder on a Source or the local folder on a Follower and hold native plugins for review.
+- Shield stops sync before it can replace a native item that needs manual conversion.
 
 ### Shared secrets
 

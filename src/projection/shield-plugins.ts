@@ -37,12 +37,15 @@ const readNativePackage = async (directory: string, operation: "copy" | "move"):
 };
 
 const packageIdentity = Schema.Struct({ name: Schema.NonEmptyString, main: Schema.optional(Schema.String) });
+const piMetadata = Schema.Struct({ pi: Schema.optional(Schema.Struct({ extensions: Schema.optional(Schema.Array(Schema.String)) })) });
 export interface NativeInstall {
   readonly path: string;
   readonly harness: NativePluginVariant["harness"];
   readonly entry?: string | undefined;
   readonly disable?: { readonly path: string; readonly format: "json" | "toml"; readonly key: string };
 }
+
+export class AmbiguousPiExtension extends Error {}
 
 /** Every admission clears review, even if a package shipped its own Canonfig manifest. */
 export const nativeInstallChange = async (install: NativeInstall, platform: RootContext["platform"], operation: "copy" | "move") => {
@@ -60,13 +63,19 @@ export const nativeInstallChange = async (install: NativeInstall, platform: Root
       { path: basename(install.path), content, executable: (stat.mode & 0o100) !== 0 },
     ];
   } else files = await readNativePackage(install.path, operation);
+  if (install.harness === "pi" && !files.some(file => file.path === "package.json")) {
+    files = [...files, { path: "package.json", content: new TextEncoder().encode(JSON.stringify({ name: basename(install.path) })), executable: false }];
+  }
   const manifest = files.find((file) => file.path === nativeManifestPath(install.harness));
   if (manifest === undefined) throw new Error(`${install.path}: missing ${nativeManifestPath(install.harness)}`);
-  const pkg = Schema.decodeUnknownSync(packageIdentity)(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifest.content)));
+  const metadata: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifest.content));
+  const pkg = Schema.decodeUnknownSync(packageIdentity)(metadata);
+  const extensions = install.harness === "pi" ? Schema.decodeUnknownSync(piMetadata)(metadata).pi?.extensions : undefined;
+  if (extensions && extensions.length > 1 && !install.entry) throw new AmbiguousPiExtension(`${install.path}: left in place. Select one Pi extension with shield add-plugin --entry`);
   const name = pkg.name.replace(/^@/u, "").replace(/[^a-z0-9-]/gu, "-");
   const path = `plugins/${install.harness}-${name}`;
   const moduleHarness = !["claude-code", "codex", "qwen"].includes(install.harness);
-  const entry = moduleHarness ? install.entry ?? (stat.isFile() ? basename(install.path) : pkg.main?.replace(/^\.\//u, "") ?? files.find((file) => /^(index|plugin)\.(ts|js|mjs)$/u.test(file.path))?.path) : undefined;
+  const entry = moduleHarness ? install.entry ?? (stat.isFile() ? basename(install.path) : (extensions?.[0] ?? pkg.main)?.replace(/^\.\//u, "") ?? files.find((file) => /^(index|plugin)\.(ts|js|mjs)$/u.test(file.path))?.path) : undefined;
   const declaration = { version: 1, variants: [{ id: install.harness, harness: install.harness, platforms: [platform], directory: "package", entry }] } satisfies NativePluginManifest;
   const payload = files.map((file) => ({ ...file, path: `package/${file.path}` }));
   const issue = nativePluginIssue(declaration, payload);

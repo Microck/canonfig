@@ -74,6 +74,7 @@ export const nativePluginIssue = (manifest: NativePluginManifest, files: Readonl
   const variants = new Set<string>();
   const selections = new Set<string>();
   for (const variant of manifest.variants) {
+    if (variant.harness === "qwen" && variant.entry !== undefined) return `variant ${variant.id} cannot declare an entry for Qwen`;
     if (variants.has(variant.id)) return `variant ${variant.id} is repeated`;
     variants.add(variant.id);
     for (const platform of variant.platforms) {

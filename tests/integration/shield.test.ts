@@ -12,7 +12,7 @@ import { ingestShield } from "../../src/projection/shield-ingest.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
 import { shieldModel } from "../../src/projection/shield.ts";
 import { nativeInstallChange } from "../../src/projection/shield-plugins.ts";
-import { nativePackage, nativePluginDigest, projectNativePlugins } from "../../src/projection/native-plugin.ts";
+import { nativePluginIssue, nativePackage, nativePluginDigest, projectNativePlugins } from "../../src/projection/native-plugin.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
 import { emptyModel } from "../../src/projection/detect.ts";
 import type { RootContext } from "../../src/projection/harness.ts";
@@ -100,6 +100,21 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
   });
 
+  it("treats a changed Hermes skill directory as managed drift", async () => {
+    const f = fixture();
+    write(join(f.home, "bin", "hermes"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(f.home, "bin", "hermes"), 0o755);
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["hermes"] }));
+    const canonical = join(f.folder, "skills", "sample", "SKILL.md");
+    const projected = join(f.home, ".hermes", "skills", "sample", "SKILL.md");
+    write(canonical, skill);
+    await f.sync();
+    expect(readFileSync(projected, "utf8")).toBe(skill);
+    write(projected, skill + "Local edit.\n");
+    await f.sync();
+    expect(readFileSync(canonical, "utf8")).toBe(skill);
+  });
+
   it("leaves a skill the machine keeps local with excludeSkills where it is", async () => {
     const f = fixture();
     write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code", "codex"], local: { appendLocal: ["skills"] } }));
@@ -123,6 +138,9 @@ describe("Shield admission and projection", () => {
     write(path, agent);
     const outcome = await f.ingest();
     expect(outcome.warnings.join(" ")).toContain("tools");
+    write(join(f.folder, "agents", "other.md"), "---\ndescription: Other\n---\nAnother agent.\n");
+    await expect(f.sync()).rejects.toThrow("tools");
+    expect(existsSync(join(f.home, ".claude", "agents", "other.md"))).toBe(false);
     expect(readFileSync(path, "utf8")).toBe(agent);
     expect(existsSync(join(f.folder, "local", "agents", "limited.md"))).toBe(false);
   });
@@ -153,6 +171,9 @@ describe("Shield admission and projection", () => {
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
     const status = await Effect.runPromise(shieldStatus(join(f.folder, "state.sqlite")).pipe(Effect.provide(f.layer)));
     expect(status.projected).toEqual(["claude-code"]);
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code", "codex"] }));
+    const pending = await Effect.runPromise(shieldStatus(join(f.folder, "state.sqlite")).pipe(Effect.provide(f.layer)));
+    expect(pending.projected).toEqual(["claude-code"]);
   });
 
   it("routes follower additions only to local and preserves the mirror", async () => {
@@ -232,6 +253,7 @@ describe("Shield admission and projection", () => {
     await f.sync();
     const native = join(f.home, ".claude", "skills", "package-proof");
     write(join(native, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "package-proof", version: "1.0.0" }));
+    write(join(native, ".DS_Store"), "metadata");
     write(join(native, "skills", "sample", "SKILL.md"), skill);
     write(join(native, "hooks", "hooks.json"), '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo reviewed"}]}]}}');
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
@@ -239,6 +261,7 @@ describe("Shield admission and projection", () => {
     expect(existsSync(join(f.folder, "skills", "sample"))).toBe(false);
     const [plugin] = (await loadCanonicalFolder(f.folder)).model.plugins;
     expect(plugin?.reviewed).toBe(false);
+    expect(plugin?.files.map(file => file.path)).toContain("package/.DS_Store");
     const manifest = join(f.folder, "plugins", "claude-code-package-proof", "plugin.jsonc");
     write(manifest, JSON.stringify({ ...plugin!.manifest, review: { reviewer: "fixture", digest: plugin!.digest } }));
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
@@ -251,9 +274,9 @@ describe("Shield admission and projection", () => {
     expect(nativePluginDigest(plugin!.manifest, plugin!.files.map((file) => file.path.endsWith("hooks.json") ? { ...file, executable: !file.executable } : file))).not.toBe(plugin!.digest);
   });
 
-  it.each(["canonical", "local"] as const)("directs global instruction edits to the exact %s source", (scope) => {
+  it.each(["canonical", "local"] as const)("directs global instruction edits to the exact %s source", async (scope) => {
     const f = fixture();
-    const model = shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, scope, []);
+    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, scope, []);
     const destination = join(f.folder, ...(scope === "local" ? ["local"] : []), "AGENTS.md");
     expect(model.instructions).toContain(`Edit global instructions in ${destination}`);
     const hook = model.hooks[0]!;
@@ -275,11 +298,27 @@ describe("Shield admission and projection", () => {
     expect(execute("Edit", { file_path: join(f.home, "project", "AGENTS.md") }).status).toBe(0);
   });
 
-  it("blocks protected tool writes with the follower destination, including aliases and patch moves", () => {
+  it("allows excluded flat and nested skills discovered by Pi", async () => {
+    const f = fixture();
+    const root = join(f.home, ".pi", "agent", "skills");
+    const flat = join(root, "notes.md");
+    const nested = join(root, "category", "kept", "SKILL.md");
+    write(flat, skill.replace("name: sample", "name: flat"));
+    write(nested, skill.replace("name: sample", "name: kept"));
+    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["pi"] }, f.context, "local", ["flat", "kept"]);
+    const edit = (path: string) => spawnSync(process.execPath, model.hooks[0]!.run.slice(1), {
+      input: JSON.stringify({ toolName: "Write", toolInput: { path }, cwd: f.home }), encoding: "utf8", cwd: f.home,
+    }).status;
+    expect(edit(flat)).toBe(0);
+    expect(edit(nested)).toBe(0);
+    expect(edit(join(root, "category", "other", "SKILL.md"))).toBe(2);
+  });
+
+  it("blocks protected tool writes with the follower destination, including aliases and patch moves", async () => {
     const f = fixture();
     mkdirSync(join(f.home, ".claude", "skills"), { recursive: true });
     symlinkSync(join(f.home, ".claude", "skills"), join(f.home, "alias"), "dir");
-    const model = shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, "local", ["kept"]);
+    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, "local", ["kept"]);
     const hook = model.hooks[0]!;
     const execute = (toolName: string, toolInput: Record<string, string> | string) => spawnSync(process.execPath, hook.run.slice(1), {
       input: JSON.stringify({ toolName, toolInput, cwd: f.home }), encoding: "utf8", cwd: f.home, timeout: 10_000,
@@ -304,6 +343,11 @@ describe("Shield admission and projection", () => {
     expect(execute("Bash", { command: "npx skills add public/repo" }).status).toBe(2);
     expect(execute("Bash", { command: "rm -rf ~/.claude" }).status).toBe(2);
     expect(execute("Bash", { command: "cp ~/.claude/CLAUDE.md /tmp/instructions-backup" }).status).toBe(0);
+    expect(execute("Bash", { command: "cp /tmp/new.md ~/.claude/CLAUDE.md -f" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp /tmp/CLAUDE.md ~/.claude" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp /tmp/CLAUDE.md -t ~/.claude" }).status).toBe(2);
+    expect(execute("Bash", { command: "touch SKILL.md", cwd: join(f.home, ".claude", "skills", "sample") }).status).toBe(2);
+    expect(execute("Bash", { command: "rm SKILL.md", cwd: join(f.home, ".claude", "skills", "sample") }).status).toBe(2);
     expect(execute("Bash", { command: "cat ~/.claude/skills/sample/SKILL.md" }).status).toBe(0);
     expect(execute("Bash", { command: "ls ~/.claude/skills/sample/SKILL.md 2>/dev/null" }).status).toBe(0);
     expect(execute("Bash", { command: "printf bad > ~/.claude/skills/sample/SKILL.md" }).status).toBe(2);
@@ -331,9 +375,9 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(shieldLogPath(f.folder), "utf8")).not.toContain("skills/old");
   });
 
-  it("returns native denial envelopes and redirects Antigravity file and command writes", () => {
+  it("returns native denial envelopes and redirects Antigravity file and command writes", async () => {
     const f = fixture();
-    const model = shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local", []);
+    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local", []);
     const hook = model.hooks[0]!;
     const runner = join(f.folder, ".runtime", "hook-runner.mjs");
     write(runner, hookRunnerSource("hooks.json"));
@@ -363,6 +407,23 @@ describe("Shield admission and projection", () => {
     expect(npmShimEntrypoint(directShim)).toBeUndefined();
   });
 
+  it("admits Pi directory extensions with index.ts or a declared extension", async () => {
+    const f = fixture();
+    const root = join(f.home, ".pi", "agent", "extensions");
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["pi"] }));
+    write(join(root, "first", "index.ts"), "export default function first() {}");
+    write(join(root, "second", "package.json"), JSON.stringify({ name: "second", pi: { extensions: ["./src/start.ts"] } }));
+    write(join(root, "second", "src", "start.ts"), "export default function second() {}");
+    const ambiguous = join(root, "multiple", "package.json");
+    write(ambiguous, JSON.stringify({ name: "multiple", pi: { extensions: ["./one.ts", "./two.ts"] } }));
+    const admission = await f.ingest();
+    expect([...admission.imported].sort()).toEqual(["plugins/pi-first", "plugins/pi-second"]);
+    expect(admission.warnings.join(" ")).toContain("--entry");
+    expect(existsSync(ambiguous)).toBe(true);
+    const plugins = (await loadCanonicalFolder(f.folder)).model.plugins;
+    expect(plugins.map(plugin => plugin.manifest.variants[0]?.entry).sort()).toEqual(["index.ts", "src/start.ts"]);
+  });
+
   it("keeps relative module imports inside a reviewed plugin package", async () => {
     const f = fixture();
     const directory = join(f.home, "module");
@@ -378,6 +439,7 @@ describe("Shield admission and projection", () => {
 
   it("reads an installed Qwen extension by its own qwen-extension.json", () => {
     const files = [{ path: "qwen/qwen-extension.json", content: new TextEncoder().encode('{"name":"session-notes","version":"1.2.0"}'), executable: false }];
+    expect(nativePluginIssue({ version: 1, variants: [{ id: "qwen", harness: "qwen", platforms: ["linux"], directory: "qwen", entry: "qwen-extension.json" }] }, files)).toContain("cannot declare an entry");
     expect(nativePackage({ files }, { id: "qwen", harness: "qwen", platforms: ["linux"], directory: "qwen" })).toEqual({ name: "session-notes", version: "1.2.0" });
   });
 

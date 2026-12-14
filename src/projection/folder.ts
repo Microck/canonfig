@@ -560,9 +560,9 @@ const listFiles = async (source: FolderSource, directory: string, ignoreArtifact
 };
 
 /** Regular files beneath a directory with their bytes, for projection. */
-const loadFiles = async (source: FolderSource, directory: string): Promise<Array<SkillFile>> => {
+const loadFiles = async (source: FolderSource, directory: string, ignoreArtifacts = true): Promise<Array<SkillFile>> => {
   const files: Array<SkillFile> = [];
-  for (const listed of await listFiles(source, directory, true)) {
+  for (const listed of await listFiles(source, directory, ignoreArtifacts)) {
     const file = await source.file(join(directory, ...listed.path.split("/")));
     if (file !== undefined) files.push({ path: listed.path, content: file.content, executable: file.executable });
   }
@@ -624,7 +624,8 @@ const loadPlugins = async (source: FolderSource, directory: string): Promise<Rea
     const manifestPath = join(path, "plugin.jsonc");
     const manifest = await readJsonc(source, manifestPath, NativePluginManifest);
     if (manifest === undefined) throw failure(path, "has no plugin.jsonc");
-    const files = await loadFiles(source, path);
+    // Review covers every packaged byte, including metadata ignored in skill trees.
+    const files = await loadFiles(source, path, false);
     try {
       const issue = nativePluginIssue(manifest, files);
       if (issue !== undefined) throw failure(manifestPath, issue);

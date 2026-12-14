@@ -446,7 +446,7 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
     ]);
   }
   const shield = mode === "apply" ? yield* ingestShield({
-    target: { folder: loaded.model.folder, scope: "canonical", statePath }, context, loaded, applied,
+    target: { folder: loaded.model.folder, scope: "canonical", statePath }, context, loaded, applied, projection: "apply",
   }) : undefined;
   if (shield !== undefined && shield.imported.length > 0) loaded = yield* loadFolder(statePath);
   const installed = new Set((yield* detectHarnesses(context, loaded.model.folder))

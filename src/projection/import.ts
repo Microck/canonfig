@@ -1109,3 +1109,21 @@ export const selectImports = (
   }
   return { chosen, present, collisions: collisions.sort((left, right) => compare(left.target, right.target)), unknown: unknownRequests(scan, selection) };
 };
+
+/** Flat skills may declare a different name, and a skill directory can be nested under categories. */
+export const discoverKeptSkillPaths = async (context: RootContext, folder: string, harnesses: ReadonlyArray<TargetId>, kept: ReadonlyArray<string>) => {
+  const scope = harnessScope(context, folder);
+  const reader = await SkillReader.create(context, scope.neverTouch, scope.folder, scope.configPaths);
+  const paths = new Set<string>();
+  for (const [harness, layout] of scope.layouts) {
+    if (!harnesses.includes(harness)) continue;
+    for (const source of layout.skillSources) {
+      await reader.discover(source, async (path, _depth, flat) => {
+        const item = flat ? await readFlatSkill(scope, reader, path) : undefined;
+        if (item && item.kind !== "ready") return;
+        if (kept.includes(item?.name ?? lastSegment(scope, path))) paths.add(path);
+      }, () => undefined);
+    }
+  }
+  return paths;
+};

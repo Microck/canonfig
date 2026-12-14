@@ -28,12 +28,18 @@ export const shieldPaths = (model: CanonicalModel, context: RootContext) => {
  * The skill folders a machine keeps with `excludeSkills`, in every skill directory Shield guards. Canonfig never
  * writes, checks or deletes them, so agents may edit them in place; only their own folders are exempt.
  */
-export const shieldExemptPaths = (model: CanonicalModel, context: RootContext, keptSkills: ReadonlyArray<string>) => {
+export const shieldExemptPaths = async (model: CanonicalModel, context: RootContext, keptSkills: ReadonlyArray<string>) => {
+  if (!keptSkills.length) return [];
   const skillDirectories = new Set([
     ...model.harnesses.flatMap((harness) => adapterFor(harness).layout(context, model).skillSources.map((source) => source.path)),
     context.join(context.home, ".agents", "skills"),
   ]);
-  return [...skillDirectories].flatMap((directory) => keptSkills.map((name) => context.join(directory, name)));
+  const { discoverKeptSkillPaths } = await import("./import.ts");
+  const existing = await discoverKeptSkillPaths(context, model.folder, model.harnesses, keptSkills);
+  for (const directory of skillDirectories) {
+    for (const name of keptSkills) existing.add(context.join(directory, name));
+  }
+  return [...existing];
 };
 
 /** Generated, dependency-free guard. Shell inspection is advisory, not a shell parser or sandbox. */
@@ -102,10 +108,34 @@ if (shellTool) {
     const mutates = /(?:\\b(?:mkdir|touch|cp|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)\\b|\\bsed\\s+[^;]*-i|\\b(?:node|python[0-9.]*|perl|ruby)\\s+[^;]*-[ec]|\\b(?:writeFile|write_text|write_bytes|appendFile)\\s*\\()/i.test(command);
     // A shell assignment (D=~/.claude/skills) tilde-expands its value, so the name is dropped before matching.
     const copy = command.match(/^\\s*cp\\s+([^;|&<>\\n]+)$/);
-    const destinationOnly = copy && !/(?:^|\\s)(?:-\\w*t|--target-directory)/.test(copy[1]);
-    const operands = destinationOnly ? copy[1].trim().match(/(?:"[^"]*"|'[^']*'|[^\\s"']+)+/g) : null;
-    if (operands?.length >= 2) blocked ??= match(operands.at(-1).replace(/^["']|["']$/g, ""));
-    else if (mutates) for (const token of command.split(/[\\s'";|&<>]+/)) if (token && (token.includes("/") || token.includes("\\\\"))) blocked ??= match(token.replace(/^[A-Za-z_][A-Za-z0-9_]*=/, ""), /\\b(?:rm|mv|Remove-Item)\\b/i.test(command));
+    if (copy) {
+      const operands = [];
+      let directory, literal = false, exact = false;
+      const words = copy[1].match(/(?:"[^"]*"|'[^']*'|[^\\s"']+)+/g)?.map(word => word.replace(/["']/g, "")) ?? [];
+      for (let i = 0; i < words.length; i++) {
+        const word = words[i];
+        if (literal || !word.startsWith("-") || word === "-") operands.push(word);
+        else if (word === "--") literal = true;
+        else if (word === "-t" || word === "--target-directory") directory = words[++i];
+        else if (word.startsWith("--target-directory=")) directory = word.slice(19);
+        else if (word.startsWith("-t")) directory = word.slice(2);
+        else if (word === "-T" || word === "--no-target-directory") exact = true;
+      }
+      const destination = directory ?? operands.pop();
+      if (destination) {
+        blocked ??= match(destination);
+        if (!exact && (directory || fs.statSync(resolve(destination), { throwIfNoEntry: false })?.isDirectory())) {
+          for (const source of operands) blocked ??= match(path.join(resolve(destination), path.basename(source)));
+        }
+      }
+    } else if (mutates) {
+      const destructive = /\\b(?:rm|mv|Remove-Item)\\b/i.test(command);
+      const words = command.trim().split(/[\\s'";|&<>]+/);
+      for (const [index, token] of words.entries()) {
+        if (!token || (index === 0 && !token.includes("=")) || (token.startsWith("-") && !token.includes("="))) continue;
+        blocked ??= match(token.replace(/^(?:--?)?[A-Za-z_][A-Za-z0-9_-]*=/, ""), destructive);
+      }
+    }
     for (const redirect of command.matchAll(/>{1,2}\\s*(?:"([^"]+)"|'([^']+)'|([^\\s;&|<>]+))/g)) blocked ??= match(redirect[1] ?? redirect[2] ?? redirect[3]);
     const installer = command.match(/(?:\\bskills\\s+(?:add|install)|\\b(?:claude|codex|gemini|qwen)\\s+(?:mcp\\s+add|plugins?\\s+(?:install|add)|extensions\\s+(?:install|link)))/);
     if (installer) { blocked ??= "installer"; blockedInstaller ||= installer[0].replace(/\\s+/g, " "); }
@@ -127,7 +157,7 @@ if (blocked) {
 }
 `;
 
-export const shieldModel = (model: CanonicalModel, context: RootContext, scope: "canonical" | "local", keptSkills: ReadonlyArray<string>): CanonicalModel => {
+export const shieldModel = async (model: CanonicalModel, context: RootContext, scope: "canonical" | "local", keptSkills: ReadonlyArray<string>): Promise<CanonicalModel> => {
   if (model.hooks.some((hook) => hook.id === shieldHookId) || model.skills.some((skill) => skill.name === shieldHookId)) {
     throw new Error(`${shieldHookId} is reserved while Shield is enabled`);
   }
@@ -141,6 +171,6 @@ export const shieldModel = (model: CanonicalModel, context: RootContext, scope: 
     skills: [...model.skills, { name: shieldHookId, description: "Install agent configuration through Canonfig without contaminating harness folders.",
       files: [{ path: "SKILL.md", executable: false, content: new TextEncoder().encode(`---\nname: ${shieldHookId}\ndescription: Install skills, MCP servers and native plugins through Canonfig.\n---\n\n${instructions}`) }] }],
     hooks: [{ id: shieldHookId, event: "before_tool", matcher: { capabilities: [], tools: [] },
-      run: ["node", "--input-type=module", "-e", guardSource(shieldPaths(model, context), shieldExemptPaths(model, context, keptSkills), instructionPaths, context.home, destination, context.join(model.folder, ...shieldLogSegments))], timeoutMs: 5000, onFailure: "block" }, ...model.hooks],
+      run: ["node", "--input-type=module", "-e", guardSource(shieldPaths(model, context), await shieldExemptPaths(model, context, keptSkills), instructionPaths, context.home, destination, context.join(model.folder, ...shieldLogSegments))], timeoutMs: 5000, onFailure: "block" }, ...model.hooks],
   };
 };
