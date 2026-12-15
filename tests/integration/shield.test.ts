@@ -480,6 +480,13 @@ describe("Shield admission and projection", () => {
     expect(execute("Bash", { command: "cp -a /backup/.claude " + f.home }).status).toBe(2);
     expect(execute("Bash", { command: "cp -r /backup/unrelated " + f.home }).status).toBe(0);
     expect.soft(execute("Bash", { command: "mv /tmp/report.txt ~" }).status).toBe(0);
+    expect.soft(execute("Shell", { command: "MV ~/.claude/CLAUDE.md ~/archive.md" }).status).toBe(2);
+    expect.soft(execute("Shell", { command: "mV /tmp/report.txt ~" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "dd if=~/.claude/CLAUDE.md of=/tmp/instructions-backup" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "dd if=/tmp/input of=~/.claude/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'DEST=~/.claude/CLAUDE.md; dd if=/tmp/input of="$DEST"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd .; ".repeat(10) + "pwd" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "test -e flag && FILE=/tmp/report; ".repeat(10) + "pwd" }).status).toBe(0);
     expect.soft(execute("Bash", { command: "mv -t ~ /tmp/report.txt '/tmp/file with spaces'" }).status).toBe(0);
     expect.soft(execute("Bash", { command: "mv /tmp/.claude ~" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "mv -t ~/.claude /tmp/report.txt /tmp/CLAUDE.md" }).status).toBe(2);

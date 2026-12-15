@@ -131,8 +131,20 @@ if (shellTool) {
     // the initial state, but assignments only affect the branch that executes them.
     let states = new Set([{ directory, bindings: new Map() }]), skippedSuccess = [], skippedFailure = [];
     let words = [], compound = false;
-    const operand = (word, bindings) => word.replace(/^\\$(?:\\{(\\w+)\\}|(\\w+))/, (ref, braced, plain) =>
-      bindings.get(braced ?? plain) ?? ref);
+    const operand = (word, bindings) => word.replace(/^(of=)?\\$(?:\\{(\\w+)\\}|(\\w+))/, (ref, prefix, braced, plain) => {
+      const value = bindings.get(braced ?? plain);
+      return value === undefined ? ref : (prefix ?? "") + value;
+    });
+    // Paths through a script can converge. Count distinct values, regardless of assignment order.
+    const distinctStates = candidates => {
+      if (candidates.size < 2) return candidates;
+      const unique = new Map();
+      for (const state of candidates) {
+        const keys = [...state.bindings.keys()].sort();
+        unique.set(JSON.stringify([state.directory, keys.map(key => [key, state.bindings.get(key)])]), state);
+      }
+      return new Set(unique.values());
+    };
     for (let i = 0; i <= tokens.length; i++) {
       const token = tokens[i];
       // Keep the states from each arm of an if, including the path where no arm runs.
@@ -187,7 +199,7 @@ if (shellTool) {
           failure.add(name === "cd" ? state : next);
         }
         compound = false;
-        states = token === "&&" ? success : token === "||" ? failure : new Set([...success, ...failure]);
+        states = distinctStates(token === "&&" ? success : token === "||" ? failure : new Set([...success, ...failure]));
         skippedSuccess = token === "||" ? success : [];
         skippedFailure = token === "&&" ? failure : [];
         if (states.size > 64) { blocked ??= "ambiguous-command"; break; }
@@ -203,7 +215,7 @@ if (shellTool) {
       }
     }
     const mutates = (name, args) =>
-      /^(?:mkdir|touch|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)$/i.test(name)
+      /^(?:mkdir|touch|rm|install|tee|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)$/i.test(name)
       || (name === "sed" && args.some(arg => arg.startsWith("-i") || /^--in-place(?:=|$)/.test(arg)))
       || (/^(?:node|python[0-9.]*|perl|ruby)$/i.test(name) && args.some(arg => /^-[ec]/.test(arg)))
       || /^(?:writeFile|write_text|write_bytes|appendFile)$/.test(name);
@@ -245,8 +257,11 @@ if (shellTool) {
     };
     for (const { name, args, directory } of commands) {
       cwd = directory;
-      if (name === "cp" || name === "mv") checkTransfer(name, args);
-      else if (mutates(name, args)) {
+      const commandName = name.toLowerCase();
+      if (commandName === "cp" || commandName === "mv") checkTransfer(commandName, args);
+      else if (commandName === "dd") {
+        for (const arg of args) if (arg.startsWith("of=")) blocked ??= match(arg.slice(3));
+      } else if (mutates(name, args)) {
         const destructive = /^(?:rm|Remove-Item)$/i.test(name);
         for (const token of args) {
           if (!token || (token.startsWith("-") && !token.includes("="))) continue;
