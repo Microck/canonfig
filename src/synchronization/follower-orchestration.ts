@@ -366,7 +366,6 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   configuration: FollowerSynchronizationConfiguration,
   appliedResources: ReadonlyArray<AppliedResourceRecord>,
   environment: (name: string) => string | undefined,
-  prepareAdmission: boolean,
 ) {
   const machine = yield* MachineState;
   const repository = yield* StateRepository;
@@ -437,7 +436,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   built.push(fileResource(mirrorConfigResource, yield* inFolder("canonfig.jsonc"), "replace-if-unmodified", configContent, false));
   mirrored.push(mirrorConfigResource);
 
-  const loaded = yield* Effect.tryPromise({
+  let loaded = yield* Effect.tryPromise({
     try: () => loadCanonicalFolder(folder, mirrorFiles),
     catch: (error) =>
       error instanceof CanonicalFolderError
@@ -456,10 +455,11 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }),
   });
   const policyCurrent = diskConfig !== undefined && Buffer.from(configContent).equals(diskConfig);
-  const admission = prepareAdmission && loaded.local.shield?.enabled ? yield* prepareShield({
+  const admission = loaded.local.shield?.enabled ? yield* prepareShield({
     target: { folder, scope: "local", statePath: configuration.stateLocation },
-    context, loaded, applied: appliedResources, projection: policyCurrent ? "apply" : "inspect",
+    context, loaded, mirror: mirrorFiles, applied: appliedResources, projection: policyCurrent ? "apply" : "inspect",
   }) : undefined;
+  loaded = admission?.preview ?? loaded;
   const takeovers = yield* repository.loadHarnessTakeovers();
   // A listed harness projects only once installed; until then it is reported
   // and its earlier outputs are held, and the run can still converge.
@@ -496,6 +496,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     follower: configuration.follower.id,
     origin: "revision",
     originDigest: fetched.metadata.metadataDigest,
+    removedByShield: admission?.removed,
     sourceRevision: Schema.decodeUnknownSync(ProfileRevisionId)(fetched.metadata.id),
     built,
     retired,
@@ -970,7 +971,7 @@ export const synchronizeFollower = Effect.fn(
       ...takeovers.map((entry) => entry.root),
     ]).pipe(Effect.provideService(MachineState, machine));
   }
-  let followerPlan = yield* planFollowerRun(fetched, configuration, appliedResources, projection.environment, true);
+  const followerPlan = yield* planFollowerRun(fetched, configuration, appliedResources, projection.environment);
   // `sync --plan` must not accept a target this machine cannot write; the
   // apply repeats the check before it records the run.
   yield* preflightPathLengths(followerPlan.plan.actions, followerPlan.revision.desired);
@@ -980,11 +981,7 @@ export const synchronizeFollower = Effect.fn(
   if (mode === "apply" && projection.expectedPlanDigest !== undefined && projection.expectedPlanDigest !== planDigest) {
     return yield* new SynchronizationPlanChangedError({});
   }
-  if (mode === "apply" && followerPlan.admission?.digest !== undefined) {
-    yield* followerPlan.admission.apply;
-    followerPlan = yield* planFollowerRun(fetched, configuration, appliedResources, projection.environment, false);
-    yield* preflightPathLengths(followerPlan.plan.actions, followerPlan.revision.desired);
-  }
+  if (mode === "apply" && followerPlan.admission) yield* followerPlan.admission.apply;
   const noAgentResolutions: ReadonlyArray<AgentResolutionOutcome> = [];
   // `agent-propose` records a proposal and stops, which is what the operator
   // documentation and the glossary describe. Apply used to skip resolution

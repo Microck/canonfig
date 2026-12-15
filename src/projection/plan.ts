@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 import { Effect, Redacted, Schema } from "effect";
 
@@ -644,6 +645,8 @@ export interface PlanBuiltInput {
   readonly endsOwnership?: ReadonlyArray<ResourceIdType> | undefined;
   /** See `SynchronizationPlannerInput.noReplace`; only import sets it. */
   readonly noReplace?: boolean | undefined;
+  /** Native entries Shield will remove after approval, before projection runs. */
+  readonly removedByShield?: ReadonlyArray<string> | undefined;
 }
 
 /**
@@ -658,6 +661,15 @@ export const planBuilt = (input: PlanBuiltInput) =>
     const resources: Array<PublishedResource> = [];
     const desired: Array<DesiredResourceEntry> = [];
     const observations: Array<ObservedResourceEntry> = [];
+    const removed = new Set(input.removedByShield);
+    const disappears = (path: string): boolean => {
+      while (!removed.has(path)) {
+        const parent = dirname(path);
+        if (parent === path) return false;
+        path = parent;
+      }
+      return true;
+    };
     const observe = (
       resource: PublishedResource,
       desiredResource: DesiredResource,
@@ -675,7 +687,16 @@ export const planBuilt = (input: PlanBuiltInput) =>
         const resolvedTarget = resource.kind === "tool" || resource.kind === "credential"
           ? undefined
           : (yield* machine.normalizePath({ path: resource.target })).absolute;
-        observations.push({ resource: resource.id, resolvedTarget, observed });
+        // The plan must restore admitted native entries even when their current bytes already match.
+        let effective = observed;
+        if (resolvedTarget && removed.size > 0) {
+          if (disappears(resolvedTarget)) effective = { state: "absent" };
+          else if (observed.state === "directory") {
+            const kept = (path: string) => !disappears(join(resolvedTarget, path));
+            effective = { ...observed, files: observed.files.filter(file => kept(file.path)), runtimeArtifacts: observed.runtimeArtifacts?.filter(kept) };
+          }
+        }
+        observations.push({ resource: resource.id, resolvedTarget, observed: effective });
       });
     for (const item of input.built) {
       resources.push(item.resource);
@@ -995,6 +1016,7 @@ export const planFolder = (
   takeovers: ReadonlyArray<HarnessTakeover>,
   appliedResources: ReadonlyArray<AppliedResourceRecord>,
   held: ReadonlyArray<TargetId> = [],
+  removedByShield?: ReadonlyArray<string>,
 ) =>
   Effect.gen(function*() {
     const projectionApplied = releaseExcludedSkillRecords(appliedResources, loaded.local.excludeSkills);
@@ -1004,6 +1026,7 @@ export const planFolder = (
       follower: localProjectionFollower,
       origin: "folder",
       originDigest: loaded.digest,
+      removedByShield,
       built: projection.built,
       retired: projectionApplied.filter((record) => !current.has(record.resource) && !projection.isHeld(record)),
       appliedResources: projectionApplied,

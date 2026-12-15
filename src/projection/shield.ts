@@ -103,13 +103,34 @@ if (shellTool) {
   if (!canonfig) {
     // Paths alone are not writes: agents must still be able to read projected instructions.
     const wordsOf = (text) => text.match(/(?:"[^"]*"|'[^']*'|[^\\s"';|&<>]+)+/g)?.map(word => word.replace(/["']/g, "")) ?? [];
-    const mutates = /(?:^|[;|&\\n(])\\s*(?:(?:sudo|command|env|[A-Za-z_]\\w*=\\S+)\\s+)*(?:[^\\s;|&]*[/\\\\])?(?:(?:mkdir|touch|cp|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)(?=\\s|$)|sed\\s+[^;]*-i|(?:node|python[0-9.]*|perl|ruby)\\s+[^;]*-[ec]|(?:writeFile|write_text|write_bytes|appendFile)\\s*\\()/i.test(command);
-    // A shell assignment (D=~/.claude/skills) tilde-expands its value, so the name is dropped before matching.
-    const copy = command.match(/^\\s*cp\\s+([^;|&<>\\n]+)$/);
+    // Find the executable behind assignments and common wrappers before classifying its arguments.
+    const executable = (words) => {
+      let i = 0;
+      while (i < words.length) {
+        if (/^[A-Za-z_]\\w*=/.test(words[i])) { i++; continue; }
+        const name = path.basename(words[i++]);
+        if (!["env", "sudo", "command", "exec", "nohup"].includes(name)) return { name, args: words.slice(i) };
+        while (words[i]?.startsWith("-")) {
+          const option = words[i++];
+          if (option === "--") break;
+          if (name === "env" && ["-u", "--unset", "-C", "--chdir"].includes(option)
+            || name === "sudo" && /^(?:-[ughpCDrtT]|--(?:user|group|host|prompt|close-from|chdir|role|type|command-timeout))$/.test(option)
+            || name === "exec" && option === "-a") i++;
+        }
+      }
+      return { name: "", args: [] };
+    };
+    const commands = command.split(/[;|&\\n]/).map(part => executable(wordsOf(part)));
+    const mutates = commands.some(({ name, args }) =>
+      /^(?:mkdir|touch|cp|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)$/i.test(name)
+      || (name === "sed" && args.some(arg => arg.startsWith("-i")))
+      || (/^(?:node|python[0-9.]*|perl|ruby)$/i.test(name) && args.some(arg => /^-[ec]/.test(arg)))
+      || /^(?:writeFile|write_text|write_bytes|appendFile)\\(/.test(name));
+    const copy = commands.length === 1 && commands[0].name === "cp" && !/[<>]/.test(command);
     if (copy) {
       const operands = [];
       let directory, literal = false, exact = false, recursive = false;
-      const words = wordsOf(copy[1]);
+      const words = commands[0].args;
       for (let i = 0; i < words.length; i++) {
         const word = words[i];
         if (literal || !word.startsWith("-") || word === "-") operands.push(word);

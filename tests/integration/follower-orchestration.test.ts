@@ -350,7 +350,15 @@ describe("production follower orchestration", () => {
     expect(read(pending)).toBe(foreign);
     expect(existsSync(join(follower.folder, "local", "skills", "local-proof", "SKILL.md"))).toBe(false);
 
-    expect((await applyReviewed((await follower.plan()).planDigest)).outcome).toMatchObject({ outcome: "Converged" });
+    const reviewed = await follower.plan();
+    expect(reviewed.plan.actions).toContainEqual(expect.objectContaining({
+      kind: "mirror-directory",
+      detail: expect.objectContaining({
+        target: join(follower.home, ".claude", "skills"), adds: expect.arrayContaining(["local-proof/SKILL.md"]),
+      }),
+    }));
+    expect(read(pending)).toBe(foreign);
+    expect((await applyReviewed(reviewed.planDigest)).outcome).toMatchObject({ outcome: "Converged" });
     expect(existsSync(projectedPlugin)).toBe(false);
     expect(read(join(follower.folder, "plugins", "native-proof", "plugin.jsonc"))).toBe(manifest);
     expect(read(join(follower.folder, "canonfig.jsonc"))).toBe(mirroredConfig);

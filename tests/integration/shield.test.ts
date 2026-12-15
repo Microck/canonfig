@@ -106,6 +106,25 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
   });
 
+  it("reviews the cross-harness writes of a pending Shield skill before applying them", async () => {
+    const f = fixture();
+    const native = join(f.home, ".claude", "skills", "sample", "SKILL.md");
+    const shared = join(f.home, ".agents", "skills");
+    write(native, skill);
+    const preview = await f.sync("plan");
+    expect(preview.plan?.actions).toContainEqual(expect.objectContaining({
+      kind: "mirror-directory", detail: expect.objectContaining({ target: shared, adds: expect.arrayContaining(["sample/SKILL.md"]) }),
+    }));
+    expect(existsSync(join(shared, "sample", "SKILL.md"))).toBe(false);
+    expect(readFileSync(native, "utf8")).toBe(skill);
+    const applied = await Effect.runPromise(synchronizeLocal(join(f.folder, "state.sqlite"), "apply", {
+      environment: f.context.environment, expectedPlanDigest: preview.planDigest,
+    }).pipe(Effect.provide(f.layer)));
+    expect(applied.planDigest).toBe(preview.planDigest);
+    expect(readFileSync(join(shared, "sample", "SKILL.md"), "utf8")).toBe(skill);
+    expect(readFileSync(native, "utf8")).toBe(skill);
+  });
+
   it("treats a changed Hermes skill directory as managed drift", async () => {
     const f = fixture();
     write(join(f.home, "bin", "hermes"), "#!/bin/sh\nexit 0\n");
@@ -382,6 +401,10 @@ describe("Shield admission and projection", () => {
     expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept-not", "SKILL.md"), content: skill }).status).toBe(2);
     expect(execute("Bash", { command: `rm -rf ${join(f.home, ".claude", "skills")}` }).status).toBe(2);
     expect(execute("Bash", { command: "npx skills add public/repo" }).status).toBe(2);
+    expect(execute("Bash", { command: "env -u NODE_OPTIONS cp /tmp/new.md ~/.claude/CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "sudo -u alice env --unset=LANG command -- rm ~/.claude/CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "env -i /usr/bin/cp ~/.claude/CLAUDE.md /tmp/copy" }).status).toBe(0);
+    expect(execute("Bash", { command: "env -u LANG grep -n install ~/.claude/CLAUDE.md" }).status).toBe(0);
     expect(execute("Bash", { command: "grep -n install ~/.claude/CLAUDE.md" }).status).toBe(0);
     expect(execute("Bash", { command: "cat ~/.claude/skills/scripts/install.sh" }).status).toBe(0);
     expect(execute("Bash", { command: "cp -r /backup/.claude " + f.home }).status).toBe(2);

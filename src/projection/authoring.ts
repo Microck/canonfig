@@ -122,12 +122,15 @@ const scopedFiles = (target: AuthoringTarget, files: ReadonlyMap<string, FolderF
     .map(([path, file]) => [target.scope === "local" ? path.slice(6) : path, file]),
 );
 
-export const readAuthoringItems = Effect.fn("Authoring.readItems")(function*(target: AuthoringTarget) {
+export const readAuthoringSnapshot = Effect.fn("Authoring.readSnapshot")(function*(target: AuthoringTarget) {
   const { files } = yield* readFiles(target.folder);
   const scoped = scopedFiles(target, files);
   const paths = new Set([...scoped.keys()].map((path) => /^(skills|plugins)\//u.test(path) ? path.split("/").slice(0, 2).join("/") : path));
-  return [...paths].sort().map((path) => itemFrom(path, scoped));
+  return { files, items: [...paths].sort().map((path) => itemFrom(path, scoped)) };
 });
+
+export const readAuthoringItems = (target: AuthoringTarget) =>
+  readAuthoringSnapshot(target).pipe(Effect.map(snapshot => snapshot.items));
 
 export const readAuthoringItem = Effect.fn("Authoring.readItem")(function*(target: AuthoringTarget, path: string) {
   if (!itemPath(path, target.scope)) return yield* Effect.fail(invalid(path, "Not an editable folder item."));
@@ -135,7 +138,7 @@ export const readAuthoringItem = Effect.fn("Authoring.readItem")(function*(targe
   return itemFrom(path, scopedFiles(target, files));
 });
 
-const prepareChanges = (target: AuthoringTarget, files: Map<string, FolderFile>, changes: ReadonlyArray<AuthoringChange>) => {
+const prepareChanges = (target: AuthoringTarget, files: ReadonlyMap<string, FolderFile>, changes: ReadonlyArray<AuthoringChange>) => {
   const scoped = scopedFiles(target, files);
   const candidate = new Map(files);
   const changed = new Set<string>();
@@ -175,6 +178,16 @@ const prepareChanges = (target: AuthoringTarget, files: Map<string, FolderFile>,
   }
   return candidate;
 };
+
+/** Preview the same authoring changes against the incoming mirror and the machine's local files. */
+export const previewAuthoringItems = (target: AuthoringTarget, files: ReadonlyMap<string, FolderFile>, changes: ReadonlyArray<AuthoringChange>, mirror?: ReadonlyMap<string, FolderFile>) =>
+  Effect.tryPromise({
+    try: async () => {
+      const current = mirror ? new Map([...mirror, ...[...files].filter(([path]) => path.startsWith("local/"))]) : files;
+      return loadCanonicalFiles(target.folder, prepareChanges(target, current, changes));
+    },
+    catch: (error) => error instanceof AuthoringConflict || error instanceof AuthoringInvalid ? error : invalid(target.folder, String(error)),
+  });
 
 /** Caller holds the run lock. Validate all candidates before the first atomic file write. */
 export const writeAuthoringItemsLocked = Effect.fn("Authoring.writeItemsLocked")(function*(target: AuthoringTarget, changes: ReadonlyArray<AuthoringChange>) {

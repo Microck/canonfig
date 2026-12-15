@@ -6,8 +6,8 @@ import type { AppliedResourceRecord } from "../domain/synchronization.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { asJson, canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
-import { readAuthoringItems, writeAuthoringItemsLocked, type AuthoringChange, type AuthoringTarget } from "./authoring.ts";
-import { CanonicalFolderError, type LoadedFolder } from "./folder.ts";
+import { previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked, type AuthoringChange, type AuthoringTarget } from "./authoring.ts";
+import { CanonicalFolderError, type FolderFile, type LoadedFolder } from "./folder.ts";
 import type { RootContext } from "./harness.ts";
 import { scanImports, readImportContent, type ImportCandidate } from "./import.ts";
 import { NativePluginManifest, nativePluginDigest } from "./native-plugin.ts";
@@ -33,6 +33,7 @@ interface ShieldInput {
   readonly target: AuthoringTarget;
   readonly context: RootContext;
   readonly loaded: LoadedFolder;
+  readonly mirror?: ReadonlyMap<string, FolderFile>;
   readonly applied: ReadonlyArray<AppliedResourceRecord>;
   /** Installer staging homes are also admitted through this same reader. */
   readonly installer?: boolean;
@@ -44,6 +45,8 @@ interface ShieldInput {
 
 const emptyAdmission = (warnings: string[] = []) => ({
   digest: undefined,
+  preview: undefined,
+  removed: [],
   apply: Effect.succeed({ imported: [], digests: [], warnings }),
 });
 
@@ -77,7 +80,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     warnings.push(`${candidate.path}: left in place for manual import. ${candidate.notes.join(" ")}`);
   }
   if (input.projection === "inspect" || (candidates.length === 0 && native.installs.length === 0)) return emptyAdmission(warnings);
-  const items = yield* readAuthoringItems(target);
+  const { items, files: currentFiles } = yield* readAuthoringSnapshot(target);
   const changes = new Map<string, AuthoringChange>();
   const sources: Array<ImportCandidate> = [];
   const plugins: Array<{ install: typeof native.installs[number]; digest: string; target: string }> = [];
@@ -144,6 +147,13 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   if (!sources.length && !plugins.length) return emptyAdmission(warnings);
   const pending = [...sources.map(({ path, target, digest }) => ({ path, target, digest })), ...plugins.map(({ install, target, digest }) => ({ path: install.path, target, digest }))];
   const digest = sha256Hex(canonicalJson(asJson(pending)));
+  const preview = input.projection && changes.size > 0
+    ? yield* previewAuthoringItems(target, currentFiles, [...changes.values()], input.mirror)
+    : undefined;
+  const removed = [
+    ...sources.filter(source => source.category !== "mcp").map(source => source.path),
+    ...plugins.map(plugin => plugin.install.path),
+  ];
   // A reviewed sync checks the digest before running any authoring or native cleanup.
   const apply = Effect.gen(function*() {
     if (changes.size > 0) yield* writeAuthoringItemsLocked(target, [...changes.values()]);
@@ -217,7 +227,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       warnings,
     };
   });
-  return { digest, apply };
+  return { digest, preview, removed, apply };
 });
 
 export const ingestShield = (input: ShieldInput) => prepareShield(input).pipe(Effect.flatMap(admission => admission.apply));
