@@ -8,7 +8,9 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 - Backups stage Canonical Folder files one at a time and check each file up to 256 MiB for credentials.
 
-- You can schedule portable backups to a local folder, Git or rclone, verify each copy and rehearse a restore. Save a paused policy with `backup configure --paused` to recover from a read-only destination. Export and import now use archive version 2. Create a fresh export on the original machine before upgrading a recovery machine.
+- You can schedule portable backups to a local folder, Git or rclone, verify each copy and rehearse a restore. Save a paused policy with `backup configure --paused` to recover from a read-only destination.
+
+- Export and import now use archive version 2. If you only have a version 1 archive, import it with Canonfig 8.1.0 in an empty account, then update Canonfig there and export again.
 
 ### Shared secrets
 
