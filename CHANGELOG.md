@@ -10,6 +10,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Shield keeps native agents in place if permissions change during import, and lets you search documentation for installer commands.
 - Shield checks possible write targets after conditional directory changes, variable assignments and subshells. Reading a protected file stays allowed when another command writes elsewhere.
 - Shield checks installer commands in shell conditionals and scripts passed to `sh -c`.
+- Shield lets you move unrelated files into your home directory while protecting managed files at both ends of a move.
 - Kilo plugins can use default or named exports.
 
 - A sync plan shows the harness writes from pending Shield imports and leaves native installs in place if the plan changes before approval.

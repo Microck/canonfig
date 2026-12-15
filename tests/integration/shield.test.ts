@@ -479,6 +479,12 @@ describe("Shield admission and projection", () => {
     expect(execute("Bash", { command: "cp -r /backup/.claude " + f.home }).status).toBe(2);
     expect(execute("Bash", { command: "cp -a /backup/.claude " + f.home }).status).toBe(2);
     expect(execute("Bash", { command: "cp -r /backup/unrelated " + f.home }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "mv /tmp/report.txt ~" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "mv -t ~ /tmp/report.txt '/tmp/file with spaces'" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "mv /tmp/.claude ~" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "mv -t ~/.claude /tmp/report.txt /tmp/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "mv ~/.claude /tmp/archive" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "mv -T /tmp/replacement ~/.claude" }).status).toBe(2);
     symlinkSync(join(f.home, ".claude"), join(f.home, "with spaces"), "dir");
     expect(execute("Bash", { command: 'rm -rf "with spaces/skills"' }).status).toBe(2);
     expect(execute("Bash", { command: "mv 'with spaces/skills' /tmp/archive" }).status).toBe(2);

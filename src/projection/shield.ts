@@ -203,13 +203,14 @@ if (shellTool) {
       }
     }
     const mutates = (name, args) =>
-      /^(?:mkdir|touch|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)$/i.test(name)
+      /^(?:mkdir|touch|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)$/i.test(name)
       || (name === "sed" && args.some(arg => arg.startsWith("-i") || /^--in-place(?:=|$)/.test(arg)))
       || (/^(?:node|python[0-9.]*|perl|ruby)$/i.test(name) && args.some(arg => /^-[ec]/.test(arg)))
       || /^(?:writeFile|write_text|write_bytes|appendFile)$/.test(name);
-    const checkCopy = (words) => {
+    const checkTransfer = (name, words) => {
       const operands = [];
-      let directory, literal = false, exact = false, recursive = false;
+      const moving = name === "mv";
+      let directory, literal = false, exact = false, recursive = moving;
       for (let i = 0; i < words.length; i++) {
         const word = words[i];
         if (literal || !word.startsWith("-") || word === "-") operands.push(word);
@@ -233,19 +234,20 @@ if (shellTool) {
         }
       }
       const destination = directory ?? operands.pop();
-      if (destination) {
-        const intoDirectory = !exact && (directory || fs.statSync(resolve(destination), { throwIfNoEntry: false })?.isDirectory());
-        blocked ??= match(destination, recursive && !intoDirectory);
-        if (intoDirectory) {
-          for (const source of operands) blocked ??= match(path.join(resolve(destination), path.basename(source)), recursive);
-        }
+      if (!destination) return;
+      // A move removes each source tree. An existing destination directory only receives its named children.
+      const intoDirectory = !exact && (directory || fs.statSync(resolve(destination), { throwIfNoEntry: false })?.isDirectory());
+      if (!intoDirectory) blocked ??= match(destination, recursive);
+      for (const source of operands) {
+        if (moving) blocked ??= match(source, true);
+        if (intoDirectory) blocked ??= match(path.join(resolve(destination), path.basename(source)), recursive);
       }
     };
     for (const { name, args, directory } of commands) {
       cwd = directory;
-      if (name === "cp") checkCopy(args);
+      if (name === "cp" || name === "mv") checkTransfer(name, args);
       else if (mutates(name, args)) {
-        const destructive = /^(?:rm|mv|Remove-Item)$/i.test(name);
+        const destructive = /^(?:rm|Remove-Item)$/i.test(name);
         for (const token of args) {
           if (!token || (token.startsWith("-") && !token.includes("="))) continue;
           blocked ??= match(token.replace(/^(?:--?)?[A-Za-z_][A-Za-z0-9_-]*=/, ""), destructive);
