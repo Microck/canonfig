@@ -155,7 +155,7 @@ function Machines() {
 /** What Canonfig does and does not do, verified against v8.0.0. */
 function Surface() {
   const does = [
-    'Projects ~/.canonfig/ into 16 harnesses on one machine or many',
+    'Projects ~/.canonfig/ into 17 harnesses on one machine or many',
     'Applies local edits automatically with canonfig watch',
     'Ships a local browser workspace and machine map via canonfig ui',
     'Signs and versions every revision, then verifies files after writing',
@@ -231,7 +231,7 @@ const FAQ_ITEMS: ReadonlyArray<FaqItem> = [
     question: 'How is this different from a dotfiles repo with stow, chezmoi, or git?',
     answer: (
       <>
-        Dotfiles tools copy identical files into fixed paths. AI harnesses disagree on file locations, formats (TOML, JSON, JSONC, YAML, Markdown, TypeScript plugins), hook event names, and shared state files that mix user logins with MCP settings. Canonfig translates one canonical folder into all 16 native formats, verifies every written surface, isolates machine-local overrides in <code>~/.canonfig/local/</code>, and handles Linux, macOS, and Windows path differences.
+        Dotfiles tools copy identical files into fixed paths. AI harnesses disagree on file locations, formats (TOML, JSON, JSONC, YAML, Markdown, TypeScript plugins), hook event names, and shared state files that mix user logins with MCP settings. Canonfig translates one canonical folder into all 17 native formats, verifies every written surface, isolates machine-local overrides in <code>~/.canonfig/local/</code>, and handles Linux, macOS, and Windows path differences.
       </>
     ),
   },

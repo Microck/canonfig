@@ -240,6 +240,7 @@ describe("hook mapping", () => {
     ["devin", ["before_agent", "after_agent", "before_compact", "subagent_start", "subagent_stop"]],
     ["antigravity", ["session_end", "before_compact", "after_compact", "subagent_start", "subagent_stop"]],
     ["amp", ["session_end", "before_compact", "after_compact", "subagent_start", "subagent_stop"]],
+    ["zcode", ["session_end", "before_agent", "after_agent", "before_compact", "after_compact", "subagent_start", "subagent_stop"]],
   ] satisfies ReadonlyArray<readonly [TargetId, ReadonlyArray<HookEvent>]>)("projects every supported hook event for %s", (harness, expectedUnsupported) => {
     const allHooks: Array<Hook> = HOOK_EVENTS.map((event) => ({
       ...guard,
@@ -315,6 +316,27 @@ describe("MCP mapping", () => {
     expect(configValue(project("grok-build", input), "config", "mcp_servers")).toMatchObject({
       local: { env: { API_KEY: "${API_KEY}" }, startup_timeout_sec: 15, tool_timeout_sec: 15 },
     });
+    const zcode = project("zcode", input);
+    const zcodeServers = configValue(zcode, "config", "mcp.servers");
+    expect(zcodeServers).toEqual({
+      docs: { type: "stdio", command: expect.any(String), args: [expect.any(String), "mcp", "run", "docs"], timeoutMs: 10_000 },
+      local: { type: "stdio", command: expect.any(String), args: [expect.any(String), "mcp", "run", "local"], timeoutMs: 15_000 },
+    });
+    expect(JSON.stringify(zcodeServers)).not.toContain("${");
+    expect(codes(zcode)).toContain("MCP_OPTION_UNSUPPORTED");
+
+    const literalOnly = project("zcode", model({
+      mcp: [
+        ["plain-http", { transport: "streamable-http", url: "https://example.invalid/mcp", headers: { "X-Static": "safe-value" }, timeoutMs: 8_000 }],
+        ["plain-stdio", { transport: "stdio", command: "fixture-tool", args: ["serve"], env: { PLAIN_SETTING: "safe-value" }, timeoutMs: 12_000 }],
+        ["docs", { transport: "stdio", command: "node", args: ["server.mjs", "mcp", "run", "docs"], cwd: "/srv/mcp", env: { MODE: "literal" } }],
+      ],
+    }));
+    expect(configValue(literalOnly, "config", "mcp.servers")).toEqual({
+      "plain-http": { type: "http", url: "https://example.invalid/mcp", headers: { "X-Static": "safe-value" }, timeoutMs: 8_000 },
+      "plain-stdio": { type: "stdio", command: "fixture-tool", args: ["serve"], env: { PLAIN_SETTING: "safe-value" }, timeoutMs: 12_000 },
+      docs: { type: "stdio", command: "node", args: ["server.mjs", "mcp", "run", "docs"], cwd: "/srv/mcp", env: { MODE: "literal" } },
+    });
   });
 
   it("reports Codex environment renames and SSE servers Pi cannot load", () => {
@@ -327,6 +349,59 @@ describe("MCP mapping", () => {
     const pi = project("pi", model({ mcp: [["legacy", sse]] }));
     expect(codes(pi)).toContain("MCP_TRANSPORT_UNSUPPORTED");
     expect(pi.contents.filter((entry) => entry.surface === "mcp")).toEqual([]);
+  });
+
+  it("keeps ZCode subagent allowlists closed, warns on coarse MCP, and serializes flat frontmatter cleanly", () => {
+    const fileText = (projection: HarnessProjection, surface: string, filePath: string): string => {
+      const directory = projection.contents.find((entry) => entry.kind === "directory" && entry.surface === surface);
+      if (!directory || directory.kind !== "directory") throw new Error(`Missing directory surface ${surface}`);
+      const file = directory.files.find((item) => item.path === filePath);
+      if (!file) throw new Error(`Missing file ${filePath}`);
+      return file.content instanceof Uint8Array ? new TextDecoder().decode(file.content) : file.content;
+    };
+
+    const withServers = project("zcode", model({
+      mcp: [["docs", { transport: "stdio", command: "node", args: ["docs.mjs"], env: {} }]],
+      agents: [
+        { id: "mcp-only", description: "Query MCP only.\nReport #1: findings", model: "inherit", tools: ["mcp"], writable: false, content: "Use MCP." },
+        { id: "read-and-mcp", description: 'Run "check"', model: "inherit", tools: ["read", "mcp"], writable: false, content: "Read then query." },
+        { id: "closed", description: "No tools", model: "inherit", tools: [], writable: false, content: "Answer from prompt only." },
+      ],
+      commands: [
+        { id: "ship", description: 'Ship "check".\nCheck notes.', argumentHint: '"[version]"\nC:\\dir', content: "Ship it." },
+      ],
+    }));
+
+    expect(codes(withServers)).toContain("AGENT_OPTION_UNSUPPORTED");
+
+    const mcpOnlyRaw = fileText(withServers, "agents", "mcp-only.md");
+    expect(mcpOnlyRaw).not.toMatch(/^description:\s*[|>]/mu);
+    const mcpOnly = parseMarkdownDocument(mcpOnlyRaw);
+    expect(mcpOnly.data).toEqual({
+      name: "mcp-only",
+      description: "Query MCP only.\nReport #1: findings",
+      tools: ["RespondToCoordinator"],
+      disallowedTools: ["Edit", "Write", "ApplyPatch"],
+    });
+
+    const readAndMcpRaw = fileText(withServers, "agents", "read-and-mcp.md");
+    expect(readAndMcpRaw).toContain('description: Run "check"');
+    const readAndMcp = parseMarkdownDocument(readAndMcpRaw);
+    expect(readAndMcp.data.tools).toEqual(["Read"]);
+    expect(readAndMcp.data.mcpServers).toBeUndefined();
+
+    const closed = parseMarkdownDocument(fileText(withServers, "agents", "closed.md"));
+    expect(closed.data.tools).toEqual(["RespondToCoordinator"]);
+    expect(closed.data.mcpServers).toBeUndefined();
+
+    const shipRaw = fileText(withServers, "commands", "ship.md");
+    expect(shipRaw).not.toMatch(/^(?:description|argument-hint):\s*[|>]/mu);
+    expect(shipRaw).toContain('description: Ship "check". Check notes.');
+    expect(shipRaw).toContain(`argument-hint: '"[version]" C:\\dir'`);
+    expect(parseMarkdownDocument(shipRaw).data).toEqual({
+      description: 'Ship "check". Check notes.',
+      "argument-hint": '"[version]" C:\\dir',
+    });
   });
 });
 
@@ -394,6 +469,7 @@ describe("generated hook runtime", () => {
     ["devin", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
     ["kimi", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
     ["qwen", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
+    ["zcode", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
     ["antigravity", { lastUserInput: "Draft release notes.", invocationNum: 0 }, { injectSteps: [{ systemMessage: { systemMessage: "Draft release notes." } }] }],
     ["hermes", { extra: { user_message: "Draft release notes." } }, { context: "Draft release notes." }],
     ["kilo", { prompt: "Draft release notes." }, { additionalContext: "Draft release notes." }],

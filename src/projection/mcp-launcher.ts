@@ -103,6 +103,10 @@ export const usesSharedSecret = (server: McpServer): boolean =>
   Object.values(server.transport === "stdio" ? server.env : server.headers)
     .some((value) => !Predicate.isString(value) && "fromSecret" in value);
 
+export const usesEnvReference = (server: McpServer): boolean =>
+  Object.values(server.transport === "stdio" ? server.env : server.headers)
+    .some((value) => !Predicate.isString(value) && "fromEnv" in value);
+
 /** All adapters receive the same PATH-independent installed launcher. */
 export const projectedMcpServer = (
   name: string, server: McpServer, platform: NodeJS.Platform = process.platform,
@@ -119,7 +123,7 @@ export const projectWindowsNpmCommand = (name: string, server: McpServer, path: 
   return invocation === server ? server : { ...server, ...invocation };
 };
 
-function mcpRunLauncher(name: string, server: McpServer, platform: NodeJS.Platform): McpServer {
+export function mcpRunLauncher(name: string, server: McpServer, platform: NodeJS.Platform = process.platform): McpServer {
   const binding = scheduleCommand();
   // Filtered harness environments must retain the outside-folder credential
   // base variable (XDG_DATA_HOME on POSIX, LOCALAPPDATA on Windows) and source

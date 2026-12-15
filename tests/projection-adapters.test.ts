@@ -18,6 +18,7 @@ import { type CanonicalModel, TARGET_IDS, type TargetId } from "../src/projectio
 import { emptyModel } from "../src/projection/detect.ts";
 import { projectionLayoutMetadata } from "../src/projection/layout-metadata.ts";
 import { ampPluginSource } from "../src/projection/templates/runtime.ts";
+import { scheduleCommand } from "../src/schedule/schedule-command.ts";
 
 // Goldens and invariants for every harness adapter. Adapters are pure, so
 // these tests run them against a fixed model and fixed machine directories.
@@ -165,7 +166,7 @@ const overridden = posixContext({
   QWEN_HOME: `${HOME}/alt/qwen`,
 });
 
-const SHARED_SKILLS: ReadonlyArray<TargetId> = ["codex", "amp", "cursor", "devin", "grok-build", "kimi", "kilo", "qwen"];
+const SHARED_SKILLS: ReadonlyArray<TargetId> = ["codex", "amp", "cursor", "devin", "grok-build", "kimi", "kilo", "qwen", "zcode"];
 const SURFACE_ID = /^[A-Za-z0-9._-]+$/u;
 
 interface AdapterRun {
@@ -203,7 +204,13 @@ function golden(harness: TargetId): string {
       }
     }
     if (entry.kind === "config") {
-      for (const key of entry.keys) lines.push(`  ${key.path} = ${indent(JSON.stringify(key.value, null, 2), "  ").trimStart()}`);
+      const binding = scheduleCommand();
+      for (const key of entry.keys) {
+        const serialized = JSON.stringify(key.value, null, 2)
+          .replaceAll(JSON.stringify(binding.executable), '"<node>"')
+          .replaceAll(JSON.stringify(binding.arguments[0]!), '"<canonfig>"');
+        lines.push(`  ${key.path} = ${indent(serialized, "  ").trimStart()}`);
+      }
     }
   }
   for (const diagnostic of projection.diagnostics) lines.push(`! ${diagnostic.level} ${diagnostic.code}: ${diagnostic.message}`);
@@ -307,6 +314,7 @@ describe("adapter invariants", () => {
         "opencode": "~/alt/xdg/opencode",
         "pi": "~/alt/pi",
         "qwen": "~/alt/qwen",
+        "zcode": "~/.zcode",
       }
     `);
     const target = (harness: TargetId, id: string) =>
@@ -1982,6 +1990,100 @@ describe("adapter goldens", () => {
           }
         ]
       }
+    "
+  `));
+  it("zcode", () => expect(golden("zcode")).toMatchInlineSnapshot(`
+    "
+    root ~/.zcode (shared skills)
+    file instructions ~/.zcode/AGENTS.md
+    directory agents ~/.zcode/agents
+    directory commands ~/.zcode/commands
+    config config ~/.zcode/cli/config.json json [mcp.servers, hooks.enabled, hooks.events] settings reserved []
+    never ~/.zcode/v2, ~/.zcode/logs, ~/.zcode/runtime, ~/.zcode/server, ~/.zcode/sessions, ~/.zcode/credentials, ~/.zcode/cli/db, ~/.zcode/cli/plugins, ~/.zcode/cli/browser-state.json
+    == file instructions
+      # Instructions
+
+      Run the tests before you finish.
+
+      ## Canonfig rules
+
+      Read a rule file before doing work it covers:
+
+      - \`/home/user/.canonfig/rules/source.md\` (applies to \`src/**\`): Source rules
+      - \`/home/user/.canonfig/rules/style.md\` (always applies)
+    == directory agents
+      -- reviewer.md
+        ---
+        name: reviewer
+        description: Review changes
+        tools:
+          - Read
+          - Grep
+          - Glob
+        disallowedTools:
+          - Edit
+          - Write
+          - ApplyPatch
+        ---
+        Return severity-ranked findings.
+    == directory commands
+      -- release-check.md
+        ---
+        description: Check release readiness
+        argument-hint: "[scope]"
+        ---
+        Inspect the current release.
+    == config config
+      mcp.servers = {
+        "docs": {
+          "type": "stdio",
+          "command": "<node>",
+          "args": [
+            "<canonfig>",
+            "mcp",
+            "run",
+            "docs"
+          ]
+        },
+        "local": {
+          "type": "stdio",
+          "command": "<node>",
+          "args": [
+            "<canonfig>",
+            "mcp",
+            "run",
+            "local"
+          ]
+        }
+      }
+      hooks.enabled = true
+      hooks.events = {
+        "PreToolUse": [
+          {
+            "matcher": ".*",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "node \\"/home/user/.canonfig/.runtime/hook-runner.mjs\\" --hook guard-shell --target zcode --event before_tool",
+                "timeoutMs": 5000
+              }
+            ]
+          }
+        ],
+        "SessionStart": [
+          {
+            "matcher": ".*",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "node \\"/home/user/.canonfig/.runtime/hook-runner.mjs\\" --hook greet --target zcode --event session_start",
+                "timeoutMs": 2000
+              }
+            ]
+          }
+        ]
+      }
+    ! warning AGENT_OPTION_UNSUPPORTED: ZCode subagent tool allowlists match concrete mcp__<server>__<tool> names rather than wildcards, so the coarse mcp capability for agent reviewer was omitted to avoid inheriting every parent tool.
     "
   `));
 });

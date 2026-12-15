@@ -14,9 +14,8 @@ Canonfig is a one-way configuration synchronizer for AI agent harnesses across L
 
 ## Adding a harness
 
-- Whenever you add a Target Harness adapter, add matching compatibility coverage in `tools/compatibility/` (`monitor.ts`, `probe.ts`, `reader.ts`, `repair.ts`, `surfaces.ts`, `sync.ts`) in the same PR.
-- Add release and documentation/source monitoring, plus an isolated Docker native or behavioral reader covering every declared surface that can be verified offline (paths, instructions, rules, skills, agents, commands, hooks, MCP, settings, preservation).
-- If the harness publishes versioned Linux releases, register it as a two-version target with a known-good independent control in `probe.ts` and `repair.ts`, and add its adapter filename to `.github/workflows/compatibility-patch.yml`. If it only exposes a latest binary, register it as a single-version live target. Document any remaining unverifiable surfaces in [docs/harness-compatibility.md](docs/harness-compatibility.md).
+- Read [docs/adding-a-harness.md](docs/adding-a-harness.md) before adding a Target Harness. It covers every required file across the adapter and runtime (`src/projection/`, `nativeMcpKeys`, hook runner), GUI/website metadata and logos, two-version vs single-version offline Docker compatibility coverage (`tools/compatibility/` and `.github/workflows/compatibility-patch.yml`), tests, docs, and changelog in one PR.
+- Document any remaining unverifiable compatibility surfaces in [docs/harness-compatibility.md](docs/harness-compatibility.md).
 
 ## Verification
 

@@ -256,6 +256,14 @@ describe.skipIf(process.platform === "win32")("MCP server check", () => {
       `args = [${JSON.stringify(script)}]`,
       "env = { FIXTURE_TOOLS = \"${FIXTURE_LIST}\" }",
     ].join("\n"));
+    mkdirSync(join(home, ".zcode", "cli"), { recursive: true });
+    writeFileSync(join(home, ".zcode", "cli", "config.json"), JSON.stringify({
+      mcp: {
+        servers: {
+          literal: { type: "stdio", command: process.execPath, args: [script], env: { FIXTURE_TOOLS: "${FIXTURE_LIST}" } },
+        },
+      },
+    }));
     writeFileSync(join(home, ".claude.json"), JSON.stringify({
       mcpServers: {
         literal: { command: process.execPath, args: [script], env: { FIXTURE_TOOLS: "${FIXTURE_LIST}" } },
@@ -263,13 +271,13 @@ describe.skipIf(process.platform === "win32")("MCP server check", () => {
       },
     }));
 
-    const results = await checkMcpEntries(await read(context, ["codex", "claude-code"], { FIXTURE_LIST: "a,b,c", FIXTURE_ARG: "argument-secret-value" }), 10_000);
+    const results = await checkMcpEntries(await read(context, ["codex", "zcode", "claude-code"], { FIXTURE_LIST: "a,b,c", FIXTURE_ARG: "argument-secret-value" }), 10_000);
     // A credential substituted into the arguments is redacted from what the server prints back.
     const argument = results.find((result) => result.name === "argument");
     expect(argument?.detail).toContain("exited with code 3");
     expect(argument?.detail).not.toContain("argument-secret-value");
 
-    expect(results.map(({ harnesses, tools }) => [harnesses, tools])).toEqual(expect.arrayContaining([[["codex"], 1], [["claude-code"], 3]]));
+    expect(results.map(({ harnesses, tools }) => [harnesses, tools])).toEqual(expect.arrayContaining([[["codex", "zcode"], 1], [["claude-code"], 3]]));
   });
 
   it("stops every server it started when the run is cancelled", async () => {

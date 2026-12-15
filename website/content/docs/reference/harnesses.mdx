@@ -3,7 +3,7 @@ title: Harness reference
 description: Look up each Target Harness Canonfig projects into, with its id, root, the files and keys Canonfig owns there, the files it never touches, and what the harness cannot receive.
 ---
 
-Canonfig projects the Canonical Folder into 16 Target Harnesses. For each one
+Canonfig projects the Canonical Folder into 17 Target Harnesses. For each one
 it owns a fixed list of surfaces: whole files, whole directories, or single
 keys in a file the harness shares with its own state. It writes nothing else in
 the harness, never reads the never-touched paths, and never copies them into a
@@ -33,6 +33,7 @@ home directory (`%USERPROFILE%` on Windows).
 | `kilo` | Kilo Code CLI | `kilo` | `$KILO_CONFIG_DIR`, else `$XDG_CONFIG_HOME/kilo`, else `~/.config/kilo` |
 | `hermes` | Hermes Agent | `hermes` | `$HERMES_HOME`, else `~/.hermes` |
 | `qwen` | Qwen Code | `qwen` | `$QWEN_HOME`, else `~/.qwen` |
+| `zcode` | ZCode | `zcode` | `~/.zcode` |
 
 A harness is installed when one of its executables resolves through
 Canonfig's install directories, `~/.local/bin`, then `PATH`. Canonfig does not
@@ -215,6 +216,13 @@ only `AGENTS.md` and files under `config/` and `antigravity-cli/`.
 - **Never touches:** `oauth_creds.json`, `mcp-oauth-tokens.json`, `google_accounts.json`, `.env`, `installation_id`, `projects/`, `tmp/`, `memory.md`, `file-history/`, `ide/`.
 - **Not projected:** nothing.
 
+### `zcode`
+
+- **Owns:** `AGENTS.md` (with rules linked from it), `agents/`, `commands/`; skills in `~/.agents/skills/`.
+- **Keys:** `cli/config.json`: `mcp.servers`, `hooks.enabled`, `hooks.events`, declared settings.
+- **Never touches:** `v2/` (holds `provider_config.json`), `cli/db/`, `cli/plugins/`, `cli/browser-state.json`, `logs/`, `runtime/`, `server/`, `sessions/`, `credentials/`.
+- **Not projected:** nothing.
+
 The `$XDG_DATA_HOME`, `$XDG_STATE_HOME`, and `$XDG_CACHE_HOME` variables
 replace `~/.local/share`, `~/.local/state`, and `~/.cache` above when they are
 set.
@@ -242,6 +250,7 @@ overlap a key Canonfig writes from the folder or a reserved key.
 | `kilo` | `kilo.jsonc` | `provider` |
 | `hermes` | none | |
 | `qwen` | `settings.json` | |
+| `zcode` | `cli/config.json` | |
 
 Permission keys, such as `permissions` in Claude Code's `settings.json`, are
 yours to declare: Canonfig owns them only when you name them under `settings`,
@@ -257,7 +266,7 @@ still projected without it, except where noted.
 | `codex` | `timeoutMs`; `sse` is written as streamable HTTP; an `env` reference whose variable name differs from the key is omitted |
 | `claude-code` | `timeoutMs`, `enabledTools`, `disabledTools` |
 | `amp` | `timeoutMs`, `enabledTools`, `disabledTools`, `sse` |
-| `oh-my-pi`, `factory-droid`, `grok-build` | `enabledTools`, `disabledTools` |
+| `oh-my-pi`, `factory-droid`, `grok-build`, `zcode` | `enabledTools`, `disabledTools` |
 | `pi` | `enabledTools`, `disabledTools`; `sse` servers are not projected |
 | `cursor`, `hermes` | `timeoutMs`, `enabledTools`, `disabledTools` |
 | `devin` | `timeoutMs`, `enabledTools`, `disabledTools`, `cwd` |

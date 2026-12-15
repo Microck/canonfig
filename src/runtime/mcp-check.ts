@@ -151,6 +151,7 @@ const startupTimeout = (harness: TargetId, entry: ConfigObject): number | undefi
   const budget = Predicate.isNumber(entry.startup_timeout_ms) ? entry.startup_timeout_ms
     : Predicate.isNumber(entry.startup_timeout_sec) ? entry.startup_timeout_sec * 1000
     : Predicate.isNumber(entry.startupTimeoutMs) ? entry.startupTimeoutMs
+    : Predicate.isNumber(entry.timeoutMs) ? entry.timeoutMs
     : Predicate.isNumber(entry.timeoutSeconds) ? entry.timeoutSeconds * 1000
     : !Predicate.isNumber(entry.timeout) ? undefined
     : harness === "pi" ? entry.timeout * 1000
@@ -196,8 +197,9 @@ const launchOf = (
   platform: RootContext["platform"],
 ): McpEntry["launch"] => {
   if (entry.enabled === false || entry.disabled === true) return { kind: "disabled" };
-  // Codex launches what its config says literally; the other harnesses expand references.
-  const resolve = (text: string) => harness === "codex" ? text : expand(text, environment);
+  // Codex and ZCode launch what their config says literally; the other harnesses expand references.
+  const expandsReferences = harness !== "codex" && harness !== "zcode";
+  const resolve = (text: string) => expandsReferences ? expand(text, environment) : text;
   const resolveTable = (table: Record<string, string>) =>
     Object.fromEntries(Object.entries(table).map(([key, value]) => [key, resolve(value)]));
   const url = [entry.url, entry.httpUrl, entry.serverUrl].find(Predicate.isString);
@@ -208,7 +210,7 @@ const launchOf = (
     if (parts?.[0] === undefined || parts[0].trim() === "" || args === undefined) {
       return { kind: "invalid", reason: "its command or arguments are not text" };
     }
-    const declared = resolveTable(stringTable(entry.env, harness === "codex" ? undefined : entry.environment));
+    const declared = resolveTable(stringTable(entry.env, expandsReferences ? entry.environment : undefined));
     const forwarded = (() => {
       if (entry.env_vars === undefined) return [];
       const decoded = Schema.decodeUnknownOption(CodexLocalEnvVars)(entry.env_vars);
@@ -231,7 +233,7 @@ const launchOf = (
       // Forwarded variables and values substituted into the command or arguments reach the server too.
       secrets: secretValues(
         variables.sensitive,
-        harness === "codex" ? [] : referencedValues([...parts, ...args], environment),
+        expandsReferences ? referencedValues([...parts, ...args], environment) : [],
       ),
       timeoutMilliseconds: startupTimeout(harness, entry),
     };
@@ -254,7 +256,7 @@ const launchOf = (
       // Qwen spells legacy SSE as a bare `url` and Streamable HTTP as `httpUrl`, with no type field.
       sse: entry.type === "sse" || entry.transport === "sse"
         || (harness === "qwen" && Predicate.isString(entry.url) && entry.httpUrl === undefined),
-      secrets: secretValues(Object.entries(headers), harness === "codex" ? [] : referencedValues([url], environment)),
+      secrets: secretValues(Object.entries(headers), expandsReferences ? referencedValues([url], environment) : []),
       timeoutMilliseconds: startupTimeout(harness, entry),
     };
   }

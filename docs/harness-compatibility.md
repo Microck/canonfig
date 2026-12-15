@@ -2,7 +2,7 @@
 
 A release or documentation change is a reason to check a harness. It does not prove that sync broke.
 
-The scheduled check follows each adapter's documentation links, compares two stable Linux releases for twelve harnesses, and runs single-version live CLI checks for the remaining four harnesses (Kimi Code CLI, Devin CLI, Cursor CLI and Antigravity CLI). Each CLI runs without external network access in a disposable home. The monitor also fingerprints configuration and discovery code in the Codex, Qwen, Pi, Oh My Pi, Hermes, OpenCode, Kilo and Kimi repositories. Source changes alone never trigger repairs.
+The scheduled check follows each adapter's documentation links, compares two stable releases for thirteen harnesses, and runs single-version live CLI checks for the remaining four harnesses (Kimi Code CLI, Devin CLI, Cursor CLI and Antigravity CLI). Each check runs without external network access in a disposable home. The monitor also fingerprints configuration and discovery code in the Codex, Qwen, Pi, Oh My Pi, Hermes, OpenCode, Kilo, Kimi and ZCode repositories. Source changes alone never trigger repairs.
 
 Only a working previous version and a reproducible rejection by the current version qualify for repair. The current CLI must also pass the same check with a known-good native fixture. An installation failure, timeout, or change to the inspection command needs investigation. A passing MCP check says nothing about other surfaces.
 
@@ -60,6 +60,7 @@ The Agent Skills reference validator reads projected skill metadata, including c
 | Devin CLI | Latest binary: `devin mcp list`, `devin rules list` and `devin skills list` for config paths, instructions, rules, skills, translated commands and MCP |
 | Cursor CLI | Latest binary: `cursor-agent mcp list` for global config path and MCP server discovery |
 | Antigravity CLI | Latest binary: `agy agents` for global agent directory and custom agent discovery |
+| ZCode | Two releases: default paths, instructions, translated rule link, shared skill discovery, subagent frontmatter, slash command discovery and load, `hooks.enabled` and `hooks.events`, `mcp.servers`, projected `ui.locale` and preserved `ui.theme` through ZCode's own config, context, command, skill and subagent modules |
 
 Single-version live targets (Kimi Code CLI, Devin CLI, Cursor CLI, Antigravity CLI) verify projected files against the latest binary and fail the monitor on rejection, but do not queue automated two-version Copilot repairs. A listed agent, hook or skill proves discovery only. Remaining unverifiable surfaces (such as OpenCode/Kilo external plugin execution offline, Qwen user agent injection, and cloud/auth-gated subcommands) stay explicitly marked `unverifiable`. The OpenCode and Kilo readers omit plugins during `debug config`.
 

@@ -19,6 +19,7 @@ export const controlled = {
   "factory-droid": ["paths", "hooks", "mcp", "settings"],
   hermes: ["paths", "mcp", "hooks", "preservation"],
   amp: ["paths", "mcp"],
+  zcode: ["paths", "instructions", "rules", "skills", "agents", "commands", "hooks", "mcp", "settings", "preservation"],
 };
 
 export const liveFeatures = {

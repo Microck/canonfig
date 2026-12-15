@@ -9,6 +9,7 @@ import { ContentDigest } from "../domain/brand.ts";
 import { openAnchoredDirectory } from "../machine/anchored-directory.ts";
 import { sameIdentity } from "../machine/regular-file.ts";
 import { archivePathProblem, caseCollision, type ArchiveFile, type ManifestFile } from "../projection/archive.ts";
+import { selectedCategories, type HarnessRoot } from "./backup-categories.ts";
 import type { BackupPolicy } from "./backup.types.ts";
 import { BackupIoError, hashBackupFile, runBackupTool } from "./backup-io.ts";
 
@@ -77,7 +78,7 @@ export const captureBackupFiles = async (input: {
    * Harness roots, plus state folders and files outside them. A missing one is skipped: a harness can be installed
    * with no configuration folder yet (OpenCode with only ~/.local/share/opencode), and that must not stop the backup.
    */
-  readonly roots: ReadonlyArray<{ readonly harness: string; readonly root: string }>;
+  readonly roots: ReadonlyArray<HarnessRoot>;
   /** Absolute paths the selected adapters declare as credentials (HarnessLayout.credentials). */
   readonly credentials: ReadonlyArray<string>;
   readonly signal: AbortSignal;
@@ -97,6 +98,7 @@ export const captureBackupFiles = async (input: {
     finally { await probe.close(); }
   };
   let skippedLinks = 0;
+  const missing = selectedCategories(input.policy);
   for (const root of input.roots) {
     // A root may be a folder or a single file such as ~/.claude.json; a missing one is skipped. The empty-capture
     // check below still refuses a selection that found no files at all.
@@ -108,7 +110,7 @@ export const captureBackupFiles = async (input: {
     const only = info.isFile() ? basename(root.root) : undefined;
     if (root.root === input.home || !below(input.home, root.root) || below(root.root, directory)
       || (input.policy.destination.kind === "local" && below(root.root, input.policy.destination.path))) {
-      throw new BackupIoError("BACKUP_INVALID", "A full harness root must be below HOME and cannot contain the backup destination or staging directory");
+      throw new BackupIoError("BACKUP_INVALID", "A harness backup path must be below HOME and cannot contain the backup destination or staging directory");
     }
     const walk = async (path: string, name?: string): Promise<void> => {
       input.signal.throwIfAborted();
@@ -135,7 +137,16 @@ export const captureBackupFiles = async (input: {
             continue;
           }
           if (!selected(archivePath)) continue;
-          if (!info.isFile()) throw new BackupIoError("BACKUP_INVALID", `Full harness capture found a socket, pipe or device at ${archivePath}. Add it to exclude, then back up again.`);
+          // Claude stores transcripts and memory alongside unrelated project files.
+          if (root.categories && root.harness === "claude-code" && basename(root.root) === "projects") {
+            const category = relative(root.root, absolute).split(sep)[1] === "memory" ? "memory"
+              : entry.name.endsWith(".jsonl") ? "sessions" : undefined;
+            if (!category || !root.categories.has(category)) continue;
+            missing.delete(category);
+          } else if (root.categories) {
+            for (const category of root.categories) missing.delete(category);
+          }
+          if (!info.isFile()) throw new BackupIoError("BACKUP_INVALID", `Harness capture found a socket, pipe or device at ${archivePath}. Add it to exclude, then back up again.`);
           if (await isSqliteDatabase(source)) {
             // Copying a live database and its WAL file by file can lose committed rows to a checkpoint between the
             // two reads. SQLite's online backup gives one consistent copy with the WAL folded in, as Source
@@ -208,6 +219,10 @@ export const captureBackupFiles = async (input: {
       } finally { await anchor.close(); }
     };
     await (only === undefined ? walk(root.root) : walk(dirname(root.root), only));
+  }
+  if (missing.size) {
+    const selection = missing.size === 1 && missing.has("sessions") ? "session" : [...missing].join(", ");
+    throw new BackupIoError("BACKUP_INVALID", `Found no ${selection} files. Check the selected harnesses, credential consent and file filters.`);
   }
   if (files.length === 0) throw new BackupIoError("BACKUP_INVALID", "This policy selected no regular files");
   // Directories count too: `projects/Foo/a.json` and `projects/foo/b.json` differ as paths but would merge into one

@@ -142,3 +142,12 @@ export const DEVIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
   ["after_compact", "PostCompaction"],
   ["stop", "Stop"],
 ]);
+
+/** https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/09-hooks.md */
+export const ZCODE_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
+  ["session_start", "SessionStart"],
+  ["prompt_submit", "UserPromptSubmit"],
+  ["before_tool", "PreToolUse"],
+  ["after_tool", "PostToolUse"],
+  ["stop", "Stop"],
+]);
