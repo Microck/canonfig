@@ -8,6 +8,7 @@ import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { withRunLock } from "../../src/synchronization/run-lock.ts";
 import { loadCanonicalFolder } from "../../src/projection/folder.ts";
+import { readImportContent, scanImports } from "../../src/projection/import.ts";
 import { ingestShield } from "../../src/projection/shield-ingest.ts";
 import { buildProjection } from "../../src/projection/plan.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
@@ -154,6 +155,18 @@ describe("Shield admission and projection", () => {
     const f = fixture();
     write(join(f.home, ".claude", "skills", "fixture", ".claude-plugin", "plugin.json"), '{"name":"fixture"}');
     expect(await f.ingest()).toMatchObject({ imported: ["plugins/claude-code-fixture"], warnings: [] });
+  });
+
+  it("refuses a new permission restriction even if the converted agent text is unchanged", async () => {
+    const f = fixture();
+    const path = join(f.home, ".claude", "agents", "limited.md");
+    write(path, "---\ndescription: Limited\n---\nRead only.\n");
+    const scan = await scanImports({ ...f, harnesses: ["claude-code"] });
+    const candidate = scan.candidates.find(item => item.path === path)!;
+    expect(candidate.notes).toEqual([]);
+    write(path, "---\ndescription: Limited\ntools: Read\n---\nRead only.\n");
+    await expect(readImportContent(candidate, f.context, f.folder)).rejects.toThrow("changed since the scan");
+    expect(readFileSync(path, "utf8")).toContain("tools: Read");
   });
 
   it("preserves native permissions when an agent needs manual conversion", async () => {
@@ -401,6 +414,13 @@ describe("Shield admission and projection", () => {
     expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept-not", "SKILL.md"), content: skill }).status).toBe(2);
     expect(execute("Bash", { command: `rm -rf ${join(f.home, ".claude", "skills")}` }).status).toBe(2);
     expect(execute("Bash", { command: "npx skills add public/repo" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "grep -R 'skills add' docs" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "echo 'usage: (claude mcp add example)'" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "true && env -i npx --yes skills@latest add sample" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "(rm -rf ~/.claude/skills/sample)" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "(rm ~/.claude/CLAUDE.md)" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "sed --in-place 's/old/new/' ~/.claude/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "sed --in-place=.bak 's/old/new/' ~/.claude/CLAUDE.md" }).status).toBe(2);
     expect(execute("Bash", { command: "env -u NODE_OPTIONS cp /tmp/new.md ~/.claude/CLAUDE.md" }).status).toBe(2);
     expect(execute("Bash", { command: "sudo -u alice env --unset=LANG command -- rm ~/.claude/CLAUDE.md" }).status).toBe(2);
     expect(execute("Bash", { command: "env -i /usr/bin/cp ~/.claude/CLAUDE.md /tmp/copy" }).status).toBe(0);
@@ -516,6 +536,28 @@ describe("Shield admission and projection", () => {
     const files = [{ path: "qwen/qwen-extension.json", content: new TextEncoder().encode('{"name":"session-notes","version":"1.2.0"}'), executable: false }];
     expect(nativePluginIssue({ version: 1, variants: [{ id: "qwen", harness: "qwen", platforms: ["linux"], directory: "qwen", entry: "qwen-extension.json" }] }, files)).toContain("cannot declare an entry");
     expect(nativePackage({ files }, { id: "qwen", harness: "qwen", platforms: ["linux"], directory: "qwen" })).toEqual({ name: "session-notes", version: "1.2.0" });
+  });
+
+  it("loads both default and named exports through the Kilo loader", () => {
+    const f = fixture();
+    const manifest = { version: 1, variants: [{ id: "kilo", harness: "kilo", platforms: ["linux"], directory: "pkg", entry: "index.mjs" }] } as const;
+    const source = 'export const name = "notes"; export default { name };';
+    const files = [
+      { path: "pkg/package.json", content: new TextEncoder().encode('{"name":"notes"}'), executable: false },
+      { path: "pkg/index.mjs", content: new TextEncoder().encode(source), executable: false },
+    ];
+    const model = { ...emptyModel(f.folder), harnesses: ["kilo" as const], plugins: [{ id: "notes", manifest, files, digest: nativePluginDigest(manifest, files), reviewed: true }] };
+    const layout = adapterFor("kilo").layout(f.context, model);
+    const projected = projectNativePlugins(model, "kilo", f.context, layout, { contents: [], diagnostics: [] });
+    const loader = projected.projection.contents.find(entry => entry.surface === "native-loader-notes");
+    if (loader?.kind !== "file") throw new Error("expected a Kilo loader");
+    write(join(layout.root, ".canonfig-plugins", "notes", "index.mjs"), source);
+    writeFileSync(join(f.home, "loader.mjs"), loader.content);
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e",
+      'import plugin, { name } from "./loader.mjs"; console.log(plugin.name, name);',
+    ], { cwd: f.home, encoding: "utf8" });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout.trim()).toBe("notes notes");
   });
 
   it("projects an Amp plugin as a directory plugin so its relative skill paths resolve", () => {

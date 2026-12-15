@@ -1,5 +1,6 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { join as joinNative, sep as nativeSeparator } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import { Array as EffectArray, Predicate, Schema } from "effect";
@@ -937,7 +938,10 @@ export const readImportContent = async (
   const changed = (message: string) => new ImportChangedError({ path: candidate.path, message: `${candidate.id} ${message}` });
   if (outcome.kind === "missing") throw changed("is gone; scan again");
   if (outcome.kind === "skip") throw changed(`can no longer be imported: ${outcome.reason}`);
-  if (outcome.digest !== candidate.digest) throw changed("changed since the scan; scan again");
+  // Conversion can drop permissions or replace literal secrets without changing the resulting content.
+  if (outcome.digest !== candidate.digest || !isDeepStrictEqual(outcome.notes, candidate.notes) || !isDeepStrictEqual(outcome.secrets, candidate.secrets)) {
+    throw changed("changed since the scan; scan again");
+  }
   return outcome.content;
 };
 

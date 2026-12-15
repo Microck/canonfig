@@ -120,12 +120,14 @@ if (shellTool) {
       }
       return { name: "", args: [] };
     };
-    const commands = command.split(/[;|&\\n]/).map(part => executable(wordsOf(part)));
+    // Split at shell operators, keeping quoted arguments together even when they mention other commands.
+    const parts = (command.match(/(?:"[^"]*"|'[^']*'|[^"';|&()\\n])+/g) ?? []).map(wordsOf).filter(words => words.length);
+    const commands = parts.map(executable);
     const mutates = commands.some(({ name, args }) =>
       /^(?:mkdir|touch|cp|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)$/i.test(name)
-      || (name === "sed" && args.some(arg => arg.startsWith("-i")))
+      || (name === "sed" && args.some(arg => arg.startsWith("-i") || /^--in-place(?:=|$)/.test(arg)))
       || (/^(?:node|python[0-9.]*|perl|ruby)$/i.test(name) && args.some(arg => /^-[ec]/.test(arg)))
-      || /^(?:writeFile|write_text|write_bytes|appendFile)\\(/.test(name));
+      || /^(?:writeFile|write_text|write_bytes|appendFile)$/.test(name));
     const copy = commands.length === 1 && commands[0].name === "cp" && !/[<>]/.test(command);
     if (copy) {
       const operands = [];
@@ -163,15 +165,23 @@ if (shellTool) {
       }
     } else if (mutates) {
       const destructive = /\\b(?:rm|mv|Remove-Item)\\b/i.test(command);
-      const words = wordsOf(command);
+      const words = parts.flat();
       for (const [index, token] of words.entries()) {
         if (!token || (index === 0 && !token.includes("=")) || (token.startsWith("-") && !token.includes("="))) continue;
         blocked ??= match(token.replace(/^(?:--?)?[A-Za-z_][A-Za-z0-9_-]*=/, ""), destructive);
       }
     }
     for (const redirect of command.matchAll(/>{1,2}\\s*(?:"([^"]+)"|'([^']+)'|([^\\s;&|<>]+))/g)) blocked ??= match(redirect[1] ?? redirect[2] ?? redirect[3]);
-    const installer = command.match(/(?:\\bskills\\s+(?:add|install)|\\b(?:claude|codex|gemini|qwen)\\s+(?:mcp\\s+add|plugins?\\s+(?:install|add)|extensions\\s+(?:install|link)))/);
-    if (installer) { blocked ??= "installer"; blockedInstaller ||= installer[0].replace(/\\s+/g, " "); }
+    for (const { name, args } of commands) {
+      const program = name.replace(/\\.(cmd|exe)$/i, "");
+      const argv = program === "npx" || program === "bunx" ? args.filter(arg => arg !== "--yes" && arg !== "-y") : [program, ...args];
+      const phrase = argv.slice(0, 4).join(" ");
+      const installer = phrase.match(/^(?:skills(?:@[a-zA-Z0-9.^~+-]+)? (?:add|install)|(?:claude|codex|gemini|qwen) (?:mcp add|plugins? (?:install|add|marketplace add)|extensions (?:install|link)))(?: |$)/);
+      if (installer) {
+        blocked ??= "installer";
+        blockedInstaller ||= installer[0].trim().replace(/^skills@\\S+ /, "skills ");
+      }
+    }
   }
 }
 if (blocked) {

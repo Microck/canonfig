@@ -170,10 +170,9 @@ export const projectNativePlugins = (
       const targetFile = native.target.replace(/canonfig\.ts$/u, `canonfig-native-${plugin.id}.ts`);
       if (targetFile === native.target) throw new Error(`${harness} has an unknown module discovery path`);
       const loaderId = `native-loader-${plugin.id}`;
-      const content = harness === "opencode"
+      const content = harness === "opencode" || harness === "kilo"
         ? `import * as plugin from ${JSON.stringify(module)};\nexport * from ${JSON.stringify(module)};\nexport default Reflect.get(plugin, "default");\n`
-        : harness === "kilo"
-        ? `export * from ${JSON.stringify(module)};\n` : `export { default } from ${JSON.stringify(module)};\n`;
+        : `export { default } from ${JSON.stringify(module)};\n`;
       add({ id: loaderId, kind: "file", target: targetFile }, { kind: "file", surface: loaderId, content });
     }
   }
