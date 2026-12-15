@@ -501,6 +501,12 @@ describe("Shield admission and projection", () => {
     expect.soft(execute("Bash", { command: "test -e flag && cd ~/.claude; printf changed > CLAUDE.md" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "cd ~/.claude && cd /tmp && printf changed > CLAUDE.md" }).status).toBe(0);
     expect.soft(execute("Bash", { command: "cd missing || printf changed > .claude/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude || (exit 1); printf changed > CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude || (exit 1) && touch CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cat ~/.claude/CLAUDE.md; touch /tmp/marker" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cat ~/.claude/CLAUDE.md | tee /tmp/copy" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cd ~/.claude && cp CLAUDE.md /tmp/copy" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cat /tmp/example; touch ~/.claude/CLAUDE.md" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "cd ~/.claude; cd skills && echo changed >> 'sample/SKILL.md'" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "cd ~/.claude && sh -c 'echo changed > CLAUDE.md'" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "cd ~/.claude && cd .. && echo changed > CLAUDE.md" }).status).toBe(0);

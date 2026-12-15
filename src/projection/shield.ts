@@ -131,24 +131,36 @@ if (shellTool) {
     // through a short-circuit list until the next unconditional command.
     const union = (left, right) => [...new Set([...left, ...right])];
     let directories = [directory], skippedSuccess = [], skippedFailure = [];
-    let words = [];
+    let words = [], compound = false;
+    const assignments = new Map();
+    const operand = token => unquote(token).replace(/^\\$(?:\\{(\\w+)\\}|(\\w+))/, (ref, braced, plain) =>
+      assignments.get(braced ?? plain) ?? ref);
     for (let i = 0; i <= tokens.length; i++) {
       const token = tokens[i];
       if (token === ">" || token === ">>") {
         if (tokens[i + 1] && tokens[i + 1] !== "&") {
-          const target = expand(unquote(tokens[i + 1]));
+          const target = expand(operand(tokens[i + 1]));
           for (const base of directories) blocked ??= match(path.resolve(base, target));
         }
         i++;
         continue;
       }
       if (token && !/^[;|&()\\n]/.test(token)) {
-        words.push(unquote(token));
+        words.push(operand(token));
         continue;
       }
-      if (words.length) {
+      // A completed subshell also has an exit status, even with no words after the closing parenthesis.
+      if (words.length || compound) {
         const { name, args } = executable(words);
-        for (const base of directories) commands.push({ name, args, words, directory: base });
+        if (!name) {
+          for (const word of words) {
+            const assignment = word.match(/^([A-Za-z_]\\w*)=(.*)$/);
+            if (assignment) assignments.set(assignment[1], expand(assignment[2]));
+          }
+        } else {
+          for (const base of directories) commands.push({ name, args, directory: base });
+        }
+        compound = false;
         const target = name === "cd" ? expand(args.find(arg => !arg.startsWith("-")) ?? home) : undefined;
         const success = union(skippedSuccess, target ? directories.map(base => path.resolve(base, target)) : directories);
         const failure = union(skippedFailure, directories);
@@ -163,18 +175,19 @@ if (shellTool) {
         parents.push({ directories, skippedSuccess, skippedFailure });
         skippedSuccess = skippedFailure = [];
       }
-      if (token === ")" && parents.length) ({ directories, skippedSuccess, skippedFailure } = parents.pop());
+      if (token === ")" && parents.length) {
+        ({ directories, skippedSuccess, skippedFailure } = parents.pop());
+        compound = true;
+      }
     }
-    const mutates = commands.some(({ name, args }) =>
-      /^(?:mkdir|touch|cp|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)$/i.test(name)
+    const mutates = (name, args) =>
+      /^(?:mkdir|touch|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)$/i.test(name)
       || (name === "sed" && args.some(arg => arg.startsWith("-i") || /^--in-place(?:=|$)/.test(arg)))
       || (/^(?:node|python[0-9.]*|perl|ruby)$/i.test(name) && args.some(arg => /^-[ec]/.test(arg)))
-      || /^(?:writeFile|write_text|write_bytes|appendFile)$/.test(name));
-    const copy = commands.length === 1 && commands[0].name === "cp";
-    if (copy) {
+      || /^(?:writeFile|write_text|write_bytes|appendFile)$/.test(name);
+    const checkCopy = (words) => {
       const operands = [];
       let directory, literal = false, exact = false, recursive = false;
-      const words = commands[0].args;
       for (let i = 0; i < words.length; i++) {
         const word = words[i];
         if (literal || !word.startsWith("-") || word === "-") operands.push(word);
@@ -205,17 +218,17 @@ if (shellTool) {
           for (const source of operands) blocked ??= match(path.join(resolve(destination), path.basename(source)), recursive);
         }
       }
-    } else if (mutates) {
-      const destructive = /\\b(?:rm|mv|Remove-Item)\\b/i.test(command);
-      for (const part of commands) {
-        cwd = part.directory;
-        for (const [index, token] of part.words.entries()) {
-          if (!token || (index === 0 && !token.includes("=")) || (token.startsWith("-") && !token.includes("="))) continue;
+    };
+    for (const { name, args, directory } of commands) {
+      cwd = directory;
+      if (name === "cp") checkCopy(args);
+      else if (mutates(name, args)) {
+        const destructive = /^(?:rm|mv|Remove-Item)$/i.test(name);
+        for (const token of args) {
+          if (!token || (token.startsWith("-") && !token.includes("="))) continue;
           blocked ??= match(token.replace(/^(?:--?)?[A-Za-z_][A-Za-z0-9_-]*=/, ""), destructive);
         }
       }
-    }
-    for (const { name, args, directory } of commands) {
       const program = name.replace(/\\.(cmd|exe)$/i, "");
       // Only a shell's command argument is executable text. Leave ordinary quoted examples alone.
       if (/^(?:sh|bash|dash|zsh|ksh)$/.test(program)) {
