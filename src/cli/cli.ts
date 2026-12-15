@@ -1,4 +1,5 @@
 import type { ShieldInput } from "./shield.ts";
+import type { BackupRequest } from "../backup/backup.types.ts";
 import { fileURLToPath } from "node:url";
 
 import { Effect, Match } from "effect";
@@ -56,6 +57,7 @@ export interface RuntimeCliCommands extends CliCommandHandlers {
 
 export type CliCommand =
   | { readonly _tag: "Shield"; readonly input: ShieldInput }
+  | { readonly _tag: "Backup"; readonly request: BackupRequest }
   | { readonly _tag: "Ui"; readonly port: number; readonly open: boolean; readonly host: string; readonly origin: string | undefined }
   | { readonly _tag: "SourceInit" }
   | {
@@ -222,7 +224,7 @@ export const evaluateCli = (arguments_: ReadonlyArray<string>): CliOutcome => {
   return outcome._tag === "InvalidInput" ? { ...outcome, format } : outcome;
 };
 
-type DynamicNameTag = "Shield" | "Synchronize" | "Overlays" | "Import" | "Harnesses";
+type DynamicNameTag = "Shield" | "Backup" | "Synchronize" | "Overlays" | "Import" | "Harnesses";
 
 const staticCommandNames = {
   Ui: "ui",
@@ -272,6 +274,7 @@ export const commandName = (value: CliCommand): string => {
   switch (value._tag) {
     case "Synchronize": return `sync.${value.mode}`;
     case "Shield": return `shield.${value.input.action}`;
+    case "Backup": return `backup.${value.request.action}`;
     case "Import": return value.dryRun ? "import.dry-run" : "import";
     case "Harnesses": return value.change === undefined ? "harnesses" : `harnesses.${value.change.action}`;
     default: return staticCommandNames[value._tag];
@@ -312,6 +315,7 @@ const executeCommand = <Requirements = never>(
     LocalPreservation: ({ change }) => follower.localPreservation(change),
     Restore: ({ snapshot }) => follower.restore({ snapshot }),
     Shield: ({ input }) => follower.shield(input),
+    Backup: ({ request }) => follower.backup(request),
     Export: ({ output, includeHarnesses, force }) => follower.exportArchive({ output, includeHarnesses, force }),
     Import: ({ archive, dryRun, replace, expectKey }) =>
       follower.importArchive({ archive, dryRun, replace, expectKey }),

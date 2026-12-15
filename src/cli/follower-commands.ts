@@ -1,4 +1,5 @@
 import type { ShieldInput } from "./shield.ts";
+import type { BackupRequest } from "../backup/backup.types.ts";
 import type { Effect } from "effect";
 
 import type { AgentPolicy } from "../domain/identity.ts";
@@ -107,6 +108,7 @@ export interface TunnelConfigureCommandInput {
 
 export interface FollowerCommandsService {
   readonly shield: (input: ShieldInput) => Effect.Effect<CliPayload, CliCommandFailure>;
+  readonly backup: (request: BackupRequest) => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly enroll: (
     input: FollowerEnrollInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;

@@ -31,7 +31,7 @@ const SecretManifestEntrySchema = Schema.Struct({
   origin: SecretOriginSchema,
 });
 
-const SecretManifestSchema = Schema.Struct({
+export const SecretManifestSchema = Schema.Struct({
   schemaVersion: Schema.Literal(1),
   secrets: Schema.Array(SecretManifestEntrySchema),
   retiredReferences: Schema.Array(CredentialReference),

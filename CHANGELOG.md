@@ -16,6 +16,14 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Shield can redirect supported harness installs into the Canonical Folder on a Source or the local folder on a Follower and hold native plugins for review.
 - Shield stops sync before it can replace a native item that needs manual conversion.
 
+### Backup
+
+- Backups stage Canonical Folder files one at a time and check each file up to 256 MiB for credentials.
+
+- You can schedule portable backups to a local folder, Git or rclone, verify each copy and rehearse a restore. Save a paused policy with `backup configure --paused` to recover from a read-only destination.
+
+- Export and import now use archive version 2. If you only have a version 1 archive, import it with Canonfig 8.1.0 in an empty account, then update Canonfig there and export again.
+
 ### Shared secrets
 
 - Reading and removing existing credentials on Linux and macOS now still accepts the default credential directory (`~/.local/share/canonfig/credentials` or `~/Library/Application Support/canonfig/credentials`) when a harness or wrapper overrides `XDG_DATA_HOME`, and failed reads now report the underlying credential-store reason instead of only suggesting a permissions check.

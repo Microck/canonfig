@@ -18,7 +18,7 @@ import type { GuiRequestError } from "./gui-client";
 import { CommandBox, Toolbar, ToolbarTab } from "./workspace/kit";
 import { Mono } from "./shared/shared";
 import type { InstalledUpdate } from "./workspace/live/update";
-import { BackupsView } from "./workspace/harnesses";
+import { BackupsView } from "./workspace/backups";
 import { useWorkspace } from "./workspace/store";
 
 const SKELETON_THEME: SkulletTheme = {

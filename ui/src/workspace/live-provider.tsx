@@ -12,6 +12,7 @@ import { useLiveMachines } from "./live/machines";
 import { useLiveFollower } from "./live/follower";
 import { useLiveAdministration } from "./live/administration";
 import { useLiveShield } from "./live/shield";
+import { useLiveBackups } from "./live/backups";
 import { LiveResourceCache, LiveResourcesContext, resourceState } from "./live/resource";
 import { isRouteForRole } from "./nav";
 
@@ -34,7 +35,7 @@ export function livePageResources(session: GuiSession, route: WorkspaceRoute): r
     schedule: ["/api/schedule"],
     shield: ["/api/shield", "/api/harnesses"],
     local: ["/api/local/items", "/api/harnesses"],
-    backups: ["/api/backups", ...(session.role === "follower" ? ["/api/local/items"] : [])],
+    backups: ["/api/backup/status", "/api/harnesses", "/api/backups", ...(session.role === "follower" ? ["/api/local/items"] : [])],
     tunnel: ["/api/tunnel", "/api/enrollment"],
     machine: ["/api/enrollment", "/api/tunnel", "/api/local/items"],
     agent: ["/api/agent/policy", "/api/agent/harness"],
@@ -78,7 +79,12 @@ function LiveWorkspace({ backend, session, route, cache, paths, onInstalled, chi
   // Shield writes local/local.jsonc, which other pages' authoring snapshots carry a digest for.
   const shield = useLiveShield(backend, session, invalidate);
   const follower = useLiveFollower(backend, session, invalidate);
+  const backup = useLiveBackups(backend, invalidate);
   const service = admin.service.data;
+  const backupState = resourceState([backup.state, follower.followerStates.backups, follower.followerStates.local]);
+  // Show the skeleton only before the first data arrives. Refreshes must not remount backup forms.
+  const backupsPending = backup.status === null || cache.get("/api/backups").data === null
+    || (session.role === "follower" && cache.get("/api/local/items").data === null);
   const resources: Partial<Record<Workspace["view"], ResourceState>> = {
     overview: overview.overviewState,
     profile: resourceState([profile.profileState, follower.followerStates.harnesses, machines.machineStates.inventory]), revisions: profile.profileStates.revisions,
@@ -94,14 +100,14 @@ function LiveWorkspace({ backend, session, route, cache, paths, onInstalled, chi
     local: follower.followerStates.local,
     // The skeleton shows only before the first read; refreshes after a change keep the page mounted.
     shield: { ...resourceState([shield.state, follower.followerStates.harnesses]), loading: shield.data === null && shield.state.loading },
-    backups: session.role === "follower" ? resourceState([follower.followerStates.backups, follower.followerStates.local]) : follower.followerStates.backups,
+    backups: { ...backupState, loading: backupState.loading && backupsPending },
     tunnel: follower.followerStates.tunnel,
     machine: resourceState([follower.followerState, follower.followerStates.local]),
     setup: machines.machineStates.setup,
   };
   const resource = resources[route.view];
   const workspace: Workspace = {
-    ...overview, ...profile, ...machines, ...follower, admin, shield,
+    ...overview, ...profile, ...machines, ...follower, admin, shield, backup,
     profileTab: route.profileTab, machinesMode: route.machinesMode,
     endpoint: session.role === "source" ? service?.endpoint ?? "" : machines.endpoint,
     sourceMachine: { ...machines.sourceMachine, ...(session.role === "source" && service ? { endpoint: service.endpoint, platform: service.platform, service: service.state } : {}) },

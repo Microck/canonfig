@@ -827,7 +827,7 @@ describe("loopback HTTPS enrollment", () => {
     expect(follower.groups).toEqual(updatedGroups);
   });
 
-  it("rotates revoked credentials for explicit re-enrollment and persists it across restart", async () => {
+  it.each(["original", "recovered"])("rotates revoked credentials on a %s Source and persists re-enrollment across restart", async (source) => {
     const setup = fixture();
     const server = await start(setup);
     const firstGrant = await invitation(setup, server, 60_000, [
@@ -849,6 +849,14 @@ describe("loopback HTTPS enrollment", () => {
         enrollment.revokeFollower(first.follower.id)
       ),
     );
+
+    if (source === "recovered") {
+      // Recovery keeps revoked identities but never copies the retired credentials.
+      const database = new DatabaseSync(setup.sourceDatabase);
+      try {
+        expect(database.prepare("DELETE FROM follower_credentials WHERE follower_id = ?").run(first.follower.id).changes).toBe(1);
+      } finally { database.close(); }
+    }
 
     const secondGrant = await invitation(setup, server, 60_000, [
       decode(GroupName)("production"),

@@ -42,6 +42,7 @@ it("pins the classified error tags exposed in CLI JSON", () => {
       "ArchiveSecondaryError",
       "AuthoringConflict",
       "AuthoringInvalid",
+      "BackupError",
       "BinaryArtifactError",
       "CanonicalFolderError",
       "ConflictingResourceTargetError",

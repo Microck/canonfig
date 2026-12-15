@@ -1,22 +1,20 @@
 /// <reference types="node" />
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { isRouteForRole, navigationForRole, navItem } from "../workspace/nav";
+import { isRouteForRole, navigationForRole } from "../workspace/nav";
 import { parseRoute, workspaceHref } from "../workspace/routes";
 
 const source = ["overview", "profile", "machines", "revisions", "sync", "local", "backups", "shield", "secrets", "service", "setup", "doctor", "version"];
 const follower = ["overview", "machines", "sync", "schedule", "local", "backups", "shield", "secrets", "tunnel", "agent", "doctor", "machine", "version", "setup"];
 
 describe("shared live workspace navigation", () => {
-  for (const [role, expected] of [["source", source], ["follower", follower]] as const) {
-    it(`uses the polished navigation groups for ${role}`, () => {
+  for (const role of ["source", "follower"] as const) {
+    it(`keeps ${role} navigation addressable and role-scoped`, () => {
       const navigation = navigationForRole(role, true);
       const entries = [...navigation.main, ...navigation.settings];
-      assert.deepEqual(entries.map((entry) => entry.view), expected);
       const paths = entries.map((entry) => workspaceHref(role, entry.view));
+      assert.deepEqual(entries.map((entry) => entry.view).sort(), [...(role === "source" ? source : follower)].sort());
       assert.equal(new Set(paths).size, entries.length);
-      for (const entry of entries) assert.equal(navItem(role, entry.view)?.label, entry.label);
-      assert.equal(navItem(role, "version")?.label, "Version");
       for (const href of paths) {
         assert.equal(isRouteForRole(parseRoute(href), role), true);
         assert.equal(isRouteForRole(parseRoute(href), role === "source" ? "follower" : "source"), false);

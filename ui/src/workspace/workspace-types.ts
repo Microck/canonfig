@@ -1,3 +1,4 @@
+import type { GuiBackupList, GuiBackupRequest, GuiBackupStatus } from "../../../src/gui/contract/backup";
 import type { FollowerLive, FolderWatch } from "./follower-types";
 import type { PublishedLook } from "@/shared/machine-map/model";
 import type { Dispatch, SetStateAction } from "react";
@@ -411,9 +412,27 @@ export interface ShieldSlice {
   run: (request: GuiShieldRequest) => Promise<boolean>;
 }
 
+/**
+ * Portable backups on this machine: policies, their latest run and drill, and one operation channel. Live reads
+ * /api/backup/status and posts operations to /api/backup; the demo simulates the same shapes.
+ */
+export interface BackupSlice {
+  status: GuiBackupStatus | null;
+  state: ResourceState;
+  /** The running or last operation: loading while it runs, its error after a failure. */
+  action: ResourceState;
+  /** Each policy's copies from its last `list`: this machine's, or another writer's when one was picked. A run or prune drops that policy's entry. */
+  listings: Readonly<Record<string, GuiBackupList>>;
+  /** The writers with copies at each policy's destination, from its last `owners`. */
+  owners: Readonly<Record<string, ReadonlyArray<string>>>;
+  /** Resolves to the action's warnings once it succeeded (empty for actions without a preflight), or null when it failed. */
+  run: (request: GuiBackupRequest) => Promise<{ readonly warnings: ReadonlyArray<string>; readonly removed?: ReadonlyArray<string> } | null>;
+}
+
 /** The single store contract consumed by all workspace screens. */
 export interface Workspace extends OverviewSlice, ProfileSlice, MachinesSlice, FollowerSlice {
   demoProjection?: typeof import("./demo-projection").demoProjection;
   admin: AdministrationSlice;
   shield: ShieldSlice;
+  backup: BackupSlice;
 }
