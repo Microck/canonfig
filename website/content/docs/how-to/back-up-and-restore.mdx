@@ -211,7 +211,7 @@ On the Backups page, choose **Review retention** to see which copies would be re
 - **Destination problem at run time:** run `canonfig backup check <name>` for the specific reason, such as an expired cloud sign-in.
 - **Missing native tool:** install the named helper and make it available on the scheduler PATH.
 - **Changed capture input:** stop the writer or exclude its path, then retry.
-- **Size or file-count limit:** review the selected data before raising `maximumBytes` or `maximumFiles`. The same limits bound recovery.
+- **Size or file-count limit:** review the selected data before raising `maximumBytes` or `maximumFiles`. The same limits bound recovery. Canonfig checks each Canonical Folder file for credentials before staging it. A single file can be at most 256 MiB. Exclude larger files or split them before backing up.
 - **Wrong password or damaged object:** no restore is published. Select the correct alias or another snapshot; do not replace the damaged object with guessed bytes.
 - **Native job not armed:** inspect `backup status` and the OS scheduler. Missing session services or native overrides require local repair.
 

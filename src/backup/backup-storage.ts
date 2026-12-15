@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Schema } from "effect";
 import { sameIdentity } from "../machine/regular-file.ts";
-import { openAnchoredDirectory } from "../machine/anchored-directory.ts";
+import { openAnchoredDirectory, type AnchoredDirectory } from "../machine/anchored-directory.ts";
 import { BackupName, BackupSnapshot, SnapshotId, type BackupDestination } from "./backup.types.ts";
 import { BackupIoError, hashBackupFile, probeBackupTool, probeFailure, readBackupMetadata, runBackupTool, type ProbeResult } from "./backup-io.ts";
 
@@ -222,7 +222,19 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
     };
   }
 
-  let anchor: Awaited<ReturnType<typeof openAnchoredDirectory>> | undefined;
+  let anchor: AnchoredDirectory | undefined;
+  const children = new Map<string, AnchoredDirectory>();
+  const close = async () => {
+    try { await Promise.all([...children.values()].map(child => child.close())); }
+    finally { await anchor?.close(); }
+  };
+  const localPath = async (name: string) => {
+    const [directory, file] = name.split("/");
+    const child = children.get(directory!);
+    if (!child) throw new BackupIoError("BACKUP_INVALID", "Backup storage directory is unavailable");
+    await child.verify();
+    return file ? join(child.base, file) : child.base;
+  };
   let root: string;
   const destination = input.destination;
   if (destination.kind === "local") {
@@ -244,10 +256,11 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
       for (const child of ["objects", "snapshots"]) {
         const path = join(root, child);
         if (input.write) await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
-        if (anchor && !(await lstat(path)).isDirectory()) throw new BackupIoError("BACKUP_INVALID", "Backup storage needs regular directories");
+        // On Linux the namespace descriptor already pins the parent; open the child itself without following links.
+        if (anchor) children.set(child, await openAnchoredDirectory(process.platform === "linux" ? path : parse(directory).root, path));
       }
     } catch (error) {
-      await anchor?.close();
+      await close();
       throw error;
     }
   } else {
@@ -260,7 +273,7 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
   }
   // A copy that was interrupted before put linked it into place leaves a `.partial-` file; it is never a record.
   const listNames = async (directory: string): Promise<ReadonlyArray<string>> => (destination.kind === "local"
-    ? anchor === undefined ? [] : await readdir(join(root, directory))
+    ? anchor === undefined ? [] : await readdir(await localPath(directory))
     : (await tool("rclone", ["lsf", "--files-only", "--max-depth", "1", `${root}/${directory}`])).split("\n").filter(name => name !== ""))
     .filter(name => !name.includes(".partial-"));
   const openObject = async (path: string, info: BigIntStats, maximumBytes: number) => {
@@ -278,7 +291,7 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
   /** Never stage more than the record says: a stored object larger than expected is refused while it streams. */
   const get = async (name: string, output: string, maximumBytes: number): Promise<void> => {
     if (destination.kind === "local") {
-      const path = join(root, name);
+      const path = await localPath(name);
       const file = await openObject(path, await lstat(path, { bigint: true }), maximumBytes);
       try {
         await pipeline(file.createReadStream({ autoClose: false, end: maximumBytes - 1 }), createWriteStream(output, { flags: "wx", mode: 0o600 }), { signal: input.signal });
@@ -291,7 +304,7 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
       // under its final name. Rename works on every filesystem (exFAT and FAT drives have no hard links) but would
       // replace an existing file, so an existing name is compared first. Nothing else writes this namespace
       // meanwhile: the owner is per installation, and this policy's run lock is held for the whole operation.
-      const final = join(root, name);
+      const final = await localPath(name);
       const existing = await lstat(final, { bigint: true }).catch((error) => {
         if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
         throw error;
@@ -306,7 +319,7 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
         } finally { await file.close(); }
         return;
       }
-      const partial = join(root, `${name}.partial-${randomUUID()}`);
+      const partial = `${final}.partial-${randomUUID()}`;
       try {
         await copyFile(source, partial, constants.COPYFILE_EXCL);
         const staged = await open(partial, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -321,7 +334,7 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
     } else await tool("rclone", ["copyto", "--immutable", source, `${root}/${name}`]);
   };
   const remove = async (name: string): Promise<void> => {
-    if (destination.kind === "local") await rm(join(root, name));
+    if (destination.kind === "local") await rm(await localPath(name));
     else await tool("rclone", ["deletefile", `${root}/${name}`]);
   };
   const download = (snapshot: BackupSnapshot, output: string): Promise<void> => assemble(snapshot, output, async (digest, index) => {
@@ -350,7 +363,7 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
       const record = join(input.scratch, "snapshot.json");
       await writeFile(record, `${JSON.stringify(snapshot)}\n`, { flag: "wx", mode: 0o600 });
       await put(`snapshots/${snapshot.id}.json`, record);
-      await anchor?.verify();
+      for (const child of children.values()) await child.verify();
       return snapshot;
     },
     download,
@@ -362,9 +375,9 @@ const openStorage = async (input: StorageInput): Promise<BackupStorage> => {
         if (!digestName.test(name)) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Unexpected file in the backup object namespace");
         if (!referenced.has(name)) await remove(`objects/${name}`);
       }
-      await anchor?.verify();
+      for (const child of children.values()) await child.verify();
     },
-    close: async () => { await anchor?.close(); },
+    close,
   };
 };
 

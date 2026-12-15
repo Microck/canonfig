@@ -130,6 +130,8 @@ const MAXIMUM_PATH_BYTES = 1024;
  */
 const archiveBytesFor = (maximumFiles: number) => MAXIMUM_CONTENT_BYTES + maximumFiles * 4096;
 export const MAXIMUM_ARCHIVE_BYTES = archiveBytesFor(MAXIMUM_FILES);
+// Credential detection needs the complete decoded text, even when the policy permits much larger archives.
+const MAXIMUM_FOLDER_FILE_BYTES = 256 * 1024 ** 2;
 /** The largest harness file export reads, as for takeover snapshots. */
 const MAXIMUM_HARNESS_FILE_BYTES = 8 * 1024 * 1024;
 
@@ -492,7 +494,7 @@ const overBudget = (path: string, maximumBytes?: number) =>
  * rather than waited on, the size checked before reading and enforced while
  * reading against the budget. Undefined when the file does not exist.
  */
-const readBudgeted = (_anchor: string, path: string, budget: ContentBudget, limit = budget.remaining) =>
+const readBudgeted = (_anchor: string, path: string, budget: ContentBudget, limit: number) =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
     const content = yield* machine.readFile({
@@ -502,7 +504,9 @@ const readBudgeted = (_anchor: string, path: string, budget: ContentBudget, limi
       Effect.map((bytes): Uint8Array | undefined => bytes),
       Effect.catchTag("FileSizeLimitError", () =>
         limit < budget.remaining
-          ? Effect.fail(new ArchiveRequestError({ path, message: `is larger than ${limit} bytes, the most export reads from one harness file` }))
+          ? Effect.fail(new ArchiveRequestError({ path, message: limit === MAXIMUM_FOLDER_FILE_BYTES
+            ? "exceeds the 256 MiB limit for checking one Canonical Folder file. Split or exclude it."
+            : `is larger than ${limit} bytes, the most export reads from one harness file` }))
           : Effect.fail(overBudget(path, budget.maximumBytes))
       ),
       Effect.catchTag("MachineFilesystemError", (error) =>
@@ -515,12 +519,7 @@ const readBudgeted = (_anchor: string, path: string, budget: ContentBudget, limi
     return content;
   });
 
-/** A folder file as read, and whether its owner may execute it on this machine. */
-interface CollectedFile {
-  readonly path: string;
-  readonly content: Uint8Array;
-  readonly executable: boolean;
-}
+type StageFile = (file: ArchiveFile) => Promise<void>;
 
 /**
  * The folder's authored entries and `local/`, as `folder/...` entries, each
@@ -529,10 +528,12 @@ interface CollectedFile {
  * resolving outside the folder, as publication does; the reads are anchored
  * at the folder, so an ancestor swapped for a link after listing is refused.
  */
-const collectFolder = (folder: string, budget: ContentBudget, skip: (path: string) => boolean = () => false) =>
+const collectFolder = (folder: string, budget: ContentBudget, skip: (path: string) => boolean = () => false, stage?: StageFile) =>
   Effect.gen(function*() {
     const realFolder = yield* archiveWork(folder, () => realpath(folder));
-    const files: Array<CollectedFile> = [];
+    const files: Array<ArchiveFile> = [];
+    let enabledScripts: ReadonlySet<string> = new Set();
+    // canonfig.jsonc is first, so script modes are known before staging any hook.
     for (const entry of FOLDER_ENTRIES) {
       const listed = FOLDER_FILES.has(entry)
         ? [{ path: entry, executable: false }]
@@ -545,12 +546,22 @@ const collectFolder = (folder: string, budget: ContentBudget, skip: (path: strin
         if (credentialFileName(basename(absolute))) {
           return yield* new ArchiveRequestError({ path: absolute, message: "is a credential file; an export never holds one. Move it out of the Canonical Folder, then export again" });
         }
-        const content = yield* readBudgeted(realFolder, absolute, budget);
+        const content = yield* readBudgeted(realFolder, absolute, budget, MAXIMUM_FOLDER_FILE_BYTES);
         if (content === undefined) {
+          if (entry === "canonfig.jsonc") return yield* new ArchiveRequestError({ path: absolute, message: "does not exist, so there is no Canonical Folder to export; create it with 'canonfig setup plan --role source'" });
           if (FOLDER_FILES.has(entry)) continue;
           return yield* new ArchiveRequestError({ path: absolute, message: "disappeared while the export read the folder; run the export again" });
         }
-        files.push({ path: `${FOLDER_PREFIX}${file.path}`, content, executable: file.executable });
+        const text = new TextDecoder().decode(content);
+        if (containsLiteralCredential(text)) return yield* literalCredentialError(absolute, "");
+        if (file.path === "canonfig.jsonc" || file.path === "local/local.jsonc") {
+          const config = yield* checkedConfiguration(absolute, text, file.path === "canonfig.jsonc");
+          if (config) enabledScripts = enabledHookScripts(config, absolute);
+        }
+        const item = { path: FOLDER_PREFIX + file.path, content,
+          mode: intendedExecutable(file.path, file.executable, enabledScripts) ? 0o755 : 0o644 };
+        if (stage) yield* archiveWork(absolute, () => stage(item));
+        else files.push(item);
       }
     }
     return files;
@@ -576,39 +587,22 @@ const enabledHookScripts = (config: FolderConfig, configPath: string): ReadonlyS
   return scripts;
 };
 
-/**
- * Refuse any secret value in the bytes about to be archived. Every folder
- * file, comments and hook scripts included, gets the literal-credential
- * pattern check; the items `canonfig.jsonc` and `local/local.jsonc` declare,
- * decoded from those same bytes, also get publication's field-name rule, so
- * MCP secrets must be environment references.
- */
-const assertNoLiteralCredentials = (folder: string, files: ReadonlyArray<CollectedFile>) =>
+const literalCredentialError = (path: string, location: string) =>
+  new ArchiveRequestError({
+    path,
+    message: `has a literal credential${location} [REDACTED]; an export never holds secret values. Replace it with an environment reference such as { "fromEnv": "NAME" } or $NAME, then export again`,
+  });
+
+/** Validate authoring fields on the same bytes that passed the whole-file credential check. */
+const checkedConfiguration = (path: string, text: string, canonical: boolean) =>
   Effect.gen(function*() {
-    const refuse = (path: string, location: string) =>
-      new ArchiveRequestError({
-        path,
-        message: `has a literal credential${location} [REDACTED]; an export never holds secret values. Replace it with an environment reference such as { "fromEnv": "NAME" } or $NAME, then export again`,
-      });
-    const textOf = (path: string) => {
-      const file = files.find((candidate) => candidate.path === `${FOLDER_PREFIX}${path}`);
-      return file === undefined ? undefined : new TextDecoder().decode(file.content);
-    };
-    for (const file of files) {
-      if (containsLiteralCredential(new TextDecoder().decode(file.content))) {
-        return yield* refuse(join(folder, ...file.path.slice(FOLDER_PREFIX.length).split("/")), "");
-      }
-    }
-    const configPath = join(folder, "canonfig.jsonc");
-    const configText = textOf("canonfig.jsonc");
-    if (configText === undefined) {
-      return yield* new ArchiveRequestError({ path: configPath, message: "does not exist, so there is no Canonical Folder to export; create it with 'canonfig setup plan --role source'" });
-    }
-    const localPath = join(folder, "local", "local.jsonc");
-    const localText = textOf("local/local.jsonc");
-    const [config, local] = yield* Effect.try({
-      try: () => [decodeFolderConfig(configPath, configText), localText === undefined ? {} : decodeLocalConfig(localPath, localText)] as const,
-      catch: (error) => error instanceof CanonicalFolderError ? error : new ArchiveRequestError({ path: configPath, message: String(error) }),
+    const { config, values } = yield* Effect.try({
+      try: () => {
+        if (!canonical) return { config: undefined, values: decodeLocalConfig(path, text) };
+        const config = decodeFolderConfig(path, text);
+        return { config, values: config };
+      },
+      catch: (error) => error instanceof CanonicalFolderError ? error : new ArchiveRequestError({ path, message: String(error) }),
     });
     // The same items publication checks by field name, and `resources.<id>`
     // too: a `config` resource's keys are written to a file on every follower.
@@ -622,9 +616,9 @@ const assertNoLiteralCredentials = (folder: string, files: ReadonlyArray<Collect
       ...Object.entries(values.settings ?? {}).map(([harness, value]) => [file, `settings.${harness}`, value] as const),
       ...Object.entries(values.resources ?? {}).map(([id, value]) => [file, `resources.${id}`, value] as const),
     ];
-    for (const [file, itemPath, value] of [...items(configPath, config, config.hooks ?? []), ...items(localPath, local)]) {
+    for (const [file, itemPath, value] of items(path, values, config?.hooks ?? [])) {
       const location = literalCredentialLocation(itemPath, Schema.decodeUnknownSync(ConfigValue)(asJson(value)));
-      if (location !== undefined) return yield* refuse(file, ` at ${location}`);
+      if (location !== undefined) return yield* literalCredentialError(file, ` at ${location}`);
     }
     return config;
   });
@@ -789,6 +783,7 @@ const collectHarnesses = (records: ReadonlyArray<AppliedResourceRecord>, budget:
 
 /** Backups and export capture the same safe authoring and unchanged managed surfaces. */
 export const collectArchiveConfiguration = (input: {
+  readonly stage?: StageFile;
   readonly maximumBytes?: number;
   readonly folder: string;
   readonly includeFolder: boolean;
@@ -804,18 +799,7 @@ export const collectArchiveConfiguration = (input: {
   const repository = yield* StateRepository;
   const identity = yield* machineIdentity;
   const budget: ContentBudget = { maximumBytes: input.maximumBytes, remaining: input.maximumBytes ?? MAXIMUM_CONTENT_BYTES };
-  const folderFiles: ReadonlyArray<ArchiveFile> = input.includeFolder ? yield* Effect.gen(function*() {
-    const collected = yield* collectFolder(input.folder, budget, input.skip);
-    // A harness may spell an environment reference as a bare variable name.
-    // Validate its authoring input, not its translated syntax.
-    const config = yield* assertNoLiteralCredentials(input.folder, collected);
-    const enabledScripts = enabledHookScripts(config, join(input.folder, "canonfig.jsonc"));
-    return collected.map(file => ({
-      path: file.path,
-      content: file.content,
-      mode: intendedExecutable(file.path.slice(FOLDER_PREFIX.length), file.executable, enabledScripts) ? 0o755 : 0o644,
-    }));
-  }) : [];
+  const folderFiles = input.includeFolder ? yield* collectFolder(input.folder, budget, input.skip, input.stage) : [];
   const harnesses = input.includeHarnesses
     ? yield* collectHarnesses(yield* repository.loadAppliedResources(identity.follower), budget, input.harnessOwners, input.skip ?? (() => false))
     : { files: [], skipped: [] };
