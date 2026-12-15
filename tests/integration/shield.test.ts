@@ -515,6 +515,13 @@ describe("Shield admission and projection", () => {
     expect.soft(execute("Bash", { command: 'echo "example > ~/notes" > "~/.claude/CLAUDE.md"' }).status).toBe(2);
     expect(execute("Bash", { command: "cp ./sample ~/.claude/skills/sample/SKILL.md" }).status).toBe(2);
     expect(execute("Bash", { command: "D=~/.claude/skills; cp ./sample $D/sample" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; false && FILE=/tmp/notes; rm -f "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; true || FILE=/tmp/notes; echo changed > "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; (FILE=/tmp/notes); touch "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=/tmp/notes; (FILE=~/.claude/CLAUDE.md); touch "$FILE"' }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; FILE=/tmp/notes; touch "$FILE"' }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; if false; then FILE=/tmp/notes; fi; touch "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=/tmp/notes; if test -f flag; then FILE=~/.claude/CLAUDE.md; else FILE=/tmp/other; fi; touch "$FILE"' }).status).toBe(2);
     // Every block left one log line with a home-relative path or the bare installer phrase, never the content.
     const log = readFileSync(shieldLogPath(f.folder), "utf8");
     expect(log).not.toContain("content");

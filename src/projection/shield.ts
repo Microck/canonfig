@@ -126,57 +126,79 @@ if (shellTool) {
     // of its command, before any subsequent cd or return from a subshell.
     const tokens = command.match(/(?:"[^"]*"|'[^']*'|[^\\s"';|&()<>]+)+|>>?|&&|\\|\\||[;|&()\\n]/g) ?? [];
     const commands = [];
-    const parents = [];
-    // A hook cannot know the exit status of an arbitrary command. Keep both paths
-    // through a short-circuit list until the next unconditional command.
-    const union = (left, right) => [...new Set([...left, ...right])];
-    let directories = [directory], skippedSuccess = [], skippedFailure = [];
+    const parents = [], branches = [];
+    // Keep each directory paired with its own variable bindings. Subshells share
+    // the initial state, but assignments only affect the branch that executes them.
+    let states = new Set([{ directory, bindings: new Map() }]), skippedSuccess = [], skippedFailure = [];
     let words = [], compound = false;
-    const assignments = new Map();
-    const operand = token => unquote(token).replace(/^\\$(?:\\{(\\w+)\\}|(\\w+))/, (ref, braced, plain) =>
-      assignments.get(braced ?? plain) ?? ref);
+    const operand = (word, bindings) => word.replace(/^\\$(?:\\{(\\w+)\\}|(\\w+))/, (ref, braced, plain) =>
+      bindings.get(braced ?? plain) ?? ref);
     for (let i = 0; i <= tokens.length; i++) {
       const token = tokens[i];
+      // Keep the states from each arm of an if, including the path where no arm runs.
+      if (!words.length) {
+        if (token === "if") branches.push({ entry: states, exits: new Set(), otherwise: false });
+        const branch = branches.at(-1);
+        if (branch && token === "then") branch.entry = states;
+        if (branch && (token === "else" || token === "elif")) {
+          for (const state of states) branch.exits.add(state);
+          states = branch.entry;
+          branch.otherwise = token === "else";
+        }
+        if (branch && token === "fi") {
+          branches.pop();
+          states = new Set([...states, ...branch.exits, ...(branch.otherwise ? [] : branch.entry)]);
+          compound = true;
+          continue;
+        }
+      }
       if (token === ">" || token === ">>") {
         if (tokens[i + 1] && tokens[i + 1] !== "&") {
-          const target = expand(operand(tokens[i + 1]));
-          for (const base of directories) blocked ??= match(path.resolve(base, target));
+          const target = unquote(tokens[i + 1]);
+          for (const state of states) blocked ??= match(path.resolve(state.directory, expand(operand(target, state.bindings))));
         }
         i++;
         continue;
       }
       if (token && !/^[;|&()\\n]/.test(token)) {
-        words.push(operand(token));
+        words.push(unquote(token));
         continue;
       }
       // A completed subshell also has an exit status, even with no words after the closing parenthesis.
       if (words.length || compound) {
-        const { name, args } = executable(words);
-        if (!name) {
-          for (const word of words) {
-            const assignment = word.match(/^([A-Za-z_]\\w*)=(.*)$/);
-            if (assignment) assignments.set(assignment[1], expand(assignment[2]));
+        const success = new Set(skippedSuccess), failure = new Set(skippedFailure);
+        for (const state of states) {
+          const { name, args } = executable(words.map(word => operand(word, state.bindings)));
+          let next = state;
+          if (!name && words.length) {
+            const bindings = new Map(state.bindings);
+            for (const word of words) {
+              const assignment = word.match(/^([A-Za-z_]\\w*)=(.*)$/);
+              if (assignment) bindings.set(assignment[1], expand(operand(assignment[2], bindings)));
+            }
+            next = { ...state, bindings };
+          } else if (name === "cd") {
+            const target = expand(args.find(arg => !arg.startsWith("-")) ?? home);
+            next = { ...state, directory: path.resolve(state.directory, target) };
+          } else if (name) {
+            commands.push({ name, args, directory: state.directory });
           }
-        } else {
-          for (const base of directories) commands.push({ name, args, directory: base });
+          success.add(next);
+          failure.add(name === "cd" ? state : next);
         }
         compound = false;
-        const target = name === "cd" ? expand(args.find(arg => !arg.startsWith("-")) ?? home) : undefined;
-        const success = union(skippedSuccess, target ? directories.map(base => path.resolve(base, target)) : directories);
-        const failure = union(skippedFailure, directories);
-        directories = token === "&&" ? success : token === "||" ? failure : union(success, failure);
+        states = token === "&&" ? success : token === "||" ? failure : new Set([...success, ...failure]);
         skippedSuccess = token === "||" ? success : [];
         skippedFailure = token === "&&" ? failure : [];
-        // Bound the number of paths produced by chains of conditional relative changes.
-        if (directories.length > 64) { blocked ??= "ambiguous-directory"; break; }
+        if (states.size > 64) { blocked ??= "ambiguous-command"; break; }
         words = [];
       }
       if (token === "(") {
-        parents.push({ directories, skippedSuccess, skippedFailure });
+        parents.push({ states, skippedSuccess, skippedFailure });
         skippedSuccess = skippedFailure = [];
       }
       if (token === ")" && parents.length) {
-        ({ directories, skippedSuccess, skippedFailure } = parents.pop());
+        ({ states, skippedSuccess, skippedFailure } = parents.pop());
         compound = true;
       }
     }
@@ -259,8 +281,8 @@ if (blocked) {
   else if (blockedInstaller) entry.installer = blockedInstaller;
   try { fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 }); fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n", { mode: 0o600 }); } catch {}
   const category = protectedPaths.includes(blocked) && /[/\\\\]skills$/.test(blocked) ? "skills/" + blockedRelative : "";
-  const reason = blocked === "ambiguous-directory"
-    ? "Canonfig Shield could not determine the working directory. Split the shell script into smaller commands."
+  const reason = blocked === "ambiguous-command"
+    ? "Canonfig Shield could not narrow down the possible write targets. Split the shell script into smaller commands."
     : instructionPaths.includes(blocked)
     ? "Canonfig Shield blocked an edit to global instructions. Edit " + path.join(destination, "AGENTS.md") + " instead. Run canonfig sync --apply afterward. Never publish automatically."
     : "Canonfig Shield blocked a harness installation. Write authored content to " + path.join(destination, category) + "; for installers run canonfig shield install -- <original command>. Run canonfig sync --apply afterward. Native plugins need canonfig shield review before activation. Never publish automatically.";
