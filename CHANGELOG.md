@@ -6,6 +6,8 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ### Shield
 
+- A reviewed sync now leaves native installs in place when the plan has changed.
+
 - Shield can redirect supported harness installs into the Canonical Folder on a Source or the local folder on a Follower and hold native plugins for review.
 - Shield stops sync before it can replace a native item that needs manual conversion.
 

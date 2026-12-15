@@ -120,6 +120,7 @@ export const projectNativePlugins = (
     } else contents.push(content);
     if (!surfaces.some((entry) => entry.id === surface.id)) surfaces.push(surface);
   };
+  const requires = new Set<string>();
   for (const plugin of model.plugins) {
     const variants = plugin.manifest.variants.filter((variant) => variant.harness === harness);
     if (variants.length === 0) continue;
@@ -129,6 +130,7 @@ export const projectNativePlugins = (
         message: !plugin.reviewed ? `plugins/${plugin.id} is not active; review digest ${plugin.digest} first` : `plugins/${plugin.id} has no ${harness} variant for ${context.platform}` });
       continue;
     }
+    for (const reference of variant.requires ?? []) requires.add(reference);
     const pkg = nativePackage(plugin, variant);
     const files = plugin.files.filter((file) => file.path.startsWith(`${variant.directory}/`))
       .map((file) => ({ ...file, path: file.path.slice(variant.directory.length + 1) }));
@@ -175,5 +177,5 @@ export const projectNativePlugins = (
       add({ id: loaderId, kind: "file", target: targetFile }, { kind: "file", surface: loaderId, content });
     }
   }
-  return { layout: { ...layout, surfaces }, projection: { contents, diagnostics } } satisfies { readonly layout: HarnessLayout; readonly projection: HarnessProjection };
+  return { layout: { ...layout, surfaces }, projection: { contents, diagnostics }, requires };
 };

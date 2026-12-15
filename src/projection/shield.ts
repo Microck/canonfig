@@ -102,24 +102,27 @@ if (shellTool) {
   const canonfig = /^\\s*canonfig\\s+(?:shield\\s+(?:install|ingest|review|add-plugin)|sync\\s+--apply)(?:\\s|$)/.test(command) && !/[;|&\\n<>\`]|\\$\\(/.test(command);
   if (!canonfig) {
     // Paths alone are not writes: agents must still be able to read projected instructions.
-    const mutates = /(?:\\b(?:mkdir|touch|cp|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)\\b|\\bsed\\s+[^;]*-i|\\b(?:node|python[0-9.]*|perl|ruby)\\s+[^;]*-[ec]|\\b(?:writeFile|write_text|write_bytes|appendFile)\\s*\\()/i.test(command);
+    const wordsOf = (text) => text.match(/(?:"[^"]*"|'[^']*'|[^\\s"';|&<>]+)+/g)?.map(word => word.replace(/["']/g, "")) ?? [];
+    const mutates = /(?:^|[;|&\\n(])\\s*(?:(?:sudo|command|env|[A-Za-z_]\\w*=\\S+)\\s+)*(?:[^\\s;|&]*[/\\\\])?(?:(?:mkdir|touch|cp|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)(?=\\s|$)|sed\\s+[^;]*-i|(?:node|python[0-9.]*|perl|ruby)\\s+[^;]*-[ec]|(?:writeFile|write_text|write_bytes|appendFile)\\s*\\()/i.test(command);
     // A shell assignment (D=~/.claude/skills) tilde-expands its value, so the name is dropped before matching.
     const copy = command.match(/^\\s*cp\\s+([^;|&<>\\n]+)$/);
     if (copy) {
       const operands = [];
-      let directory, literal = false, exact = false;
-      const words = copy[1].match(/(?:"[^"]*"|'[^']*'|[^\\s"']+)+/g)?.map(word => word.replace(/["']/g, "")) ?? [];
+      let directory, literal = false, exact = false, recursive = false;
+      const words = wordsOf(copy[1]);
       for (let i = 0; i < words.length; i++) {
         const word = words[i];
         if (literal || !word.startsWith("-") || word === "-") operands.push(word);
         else if (word === "--") literal = true;
         else if (word === "--target-directory") directory = words[++i];
         else if (word.startsWith("--target-directory=")) directory = word.slice(19);
+        else if (word === "--recursive" || word === "--archive") recursive = true;
         else if (word === "--no-target-directory") exact = true;
         else if (word === "--suffix") i++;
         else if (!word.startsWith("--")) {
           // A short option that takes a value consumes the rest of its group or the next word.
           for (let j = 1; j < word.length; j++) {
+            if ("rRa".includes(word[j])) recursive = true;
             if (word[j] === "T") exact = true;
             if (word[j] === "t" || word[j] === "S") {
               const value = word.slice(j + 1) || words[++i];
@@ -131,14 +134,15 @@ if (shellTool) {
       }
       const destination = directory ?? operands.pop();
       if (destination) {
-        blocked ??= match(destination);
-        if (!exact && (directory || fs.statSync(resolve(destination), { throwIfNoEntry: false })?.isDirectory())) {
-          for (const source of operands) blocked ??= match(path.join(resolve(destination), path.basename(source)));
+        const intoDirectory = !exact && (directory || fs.statSync(resolve(destination), { throwIfNoEntry: false })?.isDirectory());
+        blocked ??= match(destination, recursive && !intoDirectory);
+        if (intoDirectory) {
+          for (const source of operands) blocked ??= match(path.join(resolve(destination), path.basename(source)), recursive);
         }
       }
     } else if (mutates) {
       const destructive = /\\b(?:rm|mv|Remove-Item)\\b/i.test(command);
-      const words = command.trim().split(/[\\s'";|&<>]+/);
+      const words = wordsOf(command);
       for (const [index, token] of words.entries()) {
         if (!token || (index === 0 && !token.includes("=")) || (token.startsWith("-") && !token.includes("="))) continue;
         blocked ??= match(token.replace(/^(?:--?)?[A-Za-z_][A-Za-z0-9_-]*=/, ""), destructive);

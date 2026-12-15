@@ -35,7 +35,7 @@ import type {
 } from "../enrollment/enrollment.types.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { detectHarnesses } from "../projection/detect.ts";
-import { ingestShield } from "../projection/shield-ingest.ts";
+import { prepareShield } from "../projection/shield-ingest.ts";
 import {
   CanonicalFolderError,
   loadCanonicalFolder,
@@ -366,7 +366,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   configuration: FollowerSynchronizationConfiguration,
   appliedResources: ReadonlyArray<AppliedResourceRecord>,
   environment: (name: string) => string | undefined,
-  ingest: boolean,
+  prepareAdmission: boolean,
 ) {
   const machine = yield* MachineState;
   const repository = yield* StateRepository;
@@ -437,7 +437,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   built.push(fileResource(mirrorConfigResource, yield* inFolder("canonfig.jsonc"), "replace-if-unmodified", configContent, false));
   mirrored.push(mirrorConfigResource);
 
-  let loaded = yield* Effect.tryPromise({
+  const loaded = yield* Effect.tryPromise({
     try: () => loadCanonicalFolder(folder, mirrorFiles),
     catch: (error) =>
       error instanceof CanonicalFolderError
@@ -456,13 +456,10 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }),
   });
   const policyCurrent = diskConfig !== undefined && Buffer.from(configContent).equals(diskConfig);
-  if (ingest && loaded.local.shield?.enabled) {
-    const report = yield* ingestShield({ target: { folder, scope: "local", statePath: configuration.stateLocation }, context, loaded, applied: appliedResources, projection: policyCurrent ? "apply" : "inspect" });
-    if (report.imported.length > 0) loaded = yield* Effect.tryPromise({
-      try: () => loadCanonicalFolder(folder, mirrorFiles),
-      catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }),
-    });
-  }
+  const admission = prepareAdmission && loaded.local.shield?.enabled ? yield* prepareShield({
+    target: { folder, scope: "local", statePath: configuration.stateLocation },
+    context, loaded, applied: appliedResources, projection: policyCurrent ? "apply" : "inspect",
+  }) : undefined;
   const takeovers = yield* repository.loadHarnessTakeovers();
   // A listed harness projects only once installed; until then it is reported
   // and its earlier outputs are held, and the run can still converge.
@@ -474,9 +471,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   const projection = yield* buildProjection(loaded, context, takeovers, projectionApplied, notInstalled, "local");
   const authorized = new Set<string>(built.map((item) => item.resource.id));
   const requiredTools = [...projection.requiredMcpTools].filter((id) => authorized.has(id));
-  const pluginTools = loaded.model.plugins.filter((plugin) => plugin.reviewed).flatMap((plugin) => plugin.manifest.variants
-    .filter((variant) => variant.platforms.includes(context.platform) && loaded.model.harnesses.includes(variant.harness))
-    .flatMap((variant) => (variant.requires ?? []).map((reference) => reference.replace("/", ":"))));
+  const pluginTools = projection.requiredPluginTools;
   for (const id of pluginTools) if (!authorized.has(id)) return yield* configurationError("invalid-profile", `Native Plugin requires ${id}, which this follower is not authorized to receive`);
   const prerequisites = [...new Set([...mirrored, ...[...requiredTools, ...pluginTools].map((id) => Schema.decodeUnknownSync(ResourceId)(id))])].sort();
   built.push(...projection.built.map((item) => ({
@@ -522,6 +517,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     harnesses: projection.harnesses,
     notInstalled,
     backups: loaded.local.backups,
+    admission,
     home: context.home,
   };
 });
@@ -974,15 +970,20 @@ export const synchronizeFollower = Effect.fn(
       ...takeovers.map((entry) => entry.root),
     ]).pipe(Effect.provideService(MachineState, machine));
   }
-  const followerPlan = yield* planFollowerRun(fetched, configuration, appliedResources, projection.environment, mode === "apply");
+  let followerPlan = yield* planFollowerRun(fetched, configuration, appliedResources, projection.environment, true);
   // `sync --plan` must not accept a target this machine cannot write; the
   // apply repeats the check before it records the run.
   yield* preflightPathLengths(followerPlan.plan.actions, followerPlan.revision.desired);
   const backup = !projection.noBackup && followerPlan.backups;
   const agent = agentConfigurationFor(configuration, scheduled, signal);
-  const planDigest = synchronizationReviewDigest(followerPlan.plan, backup, agent);
+  const planDigest = synchronizationReviewDigest(followerPlan.plan, backup, agent, followerPlan.admission?.digest);
   if (mode === "apply" && projection.expectedPlanDigest !== undefined && projection.expectedPlanDigest !== planDigest) {
     return yield* new SynchronizationPlanChangedError({});
+  }
+  if (mode === "apply" && followerPlan.admission?.digest !== undefined) {
+    yield* followerPlan.admission.apply;
+    followerPlan = yield* planFollowerRun(fetched, configuration, appliedResources, projection.environment, false);
+    yield* preflightPathLengths(followerPlan.plan.actions, followerPlan.revision.desired);
   }
   const noAgentResolutions: ReadonlyArray<AgentResolutionOutcome> = [];
   // `agent-propose` records a proposal and stops, which is what the operator

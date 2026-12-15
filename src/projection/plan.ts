@@ -375,6 +375,7 @@ export const projectSurfaces = (
       return Effect.void;
     };
     const requiredMcpTools = new Set<string>();
+    const requiredPluginTools = new Set<string>();
     for (const harness of model.harnesses) {
       const adapter = adapterFor(harness);
       const scoped = modelFor(model, harness);
@@ -412,7 +413,7 @@ export const projectSurfaces = (
       }
       // A native map may still contain a scoped-out server if Canonfig does not
       // own the map or drift blocks the write. Keep its agent permissions.
-      const { layout, projection } = yield* Effect.try({
+      const { layout, projection, requires } = yield* Effect.try({
         try: () => projectNativePlugins(input, harness, context, baseLayout, adapter.project({
           ...input,
           mcpPermissionNames: scoped.mcp.map(([name]) => name),
@@ -420,6 +421,7 @@ export const projectSurfaces = (
         }, baseLayout, runtime)),
         catch: (error) => new CanonicalFolderError({ path: configPath, message: String(error) }),
       });
+      for (const reference of requires) requiredPluginTools.add(itemResourceId(reference));
       yield* checkRoot(harness, layout.root);
       harnesses.push({ harness, layout });
       diagnostics.push(...projection.diagnostics);
@@ -479,7 +481,7 @@ export const projectSurfaces = (
       );
       surfaces.push(resource);
     }
-    return { surfaces, harnesses, requiredMcpTools, diagnostics, runtime, runtimeVersion };
+    return { surfaces, harnesses, requiredMcpTools, requiredPluginTools, diagnostics, runtime, runtimeVersion };
   });
 
 /** Units of takeover: whole files and directories, and single config keys. */
@@ -764,6 +766,7 @@ const heldResource = (
 export interface Projection {
   readonly built: ReadonlyArray<BuiltResource>;
   readonly requiredMcpTools: ReadonlySet<string>;
+  readonly requiredPluginTools: ReadonlySet<string>;
   /** Surfaces (and config keys) this run takes over, not yet owned. */
   readonly takeovers: ReadonlyArray<TakeoverUnit>;
   readonly diagnostics: ReadonlyArray<Diagnostic>;
@@ -976,6 +979,7 @@ export const buildProjection = (
     return {
       built,
       requiredMcpTools: projected.requiredMcpTools,
+      requiredPluginTools: projected.requiredPluginTools,
       takeovers: units,
       diagnostics,
       harnesses: projected.harnesses,

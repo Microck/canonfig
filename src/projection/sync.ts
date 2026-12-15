@@ -30,7 +30,7 @@ import { detectHarnesses, harnessReport } from "./detect.ts";
 import { adapterFor } from "./adapters/index.ts";
 import { CanonicalFolderError, holdsEntries, loadCanonicalFolder } from "./folder.ts";
 import type { TargetId } from "./model.ts";
-import { ingestShield } from "./shield-ingest.ts";
+import { prepareShield } from "./shield-ingest.ts";
 import {
   planFolder,
   planRestore,
@@ -445,19 +445,23 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
       ...takeovers.map((entry) => entry.root),
     ]);
   }
-  const shield = mode === "apply" ? yield* ingestShield({
+  const admission = yield* prepareShield({
     target: { folder: loaded.model.folder, scope: "canonical", statePath }, context, loaded, applied, projection: "apply",
-  }) : undefined;
-  if (shield !== undefined && shield.imported.length > 0) loaded = yield* loadFolder(statePath);
+  });
   const installed = new Set((yield* detectHarnesses(context, loaded.model.folder))
     .filter((entry) => entry.installed)
     .map((entry) => entry.harness));
   const notInstalled = loaded.model.harnesses.filter((harness) => !installed.has(harness));
-  const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled);
+  let planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled);
   const backup = !options.noBackup && loaded.local.backups;
-  const planDigest = synchronizationReviewDigest(planned.plan, backup);
+  const planDigest = synchronizationReviewDigest(planned.plan, backup, undefined, admission.digest);
   if (mode === "apply" && options.expectedPlanDigest !== undefined && options.expectedPlanDigest !== planDigest) {
     return yield* new SynchronizationPlanChangedError({});
+  }
+  const shield = mode === "apply" ? yield* admission.apply : undefined;
+  if (shield && shield.imported.length > 0) {
+    loaded = yield* loadFolder(statePath);
+    planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled);
   }
   const base = {
     mode,

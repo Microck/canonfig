@@ -340,9 +340,17 @@ describe("production follower orchestration", () => {
     write(join(follower.folder, "local", "local.jsonc"), JSON.stringify({
       shield: { enabled: true, hard: false }, exclusions: { plugins: ["native-proof"] },
     }));
-    write(join(follower.home, ".claude", "skills", "local-proof", "SKILL.md"), foreign);
+    const before = await follower.plan();
+    const pending = join(follower.home, ".claude", "skills", "local-proof", "SKILL.md");
+    write(pending, foreign);
+    const applyReviewed = (expectedPlanDigest: string) => Effect.runPromise(synchronizeFollower(follower.state, "apply",
+      { environment: () => undefined, noBackup: false, expectedPlanDigest }, undefined, false, undefined, { scheduleManager: null })
+      .pipe(Effect.provide(follower.application)));
+    await expect(applyReviewed(before.planDigest)).rejects.toMatchObject({ _tag: "SynchronizationPlanChangedError" });
+    expect(read(pending)).toBe(foreign);
+    expect(existsSync(join(follower.folder, "local", "skills", "local-proof", "SKILL.md"))).toBe(false);
 
-    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect((await applyReviewed((await follower.plan()).planDigest)).outcome).toMatchObject({ outcome: "Converged" });
     expect(existsSync(projectedPlugin)).toBe(false);
     expect(read(join(follower.folder, "plugins", "native-proof", "plugin.jsonc"))).toBe(manifest);
     expect(read(join(follower.folder, "canonfig.jsonc"))).toBe(mirroredConfig);

@@ -9,6 +9,7 @@ import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts"
 import { withRunLock } from "../../src/synchronization/run-lock.ts";
 import { loadCanonicalFolder } from "../../src/projection/folder.ts";
 import { ingestShield } from "../../src/projection/shield-ingest.ts";
+import { buildProjection } from "../../src/projection/plan.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
 import { shieldModel } from "../../src/projection/shield.ts";
 import { nativeInstallChange } from "../../src/projection/shield-plugins.ts";
@@ -87,9 +88,14 @@ describe("Shield admission and projection", () => {
     const shared = join(f.home, ".agents", "skills", "sample");
     write(join(shared, "SKILL.md"), skill);
     symlinkSync(shared, join(f.home, ".claude", "skills", "sample"), "dir");
-    await f.sync("plan");
+    const reviewed = await f.sync("plan");
+    const apply = (expectedPlanDigest: string) => Effect.runPromise(synchronizeLocal(join(f.folder, "state.sqlite"), "apply", {
+      environment: f.context.environment, expectedPlanDigest,
+    }).pipe(Effect.provide(f.layer)));
+    await expect(apply("stale")).rejects.toMatchObject({ _tag: "SynchronizationPlanChangedError" });
+    expect(existsSync(join(shared, "SKILL.md"))).toBe(true);
     expect(existsSync(join(f.folder, "skills", "sample"))).toBe(false);
-    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect((await apply(reviewed.planDigest)).outcome).toMatchObject({ outcome: "Converged" });
     expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
     expect((await readShieldLog(f.folder)).filter((entry) => entry.kind === "ingested").map((entry) => entry.item)).toContain("skills/sample");
     expect(lstatSync(join(f.home, ".claude", "skills", "sample")).isSymbolicLink()).toBe(false);
@@ -194,6 +200,24 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(join(denied.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill + "Local edit.");
   });
 
+  it("accepts identical MCP settings in a different key order", async () => {
+    const f = fixture();
+    write(join(f.home, ".claude.json"), JSON.stringify({ mcpServers: { server: { command: "node", args: ["one", "two"] } } }));
+    const config = join(f.folder, "local", "local.jsonc");
+    const install = async () => Effect.runPromise(ingestShield({
+      target: { folder: f.folder, statePath: join(f.folder, "state.sqlite"), scope: "local" },
+      context: f.context, loaded: await loadCanonicalFolder(f.folder), applied: [], installer: true,
+    }).pipe(Effect.provide(f.layer)));
+    await install();
+    const local = JSON.parse(readFileSync(config, "utf8"));
+    local.mcp.server = Object.fromEntries(Object.entries(local.mcp.server).reverse());
+    write(config, JSON.stringify(local));
+    expect((await install()).digests).toHaveLength(1);
+    local.mcp.server.args.reverse();
+    write(config, JSON.stringify(local));
+    await expect(install()).rejects.toThrow("collides");
+  });
+
   it("readmits an installer MCP entry after its destination was deleted", async () => {
     const f = fixture();
     write(join(f.home, ".claude.json"), JSON.stringify({ mcpServers: { server: { command: "node", args: [] } } }));
@@ -246,6 +270,23 @@ describe("Shield admission and projection", () => {
     await expect(f.sync()).rejects.toThrow("Git checkout");
     expect(readFileSync(history, "utf8")).toBe("ref: refs/heads/work");
     expect(existsSync(join(f.folder, "plugins", "claude-code-checkout"))).toBe(false);
+  });
+
+  it("requires plugin tools only for installed harnesses with plugins selected", async () => {
+    const f = fixture();
+    const loaded = await loadCanonicalFolder(f.folder);
+    const files = [{ path: "package/.claude-plugin/plugin.json", content: new TextEncoder().encode('{"name":"proof"}'), executable: false }];
+    const manifest = { version: 1, variants: [{ id: "linux", harness: "claude-code", platforms: ["linux"], directory: "package", requires: ["tools/probe"] }] } as const;
+    const plugin = { id: "proof", manifest, files, digest: nativePluginDigest(manifest, files), reviewed: true };
+    const tools = async (held: boolean, selected: boolean) => {
+      const projection = await Effect.runPromise(buildProjection({
+        ...loaded, model: { ...loaded.model, plugins: [plugin], surfaces: { "claude-code": selected ? ["plugins"] : ["skills"] } },
+      }, f.context, [], [], held ? ["claude-code"] : [], "local").pipe(Effect.provide(f.layer)));
+      return [...projection.requiredPluginTools];
+    };
+    expect(await tools(true, true)).toEqual([]);
+    expect(await tools(false, false)).toEqual([]);
+    expect(await tools(false, true)).toEqual(["tools:probe"]);
   });
 
   it("keeps a native package whole and inactive until review, then retires it on exclusion", async () => {
@@ -341,6 +382,14 @@ describe("Shield admission and projection", () => {
     expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept-not", "SKILL.md"), content: skill }).status).toBe(2);
     expect(execute("Bash", { command: `rm -rf ${join(f.home, ".claude", "skills")}` }).status).toBe(2);
     expect(execute("Bash", { command: "npx skills add public/repo" }).status).toBe(2);
+    expect(execute("Bash", { command: "grep -n install ~/.claude/CLAUDE.md" }).status).toBe(0);
+    expect(execute("Bash", { command: "cat ~/.claude/skills/scripts/install.sh" }).status).toBe(0);
+    expect(execute("Bash", { command: "cp -r /backup/.claude " + f.home }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -a /backup/.claude " + f.home }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -r /backup/unrelated " + f.home }).status).toBe(0);
+    symlinkSync(join(f.home, ".claude"), join(f.home, "with spaces"), "dir");
+    expect(execute("Bash", { command: 'rm -rf "with spaces/skills"' }).status).toBe(2);
+    expect(execute("Bash", { command: "mv 'with spaces/skills' /tmp/archive" }).status).toBe(2);
     expect(execute("Bash", { command: "rm -rf ~/.claude" }).status).toBe(2);
     expect(execute("Bash", { command: "cp ~/.claude/CLAUDE.md /tmp/instructions-backup" }).status).toBe(0);
     expect(execute("Bash", { command: "cp /tmp/new.md ~/.claude/CLAUDE.md -f" }).status).toBe(2);
