@@ -496,6 +496,11 @@ describe("Shield admission and projection", () => {
     expect(execute("Bash", { command: "ls ~/.claude/skills/sample/SKILL.md 2>/dev/null" }).status).toBe(0);
     expect(execute("Bash", { command: "printf bad > ~/.claude/skills/sample/SKILL.md" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "cd ~/.claude && printf changed > CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "false && cd /tmp; printf changed > .claude/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "true || cd /tmp; sh -c 'printf changed > .claude/CLAUDE.md'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "test -e flag && cd ~/.claude; printf changed > CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude && cd /tmp && printf changed > CLAUDE.md" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cd missing || printf changed > .claude/CLAUDE.md" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "cd ~/.claude; cd skills && echo changed >> 'sample/SKILL.md'" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "cd ~/.claude && sh -c 'echo changed > CLAUDE.md'" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "cd ~/.claude && cd .. && echo changed > CLAUDE.md" }).status).toBe(0);

@@ -124,29 +124,46 @@ if (shellTool) {
     };
     // Keep quotes until operators have been classified. A redirect belongs to the directory
     // of its command, before any subsequent cd or return from a subshell.
-    const tokens = command.match(/(?:"[^"]*"|'[^']*'|[^\\s"';|&()<>]+)+|>>?|[;|&()\\n]/g) ?? [];
+    const tokens = command.match(/(?:"[^"]*"|'[^']*'|[^\\s"';|&()<>]+)+|>>?|&&|\\|\\||[;|&()\\n]/g) ?? [];
     const commands = [];
     const parents = [];
+    // A hook cannot know the exit status of an arbitrary command. Keep both paths
+    // through a short-circuit list until the next unconditional command.
+    const union = (left, right) => [...new Set([...left, ...right])];
+    let directories = [directory], skippedSuccess = [], skippedFailure = [];
     let words = [];
     for (let i = 0; i <= tokens.length; i++) {
       const token = tokens[i];
       if (token === ">" || token === ">>") {
-        if (tokens[i + 1] && tokens[i + 1] !== "&") blocked ??= match(unquote(tokens[i + 1]));
+        if (tokens[i + 1] && tokens[i + 1] !== "&") {
+          const target = expand(unquote(tokens[i + 1]));
+          for (const base of directories) blocked ??= match(path.resolve(base, target));
+        }
         i++;
         continue;
       }
-      if (token && !/^[;|&()\\n]$/.test(token)) {
+      if (token && !/^[;|&()\\n]/.test(token)) {
         words.push(unquote(token));
         continue;
       }
       if (words.length) {
         const { name, args } = executable(words);
-        commands.push({ name, args, words, directory: cwd });
-        if (name === "cd") cwd = resolve(args.find(arg => !arg.startsWith("-")) ?? home);
+        for (const base of directories) commands.push({ name, args, words, directory: base });
+        const target = name === "cd" ? expand(args.find(arg => !arg.startsWith("-")) ?? home) : undefined;
+        const success = union(skippedSuccess, target ? directories.map(base => path.resolve(base, target)) : directories);
+        const failure = union(skippedFailure, directories);
+        directories = token === "&&" ? success : token === "||" ? failure : union(success, failure);
+        skippedSuccess = token === "||" ? success : [];
+        skippedFailure = token === "&&" ? failure : [];
+        // Bound the number of paths produced by chains of conditional relative changes.
+        if (directories.length > 64) { blocked ??= "ambiguous-directory"; break; }
         words = [];
       }
-      if (token === "(") parents.push(cwd);
-      if (token === ")" && parents.length) cwd = parents.pop();
+      if (token === "(") {
+        parents.push({ directories, skippedSuccess, skippedFailure });
+        skippedSuccess = skippedFailure = [];
+      }
+      if (token === ")" && parents.length) ({ directories, skippedSuccess, skippedFailure } = parents.pop());
     }
     const mutates = commands.some(({ name, args }) =>
       /^(?:mkdir|touch|cp|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)$/i.test(name)
@@ -229,7 +246,9 @@ if (blocked) {
   else if (blockedInstaller) entry.installer = blockedInstaller;
   try { fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 }); fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n", { mode: 0o600 }); } catch {}
   const category = protectedPaths.includes(blocked) && /[/\\\\]skills$/.test(blocked) ? "skills/" + blockedRelative : "";
-  const reason = instructionPaths.includes(blocked)
+  const reason = blocked === "ambiguous-directory"
+    ? "Canonfig Shield could not determine the working directory. Split the shell script into smaller commands."
+    : instructionPaths.includes(blocked)
     ? "Canonfig Shield blocked an edit to global instructions. Edit " + path.join(destination, "AGENTS.md") + " instead. Run canonfig sync --apply afterward. Never publish automatically."
     : "Canonfig Shield blocked a harness installation. Write authored content to " + path.join(destination, category) + "; for installers run canonfig shield install -- <original command>. Run canonfig sync --apply afterward. Native plugins need canonfig shield review before activation. Never publish automatically.";
   console.log(JSON.stringify({ decision: "deny", reason }));
