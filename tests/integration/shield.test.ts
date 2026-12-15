@@ -346,6 +346,9 @@ describe("Shield admission and projection", () => {
     expect(execute("Bash", { command: "cp /tmp/new.md ~/.claude/CLAUDE.md -f" }).status).toBe(2);
     expect(execute("Bash", { command: "cp /tmp/CLAUDE.md ~/.claude" }).status).toBe(2);
     expect(execute("Bash", { command: "cp /tmp/CLAUDE.md -t ~/.claude" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -rt ~/.claude/skills /tmp/sample" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -vrt~/.claude/skills /tmp/sample" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -rt /tmp/backup ~/.claude/skills" }).status).toBe(0);
     expect(execute("Bash", { command: "touch SKILL.md", cwd: join(f.home, ".claude", "skills", "sample") }).status).toBe(2);
     expect(execute("Bash", { command: "rm SKILL.md", cwd: join(f.home, ".claude", "skills", "sample") }).status).toBe(2);
     expect(execute("Bash", { command: "cat ~/.claude/skills/sample/SKILL.md" }).status).toBe(0);

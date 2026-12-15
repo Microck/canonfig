@@ -113,10 +113,21 @@ if (shellTool) {
         const word = words[i];
         if (literal || !word.startsWith("-") || word === "-") operands.push(word);
         else if (word === "--") literal = true;
-        else if (word === "-t" || word === "--target-directory") directory = words[++i];
+        else if (word === "--target-directory") directory = words[++i];
         else if (word.startsWith("--target-directory=")) directory = word.slice(19);
-        else if (word.startsWith("-t")) directory = word.slice(2);
-        else if (word === "-T" || word === "--no-target-directory") exact = true;
+        else if (word === "--no-target-directory") exact = true;
+        else if (word === "--suffix") i++;
+        else if (!word.startsWith("--")) {
+          // A short option that takes a value consumes the rest of its group or the next word.
+          for (let j = 1; j < word.length; j++) {
+            if (word[j] === "T") exact = true;
+            if (word[j] === "t" || word[j] === "S") {
+              const value = word.slice(j + 1) || words[++i];
+              if (word[j] === "t") directory = value;
+              break;
+            }
+          }
+        }
       }
       const destination = directory ?? operands.pop();
       if (destination) {
