@@ -4,13 +4,30 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Shield
+
+- Shield respects each harness’s selected categories and keeps linked plugin skills inactive until the package is reviewed.
+- Shield keeps native agents in place if permissions change during import, and lets you search documentation for installer commands.
+- Shield checks possible write targets after conditional directory changes, variable assignments and subshells. Reading a protected file stays allowed when another command writes elsewhere.
+- Shield checks installer commands in shell conditionals and scripts passed to `sh -c`.
+- Shield lets you move unrelated files into your home directory and checks both ends of a move, including uppercase PowerShell aliases.
+- Shield allows `dd` to read protected files and checks its output destination. Repeated changes to the same directory no longer count as separate possible locations.
+- Kilo plugins can use default or named exports.
+
+- A sync plan shows the harness writes from pending Shield imports and leaves native installs in place if the plan changes before approval.
+
+- Shield can redirect supported harness installs into the Canonical Folder on a Source or the local folder on a Follower and hold native plugins for review.
+- Shield stops sync before it can replace a native item that needs manual conversion.
+
 ### Backup
 
 - You can choose which harness files to back up, including sessions, settings, skills, agents, MCP servers, plugins, memory, history, caches and sign-in files.
 
 - Backups stage Canonical Folder files one at a time and check each file up to 256 MiB for credentials.
 
-- You can schedule portable backups to a local folder, Git or rclone, verify each copy and rehearse a restore. Save a paused policy with `backup configure --paused` to recover from a read-only destination. Export and import now use archive version 2. Create a fresh export on the original machine before upgrading a recovery machine.
+- You can schedule portable backups to a local folder, Git or rclone, verify each copy and rehearse a restore. Save a paused policy with `backup configure --paused` to recover from a read-only destination.
+
+- Export and import now use archive version 2. If you only have a version 1 archive, import it with Canonfig 8.1.0 in an empty account, then update Canonfig there and export again.
 
 ### Shared secrets
 

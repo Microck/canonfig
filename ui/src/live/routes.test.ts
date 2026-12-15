@@ -4,8 +4,8 @@ import { describe, it } from "node:test";
 import { isRouteForRole, navigationForRole } from "../workspace/nav";
 import { parseRoute, workspaceHref } from "../workspace/routes";
 
-const source = ["overview", "profile", "machines", "revisions", "sync", "local", "backups", "secrets", "service", "setup", "doctor", "version"];
-const follower = ["overview", "machines", "sync", "schedule", "local", "backups", "secrets", "tunnel", "agent", "doctor", "machine", "version", "setup"];
+const source = ["overview", "profile", "machines", "revisions", "sync", "local", "backups", "shield", "secrets", "service", "setup", "doctor", "version"];
+const follower = ["overview", "machines", "sync", "schedule", "local", "backups", "shield", "secrets", "tunnel", "agent", "doctor", "machine", "version", "setup"];
 
 describe("shared live workspace navigation", () => {
   for (const role of ["source", "follower"] as const) {

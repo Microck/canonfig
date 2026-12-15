@@ -94,7 +94,7 @@ export function authoredItems(snapshot: GuiProfileSnapshot): AuthoredItem[] {
         }
       }
     }
-    return { itemPath: item.path, resource: { id, category, path: category === "skills" ? `${item.path}/` : item.path, groups: membership(id), detail, summary: `${files.length} ${files.length === 1 ? "file" : "files"}` }, ...(exact ? { exact: { files } } : {}) };
+    return { itemPath: item.path, resource: { id, category, path: category === "skills" || category === "plugins" ? `${item.path}/` : item.path, groups: membership(id), detail, summary: `${files.length} ${files.length === 1 ? "file" : "files"}` }, ...(exact ? { exact: { files } } : {}) };
   });
   for (const category of ["mcp", "hooks", "settings", "tools", "credentials", "resources"] as const) {
     const value = snapshot.config[category];

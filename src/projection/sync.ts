@@ -30,6 +30,7 @@ import { detectHarnesses, harnessReport } from "./detect.ts";
 import { adapterFor } from "./adapters/index.ts";
 import { CanonicalFolderError, holdsEntries, loadCanonicalFolder } from "./folder.ts";
 import type { TargetId } from "./model.ts";
+import { prepareShield } from "./shield-ingest.ts";
 import {
   planFolder,
   planRestore,
@@ -434,7 +435,7 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
   options: LocalSyncOptions,
 ) {
   const repository = yield* StateRepository;
-  const loaded = yield* loadFolder(statePath);
+  let loaded = yield* loadFolder(statePath);
   const context = yield* rootContext(options.environment);
   const takeovers = yield* repository.loadHarnessTakeovers();
   const applied = yield* repository.loadAppliedResources(localProjectionFollower);
@@ -444,18 +445,24 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
       ...takeovers.map((entry) => entry.root),
     ]);
   }
+  const admission = yield* prepareShield({
+    target: { folder: loaded.model.folder, scope: "canonical", statePath }, context, loaded, applied, projection: "apply",
+  });
+  loaded = admission.preview ?? loaded;
   const installed = new Set((yield* detectHarnesses(context, loaded.model.folder))
     .filter((entry) => entry.installed)
     .map((entry) => entry.harness));
   const notInstalled = loaded.model.harnesses.filter((harness) => !installed.has(harness));
-  const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled);
+  const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled, admission.removed);
   const backup = !options.noBackup && loaded.local.backups;
-  const planDigest = synchronizationReviewDigest(planned.plan, backup);
+  const planDigest = synchronizationReviewDigest(planned.plan, backup, undefined, admission.digest);
   if (mode === "apply" && options.expectedPlanDigest !== undefined && options.expectedPlanDigest !== planDigest) {
     return yield* new SynchronizationPlanChangedError({});
   }
+  const shield = mode === "apply" ? yield* admission.apply : undefined;
   const base = {
     mode,
+    shield,
     origin: { folder: loaded.model.folder, digest: loaded.digest },
     planDigest,
     noBackup: options.noBackup === true ? true : undefined,

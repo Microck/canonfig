@@ -1,0 +1,266 @@
+import { lstat, readFile, realpath, rm } from "node:fs/promises";
+import { dirname, join, relative, sep } from "node:path";
+import { Effect, Schema } from "effect";
+import { formatConfigPath } from "../domain/config-path.ts";
+import type { AppliedResourceRecord } from "../domain/synchronization.ts";
+import { MachineState } from "../machine/machine-state.service.ts";
+import { asJson, canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
+import { editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
+import { previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked, type AuthoringChange, type AuthoringTarget } from "./authoring.ts";
+import { CanonicalFolderError, type FolderFile, type LoadedFolder } from "./folder.ts";
+import type { RootContext } from "./harness.ts";
+import { scanImports, readImportContent, type ImportCandidate } from "./import.ts";
+import { NativePluginManifest, nativePluginDigest } from "./native-plugin.ts";
+import { AmbiguousPiExtension, nativeInstallChange, scanNativeInstalls } from "./shield-plugins.ts";
+import { homeRelative, recordShieldLog } from "./shield-log.ts";
+
+const failure = (path: string, message: string) => new CanonicalFolderError({ path, message: `Shield: ${message}` });
+
+/** An existing managed item is drift, never a newly installed item to adopt. */
+const wasManaged = (candidate: ImportCandidate, records: ReadonlyArray<AppliedResourceRecord>, loaded: LoadedFolder): boolean => {
+  if (candidate.category === "mcp") return loaded.model.mcp.some(([name]) => name === candidate.name)
+    || records.some((record) => record.target === candidate.path && record.ownership === "ConfigKeys" && record.mcpNames?.includes(candidate.name));
+  return records.some((record) => {
+    if (candidate.path === record.target) return record.ownership !== "DirectoryEntries" || record.ownedFiles.length > 0;
+    if (record.ownership !== "DirectoryEntries") return false;
+    const part = relative(record.target, candidate.path).split(sep).join("/");
+    return record.ownedFiles.some((entry) => entry.path === part || entry.path.startsWith(`${part}/`));
+  });
+};
+
+/** Caller holds the sync lock. Read, validate and admit the whole batch before removing any foreign entry. */
+interface ShieldInput {
+  readonly target: AuthoringTarget;
+  readonly context: RootContext;
+  readonly loaded: LoadedFolder;
+  readonly mirror?: ReadonlyMap<string, FolderFile>;
+  readonly applied: ReadonlyArray<AppliedResourceRecord>;
+  /** Installer staging homes are also admitted through this same reader. */
+  readonly installer?: boolean;
+  /** A Follower must defer admission until the new policy is on disk, but still check for destructive conversions. */
+  readonly projection?: "apply" | "inspect";
+  /** Digests of MCP entries earlier installer runs admitted; their config stays in the staging home, so skip them. */
+  readonly unchanged?: ReadonlySet<string>;
+}
+
+const emptyAdmission = (warnings: string[] = []) => ({
+  digest: undefined,
+  preview: undefined,
+  removed: [],
+  apply: Effect.succeed({ imported: [], digests: [], warnings }),
+});
+
+export const prepareShield = Effect.fn("Shield.prepare")(function*(input: ShieldInput) {
+  const { target, context, loaded } = input;
+  if (!loaded.local.shield?.enabled) return emptyAdmission();
+  const machine = yield* MachineState;
+  const native = yield* Effect.tryPromise({
+    try: () => scanNativeInstalls(context, loaded.model, input.applied),
+    catch: (error) => failure(target.folder, String(error)),
+  });
+  const scan = yield* Effect.tryPromise({
+    try: () => scanImports({ context, harnesses: loaded.model.harnesses, folder: target.folder }),
+    catch: (error) => failure(target.folder, String(error)),
+  });
+  // A machine's excludeSkills and preserveMcp keep those items native on purpose, so Shield leaves them where they are
+  // rather than moving them into the folder and deleting the native copy.
+  const keptLocal = (candidate: ImportCandidate) => (candidate.category === "skills" && loaded.local.excludeSkills.includes(candidate.name))
+    || (candidate.category === "mcp" && candidate.harnesses.some((id) => loaded.local.preserveMcp.has(id)));
+  const insidePlugin = (path: string) => native.roots.some(root => path === root || path.startsWith(root + sep));
+  const warnings = [...native.warnings, ...scan.skipped.filter(entry => !insidePlugin(entry.path)).map((entry) => `${entry.path}: ${entry.reason}`)];
+  const selected = (candidate: ImportCandidate) => input.installer || candidate.harnesses.some(id =>
+    loaded.model.surfaces[id]?.includes(candidate.category) ?? true);
+  const candidates = [...new Map(scan.candidates.filter((candidate) =>
+    selected(candidate) && !insidePlugin(candidate.path)
+    && (!wasManaged(candidate, input.applied, loaded) || input.installer)
+    && !keptLocal(candidate)
+    && !(input.unchanged?.has(candidate.digest) && candidate.category === "mcp" && loaded.model.mcp.some(([name]) => name === candidate.name)))
+    .map((candidate) => [`${candidate.path}\0${candidate.name}`, candidate])).values()];
+  for (const candidate of candidates) {
+    if (candidate.notes.length === 0) continue;
+    if (input.projection) return yield* failure(candidate.path, `Review this native item and move it outside the managed directory before syncing. ${candidate.notes.join(" ")}`);
+    warnings.push(`${candidate.path}: left in place for manual import. ${candidate.notes.join(" ")}`);
+  }
+  if (input.projection === "inspect" || (candidates.length === 0 && native.installs.length === 0)) return emptyAdmission(warnings);
+  const { items, files: currentFiles } = yield* readAuthoringSnapshot(target);
+  const changes = new Map<string, AuthoringChange>();
+  const sources: Array<ImportCandidate> = [];
+  const plugins: Array<{
+    install: typeof native.installs[number]; digest: string; target: string; aliases: Map<string, string>;
+  }> = [];
+  const packageSkills = new Set<string>();
+  for (const install of native.installs) {
+    if (!input.installer && loaded.model.surfaces[install.harness]?.includes("plugins") === false) continue;
+    const admission = yield* Effect.tryPromise({
+      try: () => nativeInstallChange(install, context.platform, "move").catch((error) => {
+        if (!(error instanceof AmbiguousPiExtension)) throw error;
+        warnings.push(error.message);
+        return undefined;
+      }),
+      catch: (error) => failure(install.path, String(error)),
+    });
+    if (!admission) continue;
+    const previous = changes.get(admission.change.path) ?? items.find((item) => item.path === admission.change.path);
+    if (previous !== undefined) {
+      const priorDigest = yield* Effect.try({
+        try: () => {
+          const files = previous.files.map((file) => ({ ...file, path: file.path.slice(admission.change.path.length + 1) }));
+          const manifestFile = files.find((file) => file.path === "plugin.jsonc");
+          if (manifestFile === undefined) throw new Error("missing plugin.jsonc");
+          const manifest = Schema.decodeUnknownSync(NativePluginManifest)(parseConfigDocument("json", new TextDecoder().decode(manifestFile.content)));
+          return nativePluginDigest(manifest, files);
+        }, catch: (error) => failure(install.path, String(error)),
+      });
+      if (priorDigest !== admission.digest) return yield* failure(install.path, `${admission.change.path} has different canonical code; review a deliberate update, nothing was replaced`);
+    } else changes.set(admission.change.path, admission.change);
+    plugins.push({ install, digest: admission.digest, target: admission.change.path, aliases: new Map() });
+  }
+  // A skill linked into a package must stay behind the package's review gate.
+  if (native.roots.length) {
+    const admitted = new Set(candidates.map(candidate => candidate.path));
+    for (const candidate of scan.candidates) {
+      if (candidate.category !== "skills" || insidePlugin(candidate.path)) continue;
+      const path = yield* Effect.tryPromise({ try: () => realpath(candidate.path), catch: error => failure(candidate.path, String(error)) });
+      if (!insidePlugin(path)) continue;
+      packageSkills.add(candidate.path);
+      const owner = plugins.find(({ install }) => path === install.path || path.startsWith(install.path + sep));
+      if (owner) {
+        if (!admitted.has(candidate.path)) return yield* failure(candidate.path, "Replace this machine-kept skill link with an independent copy before syncing");
+        owner.aliases.set(candidate.path, path);
+      }
+    }
+  }
+  const configPath = target.scope === "local" ? "local.jsonc" : "canonfig.jsonc";
+  const configItem = items.find((item) => item.path === configPath);
+  const configBefore = configItem?.files[0]?.content;
+  let config = configBefore === undefined ? "{}\n" : new TextDecoder().decode(configBefore);
+  for (const candidate of candidates) {
+    if (candidate.notes.length > 0 || packageSkills.has(candidate.path)) continue;
+    if (candidate.secrets.length > 0) return yield* failure(candidate.path, `move ${candidate.name}'s credentials to the named environment references before ingestion; no credential literal was copied`);
+    const content = yield* Effect.tryPromise({ try: () => readImportContent(candidate, context, target.folder), catch: (error) => failure(candidate.path, String(error)) });
+    if (content.kind === "mcp") {
+      const key = formatConfigPath(["mcp", candidate.name]);
+      const previous = getConfigPath(parseConfigDocument("json", config), key);
+      const server = Schema.decodeUnknownSync(Schema.MutableJson)(content.server);
+      if (previous !== undefined && canonicalJson(asJson(previous)) !== canonicalJson(server)) return yield* failure(configPath, `${candidate.name} collides with an existing MCP entry; review it or choose a different name`);
+      config = editConfigText("json", config, { sets: [{ path: key, value: server }] });
+    } else {
+      const files = content.kind === "tree" ? content.files.map((file) => ({ ...file, path: `${candidate.target}/${file.path}` }))
+        : [{ path: candidate.target, content: new TextEncoder().encode(content.content), executable: false }];
+      const previous = items.find((item) => item.path === candidate.target);
+      const pending = changes.get(candidate.target);
+      const existing = pending?.files ?? previous?.files;
+      if (existing !== undefined && (existing.length !== files.length || files.some((file) => {
+        const prior = existing.find((entry) => entry.path === file.path);
+        return prior === undefined || prior.executable !== file.executable || sha256BytesHex(prior.content) !== sha256BytesHex(file.content);
+      }))) return yield* failure(candidate.path, `${candidate.target} has different canonical content; nothing was replaced`);
+      if (previous === undefined) changes.set(candidate.target, { path: candidate.target, expectedDigest: null, files });
+      // Never remove through a linked ancestor; unlinking the skill itself is safe.
+      const parent = yield* Effect.tryPromise({ try: () => realpath(dirname(candidate.path)), catch: (error) => failure(candidate.path, String(error)) });
+      if (parent !== dirname(candidate.path)) return yield* failure(candidate.path, "the native path has a linked parent; replace it with a real directory before ingestion");
+    }
+    sources.push(candidate);
+  }
+  if (config !== (configBefore === undefined ? "{}\n" : new TextDecoder().decode(configBefore))) {
+    changes.set(configPath, { path: configPath, expectedDigest: configItem?.digest ?? null,
+      files: [{ path: configPath, content: new TextEncoder().encode(config), executable: false }] });
+  }
+  if (!sources.length && !plugins.length) return emptyAdmission(warnings);
+  const pending = [...sources.map(({ path, target, digest }) => ({ path, target, digest })), ...plugins.map(({ install, target, digest }) => ({ path: install.path, target, digest }))];
+  const aliases = plugins.flatMap(plugin => [...plugin.aliases]);
+  const digest = sha256Hex(canonicalJson(asJson({ pending, aliases })));
+  const preview = input.projection && changes.size > 0
+    ? yield* previewAuthoringItems(target, currentFiles, [...changes.values()], input.mirror)
+    : undefined;
+  const removed = [
+    ...sources.filter(source => source.category !== "mcp").map(source => source.path),
+    ...plugins.map(plugin => plugin.install.path),
+    ...aliases.map(([path]) => path),
+  ];
+  // A reviewed sync checks the digest before running any authoring or native cleanup.
+  const apply = Effect.gen(function*() {
+    if (changes.size > 0) yield* writeAuthoringItemsLocked(target, [...changes.values()]);
+    for (const plugin of plugins) {
+      yield* Effect.tryPromise({
+        try: async () => {
+          const current = await nativeInstallChange(plugin.install, context.platform, "move");
+          if (current.digest !== plugin.digest) throw new Error("native package changed after admission");
+        }, catch: (error) => failure(plugin.install.path, `canonical copy saved, but native cleanup refused: ${String(error)}`),
+      });
+      for (const [alias, destination] of plugin.aliases) {
+        yield* Effect.tryPromise({
+          try: async () => {
+            if (await realpath(dirname(alias)) !== dirname(alias) || !(await lstat(alias)).isSymbolicLink() || await realpath(alias) !== destination) {
+              throw new Error("plugin skill link changed during admission");
+            }
+            await rm(alias);
+          }, catch: error => failure(alias, String(error)),
+        });
+      }
+      // Disable the old cache identity so the harness cannot fetch it again before review.
+      const disable = plugin.install.disable;
+      if (disable !== undefined) {
+        const text = yield* Effect.tryPromise({ try: () => readFile(disable.path, "utf8").catch((error) => {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+          throw error;
+        }), catch: (error) => failure(disable.path, String(error)) });
+        if (text !== undefined) {
+          const updated = editConfigText(disable.format, text, { sets: [{ path: disable.key, value: false }] });
+          yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: disable.path }), content: new TextEncoder().encode(updated), mode: 0o600 });
+        }
+      }
+      yield* Effect.tryPromise({ try: () => rm(plugin.install.path, { recursive: true }), catch: (error) => failure(plugin.install.path, `canonical copy saved, native cleanup failed: ${String(error)}`) });
+    }
+    // Copies are durable before cleanup. A failed cleanup leaves the admitted copy and reports the source.
+    // Config keys stay for the normal three-way planner; matching desired values are adopted, never force-written.
+    const removals = yield* Effect.tryPromise({
+      try: async () => Promise.all(sources.filter((entry) => entry.category !== "mcp").map(async (candidate) => {
+        await readImportContent(candidate, context, target.folder);
+        return { candidate, stat: await lstat(candidate.path) };
+      })), catch: (error) => failure(target.folder, `canonical copies saved, native cleanup refused: ${String(error)}`),
+    });
+    // Remove aliases before their shared targets; every source was rechecked while both still existed.
+    removals.sort((left, right) => Number(right.stat.isSymbolicLink()) - Number(left.stat.isSymbolicLink())
+      || right.candidate.path.length - left.candidate.path.length);
+    for (const { candidate, stat } of removals) {
+      yield* Effect.tryPromise({
+        try: async () => {
+          if (stat.isSymbolicLink()) await rm(candidate.path);
+          else {
+            const anchor = await realpath(dirname(candidate.path));
+            if (anchor !== dirname(candidate.path)) throw new Error("native parent changed during ingestion");
+            await rm(candidate.path, { recursive: stat.isDirectory() });
+          }
+        },
+        catch: (error) => failure(candidate.path, `canonical copy saved, but native cleanup failed: ${String(error)}`),
+      });
+    }
+    // A receipt contains only paths and hashes, never native configuration or credential bytes.
+    const receipt = { at: new Date().toISOString(), scope: target.scope, items: pending };
+    const directory = yield* machine.normalizePath({ path: join(target.folder, ".shield") });
+    yield* machine.ensureDirectory({ path: directory, mode: 0o700 });
+    const path = yield* machine.normalizePath({ path: join(directory.absolute, "last-ingestion.json") });
+    yield* machine.atomicWrite({ path, content: new TextEncoder().encode(JSON.stringify(receipt, null, 2) + "\n"), mode: 0o600 });
+    // Installer staging homes are logged once by `shield install` with the installer's kind; this logs what sync found.
+    if (input.installer !== true) {
+      const at = receipt.at;
+      const entries = [
+        ...sources.map((entry) => ({ at, kind: "ingested" as const, path: homeRelative(entry.path, context.home), item: entry.category === "mcp" ? `mcp/${entry.name}` : entry.target })),
+        ...plugins.map((entry) => ({ at, kind: "ingested" as const, path: homeRelative(entry.install.path, context.home), item: entry.target })),
+      ];
+      yield* recordShieldLog(target.folder, entries);
+    }
+    return {
+      imported: [...new Set([...sources.map((entry) => entry.target), ...plugins.map((entry) => entry.target)])],
+      /**
+       * What this call admitted that stays in the installer's staging home: MCP entries, whose config keys remain.
+       * Files and folders are removed after admission, so a later install that recreates one is admitted again.
+       */
+      digests: sources.filter((entry) => entry.category === "mcp").map((entry) => entry.digest),
+      warnings,
+    };
+  });
+  return { digest, preview, removed, apply };
+});
+
+export const ingestShield = (input: ShieldInput) => prepareShield(input).pipe(Effect.flatMap(admission => admission.apply));

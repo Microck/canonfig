@@ -1,3 +1,4 @@
+import { parseToolRunArguments } from "./command-routing.ts";
 import { join } from "node:path";
 
 import { Effect } from "effect";
@@ -43,14 +44,13 @@ export const prepareToolRun = (id: string, args: ReadonlyArray<string>, environm
   });
 
 export const runToolCli = async (args: ReadonlyArray<string>): Promise<number> => {
-  const [action, id, separator, ...forwarded] = args;
-  if (action !== "run" || id === undefined || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(id)
-    || (separator !== undefined && separator !== "--")) {
+  const parsed = parseToolRunArguments(args);
+  if (parsed === undefined) {
     process.stderr.write("Usage: canonfig tool run <id> [-- <args...>]\n");
     return LAUNCH_EXIT.configuration;
   }
   return runPreparedLaunch(
-    () => prepareToolRun(id, forwarded).pipe(Effect.provide(runtimeMachineLayer())),
+    () => prepareToolRun(parsed.id, parsed.forwarded).pipe(Effect.provide(runtimeMachineLayer())),
     (invocation) => launchInteractiveProcess(invocation, {
       platform: process.platform,
       failure: (reason) => new ProcessLaunchError(reason === "batch"

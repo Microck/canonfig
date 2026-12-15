@@ -15,6 +15,7 @@ import { ProfileView } from "./profile";
 import { PublishDialog, RevisionsView, SecretsView, SourceOverview } from "./source";
 import { AgentPolicyView, DoctorView, ServiceView, SetupView, VersionView } from "./settings";
 import { BackupsView } from "./backups";
+import { ShieldView } from "./shield";
 // Local settings is shared by both roles. Load this chunk only when one of its screens opens.
 const follower = () => import("./follower");
 const FollowerOverview = lazy(() => follower().then((m) => ({ default: m.FollowerOverview })));
@@ -30,7 +31,6 @@ import { ErrorNotice } from "../live/session";
 import { cn } from "@/lib/utils";
 import type { GuiSourceServiceStatus } from "../../../src/gui/contract/administration";
 import type { Workspace } from "./workspace-types";
-
 const SOURCE_SCREENS: Partial<Record<View, React.ComponentType>> = {
   overview: SourceOverview,
   profile: ProfileView,
@@ -39,6 +39,7 @@ const SOURCE_SCREENS: Partial<Record<View, React.ComponentType>> = {
   sync: SyncView,
   local: LocalView,
   backups: BackupsView,
+  shield: ShieldView,
   secrets: SecretsView,
   service: ServiceView,
   setup: SetupView,
@@ -53,6 +54,7 @@ const FOLLOWER_SCREENS: Partial<Record<View, React.ComponentType>> = {
   schedule: ScheduleView,
   local: LocalView,
   backups: BackupsView,
+  shield: ShieldView,
   secrets: FollowerSecretsView,
   tunnel: TunnelView,
   agent: AgentPolicyView,

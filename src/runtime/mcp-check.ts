@@ -6,7 +6,7 @@ import { Effect, Option, Predicate, Schema } from "effect";
 import { redactText } from "../cli/redaction.ts";
 import { isSecretField } from "../secrets/credential-policy.ts";
 import { missingNpxMessage, windowsNpmCommand } from "../machine/npm-command.ts";
-import { terminateProcessTree } from "../machine/linux.layer.ts";
+import { terminateProcessTree } from "../machine/process-tree.ts";
 import { adapterFor } from "../projection/adapters/index.ts";
 import { detectHarnesses, emptyModel } from "../projection/detect.ts";
 import { MAX_CONFIG_BYTES } from "../projection/import.ts";

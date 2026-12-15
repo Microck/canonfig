@@ -1034,7 +1034,7 @@ function ScheduleForm() {
 function localPath(category: LocalCategory, name: string) {
   if (category === "instructions") return "AGENTS.md";
   if (category === "mcp" || category === "settings") return `local.jsonc ${category}.${name}`;
-  return category === "skills" ? `skills/${name}/` : `${category}/${name}.md`;
+  return category === "skills" || category === "plugins" ? `${category}/${name}/` : `${category}/${name}.md`;
 }
 
 

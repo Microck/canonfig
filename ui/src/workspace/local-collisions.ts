@@ -2,7 +2,7 @@ import type { LocalCategory, LocalItem, Resource } from "@/shared/metadata";
 import type { Workspace } from "./workspace-types";
 
 /** Singular names used in shadowing notices (src/projection/folder.ts addLocal). */
-export const LOCAL_ONE: Record<LocalCategory, string> = { instructions: "instructions", rules: "rule", skills: "skill", agents: "agent", commands: "command", mcp: "MCP server", settings: "setting" };
+export const LOCAL_ONE: Record<LocalCategory, string> = { instructions: "instructions", rules: "rule", skills: "skill", plugins: "plugin", agents: "agent", commands: "command", mcp: "MCP server", settings: "setting" };
 
 /** Whether two settings key paths name the same key or one sits inside the other. */
 export const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);

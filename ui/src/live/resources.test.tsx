@@ -56,7 +56,7 @@ for (const role of ["source", "follower"] as const) {
     };
     const responses: Record<string, unknown> = {
       "/api/session": { role, machineName: "Navigation fixture", folderPath: "/tmp/navigation-fixture", version: "7.1.0" },
-      "/api/status": { machineRole: { role }, lifecycle: {}, tunnel: null },
+      "/api/status": { shield: { enabled: false, hard: false, scope: "canonical", destination: "/tmp/review-fixture", projected: [], excludedPlugins: [], note: "" }, machineRole: { role }, lifecycle: {}, tunnel: null },
       "/api/agent/policy": "deterministic-only",
       "/api/agent/harness": { configured: false },
       "/api/update": { supported: true, pending: false, version: "7.1.0", platform: "linux", detail: "Ready" },
@@ -204,7 +204,7 @@ it("update offers a same-major minor, preserves major notices and pairing warnin
   const detail = "Source and Followers only pair on the same major.minor, so update every machine. 8.0.0: a new major is available; run npm install --global @microck/canonfig@8.0.0.";
   const responses: Record<string, unknown> = {
     "/api/session": { role: "source", machineName: "Update fixture", folderPath: "/tmp/update-fixture", version: "7.1.0" },
-    "/api/status": { machineRole: { role: "source" }, lifecycle: {}, tunnel: null },
+    "/api/status": { shield: { enabled: false, hard: false, scope: "canonical", destination: "/tmp/review-fixture", projected: [], excludedPlugins: [], note: "" }, machineRole: { role: "source" }, lifecycle: {}, tunnel: null },
     "/api/update": { supported: true, pending: false, version: "7.1.0", platform: "linux", detail: "User-owned global npm installation is ready for updates." },
     "/api/fleet-update": null,
     "/api/machines": { followers: [], invitations: [], health: {} },

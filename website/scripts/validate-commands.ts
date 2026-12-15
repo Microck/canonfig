@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { parseUpdateArguments } from "../../src/runtime/update/cli.ts";
 import { parseSkillsArguments } from "../../src/skills/cli.ts";
 import { evaluateCli } from "../../src/cli/cli.ts";
-import { parseMcpProxyArguments, parseReportIssueArguments, validMcpRunArguments } from "../../src/runtime/command-routing.ts";
+import { parseToolRunArguments, parseMcpProxyArguments, parseReportIssueArguments, validMcpRunArguments } from "../../src/runtime/command-routing.ts";
 import {
   isPrivateEnrollmentCommand,
   privateEnrollmentArguments,
@@ -144,6 +144,10 @@ export const validateDocumentation = async (
         catch { throw new Error(`${path} contains an invalid CLI example: ${example}`); }
       } else if (arguments_[0] === "report-issue") {
         if (parseReportIssueArguments(arguments_) === undefined) {
+          throw new Error(`${path} contains an invalid CLI example: ${example}`);
+        }
+      } else if (arguments_[0] === "tool") {
+        if (parseToolRunArguments(arguments_.slice(1)) === undefined) {
           throw new Error(`${path} contains an invalid CLI example: ${example}`);
         }
       } else if (arguments_[0] === "mcp") {

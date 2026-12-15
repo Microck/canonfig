@@ -94,3 +94,10 @@ export function parseReportIssueArguments(args: ReadonlyArray<string>): ReportIs
   if (options.length === 2 && options.includes("--automatic")) return { kind: "automatic" };
   return undefined;
 }
+
+export const parseToolRunArguments = (args: ReadonlyArray<string>) => {
+  const [action, id, separator, ...forwarded] = args;
+  if (action !== "run" || id === undefined || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(id)
+    || (separator !== undefined && separator !== "--")) return undefined;
+  return { id, forwarded };
+};

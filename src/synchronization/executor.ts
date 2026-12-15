@@ -30,7 +30,8 @@ import type { MachinePath } from "../machine/machine-state.types.ts";
 import { mutationPathLengths, type PathMutationKind } from "../machine/temporary-entries.ts";
 import { canonicalJson, sha256Hex } from "../profile/profile-codec.ts";
 import { redactKnownValues } from "../cli/redaction.ts";
-import { configKeysDigest, parseConfigDocument } from "./config-codec.ts";
+import { nativeMcpKeys } from "../domain/config-path.ts";
+import { configKeysDigest, getConfigPath, parseConfigDocument } from "./config-codec.ts";
 import {
   desiredDirectoryEntries,
   desiredResourceDigest,
@@ -301,16 +302,19 @@ export const configOwnership = (
   desired: Extract<DesiredResource, { readonly kind: "config" }>,
   artifacts: ReadonlyArray<SynchronizationArtifact>,
 ) => {
-  if (desired.releases === undefined) return { ownedKeys: desired.keys, digest: desired.digest };
   const released = new Set(desired.releases);
   const ownedKeys = desired.keys.filter((key) => !released.has(key));
-  if (desired.keys.length === 0) return { ownedKeys, digest: desired.digest };
+  const maps = ownedKeys.filter((key) => nativeMcpKeys.has(key));
+  if (maps.length === 0 && (desired.releases === undefined || desired.keys.length === 0)) {
+    return { ownedKeys, digest: desired.digest };
+  }
   const content = artifacts.find((artifact) => artifact.digest === desired.digest)?.content;
-  const digest = content === undefined
-    ? undefined
-    : configKeysDigest(desired.format, parseConfigDocument(desired.format, new TextDecoder().decode(content)), ownedKeys);
-  if (digest === undefined) throw new Error(`config ${desired.digest} keeps no written key after releasing ${desired.releases.join(", ")}`);
-  return { ownedKeys, digest };
+  if (content === undefined) throw new Error(`Missing config artifact ${desired.digest}`);
+  const document = parseConfigDocument(desired.format, new TextDecoder().decode(content));
+  const mcpNames = maps.length === 0 ? undefined : maps.flatMap((path) => Object.keys(getConfigPath(document, path) ?? {}));
+  const digest = desired.releases === undefined ? desired.digest : configKeysDigest(desired.format, document, ownedKeys);
+  if (digest === undefined) throw new Error(`config ${desired.digest} keeps no written key after release`);
+  return { ownedKeys, digest, mcpNames };
 };
 
 export const appliedResourceFor = (
@@ -330,6 +334,7 @@ export const appliedResourceFor = (
     desired,
     ownedFiles: ownedFilesFor(desired),
     ownedKeys: owned?.ownedKeys,
+    mcpNames: owned?.mcpNames,
   });
 };
 

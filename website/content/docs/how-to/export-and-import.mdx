@@ -9,7 +9,30 @@ description: Write ~/.canonfig/ to one archive, check exactly what it holds, and
 them to move a Source Machine's setup to a new computer, to keep a copy before
 a large edit, or to give an auditor the exact files that left a machine.
 
-Export and import use archive format version 2, shared with [Portable Backups](/docs/how-to/back-up-and-restore). Version-1 archives are not accepted. Before upgrading a recovery machine, create a fresh export with the updated Canonfig on the original machine.
+Export and import use archive format version 2, shared with
+[Portable Backups](/docs/how-to/back-up-and-restore). If you still have
+the original machine, update Canonfig there and make a fresh export.
+
+## Recover from a version 1 export
+
+The current importer accepts only version 2. If the original machine is gone,
+keep the original archive and use a copy to recover the folder.
+
+1. In a separate, empty user account, install Canonfig 8.1.0 and copy the
+   archive to that account's home directory as `old.tar.gz`.
+2. Run `canonfig import ~/old.tar.gz --dry-run` and review the files. Then run
+   `canonfig import ~/old.tar.gz`. For a signed Source export, pass
+   [`--expect-key` with the trusted fingerprint](#check-who-made-an-archive)
+   to both commands. Stop if verification fails.
+3. Update Canonfig in that account and run `canonfig export --output ~/new.tar.gz`.
+   This creates a version 2 archive. The temporary account has no Source
+   signing key, so the new archive is unsigned. Keep it private and retain
+   the original as evidence of its signature.
+4. [Import the new archive](#move-the-folder-to-a-new-machine) on the destination
+   machine. Check the restored folder before syncing.
+
+A folder export does not contain Source identity, credentials or fleet
+enrollments. Converting the archive cannot recover them.
 
 ## Use the browser
 

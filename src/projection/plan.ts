@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 import { Effect, Redacted, Schema } from "effect";
 
@@ -8,7 +9,7 @@ import type {
   ProfileRevisionId as ProfileRevisionIdType,
   ResourceId as ResourceIdType,
 } from "../domain/brand.ts";
-import { configPathSegments } from "../domain/config-path.ts";
+import { configPathSegments, nativeMcpKeys } from "../domain/config-path.ts";
 import type { PublishedResource, VerificationInput } from "../domain/profile.ts";
 import type { ApplyPolicy } from "../domain/resource.ts";
 import { ConfigValue } from "../domain/resource.ts";
@@ -48,6 +49,8 @@ import type {
   SynchronizationArtifact,
 } from "../synchronization/synchronization.types.ts";
 import { adapterFor } from "./adapters/index.ts";
+import { projectNativePlugins } from "./native-plugin.ts";
+import { shieldModel } from "./shield.ts";
 import { commandSkill, groupProjectedSkillNames, skillDirectoryFiles } from "./adapters/shared-documents.ts";
 import { resourceTargetFor, CanonicalFolderError, itemResourceId, type LoadedFolder, mapStoredSecrets, storedSecretNames } from "./folder.ts";
 import { diagnoseMcpConfiguration } from "./mcp-diagnostics.ts";
@@ -178,17 +181,19 @@ const withSettings = (
   if (surface === undefined) {
     throw new CanonicalFolderError({ path: configPath, message: `settings.${harness}: ${harness} has no settings file Canonfig writes` });
   }
+  const existing = contents.find((content) => content.surface === surface.id);
+  // Keys Canonfig generated for this file, such as native plugin registrations, are as off-limits as surface.keys.
+  const generated = existing?.kind === "config" ? existing.keys.map((key) => key.path) : [];
   for (const entry of settings) {
     const reserved = (surface.settings?.reserved ?? []).find((pattern) => reservedOverlap(entry.path, pattern));
     if (reserved !== undefined) {
       throw new CanonicalFolderError({ path: configPath, message: `settings.${harness}.${entry.path} overlaps ${reserved}, which ${harness} keeps for itself` });
     }
-    const owned = surface.keys.find((key) => reservedOverlap(entry.path, key));
+    const owned = [...surface.keys, ...generated].find((key) => reservedOverlap(entry.path, key));
     if (owned !== undefined) {
       throw new CanonicalFolderError({ path: configPath, message: `settings.${harness}.${entry.path} overlaps ${owned}, which Canonfig already writes from the folder` });
     }
   }
-  const existing = contents.find((content) => content.surface === surface.id);
   const keys = [...(existing?.kind === "config" ? existing.keys : []), ...settings];
   return [
     ...contents.filter((content) => content !== existing),
@@ -371,6 +376,7 @@ export const projectSurfaces = (
       return Effect.void;
     };
     const requiredMcpTools = new Set<string>();
+    const requiredPluginTools = new Set<string>();
     for (const harness of model.harnesses) {
       const adapter = adapterFor(harness);
       const scoped = modelFor(model, harness);
@@ -399,22 +405,26 @@ export const projectSurfaces = (
       const input = generated.length > 0
         ? { ...scoped, commands: [], skills: [...scoped.skills, ...generated.map(({ skill }) => skill)] }
         : scoped;
-      const layout = adapter.layout(context, input);
-      if (layout.sharedSkills) {
+      const baseLayout = adapter.layout(context, input);
+      if (baseLayout.sharedSkills) {
         if (scoped.skills.length > 0) sharedAuthoredSkills = scoped.skills;
         if (generated.length > 0) sharedCommands = generated;
       } else {
         yield* checkSkillNames(scoped.skills, generated, harness);
       }
-      yield* checkRoot(harness, layout.root);
-      harnesses.push({ harness, layout });
       // A native map may still contain a scoped-out server if Canonfig does not
       // own the map or drift blocks the write. Keep its agent permissions.
-      const projection = adapter.project({
-        ...input,
-        mcpPermissionNames: scoped.mcp.map(([name]) => name),
-        mcp,
-      }, layout, runtime);
+      const { layout, projection, requires } = yield* Effect.try({
+        try: () => projectNativePlugins(input, harness, context, baseLayout, adapter.project({
+          ...input,
+          mcpPermissionNames: scoped.mcp.map(([name]) => name),
+          mcp,
+        }, baseLayout, runtime)),
+        catch: (error) => new CanonicalFolderError({ path: configPath, message: String(error) }),
+      });
+      for (const reference of requires) requiredPluginTools.add(itemResourceId(reference));
+      yield* checkRoot(harness, layout.root);
+      harnesses.push({ harness, layout });
       diagnostics.push(...projection.diagnostics);
       const contents = yield* Effect.try({
         try: () => withSettings(harness, layout, projection.contents, scoped.settings[harness] ?? [], configPath),
@@ -472,7 +482,7 @@ export const projectSurfaces = (
       );
       surfaces.push(resource);
     }
-    return { surfaces, harnesses, requiredMcpTools, diagnostics, runtime, runtimeVersion };
+    return { surfaces, harnesses, requiredMcpTools, requiredPluginTools, diagnostics, runtime, runtimeVersion };
   });
 
 /** Units of takeover: whole files and directories, and single config keys. */
@@ -635,6 +645,8 @@ export interface PlanBuiltInput {
   readonly endsOwnership?: ReadonlyArray<ResourceIdType> | undefined;
   /** See `SynchronizationPlannerInput.noReplace`; only import sets it. */
   readonly noReplace?: boolean | undefined;
+  /** Native entries Shield will remove after approval, before projection runs. */
+  readonly removedByShield?: ReadonlyArray<string> | undefined;
 }
 
 /**
@@ -649,6 +661,15 @@ export const planBuilt = (input: PlanBuiltInput) =>
     const resources: Array<PublishedResource> = [];
     const desired: Array<DesiredResourceEntry> = [];
     const observations: Array<ObservedResourceEntry> = [];
+    const removed = new Set(input.removedByShield);
+    const disappears = (path: string): boolean => {
+      while (!removed.has(path)) {
+        const parent = dirname(path);
+        if (parent === path) return false;
+        path = parent;
+      }
+      return true;
+    };
     const observe = (
       resource: PublishedResource,
       desiredResource: DesiredResource,
@@ -666,7 +687,16 @@ export const planBuilt = (input: PlanBuiltInput) =>
         const resolvedTarget = resource.kind === "tool" || resource.kind === "credential"
           ? undefined
           : (yield* machine.normalizePath({ path: resource.target })).absolute;
-        observations.push({ resource: resource.id, resolvedTarget, observed });
+        // The plan must restore admitted native entries even when their current bytes already match.
+        let effective = observed;
+        if (resolvedTarget && removed.size > 0) {
+          if (disappears(resolvedTarget)) effective = { state: "absent" };
+          else if (observed.state === "directory") {
+            const kept = (path: string) => !disappears(join(resolvedTarget, path));
+            effective = { ...observed, files: observed.files.filter(file => kept(file.path)), runtimeArtifacts: observed.runtimeArtifacts?.filter(kept) };
+          }
+        }
+        observations.push({ resource: resource.id, resolvedTarget, observed: effective });
       });
     for (const item of input.built) {
       resources.push(item.resource);
@@ -757,6 +787,7 @@ const heldResource = (
 export interface Projection {
   readonly built: ReadonlyArray<BuiltResource>;
   readonly requiredMcpTools: ReadonlySet<string>;
+  readonly requiredPluginTools: ReadonlySet<string>;
   /** Surfaces (and config keys) this run takes over, not yet owned. */
   readonly takeovers: ReadonlyArray<TakeoverUnit>;
   readonly diagnostics: ReadonlyArray<Diagnostic>;
@@ -764,9 +795,6 @@ export interface Projection {
   /** Applied projection records kept although this run does not project them. */
   readonly isHeld: (record: AppliedResourceRecord) => boolean;
 }
-
-/** Top-level config keys that hold a harness's native MCP server map; Amp writes the dotted `amp.mcpServers`. */
-const nativeMcpKeys: ReadonlySet<string> = new Set(["mcp_servers", "mcpServers", "mcp", "amp\\.mcpServers"]);
 
 /** Give excluded skill entries back to the machine before planning or retirement.
  * Only the run's working view changes here; durable ownership changes when the
@@ -803,8 +831,15 @@ export const buildProjection = (
   takeovers: ReadonlyArray<HarnessTakeover>,
   appliedResources: ReadonlyArray<AppliedResourceRecord>,
   held: ReadonlyArray<TargetId> = [],
+  redirectScope: "canonical" | "local" = "canonical",
 ) =>
   Effect.gen(function*() {
+    if (loaded.local.shield?.enabled) {
+      loaded = { ...loaded, model: yield* Effect.tryPromise({
+        try: () => shieldModel(loaded.model, context, redirectScope, loaded.local.excludeSkills),
+        catch: (error) => new CanonicalFolderError({ path: loaded.model.folder, message: String(error) }),
+      }) };
+    }
     const ownedTakeovers = takeovers.filter((takeover) => takeover._tag === "Owned");
     if (loaded.local.excludeSkills.length > 0 && !loaded.model.appendLocal.includes("skills")) {
       return yield* new CanonicalFolderError({
@@ -938,6 +973,16 @@ export const buildProjection = (
       if (covered.size === 0) continue;
       built.push(configResource(record.resource, record.target, "replace-if-unmodified", record.configFormat, [], [...covered]));
     }
+    // A native loader must never see registration before its reviewed package.
+    const payloads = projected.surfaces.filter(({ surface }) => surface.id.startsWith("native-plugin-") && surface.kind === "directory");
+    for (let index = 0; index < built.length; index++) {
+      const item = built[index]!;
+      const owner = parseSurfaceResourceId(item.resource.id);
+      if (owner === undefined) continue;
+      const dependencies = payloads.filter((payload) => payload.harness === owner.harness)
+        .map((payload) => surfaceResourceId(payload.harness, payload.surface.id));
+      if (!dependencies.includes(item.resource.id)) built[index] = { ...item, resource: { ...item.resource, dependsOn: [...item.resource.dependsOn, ...dependencies] } };
+    }
     const diagnostics = [...projected.diagnostics];
     if (loaded.model.hooks.length > 0) {
       // Install the runtime before any harness output can begin referring to it.
@@ -945,7 +990,7 @@ export const buildProjection = (
       const runtimeDependencies = [`runtime:hook-runner:${version}`, `runtime:hooks:${version}`].map((id) => Schema.decodeUnknownSync(ResourceId)(id));
       for (let index = 0; index < built.length; index += 1) {
         const item = built[index]!;
-        built[index] = { ...item, resource: { ...item.resource, dependsOn: runtimeDependencies } };
+        built[index] = { ...item, resource: { ...item.resource, dependsOn: [...item.resource.dependsOn, ...runtimeDependencies] } };
       }
       built.push(
         fileResource(runtimeDependencies[0]!, projected.runtime.hookRunner, "replace", encoder.encode(hookRunnerSource(`hooks.${version}.json`)), false),
@@ -955,6 +1000,7 @@ export const buildProjection = (
     return {
       built,
       requiredMcpTools: projected.requiredMcpTools,
+      requiredPluginTools: projected.requiredPluginTools,
       takeovers: units,
       diagnostics,
       harnesses: projected.harnesses,
@@ -970,6 +1016,7 @@ export const planFolder = (
   takeovers: ReadonlyArray<HarnessTakeover>,
   appliedResources: ReadonlyArray<AppliedResourceRecord>,
   held: ReadonlyArray<TargetId> = [],
+  removedByShield?: ReadonlyArray<string>,
 ) =>
   Effect.gen(function*() {
     const projectionApplied = releaseExcludedSkillRecords(appliedResources, loaded.local.excludeSkills);
@@ -979,6 +1026,7 @@ export const planFolder = (
       follower: localProjectionFollower,
       origin: "folder",
       originDigest: loaded.digest,
+      removedByShield,
       built: projection.built,
       retired: projectionApplied.filter((record) => !current.has(record.resource) && !projection.isHeld(record)),
       appliedResources: projectionApplied,
