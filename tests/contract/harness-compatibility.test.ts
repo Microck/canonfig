@@ -6,7 +6,7 @@ import { checkSurfaces } from "../../tools/compatibility/surfaces.ts";
 import { patchVersion } from "../../tools/compatibility/patch.ts";
 import { expect, it } from "vitest";
 import { confirmed, stableGithubPair, stablePair } from "../../tools/compatibility/monitor.ts";
-import { fixture } from "../../tools/compatibility/probe.ts";
+import { inspectSyncedMcp } from "../../tools/compatibility/probe.ts";
 import { repairRequest } from "../../tools/compatibility/repair.ts";
 
 it("compares the stable predecessor with the release tagged latest", () => {
@@ -32,10 +32,40 @@ it("only submits a reproducible new rejection for repair", () => {
   expect(() => repairRequest("unknown", "1.0.0", "1.0.1", "mcp")).toThrow("Invalid regression evidence");
 });
 
-it.each(["codex", "claude-code"] as const)("projects the marker into the native %s config", id => {
-  const { bytes, path } = fixture(id);
-  expect(path).toBe(id === "codex" ? "/home/node/.codex/config.toml" : "/home/node/.claude.json");
-  expect(new TextDecoder().decode(bytes)).toContain("canonfig-fixture.mjs");
+it.each([
+  ["codex", ".codex/config.toml"],
+  ["claude-code", ".claude.json"],
+] as const)("checks the %s CLI against its actual synced MCP bytes", async (id, path) => {
+  const adapter = adapterFor(id);
+  const { settingsPath } = await checkSurfaces(adapter);
+  const files = await syncFixture(adapter, path, settingsPath);
+  const bytes = files[path]!;
+  const wrong = bytes.replace("check-server.mjs", "different.mjs");
+  expect(wrong).not.toBe(bytes);
+  expect(wrong).toContain("check-server");
+  const calls: string[] = [];
+  const inspect: NonNullable<Parameters<typeof inspectSyncedMcp>[3]> = (_, script, args, input) => {
+    expect(args).toEqual([id === "codex" ? "codex" : "claude", "check-server", "check-server.mjs", "/home/node/" + path]);
+    const native = script.includes("mcp add ");
+    if (native) expect(input).toBe("");
+    else expect(script).toContain('cat > "$4"');
+    calls.push(native ? "native" : String(input));
+    // Model the CLI echoing only the argument it discovers on this path.
+    return { status: 0, stdout: native || String(input).includes("check-server.mjs") ? "args: check-server.mjs" : "args: different.mjs",
+      pid: 0, output: [], stderr: "", signal: null };
+  };
+  expect(inspectSyncedMcp(id, "image", files, inspect)).toBe("pass");
+  expect(calls.splice(0)).toEqual([bytes]);
+  expect(inspectSyncedMcp(id, "image", { ...files, [path]: wrong }, inspect)).toBe("rejected");
+  expect(calls.splice(0)).toEqual([wrong, "native", wrong]);
+  expect(inspectSyncedMcp(id, "image", { ...files, [path]: "" }, inspect)).toBe("inconclusive");
+  expect(calls).toEqual([]);
+  const unavailable: typeof inspect = (...args) => {
+    const result = inspect(...args);
+    return { ...result, status: 1 };
+  };
+  expect(inspectSyncedMcp(id, "image", files, unavailable)).toBe("inconclusive");
+  expect(calls).toEqual([bytes, "native"]);
 });
 
 it("requires release notes before incrementing the patch version", () => {
