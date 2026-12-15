@@ -1,6 +1,6 @@
 import { Schema, type Redacted } from "effect";
 import { CredentialReference } from "../domain/brand.ts";
-import { TARGET_IDS } from "../projection/model.ts";
+import { TARGET_IDS, type TargetId } from "../projection/model.ts";
 import { SyncScheduleSchema } from "../schedule/schedule-manager.types.ts";
 
 export const BackupName = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/u));
@@ -16,10 +16,32 @@ export const BackupDestination = Schema.Union([
 export type BackupDestination = typeof BackupDestination.Type;
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const Positive = Schema.Int.check(Schema.isGreaterThan(0));
+export const backupCategories = ["configuration", "skills", "agents", "mcp", "plugins", "sessions", "memory", "history", "caches"] as const;
+export type BackupCategory = typeof backupCategories[number];
+/** Session stores relative to the harness root, or its separate data directory for Amp, OpenCode and Kilo. */
+export const sessionStores = {
+  codex: ["sessions", "archived_sessions", "session_index.jsonl"],
+  "claude-code": ["projects", "sessions"],
+  amp: ["threads"],
+  "oh-my-pi": ["sessions", "history.db", "blobs"],
+  pi: ["sessions"],
+  "factory-droid": ["sessions"],
+  cursor: ["chats"],
+  devin: ["sessions"],
+  opencode: ["opencode.db"],
+  "grok-build": ["sessions"],
+  "copilot-cli": ["session-state", "session-store.db"],
+  kimi: ["sessions", "session_index.jsonl"],
+  kilo: ["kilo.db"],
+  hermes: ["sessions", "state.db"],
+  antigravity: [],
+  qwen: [],
+} satisfies Record<TargetId, readonly string[]>;
 export const BackupPolicy = Schema.Struct({
   destination: BackupDestination,
   folder: Schema.Boolean,
-  harnesses: Schema.Struct({ mode: Schema.Literals(["none", "managed", "full"]), targets: Schema.Array(Schema.Literals(TARGET_IDS)) }),
+  harnesses: Schema.Struct({ mode: Schema.Literals(["none", "managed", "selected", "full"]),
+    categories: Schema.optional(Schema.Array(Schema.Literals(backupCategories))), targets: Schema.Array(Schema.Literals(TARGET_IDS)) }),
   compression: BackupCompression,
   /** An alias resolved only through this machine's backup credential map. */
   passwordReference: Schema.optional(BackupName),
@@ -121,8 +143,8 @@ export const defaultBackupPolicy = (destination: BackupDestination): BackupPolic
 /** Policies that capture sign-in data or keys need local consent on each machine that runs them. */
 export const capturesCredentials = (policy: BackupPolicy) => policy.includeCredentials || policy.sourceIdentity || policy.sharedSecrets;
 
-/** Full harness histories can hold tokens under unknown names, so they need encryption like credentials do. */
-export const requiresEncryption = (policy: BackupPolicy) => capturesCredentials(policy) || policy.harnesses.mode === "full";
+/** Raw harness files can hold tokens under unknown names, so they need encryption like credentials do. */
+export const requiresEncryption = (policy: BackupPolicy) => capturesCredentials(policy) || policy.harnesses.mode === "selected" || policy.harnesses.mode === "full";
 
 /** Keep the union of newest snapshots, newest per UTC day and newest per ISO week. */
 export const retainedSnapshots = (snapshots: ReadonlyArray<BackupSnapshot>, retention: BackupPolicy["retention"]): ReadonlySet<string> => {

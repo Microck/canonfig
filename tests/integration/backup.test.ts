@@ -308,7 +308,63 @@ describe("portable backup recovery", () => {
     expect(readFileSync(join(output, ".kilo", "skills", "notes", "SKILL.md"), "utf8")).toContain("name: notes");
   }, 60_000);
 
-  it("captures a live SQLite database with its uncheckpointed WAL as one consistent snapshot, with no config folder", async () => {
+  it("combines harness categories, deduplicates shared settings and keeps credentials and caches opt-in", async () => {
+    const machine = fixture();
+    const files = [".codex/config.toml", ".agents/skills/notes/SKILL.md", ".codex/agents/helper.toml", ".codex/hooks.json",
+      ".claude/projects/example/memory/MEMORY.md", ".codex/history.jsonl", ".claude/projects/example/thread.jsonl"];
+    const extras = [".codex/auth.json", ".claude/cache/blob"];
+    for (const path of [...files, ...extras, ".claude/projects/example/other.txt", ".codex/log/debug"]) {
+      mkdirSync(join(machine.home, path, ".."), { recursive: true });
+      writeFileSync(join(machine.home, path), path);
+    }
+    await machine.run({ action: "password", name: "recovery", value: Redacted.make("synthetic category password") });
+    const harnesses = { mode: "selected", targets: ["codex", "claude-code"], categories: ["configuration", "skills", "agents", "mcp", "plugins", "memory", "history", "sessions"] } as const;
+    const policy = { folder: false, passwordReference: "recovery", harnesses };
+    await machine.configure(policy);
+    expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { encrypted: true, files: files.length } });
+    const output = join(machine.root, "selected");
+    await machine.run({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: false } });
+    for (const path of files) expect(readFileSync(join(output, path), "utf8")).toBe(path);
+    for (const path of extras) expect(existsSync(join(output, path))).toBe(false);
+
+    await machine.configure({ ...policy, includeCredentials: true, harnesses: { ...harnesses, categories: ["caches"] } });
+    expect(await machine.fail({ action: "run", name: "daily" })).toMatchObject({ code: "BACKUP_CREDENTIAL_REQUIRED" });
+    await machine.run({ action: "allow-credentials", name: "daily" });
+    expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { files: extras.length } });
+    const privateOutput = join(machine.root, "extras");
+    await machine.run({ action: "restore", name: "daily", target: { kind: "home", path: privateOutput, recoverCredentials: true } });
+    for (const path of extras) expect(readFileSync(join(privateOutput, path), "utf8")).toBe(path);
+  }, 60_000);
+
+  it("refuses a configuration-only copy when no selected session files exist", async () => {
+    const machine = fixture();
+    await machine.run({ action: "password", name: "recovery", value: Redacted.make("synthetic session password") });
+    await machine.configure({ harnesses: { mode: "selected", categories: ["sessions"], targets: ["codex"] }, passwordReference: "recovery" });
+    expect(await machine.fail({ action: "run", name: "daily" })).toMatchObject({ code: "BACKUP_INVALID", message: expect.stringContaining("no session files") });
+  });
+
+  it("recovers encrypted Codex and Claude Code conversations without caches or sign-in files", async () => {
+    const machine = fixture();
+    const harnesses = { mode: "selected", categories: ["sessions"], targets: ["codex", "claude-code"] } as const;
+    const policy = { ...machine.policy, folder: false, harnesses };
+    expect(await machine.fail({ action: "configure", name: "daily", policy })).toMatchObject({ code: "BACKUP_INVALID", message: expect.stringContaining("encryption") });
+    expect(await machine.fail({ action: "configure", name: "daily", policy: { ...policy, harnesses: { mode: "selected", categories: ["sessions"], targets: ["qwen"] } } })).toMatchObject({ code: "BACKUP_INVALID", message: expect.stringContaining("qwen") });
+    const transcripts = [".codex/sessions/2026/01/02/rollout.jsonl", ".codex/archived_sessions/older.jsonl", ".codex/session_index.jsonl", ".claude/projects/example/thread.jsonl"];
+    const excluded = [".codex/auth.json", ".codex/config.toml", ".claude/cache/blob", ".claude/projects/example/memory/MEMORY.md"];
+    for (const path of [...transcripts, ...excluded]) {
+      mkdirSync(join(machine.home, path, ".."), { recursive: true });
+      writeFileSync(join(machine.home, path), JSON.stringify({ message: path }));
+    }
+    await machine.run({ action: "password", name: "recovery", value: Redacted.make("synthetic session password") });
+    await machine.configure({ ...policy, passwordReference: "recovery" });
+    expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { encrypted: true, files: transcripts.length } });
+    const output = join(machine.root, "restored");
+    await machine.run({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: false } });
+    for (const path of transcripts) expect(readFileSync(join(output, path), "utf8")).toBe(JSON.stringify({ message: path }));
+    for (const path of excluded) expect(existsSync(join(output, path))).toBe(false);
+  }, 60_000);
+
+  it.each(["full", "selected"] as const)("captures a live SQLite database with its uncheckpointed WAL in %s mode, with no config folder", async (mode) => {
     const machine = fixture();
     const data = join(machine.home, ".local", "share", "opencode");
     // No ~/.config/opencode: an installed harness may have only its data folder, and the backup still runs.
@@ -319,7 +375,7 @@ describe("portable backup recovery", () => {
       live.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE session (id TEXT); INSERT INTO session VALUES ('committed-before-capture');");
       expect(existsSync(join(data, "opencode.db-wal"))).toBe(true);
       await machine.run({ action: "password", name: "recovery", value: Redacted.make("frost library maple canvas") });
-      await machine.configure({ folder: false, harnesses: { mode: "full", targets: ["opencode"] }, passwordReference: "recovery" });
+      await machine.configure({ folder: false, harnesses: { mode, categories: mode === "selected" ? ["sessions"] : undefined, targets: ["opencode"] }, passwordReference: "recovery" });
       await machine.run({ action: "run", name: "daily" });
     } finally { live.close(); }
     const output = join(machine.root, "restored");

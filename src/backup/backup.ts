@@ -9,6 +9,7 @@ import { createGzip } from "node:zlib";
 import { Effect, Option, Redacted, Schema } from "effect";
 import { ContentDigest, CredentialReference, Timestamp } from "../domain/brand.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
+import { selectedRoots } from "./backup-categories.ts";
 import { adapterFor, BUILTIN_ADAPTERS } from "../projection/adapters/index.ts";
 import { caseCollision, ArchiveIntegrityError, collectArchiveConfiguration, machineIdentity, MANIFEST_PATH, manifestSigningPayload, MAXIMUM_MANIFEST_BYTES, SIGNATURE_PATH, verifyArchiveStream, type ArchiveSigner, type ArchiveSignerError, type ExportManifest, type ManifestFile } from "../projection/archive.ts";
 import { encodeTar, type TarSource } from "../projection/archive-tar.ts";
@@ -191,7 +192,9 @@ const capture = (context: BackupContext, opened: OpenBackup) => Effect.gen(funct
     // A full capture takes the harness root plus what the adapter keeps outside it: state folders (OpenCode keeps
     // opencode.db under the XDG data directory), config files (Claude's ~/.claude.json) and other surfaces (Devin's
     // ~/.devin/rules), each path once. Paths that don't exist yet are skipped.
-    const full = opened.policy.harnesses.mode === "full" ? [
+    const harnessRoots = opened.policy.harnesses.mode === "selected"
+      ? selectedRoots(opened.policy, roots, layouts)
+      : opened.policy.harnesses.mode === "full" ? [
       ...layouts.flatMap(({ harness, layout }) => {
         // Native skill folders count too (Kilo reads ~/.kilo/skills); shared ones are captured once below.
         const surfaces = [
@@ -208,7 +211,7 @@ const capture = (context: BackupContext, opened: OpenBackup) => Effect.gen(funct
     const staged = yield* backupWork("Capture backup files", signal => captureBackupFiles({
       policy: opened.policy, capture, home: roots.home, files: [...managed, ...recovery.files], signal,
       // One folder can belong to two selected harnesses; walk it once, for the first.
-      roots: full.filter((entry, index) => full.findIndex(other => other.root === entry.root) === index),
+      roots: opened.policy.harnesses.mode === "full" ? harnessRoots.filter((entry, index) => harnessRoots.findIndex(other => other.root === entry.root) === index) : harnessRoots,
       // Every adapter's declarations count, not only the selected ones: Pi alone still walks the folder Oh My Pi
       // shares with it when no Oh My Pi profile is set, and that folder holds Oh My Pi's agent.db.
       credentials: BUILTIN_ADAPTERS.flatMap(adapter => adapter.layout(roots, emptyModel(folder)).credentials ?? []),
