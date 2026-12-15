@@ -8,6 +8,8 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 - You can choose which harness files to back up, including sessions, settings, skills, agents, MCP servers, plugins, memory, history, caches and sign-in files.
 
+- Backups stage Canonical Folder files one at a time and check each file up to 256 MiB for credentials.
+
 - You can schedule portable backups to a local folder, Git or rclone, verify each copy and rehearse a restore. Save a paused policy with `backup configure --paused` to recover from a read-only destination. Export and import now use archive version 2. Create a fresh export on the original machine before upgrading a recovery machine.
 
 ### Shared secrets

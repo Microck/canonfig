@@ -33,38 +33,13 @@ export const below = (root: string, path: string): boolean => {
   return fromRoot === "" || (!isAbsolute(fromRoot) && fromRoot !== ".." && !fromRoot.startsWith(`..${sep}`));
 };
 
-/** Stage each regular file once; metadata is hashed from the staged bytes, never from a second live read. */
-export const captureBackupFiles = async (input: {
-  readonly policy: BackupPolicy;
-  readonly scratch: string;
-  readonly home: string;
-  readonly files: ReadonlyArray<ArchiveFile>;
-  /**
-   * Harness roots, plus state folders and files outside them. A missing one is skipped: a harness can be installed
-   * with no configuration folder yet (OpenCode with only ~/.local/share/opencode), and that must not stop the backup.
-   */
-  readonly roots: ReadonlyArray<HarnessRoot>;
-  /** Absolute paths the selected adapters declare as credentials (HarnessLayout.credentials). */
-  readonly credentials: ReadonlyArray<string>;
-  readonly signal: AbortSignal;
-}): Promise<BackupCapture> => {
+/** Stage checked files as they arrive. Keep only the manifest and counters between reads. */
+export const beginBackupCapture = async (input: { readonly policy: BackupPolicy; readonly scratch: string }) => {
   const directory = join(input.scratch, "capture");
   await mkdir(directory, { mode: 0o700 });
   const files: Array<ManifestFile> = [];
   let bytes = 0;
   let skippedCredentials = 0;
-  const captured = new Set<string>();
-  /** Databases taken through SQLite's online backup; only their sidecars are already inside the copy. */
-  const snapshotted = new Set<string>();
-  const SQLITE_SIDECAR = /-(?:wal|shm|journal)$/u;
-  /** SQLite databases start with this 16-byte header, whatever their file name. */
-  const isSqliteDatabase = async (path: string): Promise<boolean> => {
-    const header = Buffer.alloc(16);
-    const probe = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try { return (await probe.read(header, 0, 16, 0)).bytesRead === 16 && header.toString("latin1") === "SQLite format 3\0"; }
-    finally { await probe.close(); }
-  };
-  let skippedLinks = 0;
   const selected = (path: string): boolean => {
     if (!input.policy.includeCredentials && credentialPath(path)) { skippedCredentials += 1; return false; }
     return (input.policy.include.length === 0 || input.policy.include.some(pattern => matchesGlob(path, pattern)))
@@ -80,16 +55,49 @@ export const captureBackupFiles = async (input: {
   const record = (file: Omit<ManifestFile, "sha256">, sha256: string): void => {
     files.push({ ...file, sha256: Schema.decodeUnknownSync(ContentDigest)(sha256) });
   };
-  for (const file of input.files) {
+  const stage = async (file: ArchiveFile) => {
     // Recovery selections are explicit and encrypted-only. Globs must not silently remove half an identity.
-    if (!file.path.startsWith("recovery/") && !selected(file.path)) continue;
+    if (!file.path.startsWith("recovery/") && !selected(file.path)) return;
     reserve(file.path, file.content.length);
     const destination = join(directory, file.path);
     await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
     await writeFile(destination, file.content, { flag: "wx", mode: 0o600 });
     record({ path: file.path, size: file.content.length, mode: `0${(file.mode & 0o777).toString(8).padStart(3, "0")}`,
       harness: file.harness, target: file.target, keys: file.keys }, createHash("sha256").update(file.content).digest("hex"));
-  }
+  };
+  return { directory, files, stage, reserve, selected, record, get bytes() { return bytes; }, get skippedCredentials() { return skippedCredentials; } };
+};
+
+/** Stage each regular file once; metadata is hashed from the staged bytes, never from a second live read. */
+export const captureBackupFiles = async (input: {
+  readonly policy: BackupPolicy;
+  readonly capture: Awaited<ReturnType<typeof beginBackupCapture>>;
+  readonly home: string;
+  readonly files: ReadonlyArray<ArchiveFile>;
+  /**
+   * Harness roots, plus state folders and files outside them. A missing one is skipped: a harness can be installed
+   * with no configuration folder yet (OpenCode with only ~/.local/share/opencode), and that must not stop the backup.
+   */
+  readonly roots: ReadonlyArray<HarnessRoot>;
+  /** Absolute paths the selected adapters declare as credentials (HarnessLayout.credentials). */
+  readonly credentials: ReadonlyArray<string>;
+  readonly signal: AbortSignal;
+}): Promise<BackupCapture> => {
+  const { directory, files, stage, reserve, selected, record } = input.capture;
+  for (const file of input.files) await stage(file);
+  let skippedCredentials = 0;
+  const captured = new Set<string>();
+  /** Databases taken through SQLite's online backup; only their sidecars are already inside the copy. */
+  const snapshotted = new Set<string>();
+  const SQLITE_SIDECAR = /-(?:wal|shm|journal)$/u;
+  /** SQLite databases start with this 16-byte header, whatever their file name. */
+  const isSqliteDatabase = async (path: string): Promise<boolean> => {
+    const header = Buffer.alloc(16);
+    const probe = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try { return (await probe.read(header, 0, 16, 0)).bytesRead === 16 && header.toString("latin1") === "SQLite format 3\0"; }
+    finally { await probe.close(); }
+  };
+  let skippedLinks = 0;
   const missing = selectedCategories(input.policy);
   for (const root of input.roots) {
     // A root may be a folder or a single file such as ~/.claude.json; a missing one is skipped. The empty-capture
@@ -100,7 +108,7 @@ export const captureBackupFiles = async (input: {
     });
     if (info === undefined || (!info.isDirectory() && !info.isFile())) continue;
     const only = info.isFile() ? basename(root.root) : undefined;
-    if (root.root === input.home || !below(input.home, root.root) || below(root.root, input.scratch)
+    if (root.root === input.home || !below(input.home, root.root) || below(root.root, directory)
       || (input.policy.destination.kind === "local" && below(root.root, input.policy.destination.path))) {
       throw new BackupIoError("BACKUP_INVALID", "A harness backup path must be below HOME and cannot contain the backup destination or staging directory");
     }
@@ -155,7 +163,7 @@ export const captureBackupFiles = async (input: {
               // hold is refused before anything is copied. reserve below still checks the final size.
               const pages = Number(live.prepare("PRAGMA page_count").get()?.["page_count"]);
               const pageSize = Number(live.prepare("PRAGMA page_size").get()?.["page_size"]);
-              if (files.length >= input.policy.maximumFiles || bytes + pages * pageSize > input.policy.maximumBytes) {
+              if (files.length >= input.policy.maximumFiles || input.capture.bytes + pages * pageSize > input.policy.maximumBytes) {
                 throw new BackupIoError("BACKUP_INVALID", "Capture exceeds this policy's maximumFiles or maximumBytes");
               }
               await checkIdentity();
@@ -221,7 +229,7 @@ export const captureBackupFiles = async (input: {
   // folder on a case-insensitive recovery filesystem.
   const spellings = new Set(files.flatMap(file => file.path.split("/").map((_, index, parts) => parts.slice(0, index + 1).join("/"))));
   if (caseCollision([...spellings]) !== undefined) throw new BackupIoError("BACKUP_INVALID", "Captured paths collide on a case-insensitive filesystem");
-  return { files, directory, skippedCredentials, skippedLinks };
+  return { files, directory, skippedCredentials: skippedCredentials + input.capture.skippedCredentials, skippedLinks };
 };
 
 /** No captured config, inline allow comment or inherited GITLEAKS variable can disable the required plaintext Git scan. */

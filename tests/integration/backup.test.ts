@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -136,6 +136,42 @@ describe("portable backup recovery", () => {
     await machine.configure({ maximumBytes: 1024, exclude: ["folder/skills/big/**"] });
     expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { files: 2 } });
   }, 60_000);
+
+  it("keeps local retention inside the opened owner directories", async () => {
+    const machine = fixture();
+    const scratch = join(machine.root, "scratch");
+    mkdirSync(scratch);
+    const storage = await openBackupStorage({ destination: machine.policy.destination, owner: "fixture", policy: "daily", scratch, signal: new AbortController().signal, write: true });
+    const base = join(machine.root, "destination", "canonfig-backup", "daily");
+    const id = "a".repeat(64);
+    try {
+      for (const child of ["objects", "snapshots"]) {
+        const original = join(base, "fixture", child);
+        const other = join(base, "other", child);
+        mkdirSync(other, { recursive: true });
+        writeFileSync(join(other, child === "objects" ? id : id + ".json"), machine.original);
+        renameSync(original, original + "-moved");
+        symlinkSync(other, original, "dir");
+      }
+      if (process.platform === "linux") {
+        expect(await storage.list()).toEqual([]);
+        await storage.prune([], []);
+      } else {
+        await expect(storage.list()).rejects.toThrow();
+        await expect(storage.prune([], [])).rejects.toThrow();
+      }
+      expect(readFileSync(join(base, "other", "objects", id), "utf8")).toBe(machine.original);
+    } finally { await storage.close(); }
+  });
+
+  it("bounds each whole-file credential check independently of the backup size", async () => {
+    const machine = fixture();
+    const large = join(machine.folder, "AGENTS.md");
+    truncateSync(large, 256 * 1024 ** 2 + 1);
+    await machine.configure();
+    expect(await machine.fail({ action: "run", name: "daily" })).toMatchObject({ message: expect.stringContaining("256 MiB") });
+    expect((await machine.list()).snapshots).toHaveLength(0);
+  });
 
   it("refuses a named pipe at a deduplicated object path without waiting for a writer", async () => {
     const machine = fixture();

@@ -19,7 +19,7 @@ import { importLocal } from "../projection/sync.ts";
 import { sha256BytesHex } from "../profile/profile-codec.ts";
 import { packageVersion } from "../runtime/build-identity.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
-import { captureBackupFiles, below, scanPlaintextGitBackup } from "./backup-capture.ts";
+import { beginBackupCapture, captureBackupFiles, below, scanPlaintextGitBackup } from "./backup-capture.ts";
 import { decodeBackup, encodeBackup } from "./backup-codec.ts";
 import { backupOwner, backupPassword, BackupError, backupWork, localBackupPath, readBackupOwner, readBackupPolicies, readBackupRuns, readLocalBackups, recordBackupOutcome, requireCapturePermission, validateBackupPolicy, writeLocalBackups } from "./backup-config.ts";
 import { BackupIoError, hashBackupFile, readBackupMetadata } from "./backup-io.ts";
@@ -184,8 +184,9 @@ const capture = (context: BackupContext, opened: OpenBackup) => Effect.gen(funct
     // Collection checks a managed directory's files one by one, so `.../skills/**` selects files inside it.
     const filtered = (path: string) => (opened.policy.include.length > 0 && !opened.policy.include.some(pattern => matchesGlob(path, pattern)))
       || opened.policy.exclude.some(pattern => matchesGlob(path, pattern));
+    const capture = yield* backupWork("Prepare backup files", () => beginBackupCapture(opened));
     const configuration = opened.policy.folder || opened.policy.harnesses.mode === "managed"
-      ? yield* collectArchiveConfiguration({ folder, maximumBytes: opened.policy.maximumBytes, includeFolder: opened.policy.folder, includeHarnesses: opened.policy.harnesses.mode === "managed", skip: filtered, harnessOwners: owners })
+      ? yield* collectArchiveConfiguration({ folder, stage: capture.stage, maximumBytes: opened.policy.maximumBytes, includeFolder: opened.policy.folder, includeHarnesses: opened.policy.harnesses.mode === "managed", skip: filtered, harnessOwners: owners })
       : { folderFiles: [], harnesses: { files: [], skipped: [] } };
     const recovery = yield* captureRecovery({ folder, statePath: context.statePath, policy: opened.policy, scratch: opened.scratch });
     // A full capture takes the harness root plus what the adapter keeps outside it: state folders (OpenCode keeps
@@ -208,7 +209,7 @@ const capture = (context: BackupContext, opened: OpenBackup) => Effect.gen(funct
     ] : [];
     const managed = configuration.harnesses.files.filter(file => file.harness !== undefined && owners.has(file.harness));
     const staged = yield* backupWork("Capture backup files", signal => captureBackupFiles({
-      policy: opened.policy, scratch: opened.scratch, home: roots.home, files: [...configuration.folderFiles, ...managed, ...recovery.files], signal,
+      policy: opened.policy, capture, home: roots.home, files: [...managed, ...recovery.files], signal,
       // One folder can belong to two selected harnesses; walk it once, for the first.
       roots: opened.policy.harnesses.mode === "full" ? harnessRoots.filter((entry, index) => harnessRoots.findIndex(other => other.root === entry.root) === index) : harnessRoots,
       // Every adapter's declarations count, not only the selected ones: Pi alone still walks the folder Oh My Pi
