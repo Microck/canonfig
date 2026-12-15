@@ -81,13 +81,16 @@ export const validateBackupPolicy = (policy: BackupPolicy): string | undefined =
   if (!policy.folder && policy.harnesses.mode === "none" && !policy.sharedSecrets && !policy.sourceIdentity) return "Select the Canonical Folder, Target Harness files, Source identity or shared secrets";
   if (policy.harnesses.mode !== "none" && policy.harnesses.targets.length === 0) return "Select at least one Target Harness";
   if (new Set(policy.harnesses.targets).size !== policy.harnesses.targets.length) return "A Target Harness may be selected only once";
-  if (policy.harnesses.mode === "sessions") {
+  const { mode, categories = [] } = policy.harnesses;
+  if (mode !== "selected" && categories.length) return "Choose selected mode to specify harness categories";
+  if (mode === "selected" && !categories.length && !policy.includeCredentials) return "Choose at least one harness category";
+  if (new Set(categories).size !== categories.length) return "Choose each harness category only once";
+  if (categories.includes("sessions")) {
     const unsupported = policy.harnesses.targets.find(target => sessionStores[target].length === 0);
     if (unsupported) return `Session backups are unavailable for ${unsupported}. Choose a supported harness or back up its entire folder.`;
-    if (policy.includeCredentials) return "Session backups exclude sign-in files. Turn off includeCredentials.";
   }
   if (policy.sourceIdentity && !policy.folder) return "Source identity recovery also needs the Canonical Folder";
-  if (requiresEncryption(policy) && policy.passwordReference === undefined) return "Source identity, shared secrets, sessions and full harness histories require password encryption";
+  if (requiresEncryption(policy) && policy.passwordReference === undefined) return "Source identity, shared secrets, selected categories and full harness histories require password encryption";
   if (policy.destination.kind === "local" && !isAbsolute(policy.destination.path)) return "Local backup destination must be an absolute path";
   return undefined;
 };

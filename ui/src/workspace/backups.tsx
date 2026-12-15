@@ -27,7 +27,7 @@ import { HARNESS_NAMES, type HarnessId, type Snapshot as TakeoverSnapshot } from
 import { Mono, StatusMark } from "@/shared/shared";
 import { usePrefersReducedMotion } from "@/lib/dither";
 import { cn, SNAP } from "@/lib/utils";
-import { capturesCredentials, defaultBackupPolicy, requiresEncryption, sessionStores, type BackupCompression, type BackupDestination, type BackupOutcome, type BackupPolicy, type BackupSnapshot } from "../../../src/backup/backup.types";
+import { capturesCredentials, defaultBackupPolicy, requiresEncryption, backupCategories, sessionStores, type BackupCategory, type BackupCompression, type BackupDestination, type BackupOutcome, type BackupPolicy, type BackupSnapshot } from "../../../src/backup/backup.types";
 import { TARGET_IDS } from "../../../src/projection/model";
 import { ErrorNotice } from "../live/session";
 import { Body, PageHeader, useLeaveGuard } from "./kit";
@@ -68,11 +68,17 @@ function whenLabel(schedule: BackupPolicy["schedule"]) {
   return `Every ${schedule.weekdays.join(", ")} at ${schedule.localTime}`;
 }
 
+const categoryNames = {
+  configuration: "Configuration", skills: "Skills", agents: "Agents", mcp: "MCP servers",
+  plugins: "Plugins, extensions and hooks", sessions: "Sessions", memory: "Memory", history: "History", caches: "Caches",
+} satisfies Record<BackupCategory, string>;
+
 function whatLabel(policy: BackupPolicy) {
   const parts = [
     policy.folder && "Canonfig folder",
     policy.harnesses.mode === "managed" && "harness settings",
-    policy.harnesses.mode === "sessions" && "sessions",
+    ...(policy.harnesses.categories ?? []).map(category => category === "mcp" ? categoryNames.mcp : categoryNames[category].toLowerCase()),
+    policy.includeCredentials && "sign-in files",
     policy.harnesses.mode === "full" && "entire harness folders",
     policy.sourceIdentity && "Source identity",
     policy.sharedSecrets && "shared secrets",
@@ -110,10 +116,10 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 }
 
 /** One choice in a list of radio cards: the whole row is the label, so there is no dead zone. */
-function Option({ name, checked, onChange, title, children, disabled }: { disabled?: boolean; name: string; checked: boolean; onChange: () => void; title: ReactNode; children?: ReactNode }) {
+function Option({ name, checked, onChange, title, children }: { name: string; checked: boolean; onChange: () => void; title: ReactNode; children?: ReactNode }) {
   return (
     <label className={cn("flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors duration-150", checked ? "border-foreground/40 bg-raised" : "border-border hover:border-border-strong")}>
-      <input type="radio" name={name} disabled={disabled} checked={checked} onChange={onChange} className="mt-1 size-4 accent-[var(--foreground)]" />
+      <input type="radio" name={name} checked={checked} onChange={onChange} className="mt-1 size-4 accent-[var(--foreground)]" />
       <span className="grid min-w-0 flex-1 gap-0.5">
         <span className="text-base font-medium text-foreground">{title}</span>
         {children && <span className="text-sm text-pretty text-muted-foreground">{children}</span>}
@@ -191,13 +197,20 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
   const destination = policy.destination;
   const listed = ws.harnesses.filter((harness) => harness.listed).map((harness) => harness.id);
   const targetChoices = [...new Set([...(listed.length > 0 ? listed : TARGET_IDS.filter((id): id is HarnessId => id in HARNESS_NAMES)), ...initial.harnesses.targets])];
-  const sessionChoices = targetChoices.filter(id => sessionStores[id].length > 0);
+  const changeMode = (mode: BackupPolicy["harnesses"]["mode"]) => {
+    const targets = policy.harnesses.targets;
+    set({ includeCredentials: false, harnesses: { mode, targets: mode === "none" || targets.length ? targets : targetChoices.slice(0, 2) } });
+  };
+  const categories = policy.harnesses.categories ?? [];
+  const unsupportedSessions = categories.includes("sessions") && policy.harnesses.targets.some(id => !sessionStores[id].length);
   const declaredOnly = !isNew && status !== null && !Object.hasOwn(status.local.policies, initialName);
   // Names are unique ignoring case, as on case-insensitive machines; saving a taken one would replace that backup.
   const taken = isNew && status !== null && Object.keys(status.policies).some((existing) => existing.toLowerCase() === name.toLowerCase());
   const problem = !name ? "Enter a name." : taken ? `A backup called ${name} already exists.` : destinationLabel(destination).trim() === "" ? "Enter where to keep it."
     : !policy.folder && policy.harnesses.mode === "none" && !policy.sourceIdentity && !policy.sharedSecrets ? "Choose what to back up."
     : policy.harnesses.mode !== "none" && policy.harnesses.targets.length === 0 ? "Choose at least one harness."
+    : policy.harnesses.mode === "selected" && !categories.length && !policy.includeCredentials ? "Choose at least one harness category."
+    : unsupportedSessions ? "For sessions, remove Qwen and Antigravity or choose entire folders."
     : encrypted && savedAlias === undefined && password.length < 8 ? "Enter a password of at least 8 characters." : null;
   const [saving, setSaving] = useState(false);
   const busy = saving || backup.action.loading;
@@ -250,18 +263,15 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
             </label>
             <div className="grid gap-2">
               <span className="text-sm font-medium text-muted-foreground">Harness files</span>
-              <Option name="harness-mode" checked={policy.harnesses.mode === "none"} onChange={() => set({ harnesses: { ...policy.harnesses, mode: "none" } })} title="None" />
-              <Option name="harness-mode" checked={policy.harnesses.mode === "managed"} onChange={() => set({ harnesses: { mode: "managed", targets: policy.harnesses.targets.length ? policy.harnesses.targets : targetChoices.slice(0, 2) } })} title="Settings Canonfig manages">Only the files Canonfig writes into each harness. No sign-in data.</Option>
-              <Option name="harness-mode" checked={policy.harnesses.mode === "sessions"} disabled={sessionChoices.length === 0} onChange={() => {
-                const targets = policy.harnesses.targets.length ? policy.harnesses.targets.filter(id => sessionChoices.includes(id)) : sessionChoices.slice(0, 2);
-                set({ includeCredentials: false, harnesses: { mode: "sessions", targets } });
-              }} title="Sessions">Local conversations and indexes can contain secrets. A password is required. Qwen and Antigravity need entire folders.</Option>
-              <Option name="harness-mode" checked={policy.harnesses.mode === "full"} onChange={() => set({ harnesses: { mode: "full", targets: policy.harnesses.targets.length ? policy.harnesses.targets : targetChoices.slice(0, 2) } })} title="Entire harness folders">Everything, including sessions and history. Needs a password.</Option>
+              <Option name="harness-mode" checked={policy.harnesses.mode === "none"} onChange={() => changeMode("none")} title="None" />
+              <Option name="harness-mode" checked={policy.harnesses.mode === "managed"} onChange={() => changeMode("managed")} title="Settings Canonfig manages">Only the files Canonfig writes into each harness. No sign-in data.</Option>
+              <Option name="harness-mode" checked={policy.harnesses.mode === "selected"} onChange={() => changeMode("selected")} title="Choose categories">Pick the files to save. A password is required.</Option>
+              <Option name="harness-mode" checked={policy.harnesses.mode === "full"} onChange={() => changeMode("full")} title="Entire harness folders">Everything, including sessions and history. Needs a password.</Option>
             </div>
             {policy.harnesses.mode !== "none" && (
               <fieldset className="flex flex-wrap gap-2">
                 <legend className="sr-only">Harnesses</legend>
-                {(policy.harnesses.mode === "sessions" ? sessionChoices : targetChoices).map((id) => {
+                {targetChoices.map((id) => {
                   const on = policy.harnesses.targets.includes(id);
                   return (
                     <label key={id} className={cn("flex min-h-11 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-sm", on ? "border-foreground/40 bg-raised" : "border-border")}>
@@ -272,7 +282,22 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
                 })}
               </fieldset>
             )}
-            {policy.harnesses.mode === "full" && (
+            {policy.harnesses.mode === "selected" && (
+              <fieldset className="grid gap-1">
+                <legend className="text-sm font-medium text-muted-foreground">Categories</legend>
+                <div className="grid grid-cols-2 gap-x-3">
+                  {backupCategories.map(category => (
+                    <label key={category} className="flex min-h-11 items-center gap-2 text-sm">
+                      <Checkbox checked={categories.includes(category)} onCheckedChange={checked => set({ harnesses: { ...policy.harnesses,
+                        categories: checked === true ? [...categories, category] : categories.filter(item => item !== category) } })} />
+                      {categoryNames[category]}
+                    </label>
+                  ))}
+                </div>
+                <p className="text-sm text-muted-foreground">Shared files are saved whole. Settings may include MCP servers or hooks. Files that also store sign-in data need permission below. Each category must match at least one file across the chosen harnesses.</p>
+              </fieldset>
+            )}
+            {(policy.harnesses.mode === "full" || policy.harnesses.mode === "selected") && (
               <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border px-3 py-2.5">
                 <Checkbox checked={policy.includeCredentials} onCheckedChange={(value) => set({ includeCredentials: value === true })} className="mt-0.5" />
                 <span className="grid gap-0.5"><span className="text-base font-medium">Include sign-in files</span><span className="text-sm text-muted-foreground">Restoring them signs the new machine in as this one.</span></span>

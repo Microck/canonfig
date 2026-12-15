@@ -9,7 +9,7 @@ import { createGzip } from "node:zlib";
 import { Effect, Option, Redacted, Schema } from "effect";
 import { ContentDigest, CredentialReference, Timestamp } from "../domain/brand.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import { xdgDataHome } from "../projection/adapters/shared.ts";
+import { selectedRoots } from "./backup-categories.ts";
 import { adapterFor, BUILTIN_ADAPTERS } from "../projection/adapters/index.ts";
 import { caseCollision, ArchiveIntegrityError, collectArchiveConfiguration, machineIdentity, MANIFEST_PATH, manifestSigningPayload, MAXIMUM_MANIFEST_BYTES, SIGNATURE_PATH, verifyArchiveStream, type ArchiveSigner, type ArchiveSignerError, type ExportManifest, type ManifestFile } from "../projection/archive.ts";
 import { encodeTar, type TarSource } from "../projection/archive-tar.ts";
@@ -26,7 +26,7 @@ import { BackupIoError, hashBackupFile, readBackupMetadata } from "./backup-io.t
 import { captureRecovery, readRecovery, restoreRecovery, withRecoveryCredentials, type Recovery } from "./backup-recovery.ts";
 import { backupScheduleStatus, reconcileBackupSchedules } from "./backup-schedule.ts";
 import { checkBackupDestination, listBackupOwners, openBackupStorage, type BackupStorage } from "./backup-storage.ts";
-import { BackupName, BackupPolicy, capturesCredentials, retainedSnapshots, sessionStores, type BackupOutcome, type BackupRequest, type BackupSnapshot, type LocalBackups } from "./backup.types.ts";
+import { BackupName, BackupPolicy, capturesCredentials, retainedSnapshots, type BackupOutcome, type BackupRequest, type BackupSnapshot, type LocalBackups } from "./backup.types.ts";
 
 interface BackupContext {
   readonly statePath: string;
@@ -191,11 +191,9 @@ const capture = (context: BackupContext, opened: OpenBackup) => Effect.gen(funct
     // A full capture takes the harness root plus what the adapter keeps outside it: state folders (OpenCode keeps
     // opencode.db under the XDG data directory), config files (Claude's ~/.claude.json) and other surfaces (Devin's
     // ~/.devin/rules), each path once. Paths that don't exist yet are skipped.
-    const harnessRoots = opened.policy.harnesses.mode === "sessions" ? layouts.flatMap(({ harness, layout }) => {
-      const base = harness === "amp" ? join(roots.home, ".local", "share", "amp")
-        : harness === "opencode" || harness === "kilo" ? join(xdgDataHome(roots), harness) : layout.root;
-      return sessionStores[harness].map(path => ({ harness, root: join(base, path) }));
-    }) : opened.policy.harnesses.mode === "full" ? [
+    const harnessRoots = opened.policy.harnesses.mode === "selected"
+      ? selectedRoots(opened.policy, roots, layouts)
+      : opened.policy.harnesses.mode === "full" ? [
       ...layouts.flatMap(({ harness, layout }) => {
         // Native skill folders count too (Kilo reads ~/.kilo/skills); shared ones are captured once below.
         const surfaces = [
@@ -212,7 +210,7 @@ const capture = (context: BackupContext, opened: OpenBackup) => Effect.gen(funct
     const staged = yield* backupWork("Capture backup files", signal => captureBackupFiles({
       policy: opened.policy, scratch: opened.scratch, home: roots.home, files: [...configuration.folderFiles, ...managed, ...recovery.files], signal,
       // One folder can belong to two selected harnesses; walk it once, for the first.
-      roots: harnessRoots.filter((entry, index) => harnessRoots.findIndex(other => other.root === entry.root) === index),
+      roots: opened.policy.harnesses.mode === "full" ? harnessRoots.filter((entry, index) => harnessRoots.findIndex(other => other.root === entry.root) === index) : harnessRoots,
       // Every adapter's declarations count, not only the selected ones: Pi alone still walks the folder Oh My Pi
       // shares with it when no Oh My Pi profile is set, and that folder holds Oh My Pi's agent.db.
       credentials: BUILTIN_ADAPTERS.flatMap(adapter => adapter.layout(roots, emptyModel(folder)).credentials ?? []),

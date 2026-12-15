@@ -16,6 +16,8 @@ export const BackupDestination = Schema.Union([
 export type BackupDestination = typeof BackupDestination.Type;
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const Positive = Schema.Int.check(Schema.isGreaterThan(0));
+export const backupCategories = ["configuration", "skills", "agents", "mcp", "plugins", "sessions", "memory", "history", "caches"] as const;
+export type BackupCategory = typeof backupCategories[number];
 /** Session stores relative to the harness root, or its separate data directory for Amp, OpenCode and Kilo. */
 export const sessionStores = {
   codex: ["sessions", "archived_sessions", "session_index.jsonl"],
@@ -38,7 +40,8 @@ export const sessionStores = {
 export const BackupPolicy = Schema.Struct({
   destination: BackupDestination,
   folder: Schema.Boolean,
-  harnesses: Schema.Struct({ mode: Schema.Literals(["none", "managed", "sessions", "full"]), targets: Schema.Array(Schema.Literals(TARGET_IDS)) }),
+  harnesses: Schema.Struct({ mode: Schema.Literals(["none", "managed", "selected", "full"]),
+    categories: Schema.optional(Schema.Array(Schema.Literals(backupCategories))), targets: Schema.Array(Schema.Literals(TARGET_IDS)) }),
   compression: BackupCompression,
   /** An alias resolved only through this machine's backup credential map. */
   passwordReference: Schema.optional(BackupName),
@@ -140,8 +143,8 @@ export const defaultBackupPolicy = (destination: BackupDestination): BackupPolic
 /** Policies that capture sign-in data or keys need local consent on each machine that runs them. */
 export const capturesCredentials = (policy: BackupPolicy) => policy.includeCredentials || policy.sourceIdentity || policy.sharedSecrets;
 
-/** Full harness histories can hold tokens under unknown names, so they need encryption like credentials do. */
-export const requiresEncryption = (policy: BackupPolicy) => capturesCredentials(policy) || policy.harnesses.mode === "sessions" || policy.harnesses.mode === "full";
+/** Raw harness files can hold tokens under unknown names, so they need encryption like credentials do. */
+export const requiresEncryption = (policy: BackupPolicy) => capturesCredentials(policy) || policy.harnesses.mode === "selected" || policy.harnesses.mode === "full";
 
 /** Keep the union of newest snapshots, newest per UTC day and newest per ISO week. */
 export const retainedSnapshots = (snapshots: ReadonlyArray<BackupSnapshot>, retention: BackupPolicy["retention"]): ReadonlySet<string> => {

@@ -9,6 +9,7 @@ import { ContentDigest } from "../domain/brand.ts";
 import { openAnchoredDirectory } from "../machine/anchored-directory.ts";
 import { sameIdentity } from "../machine/regular-file.ts";
 import { archivePathProblem, caseCollision, type ArchiveFile, type ManifestFile } from "../projection/archive.ts";
+import { selectedCategories, type HarnessRoot } from "./backup-categories.ts";
 import type { BackupPolicy } from "./backup.types.ts";
 import { BackupIoError, hashBackupFile, runBackupTool } from "./backup-io.ts";
 
@@ -42,7 +43,7 @@ export const captureBackupFiles = async (input: {
    * Harness roots, plus state folders and files outside them. A missing one is skipped: a harness can be installed
    * with no configuration folder yet (OpenCode with only ~/.local/share/opencode), and that must not stop the backup.
    */
-  readonly roots: ReadonlyArray<{ readonly harness: string; readonly root: string }>;
+  readonly roots: ReadonlyArray<HarnessRoot>;
   /** Absolute paths the selected adapters declare as credentials (HarnessLayout.credentials). */
   readonly credentials: ReadonlyArray<string>;
   readonly signal: AbortSignal;
@@ -89,6 +90,7 @@ export const captureBackupFiles = async (input: {
     record({ path: file.path, size: file.content.length, mode: `0${(file.mode & 0o777).toString(8).padStart(3, "0")}`,
       harness: file.harness, target: file.target, keys: file.keys }, createHash("sha256").update(file.content).digest("hex"));
   }
+  const missing = selectedCategories(input.policy);
   for (const root of input.roots) {
     // A root may be a folder or a single file such as ~/.claude.json; a missing one is skipped. The empty-capture
     // check below still refuses a selection that found no files at all.
@@ -126,9 +128,16 @@ export const captureBackupFiles = async (input: {
             if (!input.policy.exclude.some(pattern => matchesGlob(archivePath, pattern))) await walk(absolute);
             continue;
           }
-          // Claude stores unrelated project files alongside its JSONL conversations.
-          if (input.policy.harnesses.mode === "sessions" && root.harness === "claude-code" && basename(root.root) === "projects" && !entry.name.endsWith(".jsonl")) continue;
           if (!selected(archivePath)) continue;
+          // Claude stores transcripts and memory alongside unrelated project files.
+          if (root.categories && root.harness === "claude-code" && basename(root.root) === "projects") {
+            const category = relative(root.root, absolute).split(sep)[1] === "memory" ? "memory"
+              : entry.name.endsWith(".jsonl") ? "sessions" : undefined;
+            if (!category || !root.categories.has(category)) continue;
+            missing.delete(category);
+          } else if (root.categories) {
+            for (const category of root.categories) missing.delete(category);
+          }
           if (!info.isFile()) throw new BackupIoError("BACKUP_INVALID", `Harness capture found a socket, pipe or device at ${archivePath}. Add it to exclude, then back up again.`);
           if (await isSqliteDatabase(source)) {
             // Copying a live database and its WAL file by file can lose committed rows to a checkpoint between the
@@ -203,8 +212,9 @@ export const captureBackupFiles = async (input: {
     };
     await (only === undefined ? walk(root.root) : walk(dirname(root.root), only));
   }
-  if (input.policy.harnesses.mode === "sessions" && captured.size === 0) {
-    throw new BackupIoError("BACKUP_INVALID", "Found no session files. Check the selected harnesses and file filters.");
+  if (missing.size) {
+    const selection = missing.size === 1 && missing.has("sessions") ? "session" : [...missing].join(", ");
+    throw new BackupIoError("BACKUP_INVALID", `Found no ${selection} files. Check the selected harnesses, credential consent and file filters.`);
   }
   if (files.length === 0) throw new BackupIoError("BACKUP_INVALID", "This policy selected no regular files");
   // Directories count too: `projects/Foo/a.json` and `projects/foo/b.json` differ as paths but would merge into one

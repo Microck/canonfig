@@ -95,9 +95,12 @@ test("the public demo reapplies a restored harness after it is included again", 
   await screen.getByRole("button", { name: /^nightly/ }).tap();
   await screen.getByRole("region", { name: "Backups" }).getByRole("button", { name: "Settings", exact: true }).tap();
   const settings = screen.getByRole("dialog", { name: "nightly" });
-  await settings.getByRole("radio", { name: /^Sessions/ }).tap();
+  await settings.getByRole("radio", { name: /^Choose categories/ }).tap();
+  await settings.getByRole("checkbox", { name: "Sessions", exact: true }).tap();
+  await settings.getByRole("checkbox", { name: "Skills", exact: true }).tap();
+  await expect(settings.getByRole("checkbox", { name: "Caches", exact: true, checked: false })).toBeVisible();
   await settings.getByRole("button", { name: "Save", exact: true }).tap();
-  await expect(screen.getByText("Canonfig folder and sessions", { exact: false })).toBeVisible();
+  await expect(screen.getByText("Canonfig folder, sessions and skills", { exact: false })).toBeVisible();
   await screen.getByRole("button", { name: "Back up now", exact: true }).tap();
   await expect(screen.getByText("Backed up nightly", { exact: true })).toBeVisible();
   await screen.getByRole("button", { name: "Review retention" }).tap();

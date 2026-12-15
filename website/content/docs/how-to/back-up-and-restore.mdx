@@ -106,20 +106,40 @@ Backups use the standard age password format. Encryption does not hide archive s
 
 Use `"harnesses": {"mode":"managed","targets":["codex","claude-code"]}` for the unchanged configuration that Canonfig manages. Changed managed surfaces are reported as skipped, not silently captured as canonical configuration.
 
-### Back up conversations
+### Choose harness categories
 
-On **Backups**, open **Settings** and choose **Sessions** under **Harness files**. Select the harnesses and set a password. Leave **Your Canonfig folder** checked to include your configuration too. Both Source and Follower Machines can use this option. In a CLI policy, set these fields:
+On **Backups**, open **Settings** and choose **Choose categories** under **Harness files**. Select the harnesses, check the categories you want and set a password. Leave **Your Canonfig folder** checked to include your configuration too. Both Source and Follower Machines can use this option.
+
+For example, these CLI policy fields save conversations and skills together:
 
 ```json
 {
-  "harnesses": { "mode": "sessions", "targets": ["codex", "claude-code", "opencode"] },
-  "passwordReference": "recovery"
+  "harnesses": {
+    "mode": "selected",
+    "targets": ["codex", "claude-code", "opencode"],
+    "categories": ["sessions", "skills"]
+  },
+  "passwordReference": "recovery",
+  "includeCredentials": false
 }
 ```
 
-This saves local conversations and their indexes, including archived Codex sessions, Claude Code project transcripts and OpenCode's SQLite database. Some harnesses keep other state in the same database. Conversations may contain private messages, tool output and pasted secrets, so encryption is required. Sign-in files stay excluded. If no session files match, the run stops before saving a copy or pruning earlier backups.
+| Category | What Canonfig looks for |
+| --- | --- |
+| `configuration` | Native settings, instructions, rules, commands and prompts |
+| `skills` | Harness and shared skill folders, including supporting files |
+| `agents` | Custom agents and droids |
+| `mcp` | Files containing MCP server definitions |
+| `plugins` | Plugins, extensions and hooks |
+| `sessions` | Local conversations, including archived Codex sessions, Claude Code transcripts and OpenCode's database |
+| `memory` | Memory stores such as Claude Code project memory and Hermes memories |
+| `history` | Local prompt, command or file history |
+| `caches` | Known cache folders |
+| **Include sign-in files** | Set `includeCredentials` separately and grant local consent. For sign-in files alone, use an empty `categories` array. |
 
-Sessions also supports Amp, Oh My Pi, Pi, Factory Droid, Cursor CLI, Devin, Grok Build, Copilot CLI, Kimi, Kilo and Hermes. Qwen and Antigravity do not have a separate session selection. Files outside your home and conversations stored only by a remote service are outside the backup.
+Each category needs at least one matching file across the chosen harnesses. A missing category stops the run before publication and pruning. Coverage depends on the harness. Qwen and Antigravity need full folders for local session data. Remote-only conversations and files outside your home are excluded.
+
+Canonfig saves shared files once, in full. Codex settings can contain MCP servers, Claude Code settings can contain hooks and Oh My Pi history can accompany sessions. Known sign-in stores, including Claude Code's shared MCP and account file and OpenCode's provider configuration, require **Include sign-in files** and local consent. Use managed settings to save only the configuration Canonfig manages. Conversations and settings may contain pasted secrets, so every custom selection requires encryption.
 
 Restore to a new folder with **Restore into a new folder** or `backup restore --to`. Close the harness before moving recovered files into place. Keep your existing session data separately. Canonfig does not merge conversations into a running harness.
 
