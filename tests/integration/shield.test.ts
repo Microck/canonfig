@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { Effect, Layer } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
@@ -274,6 +275,52 @@ describe("Shield admission and projection", () => {
     await expect(denied.ingest()).rejects.toThrow("different canonical content");
     expect(readFileSync(retained, "utf8")).toBe(skill);
     expect(readFileSync(join(denied.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill + "Local edit.");
+  });
+
+  it("keeps Codex node_repl local while updating and checking managed servers", async () => {
+    const f = fixture();
+    const config = join(f.folder, "canonfig.jsonc");
+    const local = join(f.folder, "local", "local.jsonc");
+    const codex = join(f.home, ".codex", "config.toml");
+    const profile = (command: string) => JSON.stringify({
+      version: 1, harnesses: ["codex"], mcp: { docs: { transport: "stdio", command } },
+    });
+    write(config, profile("docs-v1"));
+    write(local, "{}");
+    await f.sync();
+    const native = '[mcp_servers.node_repl]\ncommand = "codex-app"\nstartup_timeout_sec = 120\n';
+    write(codex, readFileSync(codex, "utf8") + "\n" + native);
+    write(local, JSON.stringify({ shield: { enabled: true, hard: false } }));
+    write(config, profile("docs-v2"));
+    const plan = await f.sync("plan");
+    const applied = await f.sync();
+    expect(applied.planDigest).toBe(plan.planDigest);
+    expect(applied.outcome.outcome).toBe("Converged");
+    expect(readFileSync(config, "utf8")).toBe(profile("docs-v2"));
+    expect(parseToml(readFileSync(codex, "utf8")).mcp_servers).toEqual({
+      docs: { command: "docs-v2" }, node_repl: { command: "codex-app", startup_timeout_sec: 120 },
+    });
+    write(codex, readFileSync(codex, "utf8").replace("120", "180"));
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    write(codex, readFileSync(codex, "utf8").replace("docs-v2", "local-edit"));
+    expect((await f.sync()).outcome.outcome).toBe("FollowerDrift");
+  });
+
+  it("retires only servers Canonfig owned, including an explicitly declared node_repl", async () => {
+    const f = fixture();
+    const config = join(f.folder, "canonfig.jsonc");
+    const codex = join(f.home, ".codex", "config.toml");
+    const docs = { transport: "stdio", command: "docs" };
+    const profile = { version: 1, harnesses: ["codex"] };
+    write(config, JSON.stringify({ ...profile, mcp: { docs, node_repl: { ...docs, command: "managed" } } }));
+    await f.sync();
+    write(config, JSON.stringify({ ...profile, mcp: { docs } }));
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    expect(parseToml(readFileSync(codex, "utf8")).mcp_servers).toEqual({ docs: { command: "docs" } });
+    write(codex, readFileSync(codex, "utf8") + '\n[mcp_servers.node_repl]\ncommand = "codex-app"\n');
+    write(config, JSON.stringify(profile));
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    expect(parseToml(readFileSync(codex, "utf8")).mcp_servers).toEqual({ node_repl: { command: "codex-app" } });
   });
 
   it("accepts identical MCP settings in a different key order", async () => {

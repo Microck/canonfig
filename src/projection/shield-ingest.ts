@@ -65,7 +65,8 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   // A machine's excludeSkills and preserveMcp keep those items native on purpose, so Shield leaves them where they are
   // rather than moving them into the folder and deleting the native copy.
   const keptLocal = (candidate: ImportCandidate) => (candidate.category === "skills" && loaded.local.excludeSkills.includes(candidate.name))
-    || (candidate.category === "mcp" && candidate.harnesses.some((id) => loaded.local.preserveMcp.has(id)));
+    || (candidate.category === "mcp" && (!input.installer && candidate.source === "codex" && candidate.name === "node_repl"
+      || candidate.harnesses.some((id) => loaded.local.preserveMcp.has(id))));
   const insidePlugin = (path: string) => native.roots.some(root => path === root || path.startsWith(root + sep));
   const warnings = [...native.warnings, ...scan.skipped.filter(entry => !insidePlugin(entry.path)).map((entry) => `${entry.path}: ${entry.reason}`)];
   const selected = (candidate: ImportCandidate) => input.installer || candidate.harnesses.some(id =>

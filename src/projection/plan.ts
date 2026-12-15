@@ -9,7 +9,7 @@ import type {
   ProfileRevisionId as ProfileRevisionIdType,
   ResourceId as ResourceIdType,
 } from "../domain/brand.ts";
-import { configPathSegments, nativeMcpKeys } from "../domain/config-path.ts";
+import { configPathIssue, configPathSegments, formatConfigPath, nativeMcpKeys } from "../domain/config-path.ts";
 import type { PublishedResource, VerificationInput } from "../domain/profile.ts";
 import type { ApplyPolicy } from "../domain/resource.ts";
 import { ConfigValue } from "../domain/resource.ts";
@@ -30,8 +30,8 @@ import {
 } from "../profile/profile-codec.ts";
 import { loadNamedSecret } from "../secrets/secret-bindings.ts";
 import type { HarnessTakeover } from "../state/state-repository.types.ts";
-import { getConfigPath, parseConfigDocument, renderConfigDocument } from "../synchronization/config-codec.ts";
-import type { ConfigJson } from "../synchronization/config-value.ts";
+import { configKeysDigest, getConfigPath, parseConfigDocument, renderConfigDocument } from "../synchronization/config-codec.ts";
+import { isConfigObject, type ConfigJson } from "../synchronization/config-value.ts";
 import {
   observeFollowerResource,
   removedResourceState,
@@ -39,6 +39,7 @@ import {
 } from "../synchronization/observation.ts";
 import { planSynchronization } from "../synchronization/planner.ts";
 import { planResource, relativePathAncestors } from "../synchronization/resource-plans.ts";
+import { readIfPresent } from "../synchronization/resource-helpers.ts";
 import { assertAuthoredTargetPath } from "../synchronization/resource-executors.ts";
 import type {
   DesiredResource,
@@ -785,6 +786,7 @@ const heldResource = (
 
 /** What a projection run writes: built resources plus the takeovers they perform. */
 export interface Projection {
+  readonly appliedResources: ReadonlyArray<AppliedResourceRecord>;
   readonly built: ReadonlyArray<BuiltResource>;
   readonly requiredMcpTools: ReadonlySet<string>;
   readonly requiredPluginTools: ReadonlySet<string>;
@@ -818,6 +820,24 @@ export const releaseExcludedSkillRecords = (
     };
   });
 };
+
+// Codex installs node_repl independently of the profile. When it shares the
+// table, own individual servers so normal config edits leave that entry intact.
+const codexServerPath = (name: string) => formatConfigPath(["mcp_servers", name]);
+const nativeCodexServers = (target: string) => Effect.gen(function*() {
+  const machine = yield* MachineState;
+  const path = yield* machine.normalizePath({ path: target });
+  const bytes = yield* readIfPresent(path, 8 * 1024 * 1024);
+  if (!bytes) return undefined;
+  // Observation reports malformed TOML on the affected resource before any write.
+  const document = yield* Effect.try(() => parseConfigDocument("toml", new TextDecoder().decode(bytes)))
+    .pipe(Effect.catch(() => Effect.succeed(undefined)));
+  if (!document) return undefined;
+  const servers = document.mcp_servers;
+  if (!isConfigObject(servers) || !Object.hasOwn(servers, "node_repl")) return undefined;
+  const { node_repl: _native, ...managed } = servers;
+  return { ...document, mcp_servers: managed };
+});
 
 /**
  * Project the folder into its selected harnesses minus `held` ones (listed
@@ -889,9 +909,30 @@ export const buildProjection = (
     // MCP maps: their keys are never written, and keys Canonfig owned before are given back.
     const preservedHarnesses: ReadonlySet<string> = loaded.local.preserveMcp;
     const preservedMcpKeys = (harness: string, keys: ReadonlyArray<string>) =>
-      new Set(preservedHarnesses.has(harness) ? keys.filter((key) => nativeMcpKeys.has(key)) : []);
+      new Set(preservedHarnesses.has(harness) ? keys.filter((key) => nativeMcpKeys.has(key) || (harness === "codex" && key.startsWith("mcp_servers."))) : []);
     const holdsOutputs = appliedResources.some(isHeldHarness);
     const applied = new Map(appliedResources.map((record) => [record.resource, record]));
+    const codexId = surfaceResourceId("codex", "config");
+    const prior = applied.get(codexId);
+    const codex = projected.surfaces.find(entry => entry.harness === "codex" && entry.surface.id === "config");
+    const target = codex?.surface.target ?? (prior && !isHeldHarness(prior) ? prior.target : undefined);
+    const codexMap = codex?.content.kind === "config" ? codex.content.keys.find(key => key.path === "mcp_servers") : undefined;
+    const native = target && !preservedHarnesses.has("codex")
+      && (codexMap || prior?.ownership === "ConfigKeys" && prior.ownedKeys.includes("mcp_servers"))
+      && !(codexMap && isConfigObject(codexMap.value) && Object.hasOwn(codexMap.value, "node_repl"))
+      ? yield* nativeCodexServers(target)
+      : undefined;
+    let shareCodexMap = native !== undefined;
+    if (native && prior?.ownership === "ConfigKeys" && prior.ownedKeys.includes("mcp_servers")) {
+      // Narrow only when the old digest proves that nothing else changed.
+      const names = prior.mcpNames ?? Object.keys(native.mcp_servers);
+      const ownedKeys = prior.ownedKeys.flatMap(key => key === "mcp_servers" ? names.map(codexServerPath) : [key]);
+      shareCodexMap = ownedKeys.every(key => configPathIssue(key) === undefined)
+        && configKeysDigest("toml", native, prior.ownedKeys) === prior.digest;
+      if (shareCodexMap) {
+        applied.set(codexId, { ...prior, ownedKeys });
+      }
+    }
     const folder = loaded.model.folder;
     const paths = pathsFor(context.platform);
 
@@ -912,6 +953,12 @@ export const buildProjection = (
         releases = ownedKeys.filter((key) => covered.has(key));
         entry = { ...entry, content: { ...entry.content, keys: keys.filter((key) => !covered.has(key.path)) } };
         if (entry.content.kind === "config" && entry.content.keys.length === 0 && releases.length === 0) continue;
+      }
+      if (shareCodexMap && id === codexId && entry.content.kind === "config") {
+        const keys = entry.content.keys.flatMap(key => key.path === "mcp_servers"
+          ? Object.entries(key.value).map(([name, value]) => ({ path: codexServerPath(name), value }))
+          : [key]);
+        entry = { ...entry, content: { ...entry.content, keys } };
       }
       const allUnits = takeoverUnits(entry);
       const pending = allUnits.filter((unit) => !snapshotted.has(`${unit.harness}\0${unit.surface}`));
@@ -999,6 +1046,7 @@ export const buildProjection = (
     }
     return {
       built,
+      appliedResources: [...applied.values()],
       requiredMcpTools: projected.requiredMcpTools,
       requiredPluginTools: projected.requiredPluginTools,
       takeovers: units,
@@ -1028,8 +1076,8 @@ export const planFolder = (
       originDigest: loaded.digest,
       removedByShield,
       built: projection.built,
-      retired: projectionApplied.filter((record) => !current.has(record.resource) && !projection.isHeld(record)),
-      appliedResources: projectionApplied,
+      retired: projection.appliedResources.filter((record) => !current.has(record.resource) && !projection.isHeld(record)),
+      appliedResources: projection.appliedResources,
     });
     // Planning uses the released view, but the run's rollback must restore what is owned now:
     // excluded skills leave ownership only through records a converged run writes.

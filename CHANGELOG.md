@@ -6,6 +6,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ### Shield
 
+- Codex can update its own `node_repl` server and startup timeout without blocking sync or copying the server into other harnesses.
 - When Codex or Claude Code caches the same plugin from multiple marketplaces, Shield warns you and leaves the copies in place so other items can sync.
 
 ## v9.0.0 - 2026-12-15

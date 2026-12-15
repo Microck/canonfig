@@ -163,7 +163,12 @@ sync with a configuration error instead of allowing a whole-directory takeover.
 
 ## Keep native MCP options
 
-To keep only Codex's native MCP map while other harnesses receive Source MCP, run:
+Codex manages its own `node_repl` server unless you declare it for Codex in
+your profile. Shield leaves that entry in place, including its startup timeout.
+You can still sync other MCP servers to Codex, and Canonfig reports local
+changes to servers it manages.
+
+To keep the entire Codex MCP map local while other harnesses receive Source MCP, run:
 
 ```bash
 canonfig local mcp preserve --harness codex
@@ -171,7 +176,6 @@ canonfig local mcp status
 ```
 
 This saves `"exclusions": { "mcp": ["codex"] }` in `~/.canonfig/local/local.jsonc`.
-Codex app updates can then change their own `node_repl` server without MCP drift.
 Repeat `--harness <id>` to preserve more harnesses. Use
 `canonfig local mcp project --harness codex` to return Codex to projection.
 Without `--harness`, `preserve` keeps every native map and `project` restores

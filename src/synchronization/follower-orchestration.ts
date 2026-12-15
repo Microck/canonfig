@@ -487,7 +487,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     const path = relative(folderPath.absolute, target);
     return path.startsWith(`hooks${sep}`) || path.startsWith(`rules${sep}`);
   };
-  const retired = projectionApplied.filter((record) =>
+  const retired = projection.appliedResources.filter((record) =>
     !current.has(record.resource) && !projection.isHeld(record) && !(heldConsumers && isLinkedFile(record.target))
   );
   const consumers = [...projection.built.map((item) => item.resource.id), ...retired.map((record) => record.resource)]
@@ -507,7 +507,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
       const inside = fromFolder !== ".." && !fromFolder.startsWith(`..${sep}`) && !isAbsolute(fromFolder);
       return inside ? [] : mirrored;
     },
-    appliedResources: projectionApplied,
+    appliedResources: projection.appliedResources,
   });
   return {
     ...planned,
