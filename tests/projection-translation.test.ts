@@ -317,11 +317,24 @@ describe("MCP mapping", () => {
       local: { env: { API_KEY: "${API_KEY}" }, startup_timeout_sec: 15, tool_timeout_sec: 15 },
     });
     const zcode = project("zcode", input);
-    expect(configValue(zcode, "config", "mcp.servers")).toMatchObject({
-      docs: { type: "http", url: "https://example.invalid/mcp", headers: { Authorization: "${DOCS_MCP_TOKEN}", "X-Static": "safe-value" }, timeoutMs: 10_000 },
-      local: { type: "stdio", command: "fixture-tool", args: ["serve"], env: { API_KEY: "${API_KEY}", PLAIN_SETTING: "safe-value" }, timeoutMs: 15_000 },
+    const zcodeServers = configValue(zcode, "config", "mcp.servers");
+    expect(zcodeServers).toEqual({
+      docs: { type: "stdio", command: expect.any(String), args: [expect.any(String), "mcp", "run", "docs"], timeoutMs: 10_000 },
+      local: { type: "stdio", command: expect.any(String), args: [expect.any(String), "mcp", "run", "local"], timeoutMs: 15_000 },
     });
+    expect(JSON.stringify(zcodeServers)).not.toContain("${");
     expect(codes(zcode)).toContain("MCP_OPTION_UNSUPPORTED");
+
+    const literalOnly = project("zcode", model({
+      mcp: [
+        ["plain-http", { transport: "streamable-http", url: "https://example.invalid/mcp", headers: { "X-Static": "safe-value" }, timeoutMs: 8_000 }],
+        ["plain-stdio", { transport: "stdio", command: "fixture-tool", args: ["serve"], env: { PLAIN_SETTING: "safe-value" }, timeoutMs: 12_000 }],
+      ],
+    }));
+    expect(configValue(literalOnly, "config", "mcp.servers")).toEqual({
+      "plain-http": { type: "http", url: "https://example.invalid/mcp", headers: { "X-Static": "safe-value" }, timeoutMs: 8_000 },
+      "plain-stdio": { type: "stdio", command: "fixture-tool", args: ["serve"], env: { PLAIN_SETTING: "safe-value" }, timeoutMs: 12_000 },
+    });
   });
 
   it("reports Codex environment renames and SSE servers Pi cannot load", () => {
@@ -334,6 +347,64 @@ describe("MCP mapping", () => {
     const pi = project("pi", model({ mcp: [["legacy", sse]] }));
     expect(codes(pi)).toContain("MCP_TRANSPORT_UNSUPPORTED");
     expect(pi.contents.filter((entry) => entry.surface === "mcp")).toEqual([]);
+  });
+
+  it("projects ZCode MCP selectors without empty-list inheritance and keeps frontmatter single-line", () => {
+    const fileText = (projection: HarnessProjection, surface: string, filePath: string): string => {
+      const directory = projection.contents.find((entry) => entry.kind === "directory" && entry.surface === surface);
+      if (!directory || directory.kind !== "directory") throw new Error(`Missing directory surface ${surface}`);
+      const file = directory.files.find((item) => item.path === filePath);
+      if (!file) throw new Error(`Missing file ${filePath}`);
+      return file.content instanceof Uint8Array ? new TextDecoder().decode(file.content) : file.content;
+    };
+
+    const withServers = project("zcode", model({
+      mcp: [
+        ["docs", { transport: "stdio", command: "node", args: ["docs.mjs"], env: {} }],
+        ["team:api", { transport: "stdio", command: "node", args: ["api.mjs"], env: {} }],
+      ],
+      agents: [
+        { id: "mcp-only", description: "Query MCP only.\nReport #1: findings", model: "inherit", tools: ["mcp"], writable: false, content: "Use MCP." },
+        { id: "read-and-mcp", description: "Read and query", model: "inherit", tools: ["read", "mcp"], writable: false, content: "Read then query." },
+        { id: "closed", description: "No tools", model: "inherit", tools: [], writable: false, content: "Answer from prompt only." },
+      ],
+      commands: [
+        { id: "ship", description: "Ship release.\nCheck notes.", argumentHint: "[version]\n[channel]", content: "Ship it." },
+      ],
+    }));
+
+    const mcpOnlyRaw = fileText(withServers, "agents", "mcp-only.md");
+    expect(mcpOnlyRaw).not.toMatch(/^description:s*[|>]/mu);
+    const mcpOnly = parseMarkdownDocument(mcpOnlyRaw);
+    expect(mcpOnly.data).toEqual({
+      name: "mcp-only",
+      description: "Query MCP only.\nReport #1: findings",
+      tools: ["mcp__docs__*", "mcp__team_api__*"],
+      disallowedTools: ["Edit", "Write", "ApplyPatch"],
+      mcpServers: ["docs", "team:api"],
+    });
+
+    const readAndMcp = parseMarkdownDocument(fileText(withServers, "agents", "read-and-mcp.md"));
+    expect(readAndMcp.data.tools).toEqual(["Read", "mcp__docs__*", "mcp__team_api__*"]);
+    expect(readAndMcp.data.mcpServers).toEqual(["docs", "team:api"]);
+
+    const closed = parseMarkdownDocument(fileText(withServers, "agents", "closed.md"));
+    expect(closed.data.tools).toEqual(["RespondToCoordinator"]);
+    expect(closed.data.mcpServers).toBeUndefined();
+
+    const shipRaw = fileText(withServers, "commands", "ship.md");
+    expect(shipRaw).not.toMatch(/^(?:description|argument-hint):s*[|>]/mu);
+    expect(parseMarkdownDocument(shipRaw).data).toEqual({
+      description: "Ship release. Check notes.",
+      "argument-hint": "[version] [channel]",
+    });
+
+    const withoutServers = project("zcode", model({
+      agents: [{ id: "mcp-wildcard", description: "MCP agent", model: "inherit", tools: ["mcp"], writable: false, content: "Use MCP." }],
+    }));
+    const wildcard = parseMarkdownDocument(fileText(withoutServers, "agents", "mcp-wildcard.md"));
+    expect(wildcard.data.tools).toEqual(["mcp__*"]);
+    expect(wildcard.data.mcpServers).toBeUndefined();
   });
 });
 

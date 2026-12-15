@@ -18,7 +18,7 @@ const maps = {
   kilo: { read: ["read"], write: ["edit", "write"], search: ["grep", "glob"], shell: ["bash"], web: ["webfetch"], mcp: [], subagent: ["task"], test: ["bash"], git: ["bash"] },
   hermes: { read: ["read_file"], write: ["write_file", "patch"], search: ["search_files"], shell: ["terminal"], web: ["web_search", "web_extract"], mcp: ["mcp"], subagent: ["delegate_task"], test: ["terminal"], git: ["terminal"] },
   qwen: { read: ["read_file"], write: ["edit", "write_file"], search: ["grep_search", "glob", "list_directory"], shell: ["run_shell_command"], web: ["web_fetch", "web_search"], mcp: ["mcp__*"], subagent: ["agent"], test: ["run_shell_command"], git: ["run_shell_command"] },
-  zcode: { read: ["Read"], write: ["Edit", "Write", "ApplyPatch"], search: ["Grep", "Glob"], shell: ["Bash"], web: ["WebFetch", "WebSearch"], mcp: [], subagent: ["Agent"], test: ["Bash"], git: ["Bash"] },
+  zcode: { read: ["Read"], write: ["Edit", "Write", "ApplyPatch"], search: ["Grep", "Glob"], shell: ["Bash"], web: ["WebFetch", "WebSearch"], mcp: ["mcp__*"], subagent: ["Agent"], test: ["Bash"], git: ["Bash"] },
 } satisfies Record<TargetId, Record<Capability, ReadonlyArray<string>>>;
 
 export function nativeToolsForCapabilities(target: TargetId, capabilities: ReadonlyArray<Capability>): Array<string> {

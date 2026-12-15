@@ -18,6 +18,7 @@ import { type CanonicalModel, TARGET_IDS, type TargetId } from "../src/projectio
 import { emptyModel } from "../src/projection/detect.ts";
 import { projectionLayoutMetadata } from "../src/projection/layout-metadata.ts";
 import { ampPluginSource } from "../src/projection/templates/runtime.ts";
+import { scheduleCommand } from "../src/schedule/schedule-command.ts";
 
 // Goldens and invariants for every harness adapter. Adapters are pure, so
 // these tests run them against a fixed model and fixed machine directories.
@@ -203,7 +204,13 @@ function golden(harness: TargetId): string {
       }
     }
     if (entry.kind === "config") {
-      for (const key of entry.keys) lines.push(`  ${key.path} = ${indent(JSON.stringify(key.value, null, 2), "  ").trimStart()}`);
+      const binding = scheduleCommand();
+      for (const key of entry.keys) {
+        const serialized = JSON.stringify(key.value, null, 2)
+          .replaceAll(JSON.stringify(binding.executable), '"<node>"')
+          .replaceAll(JSON.stringify(binding.arguments[0]!), '"<canonfig>"');
+        lines.push(`  ${key.path} = ${indent(serialized, "  ").trimStart()}`);
+      }
     }
   }
   for (const diagnostic of projection.diagnostics) lines.push(`! ${diagnostic.level} ${diagnostic.code}: ${diagnostic.message}`);
@@ -2013,6 +2020,8 @@ describe("adapter goldens", () => {
           - Read
           - Grep
           - Glob
+          - mcp__docs__*
+          - mcp__local__*
         disallowedTools:
           - Edit
           - Write
@@ -2032,21 +2041,24 @@ describe("adapter goldens", () => {
     == config config
       mcp.servers = {
         "docs": {
-          "type": "http",
-          "url": "https://example.invalid/mcp",
-          "headers": {
-            "Authorization": "\${DOCS_MCP_TOKEN}"
-          }
+          "type": "stdio",
+          "command": "<node>",
+          "args": [
+            "<canonfig>",
+            "mcp",
+            "run",
+            "docs"
+          ]
         },
         "local": {
           "type": "stdio",
-          "command": "node",
+          "command": "<node>",
           "args": [
-            "server.mjs"
-          ],
-          "env": {
-            "API_KEY": "\${API_KEY}"
-          }
+            "<canonfig>",
+            "mcp",
+            "run",
+            "local"
+          ]
         }
       }
       hooks.enabled = true

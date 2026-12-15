@@ -51,8 +51,12 @@ export function sampleFiles(adapter: HarnessAdapter) {
     "AGENTS.md": "Follow check-instructions.\n",
     "rules/check-rule.md": '---\ndescription: check-rule\npaths: ["**/*.ts"]\n---\nUse check-rule.\n',
     "skills/check-skill/SKILL.md": "---\nname: check-skill\ndescription: Check skill discovery\n---\nApply check-skill.\n",
-    "agents/check-agent.md": "---\ndescription: check-agent agent-discovered\ntools: [read, search]\n---\nRun check-agent.\n",
-    "commands/check-command.md": "---\ndescription: check-command\n---\nUse check-command command-triggered.\n",
+    "agents/check-agent.md": id === "zcode"
+      ? "---\ndescription: |-\n  check-agent agent-discovered\n  second line detail\ntools: [read, search, mcp]\n---\nRun check-agent.\n"
+      : "---\ndescription: check-agent agent-discovered\ntools: [read, search]\n---\nRun check-agent.\n",
+    "commands/check-command.md": id === "zcode"
+      ? "---\ndescription: |-\n  check-command\n  second line detail\nargumentHint: |-\n  [scope]\n  [target]\n---\nUse check-command command-triggered.\n"
+      : "---\ndescription: check-command\n---\nUse check-command command-triggered.\n",
     "hooks/check.sh": '#!/bin/sh\nprintf "%s" "${CANONFIG_PRESERVED:-ran}" > /tmp/canonfig-hook-ran\n',
   };
 }

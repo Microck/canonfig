@@ -1,10 +1,11 @@
+import { Predicate } from "effect";
+
 import type { ConfigValue } from "../../domain/resource.ts";
-import { markdownWithFrontmatter } from "../frontmatter.ts";
 import type { HarnessAdapter, SurfaceContent } from "../harness.ts";
-import type { AgentDocument, McpServer } from "../model.ts";
+import { mcpRunLauncher, usesEnvReference } from "../mcp-launcher.ts";
+import type { AgentDocument, CommandDocument, McpServer } from "../model.ts";
 import {
   byEvent,
-  commandMarkdown,
   type ConfigEntry,
   type ConfigTable,
   documentFiles,
@@ -13,27 +14,88 @@ import {
   mcpGapDiagnostics,
   mcpTable,
   nativeHooks,
-  secretTable,
   under,
   VERIFIED_AT,
   ZCODE_EVENTS,
 } from "./shared.ts";
 import { nativeTools } from "./tools.ts";
 
+const PLAIN_YAML_SCALAR_UNSAFE = /^(?:true|false|yes|no|on|off|null|~|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)$|^[#\-?[\]{}>|!&*%@,`'"]|:\s|:$|\s#|["']$|\n/iu;
+
+/**
+ * ZCode's agent and command frontmatter parsers read one line per key and skip
+ * indented block-scalar continuation lines. Keep every scalar on a single line:
+ * plain when safe, double-quoted JSON (valid YAML 1.2) otherwise.
+ */
+function zcodeSingleLineScalar(value: string): string {
+  const normalized = value.replace(/\r\n?/gu, "\n");
+  if (normalized.length > 0 && normalized.trim() === normalized && !PLAIN_YAML_SCALAR_UNSAFE.test(normalized)) {
+    return normalized;
+  }
+  return JSON.stringify(normalized);
+}
+
+function zcodeFrontmatter(
+  entries: ReadonlyArray<readonly [string, string | ReadonlyArray<string>]>,
+  content: string,
+): string {
+  const lines: Array<string> = [];
+  for (const [key, value] of entries) {
+    if (Predicate.isString(value)) {
+      lines.push(`${key}: ${zcodeSingleLineScalar(value)}`);
+    } else if (value.length === 0) {
+      lines.push(`${key}: []`);
+    } else {
+      lines.push(`${key}:`, ...value.map((item) => `  - ${zcodeSingleLineScalar(item)}`));
+    }
+  }
+  return `---\n${lines.join("\n")}\n---\n${content.trim()}\n`;
+}
+
+/** Match ZCode's model-visible MCP server segment normalization (`toModelVisibleMcpNamePart`). */
+function zcodeMcpToolSegment(name: string): string {
+  const sanitized = name.replace(/[^a-zA-Z0-9_-]/gu, "_").replace(/_+/gu, "_");
+  return sanitized.length > 0 ? sanitized : "unknown";
+}
+
+function isMcpRunLauncher(server: McpServer, name: string): boolean {
+  return server.transport === "stdio"
+    && server.args.length >= 3
+    && server.args.at(-3) === "mcp"
+    && server.args.at(-2) === "run"
+    && server.args.at(-1) === name;
+}
+
 /**
  * `mcp.servers.<name>` per apps/zcode-cli/packages/adapters/src/config/schema.ts:
  * strict discriminated union on `type` (`stdio`, `http`, `sse`) with `timeoutMs`.
+ * ZCode passes `env` and `headers` literally without `${VAR}` expansion, so any
+ * server with `fromEnv` (or `fromSecret`, already wrapped by `mcpTable`) runs
+ * through `canonfig mcp run <name>` without placeholder `env` overrides.
  */
-function zcodeMcpServer(server: McpServer): ConfigTable {
+function zcodeMcpServer(server: McpServer, name: string): ConfigTable {
+  if (isMcpRunLauncher(server, name) || usesEnvReference(server)) {
+    const launcher = isMcpRunLauncher(server, name) ? server : mcpRunLauncher(name, server);
+    if (launcher.transport !== "stdio") throw new Error("Expected stdio launcher for ZCode MCP server");
+    const fields: Array<[string, ConfigValue]> = [
+      ["type", "stdio"],
+      ["command", launcher.command],
+      ["args", launcher.args],
+    ];
+    if (launcher.timeoutMs !== undefined) fields.push(["timeoutMs", launcher.timeoutMs]);
+    return Object.fromEntries(fields);
+  }
   const fields: Array<[string, ConfigValue]> = [];
   if (server.transport === "stdio") {
     fields.push(["type", "stdio"], ["command", server.command]);
     if (server.args.length > 0) fields.push(["args", server.args]);
     if (server.cwd) fields.push(["cwd", server.cwd]);
-    if (Object.keys(server.env).length > 0) fields.push(["env", secretTable(server.env, "shell")]);
+    const literalEnv = Object.entries(server.env).filter((entry): entry is [string, string] => Predicate.isString(entry[1]));
+    if (literalEnv.length > 0) fields.push(["env", Object.fromEntries(literalEnv)]);
   } else {
     fields.push(["type", server.transport === "sse" ? "sse" : "http"], ["url", server.url]);
-    if (Object.keys(server.headers).length > 0) fields.push(["headers", secretTable(server.headers, "shell")]);
+    const literalHeaders = Object.entries(server.headers).filter((entry): entry is [string, string] => Predicate.isString(entry[1]));
+    if (literalHeaders.length > 0) fields.push(["headers", Object.fromEntries(literalHeaders)]);
   }
   if (server.timeoutMs !== undefined) fields.push(["timeoutMs", server.timeoutMs]);
   return Object.fromEntries(fields);
@@ -41,21 +103,43 @@ function zcodeMcpServer(server: McpServer): ConfigTable {
 
 /**
  * Subagent markdown per packages/shared/src/subagent-profile-parser.ts:
- * requires `name` and `description`, and scopes MCP access via `mcpServers`.
+ * requires single-line `name` and `description` (which unescapes `\n`), emits
+ * native MCP tool selectors alongside `mcpServers` scoping, and never writes
+ * `tools: []` because ZCode treats an empty allowlist as inheriting all parent tools.
  */
 function zcodeAgentMarkdown(agent: AgentDocument, mcpPermissionNames: ReadonlyArray<string>): string {
-  const tools = nativeTools("zcode", agent);
-  const data: Array<[string, ConfigValue]> = [
+  const baseTools = nativeTools("zcode", agent).filter((tool) => tool !== "mcp__*");
+  const mcpSelectors = agent.tools.includes("mcp")
+    ? (mcpPermissionNames.length > 0
+      ? mcpPermissionNames.map((name) => `mcp__${zcodeMcpToolSegment(name)}__*`)
+      : ["mcp__*"])
+    : [];
+  const tools = [...new Set([...baseTools, ...mcpSelectors])];
+  // ZCode appends RespondToCoordinator to every subagent anyway; emitting it alone keeps an empty canonical tool list closed without inheriting parent tools.
+  const effectiveTools = tools.length > 0 ? tools : ["RespondToCoordinator"];
+  const data: Array<[string, string | ReadonlyArray<string>]> = [
     ["name", agent.id],
     ["description", agent.description],
   ];
   if (agent.model !== "inherit") data.push(["model", agent.model]);
-  data.push(["tools", tools]);
+  data.push(["tools", effectiveTools]);
   if (!agent.writable) data.push(["disallowedTools", ["Edit", "Write", "ApplyPatch"]]);
   if (agent.tools.includes("mcp") && mcpPermissionNames.length > 0) {
     data.push(["mcpServers", [...mcpPermissionNames]]);
   }
-  return markdownWithFrontmatter(Object.fromEntries(data), agent.content);
+  return zcodeFrontmatter(data, agent.content);
+}
+
+/**
+ * Slash-command markdown per apps/zcode-cli/packages/adapters/src/commands/index.ts:
+ * `parseFlatYaml` skips indented lines and `parseScalar` does not unescape `\n`,
+ * so collapse multiline descriptions and argument hints onto one line.
+ */
+function zcodeCommandMarkdown(command: CommandDocument): string {
+  const collapse = (value: string) => value.replace(/\s*\r?\n\s*/gu, " ").trim();
+  const data: Array<[string, string]> = [["description", collapse(command.description)]];
+  if (command.argumentHint) data.push(["argument-hint", collapse(command.argumentHint)]);
+  return zcodeFrontmatter(data, command.content);
 }
 
 export const zcodeAdapter: HarnessAdapter = {
@@ -128,7 +212,7 @@ export const zcodeAdapter: HarnessAdapter = {
       contents.push({
         kind: "directory",
         surface: "commands",
-        files: documentFiles(model.commands, ".md", commandMarkdown),
+        files: documentFiles(model.commands, ".md", zcodeCommandMarkdown),
       });
     }
 
