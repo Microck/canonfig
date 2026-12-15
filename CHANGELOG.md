@@ -6,6 +6,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ### Shield
 
+- Shield respects each harness’s selected categories and keeps linked plugin skills inactive until the package is reviewed.
 - Shield keeps native agents in place if permissions change during import, and lets you search documentation for installer commands.
 - Kilo plugins can use default or named exports.
 

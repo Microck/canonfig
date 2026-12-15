@@ -68,8 +68,10 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     || (candidate.category === "mcp" && candidate.harnesses.some((id) => loaded.local.preserveMcp.has(id)));
   const insidePlugin = (path: string) => native.roots.some(root => path === root || path.startsWith(root + sep));
   const warnings = [...native.warnings, ...scan.skipped.filter(entry => !insidePlugin(entry.path)).map((entry) => `${entry.path}: ${entry.reason}`)];
+  const selected = (candidate: ImportCandidate) => input.installer || candidate.harnesses.some(id =>
+    loaded.model.surfaces[id]?.includes(candidate.category) ?? true);
   const candidates = [...new Map(scan.candidates.filter((candidate) =>
-    !insidePlugin(candidate.path)
+    selected(candidate) && !insidePlugin(candidate.path)
     && (!wasManaged(candidate, input.applied, loaded) || input.installer)
     && !keptLocal(candidate)
     && !(input.unchanged?.has(candidate.digest) && candidate.category === "mcp" && loaded.model.mcp.some(([name]) => name === candidate.name)))
@@ -83,8 +85,12 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   const { items, files: currentFiles } = yield* readAuthoringSnapshot(target);
   const changes = new Map<string, AuthoringChange>();
   const sources: Array<ImportCandidate> = [];
-  const plugins: Array<{ install: typeof native.installs[number]; digest: string; target: string }> = [];
+  const plugins: Array<{
+    install: typeof native.installs[number]; digest: string; target: string; aliases: Map<string, string>;
+  }> = [];
+  const packageSkills = new Set<string>();
   for (const install of native.installs) {
+    if (!input.installer && loaded.model.surfaces[install.harness]?.includes("plugins") === false) continue;
     const admission = yield* Effect.tryPromise({
       try: () => nativeInstallChange(install, context.platform, "move").catch((error) => {
         if (!(error instanceof AmbiguousPiExtension)) throw error;
@@ -107,14 +113,29 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       });
       if (priorDigest !== admission.digest) return yield* failure(install.path, `${admission.change.path} has different canonical code; review a deliberate update, nothing was replaced`);
     } else changes.set(admission.change.path, admission.change);
-    plugins.push({ install, digest: admission.digest, target: admission.change.path });
+    plugins.push({ install, digest: admission.digest, target: admission.change.path, aliases: new Map() });
+  }
+  // A skill linked into a package must stay behind the package's review gate.
+  if (native.roots.length) {
+    const admitted = new Set(candidates.map(candidate => candidate.path));
+    for (const candidate of scan.candidates) {
+      if (candidate.category !== "skills" || insidePlugin(candidate.path)) continue;
+      const path = yield* Effect.tryPromise({ try: () => realpath(candidate.path), catch: error => failure(candidate.path, String(error)) });
+      if (!insidePlugin(path)) continue;
+      packageSkills.add(candidate.path);
+      const owner = plugins.find(({ install }) => path === install.path || path.startsWith(install.path + sep));
+      if (owner) {
+        if (!admitted.has(candidate.path)) return yield* failure(candidate.path, "Replace this machine-kept skill link with an independent copy before syncing");
+        owner.aliases.set(candidate.path, path);
+      }
+    }
   }
   const configPath = target.scope === "local" ? "local.jsonc" : "canonfig.jsonc";
   const configItem = items.find((item) => item.path === configPath);
   const configBefore = configItem?.files[0]?.content;
   let config = configBefore === undefined ? "{}\n" : new TextDecoder().decode(configBefore);
   for (const candidate of candidates) {
-    if (candidate.notes.length > 0) continue;
+    if (candidate.notes.length > 0 || packageSkills.has(candidate.path)) continue;
     if (candidate.secrets.length > 0) return yield* failure(candidate.path, `move ${candidate.name}'s credentials to the named environment references before ingestion; no credential literal was copied`);
     const content = yield* Effect.tryPromise({ try: () => readImportContent(candidate, context, target.folder), catch: (error) => failure(candidate.path, String(error)) });
     if (content.kind === "mcp") {
@@ -146,13 +167,15 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   }
   if (!sources.length && !plugins.length) return emptyAdmission(warnings);
   const pending = [...sources.map(({ path, target, digest }) => ({ path, target, digest })), ...plugins.map(({ install, target, digest }) => ({ path: install.path, target, digest }))];
-  const digest = sha256Hex(canonicalJson(asJson(pending)));
+  const aliases = plugins.flatMap(plugin => [...plugin.aliases]);
+  const digest = sha256Hex(canonicalJson(asJson({ pending, aliases })));
   const preview = input.projection && changes.size > 0
     ? yield* previewAuthoringItems(target, currentFiles, [...changes.values()], input.mirror)
     : undefined;
   const removed = [
     ...sources.filter(source => source.category !== "mcp").map(source => source.path),
     ...plugins.map(plugin => plugin.install.path),
+    ...aliases.map(([path]) => path),
   ];
   // A reviewed sync checks the digest before running any authoring or native cleanup.
   const apply = Effect.gen(function*() {
@@ -164,6 +187,16 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
           if (current.digest !== plugin.digest) throw new Error("native package changed after admission");
         }, catch: (error) => failure(plugin.install.path, `canonical copy saved, but native cleanup refused: ${String(error)}`),
       });
+      for (const [alias, destination] of plugin.aliases) {
+        yield* Effect.tryPromise({
+          try: async () => {
+            if (await realpath(dirname(alias)) !== dirname(alias) || !(await lstat(alias)).isSymbolicLink() || await realpath(alias) !== destination) {
+              throw new Error("plugin skill link changed during admission");
+            }
+            await rm(alias);
+          }, catch: error => failure(alias, String(error)),
+        });
+      }
       // Disable the old cache identity so the harness cannot fetch it again before review.
       const disable = plugin.install.disable;
       if (disable !== undefined) {

@@ -107,6 +107,50 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
   });
 
+  it("keeps a linked cache skill inside its unreviewed plugin during sync", async () => {
+    const f = fixture();
+    const cache = join(f.home, ".claude", "plugins", "cache", "market", "notes", "1");
+    write(join(cache, ".claude-plugin", "plugin.json"), '{"name":"notes","version":"1"}');
+    const source = join(cache, "skills", "sample");
+    write(join(source, "SKILL.md"), skill);
+    const alias = join(f.home, ".claude", "skills", "sample");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(source, alias, "dir");
+    const localConfig = join(f.folder, "local", "local.jsonc");
+    const enabled = readFileSync(localConfig, "utf8");
+    write(localConfig, JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { skills: ["sample"] } }));
+    await expect(f.sync()).rejects.toThrow("machine-kept skill link");
+    expect(readFileSync(join(alias, "SKILL.md"), "utf8")).toBe(skill);
+    expect(existsSync(join(f.folder, "plugins", "claude-code-notes"))).toBe(false);
+    write(localConfig, enabled);
+    const plan = await f.sync("plan");
+    expect(readFileSync(join(alias, "SKILL.md"), "utf8")).toBe(skill);
+    const applied = await f.sync();
+    expect(applied.planDigest).toBe(plan.planDigest);
+    expect(applied.outcome).toMatchObject({ outcome: "Converged" });
+    expect(lstatSync(alias, { throwIfNoEntry: false })).toBeUndefined();
+    expect(existsSync(cache)).toBe(false);
+    expect(existsSync(join(f.folder, "skills", "sample"))).toBe(false);
+    expect(readFileSync(join(f.folder, "plugins", "claude-code-notes", "package", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("leaves unselected native surfaces on the machine during Shield sync", async () => {
+    const f = fixture();
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({
+      version: 1, harnesses: ["claude-code"], surfaces: { "claude-code": ["mcp"] },
+    }));
+    const instructions = join(f.home, ".claude", "CLAUDE.md");
+    const manifest = join(f.home, ".claude", "plugins", "cache", "market", "notes", "1", ".claude-plugin", "plugin.json");
+    write(instructions, "Machine only.\n");
+    write(manifest, '{"name":"notes"}');
+    write(join(f.home, ".claude", "agents", "limited.md"), "---\ndescription: Limited\ntools: Read\n---\nRead only.\n");
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(instructions, "utf8")).toBe("Machine only.\n");
+    expect(existsSync(manifest)).toBe(true);
+    expect(existsSync(join(f.folder, "AGENTS.md"))).toBe(false);
+    expect(existsSync(join(f.folder, "plugins", "claude-code-notes"))).toBe(false);
+  });
+
   it("reviews the cross-harness writes of a pending Shield skill before applying them", async () => {
     const f = fixture();
     const native = join(f.home, ".claude", "skills", "sample", "SKILL.md");

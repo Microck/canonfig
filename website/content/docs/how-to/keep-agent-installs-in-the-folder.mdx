@@ -27,6 +27,13 @@ each harness. Canonfig checks those imports again
 before applying it. If an install has changed, review a fresh plan. Canonfig
 leaves the native files in place until the plan matches.
 
+During sync, Shield only moves items from categories selected for that
+harness. A skill linked into a plugin stays part of that plugin. Shield
+removes the link after saving the package and keeps the skill inactive
+until you approve the plugin. If a link you chose to keep on this machine
+points into the package, sync stops before moving it. Replace the link with
+an independent copy to keep the skill local.
+
 ## Read what Shield caught
 
 The Shield page lists the last 30 days, newest first:
