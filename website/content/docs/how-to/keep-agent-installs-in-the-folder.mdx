@@ -58,6 +58,13 @@ before syncing again.
 
 ## Review a native plugin
 
+If Codex or Claude Code caches multiple versions of a plugin or gets it from
+more than one marketplace, Shield leaves the copies and their enabled
+settings under the harness’s control. Other items can still sync. The
+`canonfig shield ingest` warning lists the paths. To bring one copy into
+Canonfig for review, use `canonfig shield add-plugin <directory> --harness <id>`
+and remove the extra copies through the harness.
+
 A module that imports sibling files needs its complete package directory.
 Use `canonfig shield add-plugin` with that directory to keep the files together.
 
