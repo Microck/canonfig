@@ -1,3 +1,4 @@
+import { runShield, shieldStatus } from "../cli/shield.ts";
 import { backupCommand } from "../backup/backup.ts";
 import { reconcileBackupSchedules } from "../backup/backup-schedule.ts";
 import { randomUUID } from "node:crypto";
@@ -889,6 +890,10 @@ export const makeFollowerCommands = (
           ),
           Effect.flatMap(outcomePayload),
         ),
+      shield: (input) => mapFailure(runShield(statePath, input).pipe(
+        Effect.provideService(StateRepository, repository),
+        Effect.provideService(MachineState, machine),
+      )).pipe(Effect.map(payload)),
       backup: request => mapFailure(backupCommand({ statePath,
         sourceSigner: loadSourceSigner(enrollment).pipe(Effect.map(({ archiveSigner }) => archiveSigner)),
         environment: name => process.env[name],
@@ -942,6 +947,7 @@ export const makeFollowerCommands = (
                       Effect.succeed({ role: "unconfigured" as const })),
                   ),
                 );
+                const shield = yield* mapFailure(shieldStatus(statePath).pipe(Effect.provideService(StateRepository, repository)));
                 const tunnelReport = yield* mapFailure(tunnelStatus({
                   stateDirectory: join(dirname(statePath), "tunnel"),
                 }));
@@ -955,7 +961,7 @@ export const makeFollowerCommands = (
                     detail,
                   });
                   return {
-                    machineRole,
+                    machineRole, shield,
                     lastRun: lastRun ?? null,
                     watch: { state: watcher === undefined ? "not-running" : "running" },
                     fleetUpdate: yield* Effect.try({ try: () => readFleetUpdate(statePath), catch: (cause) => new CliCommandFailure({ category: "human-action-required", message: String(cause) }) }),
@@ -1015,7 +1021,7 @@ export const makeFollowerCommands = (
                     sourceFingerprint: configuration.source.signingFingerprint,
                     tlsFingerprint: configuration.source.tlsFingerprint,
                   },
-                  ...state,
+                  ...state, shield,
                   fleetUpdate: yield* Effect.try({ try: () => readFollowerFleet(statePath), catch: (cause) => new CliCommandFailure({ category: "human-action-required", message: String(cause) }) }),
                   enrollmentLifecycle: configuration.lifecycle._tag,
                   enrollmentRecovery: configuration.lifecycle._tag === "RollbackPending" ? rollbackRecoveryDetail : undefined,

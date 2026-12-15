@@ -8,6 +8,13 @@
 import type { TourStep } from "@/tour/tour";
 import type { View } from "./store";
 
+/** Shield is per machine, so both roles share its tip. */
+const SHIELD_TIP: TourStep = {
+  target: ["page-help"],
+  title: "What an approval covers",
+  body: "Approving a plugin pins its exact files. If any of them change, the plugin stays off until you review it again.",
+};
+
 export const PAGE_TIPS: Record<"source" | "follower" | "unconfigured", Partial<Record<View, TourStep>>> = {
   unconfigured: {},
   source: {
@@ -21,6 +28,7 @@ export const PAGE_TIPS: Record<"source" | "follower" | "unconfigured", Partial<R
       title: "Your machines at a glance",
       body: "The line colour shows each machine's state; hover a line to see why. Double-click a machine to open it, or use the brush to name it and pick an icon.",
     },
+    shield: SHIELD_TIP,
     backups: {
       target: ["page-help"],
       title: "Restore any copy",
@@ -43,5 +51,6 @@ export const PAGE_TIPS: Record<"source" | "follower" | "unconfigured", Partial<R
       title: "Restore any copy",
       body: "Test a copy without changing anything, or restore it into a new folder for a new machine. Before Canonfig holds the harness files Canonfig replaced; putting one back stops syncing that harness here.",
     },
+    shield: SHIELD_TIP,
   },
 };

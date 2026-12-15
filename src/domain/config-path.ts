@@ -68,3 +68,6 @@ export const configPathsOverlap = (left: string, right: string): boolean => {
   }
   return true;
 };
+
+/** Top-level config keys that hold a harness's native MCP server map; Amp writes the dotted `amp.mcpServers`. */
+export const nativeMcpKeys: ReadonlySet<string> = new Set(["mcp_servers", "mcpServers", "mcp", "amp\\.mcpServers"]);

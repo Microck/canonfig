@@ -1,3 +1,4 @@
+import { NATIVE_PLUGIN_HARNESSES } from "../projection/native-plugin.ts";
 import { BackupName, SnapshotId, type BackupRequest } from "../backup/backup.types.ts";
 import { Option, Schema } from "effect";
 
@@ -480,6 +481,35 @@ const evaluateRestoreCommand = ({ arguments_, format }: AreaContext): CliOutcome
   return command({ _tag: "Restore", snapshot: options.positionals[0] }, format);
 };
 
+const evaluateShieldCommand = ({ action, rest, format }: AreaContext): CliOutcome => {
+  if (action === "install" || action === "run") {
+    const [separator, executable, ...args] = rest;
+    if (separator !== "--" || executable === undefined || executable.length === 0) return invalid(`Usage: canonfig shield ${action} -- <command> [arguments...]`);
+    return command({ _tag: "Shield", input: { action, argv: [executable, ...args] } }, format);
+  }
+  const options = parseOptions(rest, new Set(action === "review" ? ["--digest", "--reviewer"] : action === "add-plugin" ? ["--harness", "--entry"] : []), new Set(action === "enable" ? ["--hard"] : []));
+  if (action === "status" || action === "disable" || action === "ingest" || action === "enable") {
+    if (options.positionals.length !== 0) return invalid(`shield ${action} accepts no positional arguments`);
+    return command({ _tag: "Shield", input: action === "enable" ? { action, hard: options.switches.has("--hard") } : { action } }, format);
+  }
+  const [id] = options.positionals;
+  if (options.positionals.length !== 1 || id === undefined) return invalid("Use canonfig shield --help for commands and required arguments");
+  if (action === "add-plugin") {
+    const harness = NATIVE_PLUGIN_HARNESSES.find((candidate) => candidate === one(options, "--harness", true));
+    if (harness === undefined) return invalid(`Native plugin harness must be one of ${NATIVE_PLUGIN_HARNESSES.join(", ")}`);
+    return command({ _tag: "Shield", input: { action, directory: id, harness, entry: one(options, "--entry") } }, format);
+  }
+  if (!/^[a-z0-9][a-z0-9-]*$/u.test(id)) return invalid("Plugin id must use lowercase letters, digits and hyphens");
+  if (action === "include" || action === "exclude") return command({ _tag: "Shield", input: { action, id } }, format);
+  if (action === "review") {
+    const digest = one(options, "--digest", true)!;
+    const reviewer = one(options, "--reviewer", true)!;
+    if (!/^[a-f0-9]{64}$/u.test(digest) || reviewer.trim().length === 0) return invalid("Review requires a SHA-256 digest and a nonempty reviewer name");
+    return command({ _tag: "Shield", input: { action, id, digest, reviewer } }, format);
+  }
+  return invalid("Unknown Shield command; use canonfig shield --help");
+};
+
 const evaluateBackupCommand = ({ action, rest, format }: AreaContext): CliOutcome => {
   if (action === "status" || action === "schedule") {
     const options = parseOptions(rest, new Set(), new Set());
@@ -832,6 +862,7 @@ const areaEvaluators = new Map<string, (context: AreaContext) => CliOutcome>([
   ["watch", evaluateWatchCommand],
   ["local", evaluateLocalCommand],
   ["restore", evaluateRestoreCommand],
+  ["shield", evaluateShieldCommand],
   ["backup", evaluateBackupCommand],
   ["export", evaluateExportCommand],
   ["import", evaluateImportCommand],

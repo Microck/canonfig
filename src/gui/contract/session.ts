@@ -1,4 +1,5 @@
 import { Schema } from "effect";
+import { GuiShieldStatus } from "./shield.ts";
 import { cliFailureCategories, exitCodeForFailure } from "../../cli/exit-codes.ts";
 
 /** The CLI and its bundled browser use this module directly, without generated copies. */
@@ -51,6 +52,7 @@ export const GuiStatus = Schema.StructWithRest(
       Schema.Struct({ actor: Schema.Literal("human"), instructions: Schema.String, why: Schema.String }),
     ]))),
     tunnel: Schema.Json,
+    shield: GuiShieldStatus,
     completionReceipt: Schema.optionalKey(GuiCompletionReceipt),
     enrollmentLifecycle: Schema.optionalKey(Schema.String),
     enrollmentRecovery: Schema.optionalKey(Schema.String),

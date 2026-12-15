@@ -82,6 +82,7 @@ function model(overrides: Partial<CanonicalModel> = {}): CanonicalModel {
     harnesses: [],
     rules: [],
     skills: [],
+    plugins: [],
     agents: [],
     commands: [],
     hooks: [],

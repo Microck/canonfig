@@ -1,3 +1,4 @@
+import type { ShieldInput } from "./shield.ts";
 import type { BackupRequest } from "../backup/backup.types.ts";
 import { fileURLToPath } from "node:url";
 
@@ -55,6 +56,7 @@ export interface RuntimeCliCommands extends CliCommandHandlers {
 }
 
 export type CliCommand =
+  | { readonly _tag: "Shield"; readonly input: ShieldInput }
   | { readonly _tag: "Backup"; readonly request: BackupRequest }
   | { readonly _tag: "Ui"; readonly port: number; readonly open: boolean; readonly host: string; readonly origin: string | undefined }
   | { readonly _tag: "SourceInit" }
@@ -211,8 +213,9 @@ export const evaluateCli = (arguments_: ReadonlyArray<string>): CliOutcome => {
   const early = helpOrVersion(arguments_);
   if (early !== undefined) return early;
   // `--json` right after `--argument` is a custom harness's own flag, not Canonfig's output format.
+  const separator = arguments_.indexOf("--");
   const isOutputFlag = (argument: string, index: number) =>
-    argument === "--json" && arguments_[index - 1] !== "--argument";
+    argument === "--json" && arguments_[index - 1] !== "--argument" && (separator < 0 || index < separator);
   const format: CliOutputFormat = arguments_.some(isOutputFlag) ? "json" : "human";
   const { args, noInput } = noninteractiveArguments(arguments_.filter((argument, index) => !isOutputFlag(argument, index)));
   const outcome = args.length === 0
@@ -221,7 +224,7 @@ export const evaluateCli = (arguments_: ReadonlyArray<string>): CliOutcome => {
   return outcome._tag === "InvalidInput" ? { ...outcome, format } : outcome;
 };
 
-type DynamicNameTag = "Backup" | "Synchronize" | "Overlays" | "Import" | "Harnesses";
+type DynamicNameTag = "Shield" | "Backup" | "Synchronize" | "Overlays" | "Import" | "Harnesses";
 
 const staticCommandNames = {
   Ui: "ui",
@@ -270,6 +273,7 @@ const staticCommandNames = {
 export const commandName = (value: CliCommand): string => {
   switch (value._tag) {
     case "Synchronize": return `sync.${value.mode}`;
+    case "Shield": return `shield.${value.input.action}`;
     case "Backup": return `backup.${value.request.action}`;
     case "Import": return value.dryRun ? "import.dry-run" : "import";
     case "Harnesses": return value.change === undefined ? "harnesses" : `harnesses.${value.change.action}`;
@@ -310,6 +314,7 @@ const executeCommand = <Requirements = never>(
     WatchStatus: () => follower.watchStatus(),
     LocalPreservation: ({ change }) => follower.localPreservation(change),
     Restore: ({ snapshot }) => follower.restore({ snapshot }),
+    Shield: ({ input }) => follower.shield(input),
     Backup: ({ request }) => follower.backup(request),
     Export: ({ output, includeHarnesses, force }) => follower.exportArchive({ output, includeHarnesses, force }),
     Import: ({ archive, dryRun, replace, expectKey }) =>

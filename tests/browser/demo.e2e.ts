@@ -1,6 +1,19 @@
 import { test } from "@e2e-dev/web";
 import { expect } from "e2e";
 
+test("Shield can be paused and enabled again on the Source", async ({ app, screen }) => {
+  await app.open("/demo/");
+  await screen.getByRole("link", { name: "Shield", exact: true }).tap();
+  const toggle = screen.getByRole("switch", { name: "Shield", exact: true });
+  await toggle.tap();
+  await expect(screen.getByRole("switch", { name: "Shield", checked: false })).toBeVisible();
+  await toggle.tap();
+  await expect(screen.getByRole("switch", { name: "Shield", checked: true })).toBeVisible();
+  await screen.getByRole("button", { name: "Exclude commit-helper" }).tap();
+  await screen.getByRole("button", { name: "Include commit-helper" }).tap();
+  await expect(screen.getByRole("button", { name: "Exclude commit-helper" })).toBeVisible();
+});
+
 test("the public demo automatically applies new Source changes", async ({ app, browser, screen }) => {
   await app.open("/demo/");
   await expect(browser).toHaveURL("/demo/source/overview");

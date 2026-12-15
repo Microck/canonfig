@@ -726,6 +726,8 @@ export const AppliedResourceRecordSchema = Schema.Union([
     kind: Schema.Literal("config"),
     policy: Schema.Literals(["merge", "replace", "replace-if-unmodified"]),
     ownedKeys: Schema.Array(Schema.NonEmptyString),
+    /** A harness owns the whole MCP map. Shield needs its previous names to distinguish removals from new installs. */
+    mcpNames: Schema.optional(Schema.Array(Schema.String)),
     configFormat: Schema.Literals(["toml", "json", "yaml"]),
     /** The keys held values resolved from the secret store; retirement withholds parser text too. */
     holdsSecrets: Schema.optional(Schema.Boolean),
@@ -751,6 +753,7 @@ export const createAppliedResourceRecord = (input: {
     | { readonly kind: "root-mode"; readonly mode: number }
     | undefined;
   readonly ownedKeys?: ReadonlyArray<string> | undefined;
+  readonly mcpNames?: ReadonlyArray<string> | undefined;
 }): AppliedResourceRecord | undefined => {
   const { desired, resource } = input;
   if (desired.kind !== resource.kind) {
@@ -790,7 +793,7 @@ export const createAppliedResourceRecord = (input: {
     }
     case "config":
       return decodeAppliedResourceRecord({
-        ...common, ownership: "ConfigKeys", ownedKeys: input.ownedKeys, configFormat: desired.format, holdsSecrets: desired.holdsSecrets,
+        ...common, ownership: "ConfigKeys", ownedKeys: input.ownedKeys, mcpNames: input.mcpNames, configFormat: desired.format, holdsSecrets: desired.holdsSecrets,
       });
     case "tool":
       return undefined;

@@ -1,3 +1,4 @@
+import { NATIVE_PLUGIN_HARNESSES, nativeManifestPath, nativePluginDigest, type NativePluginManifest } from "../../src/projection/native-plugin.ts";
 import { checkSchema, checkSkill } from "./references.ts";
 import { parseMarkdownDocument } from "../../src/projection/frontmatter.ts";
 import { Effect } from "effect";
@@ -13,6 +14,7 @@ import { projectSurfaces } from "../../src/projection/plan.ts";
 import { editConfigText, parseConfigDocument, serializeConfigDocument } from "../../src/synchronization/config-codec.ts";
 
 const markers = {
+  plugins: "check-plugin",
   instructions: "check-instructions",
   rules: "check-rule",
   skills: "check-skill",
@@ -55,7 +57,17 @@ export function sampleFiles(adapter: HarnessAdapter) {
 }
 
 async function sample(home: string, adapter: HarnessAdapter) {
-  const files = sampleFiles(adapter);
+  const files: Record<string, string> = sampleFiles(adapter);
+  const harness = NATIVE_PLUGIN_HARNESSES.find(id => id === adapter.descriptor.id);
+  if (harness) {
+    const module = nativeManifestPath(harness) === "package.json";
+    const manifest: NativePluginManifest = { version: 1, variants: [{ id: harness, harness, platforms: ["linux"], directory: "package", entry: module ? "index.ts" : undefined }] };
+    const payload = { [`package/${nativeManifestPath(harness)}`]: JSON.stringify({ name: "check-plugin" }) };
+    if (module) payload["package/index.ts"] = "export default function check() {}";
+    const digest = nativePluginDigest(manifest, Object.entries(payload).map(([path, text]) => ({ path, content: new TextEncoder().encode(text), executable: false })));
+    files["plugins/check-plugin/plugin.jsonc"] = JSON.stringify({ ...manifest, review: { reviewer: "fixture", digest } });
+    for (const [path, content] of Object.entries(payload)) files[`plugins/check-plugin/${path}`] = content;
+  }
   return loadCanonicalFiles(posix.join(home, ".canonfig"), new Map(Object.entries(files).map(([path, value]) =>
     [path, { content: new TextEncoder().encode(value), executable: path.endsWith(".sh") }])));
 }

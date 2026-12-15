@@ -14,6 +14,7 @@ import { TaggedError } from "../domain/tagged-error.ts";
 import { canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { isConfigScalar } from "../synchronization/config-value.ts";
 import { parseMarkdownDocument } from "./frontmatter.ts";
+import { NativePluginManifest, nativePluginDigest, nativePluginIssue, type NativePlugin } from "./native-plugin.ts";
 import { isMcpProxyUpstream, usesSharedSecret } from "./mcp-launcher.ts";
 import type { McpDiagnosticInput } from "./mcp-diagnostics.ts";
 import {
@@ -42,7 +43,7 @@ import {
  * Loads the Canonical Folder (`~/.canonfig/`) into the Canonical Model.
  *
  * Only the authoring allowlist is read: `canonfig.jsonc`, `AGENTS.md`,
- * `rules/`, `skills/`, `agents/`, `commands/`, `hooks/` and `files/`, plus `local/`.
+ * `rules/`, `skills/`, `plugins/`, `agents/`, `commands/`, `hooks/` and `files/`, plus `local/`.
  * Everything else in the folder (state, backups, logs) is machine-local and
  * never read here. Every file read must resolve inside the folder, and the
  * authored trees hold regular files and directories only.
@@ -75,7 +76,7 @@ const positiveInteger = Schema.Int.check(Schema.isGreaterThan(0));
 
 /** Categories whose items `groups` can name, as `<category>/<name>`, plus `instructions`. */
 export const GROUPABLE_CATEGORIES = [
-  "rules", "skills", "agents", "commands", "hooks", "mcp", "settings", "tools", "credentials", "resources", "backupPolicies",
+  "rules", "skills", "plugins", "agents", "commands", "hooks", "mcp", "settings", "tools", "credentials", "resources", "backupPolicies",
 ] as const;
 const itemReference = Schema.String.check(Schema.isPattern(
   new RegExp(`^(?:instructions|(?:${GROUPABLE_CATEGORIES.join("|")})/[A-Za-z0-9][A-Za-z0-9_-]*)$`, "u"),
@@ -159,7 +160,7 @@ const ScheduleInput = Schema.String.check(Schema.isPattern(
 ));
 
 /** Categories `local/` may hold; local items always apply and shadow published items of the same name. */
-export const LOCAL_CATEGORIES = ["instructions", "rules", "skills", "agents", "commands", "mcp", "settings"] as const;
+export const LOCAL_CATEGORIES = ["instructions", "rules", "skills", "plugins", "agents", "commands", "mcp", "settings"] as const;
 type LocalCategory = (typeof LOCAL_CATEGORIES)[number];
 
 const LocalConfig = Schema.Struct({
@@ -228,16 +229,20 @@ const LocalExclusions = Schema.Struct({
   harnesses: Schema.optional(Schema.Array(Schema.Literals(TARGET_IDS))),
   /** Authored resources this machine never projects; `restore` adds the ones it gives back. */
   resources: Schema.optional(Schema.Array(identifier)),
+  /** Native Plugins this machine declines, without editing the Source's mirror. */
+  plugins: Schema.optional(Schema.Array(identifier)),
   /** Skill names this machine leaves local in every projected skill directory. */
   skills: Schema.optional(Schema.Array(Schema.String.check(Schema.isPattern(keptLocalSkillName)))),
   /** Leave selected harnesses' native MCP configuration outside projection. */
   mcp: Schema.optional(Schema.Union([Schema.Boolean, Schema.NonEmptyArray(Schema.Literals(TARGET_IDS))])),
 });
+const ShieldPolicy = Schema.Struct({ enabled: Schema.Boolean, hard: Schema.Boolean });
 const LocalJsonc = Schema.Struct({
   mcp: Schema.optional(McpMap),
   settings: Schema.optional(SettingsMap),
   exclusions: Schema.optional(LocalExclusions),
   backups: Schema.optional(Schema.Boolean),
+  shield: Schema.optional(ShieldPolicy),
 });
 
 const RuleFrontmatter = Schema.Struct({
@@ -279,6 +284,7 @@ export interface LocalPolicy {
   readonly preserveMcp: ReadonlySet<TargetId>;
   /** False turns takeover snapshots off on this machine. */
   readonly backups: boolean;
+  readonly shield?: typeof ShieldPolicy.Type | undefined;
 }
 
 export interface LoadedFolder {
@@ -556,9 +562,9 @@ const listFiles = async (source: FolderSource, directory: string, ignoreArtifact
 };
 
 /** Regular files beneath a directory with their bytes, for projection. */
-const loadFiles = async (source: FolderSource, directory: string): Promise<Array<SkillFile>> => {
+const loadFiles = async (source: FolderSource, directory: string, ignoreArtifacts = true): Promise<Array<SkillFile>> => {
   const files: Array<SkillFile> = [];
-  for (const listed of await listFiles(source, directory, true)) {
+  for (const listed of await listFiles(source, directory, ignoreArtifacts)) {
     const file = await source.file(join(directory, ...listed.path.split("/")));
     if (file !== undefined) files.push({ path: listed.path, content: file.content, executable: file.executable });
   }
@@ -607,6 +613,32 @@ const loadSkills = async <File>(
     });
   }
   return skills;
+};
+
+const loadPlugins = async (source: FolderSource, directory: string): Promise<ReadonlyArray<NativePlugin>> => {
+  const plugins: Array<NativePlugin> = [];
+  for (const entry of await source.entries(directory)) {
+    if (isRuntimeArtifact(entry.name, entry.kind)) continue;
+    const path = join(directory, entry.name);
+    if (entry.kind !== "directory" || !/^[a-z0-9][a-z0-9-]*$/u.test(entry.name)) {
+      throw failure(path, "every plugin must be a directory named with lowercase letters, digits and '-'");
+    }
+    const manifestPath = join(path, "plugin.jsonc");
+    const manifest = await readJsonc(source, manifestPath, NativePluginManifest);
+    if (manifest === undefined) throw failure(path, "has no plugin.jsonc");
+    // Review covers every packaged byte, including metadata ignored in skill trees.
+    const files = await loadFiles(source, path, false);
+    try {
+      const issue = nativePluginIssue(manifest, files);
+      if (issue !== undefined) throw failure(manifestPath, issue);
+    } catch (error) {
+      if (error instanceof CanonicalFolderError) throw error;
+      throw failure(manifestPath, String(error));
+    }
+    const digest = nativePluginDigest(manifest, files);
+    plugins.push({ id: entry.name, manifest, files, digest, reviewed: manifest.review?.digest === digest });
+  }
+  return plugins;
 };
 
 const mcpServer = (input: FolderMcpServer): McpServer => {
@@ -843,6 +875,7 @@ const modelDigest = (model: CanonicalModel, local: LocalPolicy): ContentDigest =
     description: skill.description,
     files: skill.files.map(fileIdentity),
   }));
+  const plugins = model.plugins.map((plugin) => ({ ...plugin, files: plugin.files.map(fileIdentity) }));
   const resources = model.resources.map((resource) =>
     resource.kind === "file"
       ? { ...resource, file: fileIdentity(resource.file) }
@@ -850,7 +883,7 @@ const modelDigest = (model: CanonicalModel, local: LocalPolicy): ContentDigest =
       ? { ...resource, files: resource.files.map(fileIdentity) }
       : resource
   );
-  const value = JSON.parse(JSON.stringify({ ...model, skills, resources, local: { ...local, preserveMcp: [...local.preserveMcp] } }));
+  const value = JSON.parse(JSON.stringify({ ...model, skills, plugins, resources, local: { ...local, preserveMcp: [...local.preserveMcp] } }));
   return sha256Hex(canonicalJson(value));
 };
 
@@ -924,7 +957,7 @@ export const listFolderFiles = (folder: string, directory: string, files?: Reado
   listFiles(files === undefined ? diskSource(folder) : mirrorSource(folder, files, true), join(folder, directory), ignoreArtifacts);
 
 /** The authoring allowlist: the only top-level entries of `~/.canonfig/` that are published or mirrored. */
-export const AUTHORING_ENTRIES = ["canonfig.jsonc", "AGENTS.md", "rules", "skills", "agents", "commands", "hooks", "files"] as const;
+export const AUTHORING_ENTRIES = ["canonfig.jsonc", "AGENTS.md", "rules", "skills", "plugins", "agents", "commands", "hooks", "files"] as const;
 
 /**
  * Whether a path holds something: any file, and any directory with something
@@ -967,6 +1000,7 @@ export interface AuthoredFolder<File = SkillFile> {
   readonly instructions?: string | undefined;
   readonly rules: ReadonlyArray<RuleDocument>;
   readonly skills: ReadonlyArray<LoadedSkill<File>>;
+  readonly plugins: ReadonlyArray<NativePlugin>;
   readonly agents: ReadonlyArray<AgentDocument>;
   readonly commands: ReadonlyArray<CommandDocument>;
   /** Enabled hooks only, scripts resolved to absolute paths. */
@@ -1091,6 +1125,7 @@ const loadAuthored = async <File extends { readonly executable: boolean }>(
     instructions: await readText(source, join(folder, "AGENTS.md")),
     rules: await loadRules(source, join(folder, "rules")),
     skills: await loadSkills(source, join(folder, "skills"), reader.tree),
+    plugins: await loadPlugins(source, join(folder, "plugins")),
     agents: await loadAgents(source, join(folder, "agents")),
     commands: await loadCommands(source, join(folder, "commands")),
     hooks: await loadHooks(source, config.hooks ?? [], configPath),
@@ -1238,6 +1273,8 @@ const loadFolderSource = async (source: FolderSource): Promise<LoadedFolder> => 
   const localInstructions = await readText(source, join(localDirectory, "AGENTS.md"));
 
   const { local: localMcp, servers } = effectiveMcp(config, localFolder);
+  const { effective: mergedPlugins } = await mergeItems("plugins", "plugin", authored.plugins, (plugin) => plugin.id, (directory) => loadPlugins(source, directory));
+  const plugins = mergedPlugins.filter((plugin) => !localConfig.exclusions?.plugins?.includes(plugin.id));
   const mcp = servers
     .filter(([, server]) => server.enabled !== false)
     .map(([name, server]) => [name, mcpServer(server)] as const)
@@ -1261,6 +1298,7 @@ const loadFolderSource = async (source: FolderSource): Promise<LoadedFolder> => 
     instructions: withLocalInstructions(authored.instructions, localInstructions),
     rules,
     skills,
+    plugins,
     agents,
     commands,
     hooks: authored.hooks,
@@ -1273,6 +1311,7 @@ const loadFolderSource = async (source: FolderSource): Promise<LoadedFolder> => 
     resources: authored.resources.filter((resource) => !excludedResources.has(resource.id)),
   };
   const local: LocalPolicy = {
+    shield: localConfig.shield,
     excludeHarnesses: exclusions?.harnesses ?? [],
     excludeResources: [...excludedResources].sort(),
     excludeSkills: [...new Set(exclusions?.skills ?? [])].sort(),

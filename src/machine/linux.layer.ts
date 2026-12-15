@@ -3,7 +3,8 @@ import { fileSchedulerIdentity } from "./scheduler-identity.ts";
 import { atomicWriteLeaf, mutatePosixLeaf, prepareManagedLeafKind, removeMatchingFile, setPosixLeafMode } from "./atomic-file.ts";
 import { createPrivateCredentialStore } from "./credential-store.ts";
 import { directoryEntries, pathEntryMetadata, regularFileBytes, regularFileDigest, sameIdentity } from "./regular-file.ts";
-import { spawn, type ChildProcess } from "node:child_process";
+import { terminateProcessTree } from "./process-tree.ts";
+import { spawn } from "node:child_process";
 import {
   access,
   chmod,
@@ -98,37 +99,6 @@ const maximumProcessInputBytes = 64 * 1024;
 class ProcessTimeoutSignal extends Error {}
 class ProcessOutputLimitSignal extends Error {}
 class ProcessStartSignal extends Error {}
-
-/** Stops a child and its descendants: its process group on POSIX, `taskkill /T` on Windows. */
-export const terminateProcessTree = (child: ChildProcess): void => {
-  if (child.pid === undefined) {
-    child.kill("SIGKILL");
-    return;
-  }
-  if (process.platform !== "win32") {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      child.kill("SIGKILL");
-    }
-    return;
-  }
-
-  const taskkill = spawn(
-    join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
-    ["/PID", String(child.pid), "/T", "/F"],
-    { shell: false, stdio: "ignore", windowsHide: true },
-  );
-  const fallback = setTimeout(() => child.kill("SIGKILL"), 5_000);
-  taskkill.once("error", () => {
-    clearTimeout(fallback);
-    child.kill("SIGKILL");
-  });
-  taskkill.once("close", () => {
-    clearTimeout(fallback);
-    child.kill("SIGKILL");
-  });
-};
 
 const messageOf = (cause: unknown): string =>
   cause instanceof Error ? cause.message : String(cause);

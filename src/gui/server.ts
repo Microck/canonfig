@@ -1,3 +1,4 @@
+import { shieldRoutes } from "./routes/shield.ts";
 import { backupRoutes } from "./routes/backup.ts";
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
@@ -181,6 +182,7 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
   // Area registration is complete here. Area owners only fill their own modules.
   const routes = [
     ...sessionRoutes(deps),
+    ...shieldRoutes(deps),
     ...backupRoutes(deps),
     ...(yield* Effect.all([
       profileRoutes(deps),

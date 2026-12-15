@@ -29,6 +29,7 @@ const text = (value: string) => new TextEncoder().encode(value);
 const model: CanonicalModel = {
   folder: FOLDER,
   harnesses: [...TARGET_IDS],
+  plugins: [],
   instructions: "# Instructions\n\nRun the tests before you finish.",
   rules: [
     {

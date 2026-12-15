@@ -92,7 +92,7 @@ const runtimeDir = path.dirname(fileURLToPath(import.meta.url));
 const folder = path.dirname(runtimeDir);
 let registry;
 try { registry = JSON.parse(fs.readFileSync(path.join(runtimeDir, ${JSON.stringify(registryFile)}), "utf8")); }
-catch { process.exit(0); }
+catch (error) { console.error("Cannot read Canonfig hook registry: " + error.message); process.exit(2); }
 const hooks = Array.isArray(registry?.hooks) ? registry.hooks : [];
 const args = process.argv.slice(2);
 const arg = (name) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
@@ -106,8 +106,8 @@ let rawText = "";
 try { rawText = fs.readFileSync(0, "utf8"); } catch { rawText = ""; }
 let raw;
 try { raw = rawText.trim() ? JSON.parse(rawText) : {}; } catch { raw = { raw: rawText }; }
-const toolName = String(raw.tool_name ?? raw.toolName ?? raw.tool ?? raw.name ?? raw.input?.tool ?? raw.input?.toolName ?? "");
-const toolInput = raw.tool_input ?? raw.toolInput ?? raw.input ?? raw.args ?? {};
+const toolName = String(raw.tool_name ?? raw.toolName ?? raw.toolCall?.name ?? raw.tool ?? raw.name ?? raw.input?.tool ?? raw.input?.toolName ?? "");
+const toolInput = raw.tool_input ?? raw.toolInput ?? raw.toolCall?.args ?? raw.toolArgs ?? raw.input ?? raw.args ?? {};
 const prompt = event === "prompt_submit" ? raw.prompt ?? raw.lastUserInput ?? raw.extra?.user_message : undefined;
 if (event === "prompt_submit" && target === "antigravity" && raw.invocationNum > 0) process.exit(0);
 const serialized = JSON.stringify({ toolName, toolInput, raw });
@@ -172,6 +172,18 @@ const failed = result.error || result.status === null || (result.status !== 0 &&
 const pluginTargets = new Set(["amp", "pi", "oh-my-pi", "kilo", "opencode"]);
 const modelEvent = event === "prompt_submit" || event === "before_agent";
 if (denied || (failed && hook.onFailure === "block")) {
+  if (target === "copilot-cli" && event === "before_tool") {
+    console.log(JSON.stringify({ permissionDecision: "deny", permissionDecisionReason: reason }));
+    process.exit(0);
+  }
+  if (target === "antigravity" && event === "before_tool") {
+    console.log(JSON.stringify({ decision: "deny", reason }));
+    process.exit(0);
+  }
+  if (target === "cursor" && event === "before_tool") {
+    console.log(JSON.stringify({ permission: "deny", user_message: reason, agent_message: reason }));
+    process.exit(0);
+  }
   if (modelEvent && target === "antigravity") {
     console.log(JSON.stringify({ injectSteps: [{ errorMessage: { userMessage: reason } }], terminationBehavior: "terminate" }));
     process.exit(0);
@@ -223,8 +235,13 @@ if ((promptHook || sessionStartHook) && !failed && typeof additionalContext === 
 }
 if (advisory) console.log(JSON.stringify(advisory));
 else if ((!promptHook && !sessionStartHook) || !pluginTargets.has(target)) {
-  if (output?.message) console.log(String(output.message));
-  else if (result.stdout && !output) process.stdout.write(result.stdout);
+  // Cursor and Antigravity read stdout as exactly one JSON permission object, so a hook's own text goes to stderr there.
+  const permission = event === "before_tool" && (target === "cursor" || target === "antigravity");
+  const say = permission ? (text) => process.stderr.write(text) : (text) => process.stdout.write(text);
+  if (output?.message) say(String(output.message) + "\\n");
+  else if (result.stdout && !output) say(result.stdout);
+  if (target === "cursor" && permission) console.log(JSON.stringify({ permission: "allow" }));
+  if (target === "antigravity" && permission) console.log(JSON.stringify({ decision: "allow" }));
 }
 process.exit(0);
 `;

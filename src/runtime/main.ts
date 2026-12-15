@@ -51,8 +51,8 @@ if (process.platform === "win32") {
 const originalArguments = process.argv.slice(2);
 const { args: arguments_, noInput } = noninteractiveArguments(originalArguments);
 const toolCommand = arguments_[0] === "tool";
-const toolSeparator = toolCommand ? arguments_.indexOf("--") : -1;
-const canonfigArguments = toolSeparator < 0 ? arguments_ : arguments_.slice(0, toolSeparator);
+const separator = arguments_.indexOf("--");
+const canonfigArguments = separator < 0 ? arguments_ : arguments_.slice(0, separator);
 const format = canonfigArguments.includes("--json") ? "json" : "human";
 const updateCommand = arguments_.filter((arg) => arg !== "--json")[0] === "update";
 const installedRoot = fileURLToPath(new URL("../../", import.meta.url));

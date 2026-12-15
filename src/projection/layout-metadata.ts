@@ -1,3 +1,4 @@
+import { NATIVE_PLUGIN_HARNESSES } from "./native-plugin.ts";
 import { posix, win32 } from "node:path";
 import { BUILTIN_ADAPTERS } from "./adapters/index.ts";
 import type { HarnessAdapter, HarnessLayout, OwnedSurface, RootContext } from "./harness.ts";
@@ -10,7 +11,9 @@ export const settingsSurfaceOf = (layout: HarnessLayout) =>
   );
 
 export const supportedCategories = (adapter: HarnessAdapter, layout: HarnessLayout): ReadonlyArray<SurfaceCategory> =>
-  SURFACE_CATEGORIES.filter((category) => category === "settings"
+  SURFACE_CATEGORIES.filter((category) => category === "plugins"
+    ? NATIVE_PLUGIN_HARNESSES.some((id) => id === adapter.descriptor.id)
+    : category === "settings"
     ? settingsSurfaceOf(layout) !== undefined
     : adapter.descriptor.capabilities[category] !== "unsupported"
   );

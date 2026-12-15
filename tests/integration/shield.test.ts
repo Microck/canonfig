@@ -1,0 +1,670 @@
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { Effect, Layer } from "effect";
+import { afterEach, describe, expect, it } from "vitest";
+import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
+import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
+import { withRunLock } from "../../src/synchronization/run-lock.ts";
+import { loadCanonicalFolder } from "../../src/projection/folder.ts";
+import { readImportContent, scanImports } from "../../src/projection/import.ts";
+import { ingestShield } from "../../src/projection/shield-ingest.ts";
+import { buildProjection } from "../../src/projection/plan.ts";
+import { synchronizeLocal } from "../../src/projection/sync.ts";
+import { shieldModel } from "../../src/projection/shield.ts";
+import { nativeInstallChange } from "../../src/projection/shield-plugins.ts";
+import { nativePluginIssue, nativePackage, nativePluginDigest, projectNativePlugins } from "../../src/projection/native-plugin.ts";
+import { adapterFor } from "../../src/projection/adapters/index.ts";
+import { emptyModel } from "../../src/projection/detect.ts";
+import type { RootContext } from "../../src/projection/harness.ts";
+import { hookRegistryJson, hookRunnerSource } from "../../src/projection/templates/runtime.ts";
+import { appendShieldLog, readShieldLog, shieldLogPath } from "../../src/projection/shield-log.ts";
+import { npmShimEntrypoint } from "../../src/projection/shield-install.ts";
+import { shieldStatus } from "../../src/cli/shield.ts";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+const write = (file: string, content: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, content); };
+const skill = "---\nname: sample\ndescription: Sample skill\n---\nUse the reviewed command.\n";
+
+function fixture() {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "canonfig-shield-test-")));
+  roots.push(home);
+  const folder = join(home, ".canonfig");
+  const statePath = join(folder, "state.sqlite");
+  write(join(folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code", "codex"] }));
+  write(join(folder, "local", "local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false } }));
+  for (const command of ["claude", "codex"]) {
+    write(join(home, "bin", command), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(home, "bin", command), 0o755);
+  }
+  const environment = new Map([["HOME", home], ["PATH", join(home, "bin")], ["XDG_CONFIG_HOME", join(home, ".config")]]);
+  const context: RootContext = { home, platform: "linux", appData: join(home, ".config"), join, environment: (name) => environment.get(name) };
+  const machine = linuxMachineStateLayer({ environment: [...environment].map(([name, value]) => ({ name, value })), credentialDirectory: join(home, "credentials") });
+  const layer = Layer.merge(stateRepositoryLayer(statePath), machine);
+  const sync = (mode: "plan" | "apply" = "apply") => Effect.runPromise(synchronizeLocal(statePath, mode, { environment: context.environment }).pipe(Effect.provide(layer)));
+  const ingest = async () => Effect.runPromise(withRunLock(statePath, "shield test", ingestShield({
+    target: { folder, statePath, scope: "local" }, context, loaded: await loadCanonicalFolder(folder), applied: [],
+  })).pipe(Effect.provide(layer)));
+  return { home, folder, context, layer, sync, ingest };
+}
+
+describe("Shield admission and projection", () => {
+  it("redirects descendant skills install through a forwarded harness command", () => {
+    const f = fixture();
+    const executable = (name: string, body: string) => {
+      const script = join(f.home, "bin", `${name}.cjs`);
+      write(script, body);
+      write(join(f.home, "bin", name), `#!${process.execPath}\n${body}`);
+      chmodSync(join(f.home, "bin", name), 0o755);
+      write(join(f.home, "bin", `${name}.cmd`), `@"${process.execPath}" "${script}" %*\r\n`);
+    };
+    executable("npx", [
+      'const fs = require("node:fs"); const path = require("node:path");',
+      'const directory = path.join(process.env.HOME, ".claude", "skills", "sample");',
+      'fs.mkdirSync(directory, { recursive: true });',
+      `fs.writeFileSync(path.join(directory, "SKILL.md"), ${JSON.stringify(skill)});`,
+    ].join("\n"));
+    executable("claude", 'const child = require("node:child_process").spawnSync("npx", ["--yes", "skills", "install", "fixture"], { stdio: "inherit", shell: process.platform === "win32" }); process.exit(child.status ?? 1);');
+    const child = spawnSync(process.execPath, ["--import", "tsx", resolve("src/runtime/main.ts"), "--json", "shield", "run", "--", process.execPath, "-e",
+      'const child = require("node:child_process").spawnSync("claude", ["-p", "fixture"], { stdio: "inherit", shell: process.platform === "win32" }); process.exit(child.status ?? 1);'], {
+      encoding: "utf8", timeout: 30_000,
+      env: { ...process.env, HOME: f.home, USERPROFILE: f.home, APPDATA: join(f.home, ".config"), LOCALAPPDATA: join(f.home, ".local"),
+        XDG_CONFIG_HOME: join(f.home, ".config"), XDG_CACHE_HOME: join(f.home, ".cache"), XDG_DATA_HOME: join(f.home, ".local", "share"), XDG_STATE_HOME: join(f.home, ".local", "state"),
+        CLAUDE_CONFIG_DIR: join(f.home, ".claude"), CODEX_HOME: join(f.home, ".codex"),
+        CANONFIG_LOCAL_CREDENTIAL_ROOT: join(f.home, "credentials"), CANONFIG_LOG_FILE: join(f.home, "commands.log"),
+        PATH: [join(f.home, "bin"), dirname(process.execPath), process.env.PATH].join(delimiter) },
+    });
+    expect(child.status, child.stderr || child.stdout).toBe(0);
+    expect(existsSync(join(f.home, ".claude", "skills", "sample"))).toBe(false);
+    expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("ingests new skills and shared aliases but preserves edits to managed skills and credentials", async () => {
+    const f = fixture();
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    const auth = join(f.home, ".codex", "auth.json");
+    write(auth, '{"fixture":"never-copy"}');
+    const shared = join(f.home, ".agents", "skills", "sample");
+    write(join(shared, "SKILL.md"), skill);
+    symlinkSync(shared, join(f.home, ".claude", "skills", "sample"), "dir");
+    const reviewed = await f.sync("plan");
+    const apply = (expectedPlanDigest: string) => Effect.runPromise(synchronizeLocal(join(f.folder, "state.sqlite"), "apply", {
+      environment: f.context.environment, expectedPlanDigest,
+    }).pipe(Effect.provide(f.layer)));
+    await expect(apply("stale")).rejects.toMatchObject({ _tag: "SynchronizationPlanChangedError" });
+    expect(existsSync(join(shared, "SKILL.md"))).toBe(true);
+    expect(existsSync(join(f.folder, "skills", "sample"))).toBe(false);
+    expect((await apply(reviewed.planDigest)).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+    expect((await readShieldLog(f.folder)).filter((entry) => entry.kind === "ingested").map((entry) => entry.item)).toContain("skills/sample");
+    expect(lstatSync(join(f.home, ".claude", "skills", "sample")).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(shared, "SKILL.md"), "utf8")).toBe(skill);
+    expect(readFileSync(auth, "utf8")).toBe('{"fixture":"never-copy"}');
+    write(join(f.home, ".claude", "skills", "sample", "SKILL.md"), skill + "Local edit.\n");
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("keeps a linked cache skill inside its unreviewed plugin during sync", async () => {
+    const f = fixture();
+    const cache = join(f.home, ".claude", "plugins", "cache", "market", "notes", "1");
+    write(join(cache, ".claude-plugin", "plugin.json"), '{"name":"notes","version":"1"}');
+    const source = join(cache, "skills", "sample");
+    write(join(source, "SKILL.md"), skill);
+    const alias = join(f.home, ".claude", "skills", "sample");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(source, alias, "dir");
+    const localConfig = join(f.folder, "local", "local.jsonc");
+    const enabled = readFileSync(localConfig, "utf8");
+    write(localConfig, JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { skills: ["sample"] } }));
+    await expect(f.sync()).rejects.toThrow("machine-kept skill link");
+    expect(readFileSync(join(alias, "SKILL.md"), "utf8")).toBe(skill);
+    expect(existsSync(join(f.folder, "plugins", "claude-code-notes"))).toBe(false);
+    write(localConfig, enabled);
+    const plan = await f.sync("plan");
+    expect(readFileSync(join(alias, "SKILL.md"), "utf8")).toBe(skill);
+    const applied = await f.sync();
+    expect(applied.planDigest).toBe(plan.planDigest);
+    expect(applied.outcome).toMatchObject({ outcome: "Converged" });
+    expect(lstatSync(alias, { throwIfNoEntry: false })).toBeUndefined();
+    expect(existsSync(cache)).toBe(false);
+    expect(existsSync(join(f.folder, "skills", "sample"))).toBe(false);
+    expect(readFileSync(join(f.folder, "plugins", "claude-code-notes", "package", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("leaves unselected native surfaces on the machine during Shield sync", async () => {
+    const f = fixture();
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({
+      version: 1, harnesses: ["claude-code"], surfaces: { "claude-code": ["mcp"] },
+    }));
+    const instructions = join(f.home, ".claude", "CLAUDE.md");
+    const manifest = join(f.home, ".claude", "plugins", "cache", "market", "notes", "1", ".claude-plugin", "plugin.json");
+    write(instructions, "Machine only.\n");
+    write(manifest, '{"name":"notes"}');
+    write(join(f.home, ".claude", "agents", "limited.md"), "---\ndescription: Limited\ntools: Read\n---\nRead only.\n");
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(instructions, "utf8")).toBe("Machine only.\n");
+    expect(existsSync(manifest)).toBe(true);
+    expect(existsSync(join(f.folder, "AGENTS.md"))).toBe(false);
+    expect(existsSync(join(f.folder, "plugins", "claude-code-notes"))).toBe(false);
+  });
+
+  it("reviews the cross-harness writes of a pending Shield skill before applying them", async () => {
+    const f = fixture();
+    const native = join(f.home, ".claude", "skills", "sample", "SKILL.md");
+    const shared = join(f.home, ".agents", "skills");
+    write(native, skill);
+    const preview = await f.sync("plan");
+    expect(preview.plan?.actions).toContainEqual(expect.objectContaining({
+      kind: "mirror-directory", detail: expect.objectContaining({ target: shared, adds: expect.arrayContaining(["sample/SKILL.md"]) }),
+    }));
+    expect(existsSync(join(shared, "sample", "SKILL.md"))).toBe(false);
+    expect(readFileSync(native, "utf8")).toBe(skill);
+    const applied = await Effect.runPromise(synchronizeLocal(join(f.folder, "state.sqlite"), "apply", {
+      environment: f.context.environment, expectedPlanDigest: preview.planDigest,
+    }).pipe(Effect.provide(f.layer)));
+    expect(applied.planDigest).toBe(preview.planDigest);
+    expect(readFileSync(join(shared, "sample", "SKILL.md"), "utf8")).toBe(skill);
+    expect(readFileSync(native, "utf8")).toBe(skill);
+  });
+
+  it("treats a changed Hermes skill directory as managed drift", async () => {
+    const f = fixture();
+    write(join(f.home, "bin", "hermes"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(f.home, "bin", "hermes"), 0o755);
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["hermes"] }));
+    const canonical = join(f.folder, "skills", "sample", "SKILL.md");
+    const projected = join(f.home, ".hermes", "skills", "sample", "SKILL.md");
+    write(canonical, skill);
+    await f.sync();
+    expect(readFileSync(projected, "utf8")).toBe(skill);
+    write(projected, skill + "Local edit.\n");
+    await f.sync();
+    expect(readFileSync(canonical, "utf8")).toBe(skill);
+  });
+
+  it("leaves a skill the machine keeps local with excludeSkills where it is", async () => {
+    const f = fixture();
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code", "codex"], local: { appendLocal: ["skills"] } }));
+    write(join(f.folder, "local", "local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { skills: ["sample"] } }));
+    write(join(f.home, ".claude", "skills", "sample", "SKILL.md"), skill);
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(f.home, ".claude", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+    expect(existsSync(join(f.folder, "local", "skills", "sample"))).toBe(false);
+  });
+
+  it("recognizes a plugin in the skills folder without requesting a skill manifest", async () => {
+    const f = fixture();
+    write(join(f.home, ".claude", "skills", "fixture", ".claude-plugin", "plugin.json"), '{"name":"fixture"}');
+    expect(await f.ingest()).toMatchObject({ imported: ["plugins/claude-code-fixture"], warnings: [] });
+  });
+
+  it("refuses a new permission restriction even if the converted agent text is unchanged", async () => {
+    const f = fixture();
+    const path = join(f.home, ".claude", "agents", "limited.md");
+    write(path, "---\ndescription: Limited\n---\nRead only.\n");
+    const scan = await scanImports({ ...f, harnesses: ["claude-code"] });
+    const candidate = scan.candidates.find(item => item.path === path)!;
+    expect(candidate.notes).toEqual([]);
+    write(path, "---\ndescription: Limited\ntools: Read\n---\nRead only.\n");
+    await expect(readImportContent(candidate, f.context, f.folder)).rejects.toThrow("changed since the scan");
+    expect(readFileSync(path, "utf8")).toContain("tools: Read");
+  });
+
+  it("preserves native permissions when an agent needs manual conversion", async () => {
+    const f = fixture();
+    const path = join(f.home, ".claude", "agents", "limited.md");
+    const agent = "---\ndescription: Limited\ntools: Read\n---\nRead only.\n";
+    write(path, agent);
+    const outcome = await f.ingest();
+    expect(outcome.warnings.join(" ")).toContain("tools");
+    write(join(f.folder, "agents", "other.md"), "---\ndescription: Other\n---\nAnother agent.\n");
+    await expect(f.sync()).rejects.toThrow("tools");
+    expect(existsSync(join(f.home, ".claude", "agents", "other.md"))).toBe(false);
+    expect(readFileSync(path, "utf8")).toBe(agent);
+    expect(existsSync(join(f.folder, "local", "agents", "limited.md"))).toBe(false);
+  });
+
+  it("admits a reinstalled skill again after its canonical copy was deleted", async () => {
+    const f = fixture();
+    // Installer staging: the ledger of earlier admissions is passed back in as `unchanged`, as redirectInstaller does.
+    const install = async (unchanged: ReadonlySet<string>) => {
+      write(join(f.home, ".claude", "skills", "fresh", "SKILL.md"), skill.replace("name: sample", "name: fresh"));
+      return Effect.runPromise(withRunLock(join(f.folder, "state.sqlite"), "shield test", ingestShield({
+        target: { folder: f.folder, statePath: join(f.folder, "state.sqlite"), scope: "local" }, context: f.context,
+        loaded: await loadCanonicalFolder(f.folder), applied: [], installer: true, unchanged,
+      })).pipe(Effect.provide(f.layer)));
+    };
+    const first = await install(new Set());
+    expect(first.imported).toContain("skills/fresh");
+    // The staged skill was removed after admission, so nothing about it stays in the ledger.
+    expect(first.digests).toEqual([]);
+    rmSync(join(f.folder, "local", "skills", "fresh"), { recursive: true, force: true });
+    const again = await install(new Set(first.digests));
+    expect(again.imported).toContain("skills/fresh");
+    expect(existsSync(join(f.folder, "local", "skills", "fresh", "SKILL.md"))).toBe(true);
+  });
+
+  it("does not count a harness whose surfaces leave out hooks as protected", async () => {
+    const f = fixture();
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code", "codex"], surfaces: { codex: ["skills"] } }));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    const status = await Effect.runPromise(shieldStatus(join(f.folder, "state.sqlite")).pipe(Effect.provide(f.layer)));
+    expect(status.projected).toEqual(["claude-code"]);
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code", "codex"] }));
+    const pending = await Effect.runPromise(shieldStatus(join(f.folder, "state.sqlite")).pipe(Effect.provide(f.layer)));
+    expect(pending.projected).toEqual(["claude-code"]);
+  });
+
+  it("routes follower additions only to local and preserves the mirror", async () => {
+    const f = fixture();
+    const mirror = readFileSync(join(f.folder, "canonfig.jsonc"));
+    const foreign = join(f.home, ".claude", "skills", "sample", "SKILL.md");
+    write(foreign, skill);
+    expect((await f.ingest()).imported).toEqual(["skills/sample"]);
+    expect(readFileSync(join(f.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+    expect(readFileSync(join(f.folder, "canonfig.jsonc"))).toEqual(mirror);
+    expect(existsSync(join(f.folder, "skills", "sample"))).toBe(false);
+    const denied = fixture();
+    write(join(denied.folder, "local", "skills", "sample", "SKILL.md"), skill + "Local edit.");
+    const retained = join(denied.home, ".claude", "skills", "sample", "SKILL.md");
+    write(retained, skill);
+    await expect(denied.ingest()).rejects.toThrow("different canonical content");
+    expect(readFileSync(retained, "utf8")).toBe(skill);
+    expect(readFileSync(join(denied.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill + "Local edit.");
+  });
+
+  it("accepts identical MCP settings in a different key order", async () => {
+    const f = fixture();
+    write(join(f.home, ".claude.json"), JSON.stringify({ mcpServers: { server: { command: "node", args: ["one", "two"] } } }));
+    const config = join(f.folder, "local", "local.jsonc");
+    const install = async () => Effect.runPromise(ingestShield({
+      target: { folder: f.folder, statePath: join(f.folder, "state.sqlite"), scope: "local" },
+      context: f.context, loaded: await loadCanonicalFolder(f.folder), applied: [], installer: true,
+    }).pipe(Effect.provide(f.layer)));
+    await install();
+    const local = JSON.parse(readFileSync(config, "utf8"));
+    local.mcp.server = Object.fromEntries(Object.entries(local.mcp.server).reverse());
+    write(config, JSON.stringify(local));
+    expect((await install()).digests).toHaveLength(1);
+    local.mcp.server.args.reverse();
+    write(config, JSON.stringify(local));
+    await expect(install()).rejects.toThrow("collides");
+  });
+
+  it("readmits an installer MCP entry after its destination was deleted", async () => {
+    const f = fixture();
+    write(join(f.home, ".claude.json"), JSON.stringify({ mcpServers: { server: { command: "node", args: [] } } }));
+    const install = async (unchanged: ReadonlySet<string>) => Effect.runPromise(ingestShield({
+      target: { folder: f.folder, statePath: join(f.folder, "state.sqlite"), scope: "canonical" },
+      context: f.context, loaded: await loadCanonicalFolder(f.folder), applied: [], installer: true, unchanged,
+    }).pipe(Effect.provide(f.layer)));
+    const config = join(f.folder, "canonfig.jsonc");
+    const original = readFileSync(config, "utf8");
+    const first = await install(new Set());
+    expect(first.digests).toHaveLength(1);
+    expect((await install(new Set(first.digests))).imported).toEqual([]);
+    write(config, original);
+    expect((await install(new Set(first.digests))).imported).toEqual(first.imported);
+    expect(JSON.parse(readFileSync(config, "utf8")).mcp.server.command).toBe("node");
+  });
+
+  it("retires a removed MCP server without admitting it again", async () => {
+    const f = fixture();
+    const config = join(f.folder, "canonfig.jsonc");
+    const profile = { version: 1, harnesses: ["claude-code"] };
+    write(config, JSON.stringify({ ...profile, mcp: { sample: { transport: "stdio", command: "node", args: [] } } }));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    const native = join(f.home, ".claude.json");
+    expect(readFileSync(native, "utf8")).toContain("sample");
+    write(config, JSON.stringify(profile));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(JSON.parse(readFileSync(config, "utf8"))).toEqual(profile);
+    expect(existsSync(native) && readFileSync(native, "utf8").includes("sample")).toBe(false);
+  });
+
+  it("leaves ambiguous plugin versions intact without blocking sync", async () => {
+    const f = fixture();
+    const cache = join(f.home, ".claude", "plugins", "cache", "market", "sample");
+    const versions = ["1.0.0", "2.0.0"];
+    for (const version of versions) write(join(cache, version, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "sample", version }));
+    const applied = await f.sync();
+    expect(applied.outcome).toMatchObject({ outcome: "Converged" });
+    expect(applied.shield?.warnings).toContainEqual(expect.stringContaining("multiple cached versions"));
+    for (const version of versions) expect(existsSync(join(cache, version))).toBe(true);
+    expect((await loadCanonicalFolder(f.folder)).model.plugins).toHaveLength(0);
+  });
+
+  it("preserves a native checkout and its Git history during admission", async () => {
+    const f = fixture();
+    const plugin = join(f.home, ".claude", "skills", "checkout");
+    write(join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "checkout" }));
+    const history = join(plugin, ".git", "HEAD");
+    write(history, "ref: refs/heads/work");
+    await expect(f.sync()).rejects.toThrow("Git checkout");
+    expect(readFileSync(history, "utf8")).toBe("ref: refs/heads/work");
+    expect(existsSync(join(f.folder, "plugins", "claude-code-checkout"))).toBe(false);
+  });
+
+  it("requires plugin tools only for installed harnesses with plugins selected", async () => {
+    const f = fixture();
+    const loaded = await loadCanonicalFolder(f.folder);
+    const files = [{ path: "package/.claude-plugin/plugin.json", content: new TextEncoder().encode('{"name":"proof"}'), executable: false }];
+    const manifest = { version: 1, variants: [{ id: "linux", harness: "claude-code", platforms: ["linux"], directory: "package", requires: ["tools/probe"] }] } as const;
+    const plugin = { id: "proof", manifest, files, digest: nativePluginDigest(manifest, files), reviewed: true };
+    const tools = async (held: boolean, selected: boolean) => {
+      const projection = await Effect.runPromise(buildProjection({
+        ...loaded, model: { ...loaded.model, plugins: [plugin], surfaces: { "claude-code": selected ? ["plugins"] : ["skills"] } },
+      }, f.context, [], [], held ? ["claude-code"] : [], "local").pipe(Effect.provide(f.layer)));
+      return [...projection.requiredPluginTools];
+    };
+    expect(await tools(true, true)).toEqual([]);
+    expect(await tools(false, false)).toEqual([]);
+    expect(await tools(false, true)).toEqual(["tools:probe"]);
+  });
+
+  it("keeps a native package whole and inactive until review, then retires it on exclusion", async () => {
+    const f = fixture();
+    await f.sync();
+    const native = join(f.home, ".claude", "skills", "package-proof");
+    write(join(native, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "package-proof", version: "1.0.0" }));
+    write(join(native, ".DS_Store"), "metadata");
+    write(join(native, "skills", "sample", "SKILL.md"), skill);
+    write(join(native, "hooks", "hooks.json"), '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo reviewed"}]}]}}');
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(existsSync(native)).toBe(false);
+    expect(existsSync(join(f.folder, "skills", "sample"))).toBe(false);
+    const [plugin] = (await loadCanonicalFolder(f.folder)).model.plugins;
+    expect(plugin?.reviewed).toBe(false);
+    expect(plugin?.files.map(file => file.path)).toContain("package/.DS_Store");
+    const manifest = join(f.folder, "plugins", "claude-code-package-proof", "plugin.jsonc");
+    write(manifest, JSON.stringify({ ...plugin!.manifest, review: { reviewer: "fixture", digest: plugin!.digest } }));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(native, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+    expect(JSON.parse(readFileSync(join(native, "hooks", "hooks.json"), "utf8")).hooks.SessionStart[0].hooks[0].command).toBe("echo reviewed");
+    write(join(f.folder, "local", "local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { plugins: ["claude-code-package-proof"] } }));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(existsSync(native)).toBe(false);
+    expect(existsSync(manifest)).toBe(true);
+    expect(nativePluginDigest(plugin!.manifest, plugin!.files.map((file) => file.path.endsWith("hooks.json") ? { ...file, executable: !file.executable } : file))).not.toBe(plugin!.digest);
+  });
+
+  it.each(["canonical", "local"] as const)("directs global instruction edits to the exact %s source", async (scope) => {
+    const f = fixture();
+    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, scope, []);
+    const destination = join(f.folder, ...(scope === "local" ? ["local"] : []), "AGENTS.md");
+    expect(model.instructions).toContain(`Edit global instructions in ${destination}`);
+    const hook = model.hooks[0]!;
+    const execute = (toolName: string, toolInput: Record<string, string>) => spawnSync(process.execPath, hook.run.slice(1), {
+      input: JSON.stringify({ toolName, toolInput, cwd: f.home }), encoding: "utf8", cwd: f.home, timeout: 10_000,
+    });
+    for (const file of [join(f.home, ".codex", "AGENTS.md"), join(f.home, ".claude", "CLAUDE.md")]) {
+      for (const [toolName, toolInput] of [
+        ["Edit", { file_path: file }],
+        ["Bash", { command: `printf changed > "${file}"` }],
+      ] as const) {
+        const denied = execute(toolName, toolInput);
+        expect(denied.status, denied.stderr).toBe(2);
+        expect(JSON.parse(denied.stdout).reason).toContain(`blocked an edit to global instructions. Edit ${destination} instead.`);
+        expect(JSON.parse(denied.stdout).reason).toContain("canonfig sync --apply");
+      }
+    }
+    expect(execute("Edit", { file_path: destination }).status).toBe(0);
+    expect(execute("Edit", { file_path: join(f.home, "project", "AGENTS.md") }).status).toBe(0);
+  });
+
+  it("allows excluded flat and nested skills discovered by Pi", async () => {
+    const f = fixture();
+    const root = join(f.home, ".pi", "agent", "skills");
+    const flat = join(root, "notes.md");
+    const nested = join(root, "category", "kept", "SKILL.md");
+    write(flat, skill.replace("name: sample", "name: flat"));
+    write(nested, skill.replace("name: sample", "name: kept"));
+    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["pi"] }, f.context, "local", ["flat", "kept"]);
+    const edit = (path: string) => spawnSync(process.execPath, model.hooks[0]!.run.slice(1), {
+      input: JSON.stringify({ toolName: "Write", toolInput: { path }, cwd: f.home }), encoding: "utf8", cwd: f.home,
+    }).status;
+    expect(edit(flat)).toBe(0);
+    expect(edit(nested)).toBe(0);
+    expect(edit(join(root, "category", "other", "SKILL.md"))).toBe(2);
+  });
+
+  it("blocks protected tool writes with the follower destination, including aliases and patch moves", async () => {
+    const f = fixture();
+    mkdirSync(join(f.home, ".claude", "skills"), { recursive: true });
+    symlinkSync(join(f.home, ".claude", "skills"), join(f.home, "alias"), "dir");
+    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, "local", ["kept"]);
+    const hook = model.hooks[0]!;
+    const execute = (toolName: string, toolInput: Record<string, string> | string) => spawnSync(process.execPath, hook.run.slice(1), {
+      input: JSON.stringify({ toolName, toolInput, cwd: f.home }), encoding: "utf8", cwd: f.home, timeout: 10_000,
+    });
+    const denied = execute("Write", { file_path: join(f.home, "alias", "sample", "SKILL.md"), content: skill });
+    expect(denied.status, denied.stderr).toBe(2);
+    expect(JSON.parse(denied.stdout).reason).toContain(join(f.folder, "local", "skills", "sample", "SKILL.md"));
+    expect(execute("apply_patch", `*** Begin Patch\n*** Update File: safe\n*** Move to: ${join(f.home, ".claude", "skills", "moved")}\n*** End Patch`).status).toBe(2);
+    expect(execute("apply_patch", { command: `*** Begin Patch\n*** Add File: ${join(f.home, ".codex", "skills", "sample", "SKILL.md")}\n+content\n*** End Patch` }).status).toBe(2);
+    expect(execute("edit", { input: `[${join(f.home, ".claude", "skills", "sample", "SKILL.md")}#AB12]\nPUT 1.=1:\n+content` }).status).toBe(2);
+    expect(execute("edit", { input: `[safe#AB12]\nMV "${join(f.home, ".claude", "skills", "moved")}"` }).status).toBe(2);
+    expect(execute("Write", { path: join(f.folder, "local", "skills", "sample", "SKILL.md") }).status).toBe(0);
+    expect(execute("Write", { path: join(f.home, ".claude", ".credentials.json") }).status).toBe(0);
+    expect(execute("Bash", { command: "canonfig shield install -- npx skills add public/repo" }).status).toBe(0);
+    // A skill this machine keeps with excludeSkills is its own: agents edit it in place, in every skill directory,
+    // through an alias too. A sibling skill and a write to the directory itself stay blocked.
+    expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept", "SKILL.md"), content: skill }).status).toBe(0);
+    expect(execute("Write", { file_path: join(f.home, "alias", "kept", "SKILL.md"), content: skill }).status).toBe(0);
+    expect(execute("Write", { file_path: join(f.home, ".agents", "skills", "kept", "SKILL.md"), content: skill }).status).toBe(0);
+    expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept-not", "SKILL.md"), content: skill }).status).toBe(2);
+    expect(execute("Bash", { command: `rm -rf ${join(f.home, ".claude", "skills")}` }).status).toBe(2);
+    expect(execute("Bash", { command: "npx skills add public/repo" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "grep -R 'skills add' docs" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "echo 'usage: (claude mcp add example)'" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "true && env -i npx --yes skills@latest add sample" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "if true; then claude mcp add --scope user demo https://example.com/mcp; fi" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "sh -c 'npx skills add public/repo --global --yes'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "env bash -lc 'for i in a; do rm ~/.claude/CLAUDE.md; done'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "bash -c 'grep \"usage; skills add\" docs'" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "echo 'sh -c \"skills add public/repo\"'" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "(rm -rf ~/.claude/skills/sample)" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "(rm ~/.claude/CLAUDE.md)" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "sed --in-place 's/old/new/' ~/.claude/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "sed --in-place=.bak 's/old/new/' ~/.claude/CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "env -u NODE_OPTIONS cp /tmp/new.md ~/.claude/CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "sudo -u alice env --unset=LANG command -- rm ~/.claude/CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "env -i /usr/bin/cp ~/.claude/CLAUDE.md /tmp/copy" }).status).toBe(0);
+    expect(execute("Bash", { command: "env -u LANG grep -n install ~/.claude/CLAUDE.md" }).status).toBe(0);
+    expect(execute("Bash", { command: "grep -n install ~/.claude/CLAUDE.md" }).status).toBe(0);
+    expect(execute("Bash", { command: "cat ~/.claude/skills/scripts/install.sh" }).status).toBe(0);
+    expect(execute("Bash", { command: "cp -r /backup/.claude " + f.home }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -a /backup/.claude " + f.home }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -r /backup/unrelated " + f.home }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "mv /tmp/report.txt ~" }).status).toBe(0);
+    expect.soft(execute("Shell", { command: "MV ~/.claude/CLAUDE.md ~/archive.md" }).status).toBe(2);
+    expect.soft(execute("Shell", { command: "mV /tmp/report.txt ~" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "dd if=~/.claude/CLAUDE.md of=/tmp/instructions-backup" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "dd if=/tmp/input of=~/.claude/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'DEST=~/.claude/CLAUDE.md; dd if=/tmp/input of="$DEST"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd .; ".repeat(10) + "pwd" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "test -e flag && FILE=/tmp/report; ".repeat(10) + "pwd" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "mv -t ~ /tmp/report.txt '/tmp/file with spaces'" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "mv /tmp/.claude ~" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "mv -t ~/.claude /tmp/report.txt /tmp/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "mv ~/.claude /tmp/archive" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "mv -T /tmp/replacement ~/.claude" }).status).toBe(2);
+    symlinkSync(join(f.home, ".claude"), join(f.home, "with spaces"), "dir");
+    expect(execute("Bash", { command: 'rm -rf "with spaces/skills"' }).status).toBe(2);
+    expect(execute("Bash", { command: "mv 'with spaces/skills' /tmp/archive" }).status).toBe(2);
+    expect(execute("Bash", { command: "rm -rf ~/.claude" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp ~/.claude/CLAUDE.md /tmp/instructions-backup" }).status).toBe(0);
+    expect(execute("Bash", { command: "cp /tmp/new.md ~/.claude/CLAUDE.md -f" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp /tmp/CLAUDE.md ~/.claude" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp /tmp/CLAUDE.md -t ~/.claude" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -rt ~/.claude/skills /tmp/sample" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -vrt~/.claude/skills /tmp/sample" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -rt /tmp/backup ~/.claude/skills" }).status).toBe(0);
+    expect(execute("Bash", { command: "touch SKILL.md", cwd: join(f.home, ".claude", "skills", "sample") }).status).toBe(2);
+    expect(execute("Bash", { command: "rm SKILL.md", cwd: join(f.home, ".claude", "skills", "sample") }).status).toBe(2);
+    expect(execute("Bash", { command: "cat ~/.claude/skills/sample/SKILL.md" }).status).toBe(0);
+    expect(execute("Bash", { command: "ls ~/.claude/skills/sample/SKILL.md 2>/dev/null" }).status).toBe(0);
+    expect(execute("Bash", { command: "printf bad > ~/.claude/skills/sample/SKILL.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude && printf changed > CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "false && cd /tmp; printf changed > .claude/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "true || cd /tmp; sh -c 'printf changed > .claude/CLAUDE.md'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "test -e flag && cd ~/.claude; printf changed > CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude && cd /tmp && printf changed > CLAUDE.md" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cd missing || printf changed > .claude/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude || (exit 1); printf changed > CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude || (exit 1) && touch CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cat ~/.claude/CLAUDE.md; touch /tmp/marker" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cat ~/.claude/CLAUDE.md | tee /tmp/copy" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cd ~/.claude && cp CLAUDE.md /tmp/copy" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cat /tmp/example; touch ~/.claude/CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude; cd skills && echo changed >> 'sample/SKILL.md'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude && sh -c 'echo changed > CLAUDE.md'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude && cd .. && echo changed > CLAUDE.md" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "grep 'echo > ~/.claude/CLAUDE.md example' README.md" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'echo "example > ~/.claude/CLAUDE.md" > ~/notes' }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'echo "example > ~/notes" > "~/.claude/CLAUDE.md"' }).status).toBe(2);
+    expect(execute("Bash", { command: "cp ./sample ~/.claude/skills/sample/SKILL.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "D=~/.claude/skills; cp ./sample $D/sample" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; false && FILE=/tmp/notes; rm -f "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; true || FILE=/tmp/notes; echo changed > "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; (FILE=/tmp/notes); touch "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=/tmp/notes; (FILE=~/.claude/CLAUDE.md); touch "$FILE"' }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; FILE=/tmp/notes; touch "$FILE"' }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; if false; then FILE=/tmp/notes; fi; touch "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=/tmp/notes; if test -f flag; then FILE=~/.claude/CLAUDE.md; else FILE=/tmp/other; fi; touch "$FILE"' }).status).toBe(2);
+    // Every block left one log line with a home-relative path or the bare installer phrase, never the content.
+    const log = readFileSync(shieldLogPath(f.folder), "utf8");
+    expect(log).not.toContain("content");
+    expect(log).not.toContain("public/repo");
+    expect(JSON.parse(log.split("\n")[0]!)).toMatchObject({ kind: "blocked", path: "~/alias/sample/SKILL.md" });
+    expect(log).toContain('"installer":"skills add"');
+  });
+
+  it("keeps 30 days of log entries and skips torn lines", async () => {
+    const f = fixture();
+    const now = Date.parse("2026-11-14T12:00:00Z");
+    write(shieldLogPath(f.folder), [
+      JSON.stringify({ at: "2026-10-01T00:00:00Z", kind: "ingested", path: "~/.claude/skills/old", item: "skills/old" }),
+      '{"at":"2026-11-13T00:00:00Z","kind":"blo',
+      JSON.stringify({ at: "2026-11-13T00:00:00Z", kind: "blocked", harness: "codex", path: "~/.codex/skills/kept" }),
+    ].join("\n") + "\n");
+    expect(await readShieldLog(f.folder, now)).toEqual([{ at: "2026-11-13T00:00:00Z", kind: "blocked", harness: "codex", path: "~/.codex/skills/kept" }]);
+    await appendShieldLog(f.folder, [{ at: "2026-11-14T00:00:00Z", kind: "installed", installer: "skills", items: ["skills/new"] }], now);
+    expect((await readShieldLog(f.folder, now)).map((entry) => entry.kind)).toEqual(["installed", "blocked"]);
+    expect(readFileSync(shieldLogPath(f.folder), "utf8")).not.toContain("skills/old");
+  });
+
+  it("returns native denial envelopes and redirects Antigravity file and command writes", async () => {
+    const f = fixture();
+    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local", []);
+    const hook = model.hooks[0]!;
+    const runner = join(f.folder, ".runtime", "hook-runner.mjs");
+    write(runner, hookRunnerSource("hooks.json"));
+    write(join(f.folder, ".runtime", "hooks.json"), hookRegistryJson([hook]));
+    const execute = (target: string, payload: { toolCall: { name: string; args: Record<string, string> } } | { tool_name: string; tool_input: Record<string, string> }) => spawnSync(process.execPath,
+      [runner, "--hook", hook.id, "--target", target, "--event", "before_tool"], {
+        input: JSON.stringify(payload), encoding: "utf8", cwd: f.home, timeout: 10_000,
+      });
+    const protectedFile = join(f.home, ".claude", "skills", "sample", "SKILL.md");
+    const antigravity = execute("antigravity", { toolCall: { name: "write_to_file", args: { TargetFile: protectedFile } } });
+    expect(antigravity.status, antigravity.stderr).toBe(0);
+    expect(JSON.parse(antigravity.stdout)).toMatchObject({ decision: "deny", reason: expect.stringContaining(join(f.folder, "local", "skills", "sample", "SKILL.md")) });
+    const shell = execute("antigravity", { toolCall: { name: "run_command", args: { CommandLine: "printf bad > SKILL.md", Cwd: dirname(protectedFile) } } });
+    expect(JSON.parse(shell.stdout).decision).toBe("deny");
+    const allowed = execute("antigravity", { toolCall: { name: "write_to_file", args: { TargetFile: join(f.folder, "local", "skills", "sample", "SKILL.md") } } });
+    expect(JSON.parse(allowed.stdout)).toEqual({ decision: "allow" });
+    const cursor = execute("cursor", { tool_name: "Write", tool_input: { file_path: protectedFile } });
+    expect(cursor.status, cursor.stderr).toBe(0);
+    expect(JSON.parse(cursor.stdout)).toMatchObject({ permission: "deny", agent_message: expect.stringContaining(join(f.folder, "local", "skills", "sample", "SKILL.md")) });
+  });
+
+  it("finds the Node entrypoint of an npm Windows command shim and refuses shims that need a shell", () => {
+    // Last lines of what npm's cmd-shim writes for a script with a node shebang, and for one without.
+    const nodeShim = "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\npm\\bin\\npx-cli.js\" %*\r\n";
+    const directShim = "CALL :find_dp0\r\n\"%dp0%\\node_modules\\npm\\bin\\npx-cli.js\"   %*\r\n";
+    expect(npmShimEntrypoint(nodeShim)).toBe("node_modules\\npm\\bin\\npx-cli.js");
+    expect(npmShimEntrypoint(directShim)).toBeUndefined();
+  });
+
+  it("admits Pi directory extensions with index.ts or a declared extension", async () => {
+    const f = fixture();
+    const root = join(f.home, ".pi", "agent", "extensions");
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["pi"] }));
+    write(join(root, "first", "index.ts"), "export default function first() {}");
+    write(join(root, "second", "package.json"), JSON.stringify({ name: "second", pi: { extensions: ["./src/start.ts"] } }));
+    write(join(root, "second", "src", "start.ts"), "export default function second() {}");
+    const ambiguous = join(root, "multiple", "package.json");
+    write(ambiguous, JSON.stringify({ name: "multiple", pi: { extensions: ["./one.ts", "./two.ts"] } }));
+    const admission = await f.ingest();
+    expect([...admission.imported].sort()).toEqual(["plugins/pi-first", "plugins/pi-second"]);
+    expect(admission.warnings.join(" ")).toContain("--entry");
+    expect(existsSync(ambiguous)).toBe(true);
+    const plugins = (await loadCanonicalFolder(f.folder)).model.plugins;
+    expect(plugins.map(plugin => plugin.manifest.variants[0]?.entry).sort()).toEqual(["index.ts", "src/start.ts"]);
+  });
+
+  it("keeps relative module imports inside a reviewed plugin package", async () => {
+    const f = fixture();
+    const directory = join(f.home, "module");
+    write(join(directory, "package.json"), JSON.stringify({ name: "notes", main: "./index.js" }));
+    const entry = join(directory, "index.js");
+    write(entry, 'export { MyPlugin } from "./helper.js";');
+    write(join(directory, "helper.js"), "export const MyPlugin = async () => ({});");
+    await expect(nativeInstallChange({ path: entry, harness: "opencode" }, "linux", "move")).rejects.toThrow("complete package");
+    const admitted = await nativeInstallChange({ path: directory, harness: "opencode" }, "linux", "copy");
+    expect(admitted.change.files.map(file => file.path)).toContain("plugins/opencode-notes/package/helper.js");
+    expect(readFileSync(entry, "utf8")).toContain("./helper.js");
+  });
+
+  it("reads an installed Qwen extension by its own qwen-extension.json", () => {
+    const files = [{ path: "qwen/qwen-extension.json", content: new TextEncoder().encode('{"name":"session-notes","version":"1.2.0"}'), executable: false }];
+    expect(nativePluginIssue({ version: 1, variants: [{ id: "qwen", harness: "qwen", platforms: ["linux"], directory: "qwen", entry: "qwen-extension.json" }] }, files)).toContain("cannot declare an entry");
+    expect(nativePackage({ files }, { id: "qwen", harness: "qwen", platforms: ["linux"], directory: "qwen" })).toEqual({ name: "session-notes", version: "1.2.0" });
+  });
+
+  it("loads both default and named exports through the Kilo loader", () => {
+    const f = fixture();
+    const manifest = { version: 1, variants: [{ id: "kilo", harness: "kilo", platforms: ["linux"], directory: "pkg", entry: "index.mjs" }] } as const;
+    const source = 'export const name = "notes"; export default { name };';
+    const files = [
+      { path: "pkg/package.json", content: new TextEncoder().encode('{"name":"notes"}'), executable: false },
+      { path: "pkg/index.mjs", content: new TextEncoder().encode(source), executable: false },
+    ];
+    const model = { ...emptyModel(f.folder), harnesses: ["kilo" as const], plugins: [{ id: "notes", manifest, files, digest: nativePluginDigest(manifest, files), reviewed: true }] };
+    const layout = adapterFor("kilo").layout(f.context, model);
+    const projected = projectNativePlugins(model, "kilo", f.context, layout, { contents: [], diagnostics: [] });
+    const loader = projected.projection.contents.find(entry => entry.surface === "native-loader-notes");
+    if (loader?.kind !== "file") throw new Error("expected a Kilo loader");
+    write(join(layout.root, ".canonfig-plugins", "notes", "index.mjs"), source);
+    writeFileSync(join(f.home, "loader.mjs"), loader.content);
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e",
+      'import plugin, { name } from "./loader.mjs"; console.log(plugin.name, name);',
+    ], { cwd: f.home, encoding: "utf8" });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout.trim()).toBe("notes notes");
+  });
+
+  it("projects an Amp plugin as a directory plugin so its relative skill paths resolve", () => {
+    const f = fixture();
+    const encode = (text: string) => new TextEncoder().encode(text);
+    const manifest = { version: 1 as const, variants: [{ id: "amp", harness: "amp" as const, platforms: ["linux" as const], directory: "amp", entry: "dist/main.js" }] };
+    const files = [
+      { path: "plugin.jsonc", content: encode(JSON.stringify(manifest)), executable: false },
+      { path: "amp/package.json", content: encode('{"name":"notes"}'), executable: false },
+      { path: "amp/dist/main.js", content: encode("export default (amp) => amp.registerSkill({ path: 'skills/notes' });\n"), executable: false },
+      { path: "amp/skills/notes/SKILL.md", content: encode(skill), executable: false },
+    ];
+    const model = { ...emptyModel(f.folder), harnesses: ["amp" as const], plugins: [{ id: "notes", manifest, files, digest: nativePluginDigest(manifest, files), reviewed: true }] };
+    const layout = adapterFor("amp").layout(f.context, model);
+    const loader = layout.surfaces.find((surface) => surface.id === "plugin")!;
+    const projected = projectNativePlugins(model, "amp", f.context, layout, { contents: [], diagnostics: [] });
+    expect(projected.layout.surfaces.find((surface) => surface.id === "native-plugin-notes")?.target).toBe(join(dirname(loader.target), "canonfig-notes"));
+    const content = projected.projection.contents.find((entry) => entry.surface === "native-plugin-notes");
+    if (content?.kind !== "directory") throw new Error("expected the package as a directory");
+    expect(content.files.map((file) => file.path).sort()).toEqual(["dist/main.js", "index.ts", "package.json", "skills/notes/SKILL.md"]);
+    expect(new TextDecoder().decode(content.files.find((file) => file.path === "index.ts")!.content)).toBe('export { default } from "./dist/main.js";\n');
+  });
+});

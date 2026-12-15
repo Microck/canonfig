@@ -24,7 +24,7 @@ async function fixture() {
   let pollingFailed = false;
   const backend: WorkspaceBackend = {
     session: async () => session,
-    status: async () => ({ machineRole: { role: "follower" }, lifecycle: {}, tunnel: null }),
+    status: async () => ({ shield: { enabled: false, hard: false, scope: "local", destination: "/fixture/local", projected: [], excludedPlugins: [], note: "" }, machineRole: { role: "follower" }, lifecycle: {}, tunnel: null }),
     operation: async (id) => {
       if (pollingFailed) throw new GuiRequestError({ category: "internal", exitCode: 1, message: "Lost observation" });
       pollingFailed = true;

@@ -651,7 +651,9 @@ export const synchronizationReviewDigest = (
   plan: PlannedSynchronization,
   backup: boolean,
   agent?: Pick<SynchronizationAgentConfiguration, "policy" | "harness">,
+  shieldDigest?: string,
 ) => sha256Hex(canonicalJson(asJson({
+  shieldDigest,
   plan: plan.digest,
   backup,
   agent: plan.agentTasks.length === 0 || agent === undefined ? null : { policy: agent.policy, harness: agent.harness ?? null },

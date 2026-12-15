@@ -89,6 +89,7 @@ const recordingCommands = (
     exportArchive: (input) => invoke("export", input),
     importArchive: (input) => invoke("import", input),
     harnesses: (input) => invoke("harnesses", input),
+    shield: (input) => invoke("shield", input),
     localPreservation: (input) => invoke("local.preservation", input),
     status: (input) => invoke("status", input),
     setAgentPolicy: (input) => invoke("agent.policy.set", input),
@@ -142,6 +143,13 @@ const execute = async (
 };
 
 describe("typed CLI command boundary", () => {
+  it("preserves child flags after the Shield separator", () => {
+    const argv = ["agent", "--help", "--version", "--json", "--no-input"];
+    expect(evaluateCli(["shield", "run", "--", ...argv])).toMatchObject({
+      _tag: "Command", format: "human", command: { _tag: "Shield", input: { action: "run", argv } },
+    });
+  });
+
   it.each([
     [["source", "init"], "source.init"],
     [["source", "scan"], "source.scan"],

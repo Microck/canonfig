@@ -140,7 +140,7 @@ async function click(label: string) {
 const profile = { items: [], config: { profile: { id: "review", name: "Review" }, groups: { work: [] } }, reservedPaths: [], caseSensitive: true, supportedSurfaces: {} };
 const follower = { id: "review-follower", name: "Review laptop", groups: ["work", "secrets"], enrolledAt: "2026-11-06T00:00:00Z", revoked: false, pending: false, credentialPresent: true, credentialLifecycle: { _tag: "Active" } };
 const sourceResponses = () => ({
-  "/api/status": { machineRole: { role: "source" }, lifecycle: {}, tunnel: null },
+  "/api/status": { machineRole: { role: "source" }, lifecycle: {}, tunnel: null, shield: { enabled: false, hard: false, scope: "canonical", destination: "/tmp/review-fixture", projected: [], excludedPlugins: [], note: "" } },
   "/api/profile/items": profile,
   "/api/revisions": { revisions: [] },
   "/api/skills": { version: 1, skills: [] },
@@ -403,7 +403,7 @@ for (const category of ["mcp", "settings"]) {
   it(`local ${category} reload resets its draft and saves against the refreshed local.jsonc digest`, async () => {
     const snapshot = (digest: string, command: string) => ({ items: [{ path: "local.jsonc", digest, files: [] }], config: { [category]: { example: { command } } }, settingsFiles: {}, canonicalConfig: {} });
     const responses: Record<string, unknown> = {
-      "/api/status": { machineRole: { role: "follower" }, lifecycle: {}, tunnel: null },
+      "/api/status": { machineRole: { role: "follower" }, lifecycle: {}, tunnel: null, shield: { enabled: false, hard: false, scope: "local", destination: "/tmp/review-fixture/local", projected: [], excludedPlugins: [], note: "" } },
       "/api/harnesses": { folder: "/tmp/review-fixture", configured: true, listed: [], excluded: [], detected: [], notInstalled: [], snapshots: 0, harnesses: [] },
       "/api/local/items": snapshot("original-digest", "original"),
       "/api/local/preferences": snapshot("saved-digest", "saved"),
@@ -746,7 +746,7 @@ it("a secret submission freezes its draft and cannot close as if it cancelled th
 
 it("a failed harness save retains the committed policy as an explicit partial success", async () => {
   const responses: Record<string, unknown> = {
-    "/api/status": { machineRole: { role: "follower" }, lifecycle: {}, tunnel: null },
+    "/api/status": { shield: { enabled: false, hard: false, scope: "canonical", destination: "/tmp/review-fixture", projected: [], excludedPlugins: [], note: "" }, machineRole: { role: "follower" }, lifecycle: {}, tunnel: null },
     "/api/agent/policy": "agent-apply",
     "/api/agent/harness": { configured: false },
   };
