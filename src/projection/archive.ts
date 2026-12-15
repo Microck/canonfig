@@ -20,7 +20,7 @@ import { containsLiteralCredential } from "../secrets/credential-policy.ts";
 import { packageVersion } from "../runtime/build-identity.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
 import type { ArchiveEvent } from "../state/state-repository.types.ts";
-import { configKeysDigest, getConfigPath, parseConfigDocument, renderConfigDocument } from "../synchronization/config-codec.ts";
+import { configKeysDigest, getConfigPath, managedConfig, parseConfigDocument, renderConfigDocument } from "../synchronization/config-codec.ts";
 import { relativePathAncestors } from "../synchronization/resource-plans.ts";
 import {
   AUTHORING_ENTRIES,
@@ -711,7 +711,7 @@ const surfaceFiles = (record: AppliedResourceRecord, target: MachinePath, home: 
         if (bytes === undefined) return leftOut("is missing");
         let document;
         try {
-          document = parseConfigDocument(format, new TextDecoder().decode(bytes));
+          document = managedConfig(record.resource, parseConfigDocument(format, new TextDecoder().decode(bytes)), record);
         } catch {
           return leftOut(`cannot be parsed as ${format}`);
         }

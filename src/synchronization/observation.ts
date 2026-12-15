@@ -9,7 +9,7 @@ import { MachineState } from "../machine/machine-state.service.ts";
 import type { MachineFilesystemError } from "../machine/machine-state.errors.ts";
 import type { MachineDirectoryEntry } from "../machine/machine-state.types.ts";
 import { sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
-import { configFailureDetail, configKeysDigest, parseConfigDocument, renderConfigDocument } from "./config-codec.ts";
+import { configFailureDetail, configKeysDigest, managedConfig, parseConfigDocument, renderConfigDocument } from "./config-codec.ts";
 import { defaultSynchronizationExecutionLimits } from "./executor.ts";
 import { toolInstallMethods } from "./tool-installer.ts";
 import { installedToolVersion } from "./installed-tool-version.ts";
@@ -155,7 +155,7 @@ const observeConfig = (
     // defect and aborted the whole synchronization with a raw stack trace.
     return yield* Effect.try({
       try: (): ObservedResourceState => {
-        const current = parseConfigDocument(desired.format, decoder.decode(bytes));
+        const current = managedConfig(decoded.resource.id, parseConfigDocument(desired.format, decoder.decode(bytes)), applied);
         // The owned values go through the exact rendering the desired digest
         // used, key ordering included, so an unchanged file observes equal.
         const appliedKeysDigest = applied?.ownership !== "ConfigKeys" || applied.configFormat !== desired.format

@@ -9,7 +9,7 @@ import { TaggedError } from "../domain/tagged-error.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { FileContent, MachinePath } from "../machine/machine-state.types.ts";
 import { sha256Hex } from "../profile/profile-codec.ts";
-import { getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
+import { getConfigPath, managedConfig, parseConfigDocument } from "../synchronization/config-codec.ts";
 import type { ConfigJson } from "../synchronization/config-value.ts";
 import type { ConfigFormat } from "./harness.ts";
 
@@ -51,6 +51,7 @@ export interface TakeoverUnit {
   readonly target: string;
   readonly format?: ConfigFormat | undefined;
   readonly key?: string | undefined;
+  readonly keepNativeServer?: boolean;
 }
 
 const DirectoryEntry = Schema.Union([
@@ -413,7 +414,7 @@ export const writeTakeoverSnapshot = (
               try: () => parseConfigDocument(format, new TextDecoder().decode(bytes)),
               catch: (error) => fail(unit.target, `cannot read the owned keys: ${String(error)}`),
             });
-            value = getConfigPath(document, key);
+            value = getConfigPath(unit.keepNativeServer ? managedConfig("harness:codex:config", document) : document, key);
           } else if (object !== "absent") {
             return yield* fail(unit.target, `is a ${object}, not a regular file`);
           }

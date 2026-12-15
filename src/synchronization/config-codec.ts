@@ -14,12 +14,14 @@ import {
 import { Schema } from "effect";
 
 import type { ResourceSpecInput } from "../domain/profile.ts";
+import type { AppliedResourceRecord } from "../domain/synchronization.ts";
 import { configPathSegments } from "../domain/config-path.ts";
 import { sha256BytesHex } from "../profile/profile-codec.ts";
 import { parseJsoncObject, removeJsoncValue, setJsoncValue } from "./config-jsonc.ts";
 import { readTomlDocument, rejectNull, removeTomlValue, setTomlValue } from "./config-toml.ts";
 import {
   type ConfigJson,
+  type ConfigObject,
   ConfigRepresentationError,
   configValueAt,
   configValuesEqual,
@@ -181,7 +183,7 @@ export const renderConfigDocument = (spec: {
  */
 export const configKeysDigest = (
   format: ConfigFormat,
-  document: ConfigDocument,
+  document: ConfigObject,
   keys: ReadonlyArray<string>,
 ): string | undefined => {
   const present = keys.flatMap((key) => {
@@ -218,7 +220,7 @@ export const setConfigPath = (
 };
 
 export const getConfigPath = (
-  document: ConfigDocument,
+  document: ConfigObject,
   path: string,
 ): ConfigJson | undefined => configValueAt(document, configPathSegments(path));
 
@@ -254,6 +256,34 @@ export interface ConfigTextEdit {
   readonly removes?: ReadonlyArray<string> | undefined;
   readonly sets: ReadonlyArray<{ readonly path: string; readonly value: ConfigJson }>;
 }
+
+// Keep the table as one ownership and snapshot key. Codex can change its app
+// server independently unless the applied profile explicitly managed it.
+export interface ConfigOwnership {
+  readonly resource: string;
+  readonly applied?: AppliedResourceRecord | undefined;
+}
+
+const keepsNativeServer = (resource: string | undefined, applied?: AppliedResourceRecord) =>
+  resource === "harness:codex:config" && !(applied?.ownership === "ConfigKeys" && applied.mcpNames?.includes("node_repl"));
+
+export const managedConfig = (resource: string | undefined, document: ConfigObject, applied?: AppliedResourceRecord): ConfigObject => {
+  if (!keepsNativeServer(resource, applied) || !isConfigObject(document.mcp_servers)
+    || !Object.hasOwn(document.mcp_servers, "node_repl")) return document;
+  const { node_repl: _native, ...servers } = document.mcp_servers;
+  const managed = { ...document };
+  if (Object.keys(servers).length) managed.mcp_servers = servers;
+  else delete managed.mcp_servers;
+  return managed;
+};
+
+const keepNativeServer = (native: ConfigJson, edit: ConfigTextEdit): ConfigTextEdit => {
+  const key = "mcp_servers";
+  const sets = edit.sets.map(entry => entry.path === key && isConfigObject(entry.value)
+    ? { path: key, value: { node_repl: native, ...entry.value } } : entry);
+  if (!edit.removes?.includes(key)) return { ...edit, sets };
+  return { removes: edit.removes.filter(path => path !== key), sets: [...sets, { path: key, value: { node_repl: native } }] };
+};
 
 const yamlOutputOptions = (text: string): ToStringOptions => ({
   lineWidth: 0,
@@ -362,8 +392,13 @@ export const editConfigText = (
   format: ConfigFormat,
   text: string | undefined,
   edit: ConfigTextEdit,
+  ownership?: ConfigOwnership,
 ): string => {
   const current = text === undefined ? {} : parseConfigDocument(format, text);
+  if (ownership && keepsNativeServer(ownership.resource, ownership.applied)) {
+    const native = getConfigPath(current, "mcp_servers.node_repl");
+    if (native !== undefined) edit = keepNativeServer(native, edit);
+  }
   const expected: ConfigDocument = structuredClone(current);
   const removes = edit.removes ?? [];
   for (const path of removes) removeConfigPath(expected, path);
