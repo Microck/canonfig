@@ -55,7 +55,7 @@ const tool = input.toolName;
 let args = input.toolInput;
 const textInput = typeof args === "string" ? args : "";
 if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = { command: args }; } }
-const cwd = args?.cwd ?? args?.workdir ?? args?.working_directory ?? args?.Cwd ?? raw.cwd ?? input.cwd;
+let cwd = args?.cwd ?? args?.workdir ?? args?.working_directory ?? args?.Cwd ?? raw.cwd ?? input.cwd;
 const expand = (value) => value.replace(/^~(?=[/\\\\]|$)/, home).replace(/\\$\\{?HOME\\}?|%USERPROFILE%/g, home);
 const resolve = (value) => path.resolve(cwd, expand(value));
 const physical = (value) => {
@@ -97,13 +97,14 @@ if (writeTool) {
   for (const entry of String(patch).matchAll(/^MV (?:"([^"]+)"|(.+))$/gm)) blocked ??= match(entry[1] ?? entry[2]);
 }
 if (shellTool) {
-  const scripts = [expand(String(args?.command ?? args?.CommandLine ?? args?.cmd ?? raw.command ?? ""))];
-  for (const command of scripts) {
+  const scripts = [{ command: expand(String(args?.command ?? args?.CommandLine ?? args?.cmd ?? raw.command ?? "")), directory: cwd }];
+  for (const { command, directory } of scripts) {
+    cwd = directory;
     // Canonfig's installer and sync commands are the explicit write boundary.
     const canonfig = /^\\s*canonfig\\s+(?:shield\\s+(?:install|ingest|review|add-plugin)|sync\\s+--apply)(?:\\s|$)/.test(command) && !/[;|&\\n<>\`]|\\$\\(/.test(command);
     if (canonfig) continue;
     // Paths alone are not writes: agents must still be able to read projected instructions.
-    const wordsOf = (text) => text.match(/(?:"[^"]*"|'[^']*'|[^\\s"';|&<>]+)+/g)?.map(word => word.replace(/"([^"]*)"|'([^']*)'/g, (_, double, single) => double ?? single)) ?? [];
+    const unquote = word => word.replace(/"([^"]*)"|'([^']*)'/g, (_, double, single) => double ?? single);
     // Find the executable behind assignments and common wrappers before classifying its arguments.
     const executable = (words) => {
       let i = 0;
@@ -121,15 +122,38 @@ if (shellTool) {
       }
       return { name: "", args: [] };
     };
-    // Split at shell operators, keeping quoted arguments together even when they mention other commands.
-    const parts = (command.match(/(?:"[^"]*"|'[^']*'|[^"';|&()\\n])+/g) ?? []).map(wordsOf).filter(words => words.length);
-    const commands = parts.map(executable);
+    // Keep quotes until operators have been classified. A redirect belongs to the directory
+    // of its command, before any subsequent cd or return from a subshell.
+    const tokens = command.match(/(?:"[^"]*"|'[^']*'|[^\\s"';|&()<>]+)+|>>?|[;|&()\\n]/g) ?? [];
+    const commands = [];
+    const parents = [];
+    let words = [];
+    for (let i = 0; i <= tokens.length; i++) {
+      const token = tokens[i];
+      if (token === ">" || token === ">>") {
+        if (tokens[i + 1] && tokens[i + 1] !== "&") blocked ??= match(unquote(tokens[i + 1]));
+        i++;
+        continue;
+      }
+      if (token && !/^[;|&()\\n]$/.test(token)) {
+        words.push(unquote(token));
+        continue;
+      }
+      if (words.length) {
+        const { name, args } = executable(words);
+        commands.push({ name, args, words, directory: cwd });
+        if (name === "cd") cwd = resolve(args.find(arg => !arg.startsWith("-")) ?? home);
+        words = [];
+      }
+      if (token === "(") parents.push(cwd);
+      if (token === ")" && parents.length) cwd = parents.pop();
+    }
     const mutates = commands.some(({ name, args }) =>
       /^(?:mkdir|touch|cp|mv|rm|install|tee|dd|ln|chmod|chown|truncate|Set-Content|Add-Content|Remove-Item|New-Item)$/i.test(name)
       || (name === "sed" && args.some(arg => arg.startsWith("-i") || /^--in-place(?:=|$)/.test(arg)))
       || (/^(?:node|python[0-9.]*|perl|ruby)$/i.test(name) && args.some(arg => /^-[ec]/.test(arg)))
       || /^(?:writeFile|write_text|write_bytes|appendFile)$/.test(name));
-    const copy = commands.length === 1 && commands[0].name === "cp" && !/[<>]/.test(command);
+    const copy = commands.length === 1 && commands[0].name === "cp";
     if (copy) {
       const operands = [];
       let directory, literal = false, exact = false, recursive = false;
@@ -166,21 +190,22 @@ if (shellTool) {
       }
     } else if (mutates) {
       const destructive = /\\b(?:rm|mv|Remove-Item)\\b/i.test(command);
-      const words = parts.flat();
-      for (const [index, token] of words.entries()) {
-        if (!token || (index === 0 && !token.includes("=")) || (token.startsWith("-") && !token.includes("="))) continue;
-        blocked ??= match(token.replace(/^(?:--?)?[A-Za-z_][A-Za-z0-9_-]*=/, ""), destructive);
+      for (const part of commands) {
+        cwd = part.directory;
+        for (const [index, token] of part.words.entries()) {
+          if (!token || (index === 0 && !token.includes("=")) || (token.startsWith("-") && !token.includes("="))) continue;
+          blocked ??= match(token.replace(/^(?:--?)?[A-Za-z_][A-Za-z0-9_-]*=/, ""), destructive);
+        }
       }
     }
-    for (const redirect of command.matchAll(/>{1,2}\\s*(?:"([^"]+)"|'([^']+)'|([^\\s;&|<>]+))/g)) blocked ??= match(redirect[1] ?? redirect[2] ?? redirect[3]);
-    for (const { name, args } of commands) {
+    for (const { name, args, directory } of commands) {
       const program = name.replace(/\\.(cmd|exe)$/i, "");
       // Only a shell's command argument is executable text. Leave ordinary quoted examples alone.
       if (/^(?:sh|bash|dash|zsh|ksh)$/.test(program)) {
         for (const [index, option] of args.entries()) {
           if (!option.startsWith("-") || option === "--") break;
           if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(option)) {
-            if (args[index + 1]) scripts.push(args[index + 1]);
+            if (args[index + 1]) scripts.push({ command: args[index + 1], directory });
             break;
           }
         }

@@ -495,6 +495,13 @@ describe("Shield admission and projection", () => {
     expect(execute("Bash", { command: "cat ~/.claude/skills/sample/SKILL.md" }).status).toBe(0);
     expect(execute("Bash", { command: "ls ~/.claude/skills/sample/SKILL.md 2>/dev/null" }).status).toBe(0);
     expect(execute("Bash", { command: "printf bad > ~/.claude/skills/sample/SKILL.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude && printf changed > CLAUDE.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude; cd skills && echo changed >> 'sample/SKILL.md'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude && sh -c 'echo changed > CLAUDE.md'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.claude && cd .. && echo changed > CLAUDE.md" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "grep 'echo > ~/.claude/CLAUDE.md example' README.md" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'echo "example > ~/.claude/CLAUDE.md" > ~/notes' }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'echo "example > ~/notes" > "~/.claude/CLAUDE.md"' }).status).toBe(2);
     expect(execute("Bash", { command: "cp ./sample ~/.claude/skills/sample/SKILL.md" }).status).toBe(2);
     expect(execute("Bash", { command: "D=~/.claude/skills; cp ./sample $D/sample" }).status).toBe(2);
     // Every block left one log line with a home-relative path or the bare installer phrase, never the content.
