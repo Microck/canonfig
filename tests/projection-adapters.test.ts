@@ -165,7 +165,7 @@ const overridden = posixContext({
   QWEN_HOME: `${HOME}/alt/qwen`,
 });
 
-const SHARED_SKILLS: ReadonlyArray<TargetId> = ["codex", "amp", "cursor", "devin", "grok-build", "kimi", "kilo", "qwen"];
+const SHARED_SKILLS: ReadonlyArray<TargetId> = ["codex", "amp", "cursor", "devin", "grok-build", "kimi", "kilo", "qwen", "zcode"];
 const SURFACE_ID = /^[A-Za-z0-9._-]+$/u;
 
 interface AdapterRun {
@@ -307,6 +307,7 @@ describe("adapter invariants", () => {
         "opencode": "~/alt/xdg/opencode",
         "pi": "~/alt/pi",
         "qwen": "~/alt/qwen",
+        "zcode": "~/.zcode",
       }
     `);
     const target = (harness: TargetId, id: string) =>
@@ -1977,6 +1978,99 @@ describe("adapter goldens", () => {
                 "type": "command",
                 "command": "node \\"/home/user/.canonfig/.runtime/hook-runner.mjs\\" --hook greet --target qwen --event session_start",
                 "timeout": 2000
+              }
+            ]
+          }
+        ]
+      }
+    "
+  `));
+  it("zcode", () => expect(golden("zcode")).toMatchInlineSnapshot(`
+    "
+    root ~/.zcode (shared skills)
+    file instructions ~/.zcode/AGENTS.md
+    directory agents ~/.zcode/agents
+    directory commands ~/.zcode/commands
+    config config ~/.zcode/cli/config.json json [mcp.servers, hooks.enabled, hooks.events] settings reserved []
+    never ~/.zcode/v2, ~/.zcode/logs, ~/.zcode/runtime, ~/.zcode/server, ~/.zcode/sessions, ~/.zcode/credentials, ~/.zcode/cli/db, ~/.zcode/cli/plugins, ~/.zcode/cli/browser-state.json
+    == file instructions
+      # Instructions
+
+      Run the tests before you finish.
+
+      ## Canonfig rules
+
+      Read a rule file before doing work it covers:
+
+      - \`/home/user/.canonfig/rules/source.md\` (applies to \`src/**\`): Source rules
+      - \`/home/user/.canonfig/rules/style.md\` (always applies)
+    == directory agents
+      -- reviewer.md
+        ---
+        name: reviewer
+        description: Review changes
+        tools:
+          - Read
+          - Grep
+          - Glob
+        disallowedTools:
+          - Edit
+          - Write
+          - ApplyPatch
+        mcpServers:
+          - docs
+          - local
+        ---
+        Return severity-ranked findings.
+    == directory commands
+      -- release-check.md
+        ---
+        description: Check release readiness
+        argument-hint: "[scope]"
+        ---
+        Inspect the current release.
+    == config config
+      mcp.servers = {
+        "docs": {
+          "type": "http",
+          "url": "https://example.invalid/mcp",
+          "headers": {
+            "Authorization": "\${DOCS_MCP_TOKEN}"
+          }
+        },
+        "local": {
+          "type": "stdio",
+          "command": "node",
+          "args": [
+            "server.mjs"
+          ],
+          "env": {
+            "API_KEY": "\${API_KEY}"
+          }
+        }
+      }
+      hooks.enabled = true
+      hooks.events = {
+        "PreToolUse": [
+          {
+            "matcher": ".*",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "node \\"/home/user/.canonfig/.runtime/hook-runner.mjs\\" --hook guard-shell --target zcode --event before_tool",
+                "timeoutMs": 5000
+              }
+            ]
+          }
+        ],
+        "SessionStart": [
+          {
+            "matcher": ".*",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "node \\"/home/user/.canonfig/.runtime/hook-runner.mjs\\" --hook greet --target zcode --event session_start",
+                "timeoutMs": 2000
               }
             ]
           }

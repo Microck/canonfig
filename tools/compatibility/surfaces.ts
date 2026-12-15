@@ -34,6 +34,7 @@ const nativeSettings = new Map<string, Record<string, string | boolean>>([
   ["copilot-cli", { banner: "never" }],
   ["factory-droid", { model: "check-model" }],
   ["kimi", { default_model: "check-model" }],
+  ["zcode", { "ui.locale": "en-US" }],
 ]);
 
 export function sampleFiles(adapter: HarnessAdapter) {

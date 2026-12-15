@@ -23,10 +23,10 @@ const discovery = {
   "factory-droid": "@factory/cli", amp: "@sourcegraph/amp",
 };
 export const packages = { ...clients, ...discovery };
-export type NativeTarget = keyof typeof packages | "hermes";
+export type NativeTarget = keyof typeof packages | "hermes" | "zcode";
 export type LiveTarget = keyof typeof liveFeatures;
 export function isNativeTarget(id: string): id is NativeTarget {
-  return Object.hasOwn(packages, id) || id === "hermes";
+  return Object.hasOwn(packages, id) || id === "hermes" || id === "zcode";
 }
 export function isLiveTarget(id: string): id is LiveTarget {
   return Object.hasOwn(liveFeatures, id);
@@ -78,6 +78,16 @@ RUN apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
 RUN pip install --no-cache-dir -q pyyaml ruamel.yaml
 RUN mkdir -p /app && curl -fsSL --retry 3 https://codeload.github.com/NousResearch/hermes-agent/tar.gz/refs/tags/v${version} | tar -xz --strip-components=1 -C /app
 RUN useradd -m -d /home/node node
+WORKDIR /home/node
+USER node
+`);
+  }
+  if (id === "zcode") {
+    return dockerBuild(`FROM ${NODE_IMAGE}
+RUN apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /deps && npm install --prefix /deps --no-audit --no-fund zod tsx
+RUN mkdir -p /app && curl -fsSL --retry 3 https://codeload.github.com/zai-org/ZCode/tar.gz/refs/tags/v${version} | tar -xz --strip-components=1 -C /app
+RUN ln -s /deps/node_modules /app/node_modules && mkdir -p /deps/node_modules/@zcode/contracts /deps/node_modules/@zcode/shared && ln -s /app/apps/zcode-cli/packages/contracts/src /deps/node_modules/@zcode/contracts/src && ln -s /app/packages/shared/src /deps/node_modules/@zcode/shared/src && printf '%s' 'export * from "./src/time/local-date.ts"; export * from "./src/interfaces/context-source.port.ts"; export * from "./src/skills/index.ts";' > /deps/node_modules/@zcode/contracts/entry.ts && printf '%s' '{"name":"@zcode/contracts","type":"module","exports":{".":"./entry.ts"}}' > /deps/node_modules/@zcode/contracts/package.json && printf '%s' '{"name":"@zcode/shared","type":"module","exports":{".":"./src/skill-scan-policy.ts","./*":"./src/*.ts"}}' > /deps/node_modules/@zcode/shared/package.json
 WORKDIR /home/node
 USER node
 `);
@@ -176,7 +186,9 @@ function read(image: string, id: NativeTarget | LiveTarget, files: Files, extens
   const script = readFileSync(new URL("./reader.ts", import.meta.url), "utf8");
   const cmd = id === "oh-my-pi"
     ? 'printf "%s" "$1" > /tmp/reader.ts && bun /tmp/reader.ts "$2" "$3"'
-    : 'node --input-type=module-typescript -e "$1" -- probe "$2" "$3"';
+    : id === "zcode"
+      ? 'printf "%s" "$1" > /tmp/reader.mts && /deps/node_modules/.bin/tsx /tmp/reader.mts "$2" "$3"'
+      : 'node --input-type=module-typescript -e "$1" -- probe "$2" "$3"';
   const run = inspectFile(image, cmd, [script, id, extension], JSON.stringify(files));
   if (run.status !== 0) throw new Error("Native reader failed: " + run.stderr.slice(0, 400));
   return JSON.parse(run.stdout);
@@ -292,6 +304,20 @@ const controls = {
   },
   antigravity: {
     ".gemini/antigravity-cli/agents/check-agent.md": "---\nname: check-agent\ndescription: agent-discovered\n---\nRun check-agent.\n",
+  },
+  zcode: {
+    ".zcode/AGENTS.md": "Follow check-instructions.\nSee check-rule.\n",
+    ".zcode/agents/check-agent.md": "---\nname: check-agent\ndescription: agent-discovered\ntools: [Read, Grep]\n---\nRun check-agent.\n",
+    ".zcode/commands/check-command.md": "---\ndescription: check-command\n---\nUse command-triggered.\n",
+    ".agents/skills/check-skill/SKILL.md": "---\nname: check-skill\ndescription: Check skill discovery\n---\nRead.\n",
+    ".zcode/cli/config.json": JSON.stringify({
+      ui: { locale: "en-US", theme: "dark" },
+      mcp: { servers: { "check-server": { type: "stdio", command: "node", args: ["check-server.mjs"] } } },
+      hooks: {
+        enabled: true,
+        events: { PostToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: "touch /tmp/canonfig-hook-ran", timeoutMs: 5000 }] }] },
+      },
+    }),
   },
 } satisfies Record<NativeTarget | LiveTarget, Files>;
 

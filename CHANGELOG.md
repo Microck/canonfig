@@ -4,6 +4,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Target Harnesses
+
+- Added `zcode` as a Target Harness projecting `~/.zcode/AGENTS.md` (with linked rules), `~/.zcode/agents/`, `~/.zcode/commands/`, `mcp.servers` and `hooks` in `~/.zcode/cli/config.json`, and shared skills in `~/.agents/skills/`.
+
 ### Shield
 
 - Shield respects each harness’s selected categories and keeps linked plugin skills inactive until the package is reviewed.

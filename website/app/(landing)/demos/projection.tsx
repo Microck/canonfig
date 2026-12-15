@@ -197,7 +197,7 @@ export function ProjectionPreview() {
           <div className="proj-pane-head">
             <code className="proj-root">{current.root}</code>
             <a className="proj-all-link" href="/docs/reference/harnesses/">
-              All 16 harnesses
+              All 17 harnesses
             </a>
           </div>
 

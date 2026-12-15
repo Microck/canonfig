@@ -9,7 +9,7 @@ import type { ConfigValue, Platform } from "../domain/resource.ts";
 export const TARGET_IDS = [
   "codex", "claude-code", "amp", "oh-my-pi", "pi", "factory-droid",
   "cursor", "devin", "opencode", "grok-build", "antigravity", "copilot-cli",
-  "kimi", "kilo", "hermes", "qwen",
+  "kimi", "kilo", "hermes", "qwen", "zcode",
 ] as const;
 
 export type TargetId = (typeof TARGET_IDS)[number];

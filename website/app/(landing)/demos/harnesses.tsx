@@ -24,6 +24,7 @@ export const HARNESSES = [
   { name: 'Kilo Code CLI', logo: 'kilo-code' },
   { name: 'Hermes Agent', logo: 'hermes-agent' },
   { name: 'Qwen Code', logo: 'qwen' },
+  { name: 'ZCode', logo: 'zcode' },
 ] as const;
 
 export type HarnessLogoId = (typeof HARNESSES)[number]['logo'];

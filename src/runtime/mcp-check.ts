@@ -151,6 +151,7 @@ const startupTimeout = (harness: TargetId, entry: ConfigObject): number | undefi
   const budget = Predicate.isNumber(entry.startup_timeout_ms) ? entry.startup_timeout_ms
     : Predicate.isNumber(entry.startup_timeout_sec) ? entry.startup_timeout_sec * 1000
     : Predicate.isNumber(entry.startupTimeoutMs) ? entry.startupTimeoutMs
+    : Predicate.isNumber(entry.timeoutMs) ? entry.timeoutMs
     : Predicate.isNumber(entry.timeoutSeconds) ? entry.timeoutSeconds * 1000
     : !Predicate.isNumber(entry.timeout) ? undefined
     : harness === "pi" ? entry.timeout * 1000

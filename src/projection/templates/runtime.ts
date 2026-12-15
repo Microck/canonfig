@@ -209,6 +209,7 @@ if ((promptHook || sessionStartHook) && !failed && typeof additionalContext === 
     case "devin":
     case "kimi":
     case "qwen":
+    case "zcode":
       advisory = {
         hookSpecificOutput: {
           hookEventName: sessionStartHook ? "SessionStart" : "UserPromptSubmit",

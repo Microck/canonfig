@@ -68,6 +68,7 @@ it("limits repair requests to features with controlled probes", () => {
   expect(repairRequest("oh-my-pi", "1.0.0", "1.0.1", "rules").title).toContain("rules");
   expect(repairRequest("hermes", "1.0.3", "1.0.4", "hooks").title).toContain("hooks");
   expect(repairRequest("amp", "0.0.1797249645-g0a715d", "0.0.1797264054-g4f961c", "mcp").title).toContain("MCP");
+  expect(repairRequest("zcode", "3.18.2", "4.0.0", "hooks").title).toContain("hooks");
   expect(() => repairRequest("opencode", "1.0.0", "1.0.1", "hooks")).toThrow("Invalid regression evidence");
   expect(() => repairRequest("devin", "1.0.0", "1.0.1", "mcp")).toThrow("Invalid regression evidence");
 });
@@ -87,6 +88,20 @@ it("reads back the projected Claude files after two real syncs", async () => {
   });
   expect(files[".claude/settings.json"]).toContain("/home/node/.canonfig/.runtime/hook-runner");
   expect(Object.keys(files).some(path => path.includes("state.sqlite"))).toBe(false);
+});
+
+it("reads back projected ZCode config and preserved sibling ui keys after two real syncs", async () => {
+  const files = await syncFixture(adapterFor("zcode"), ".zcode/cli/config.json", ".zcode/cli/config.json");
+  expect(JSON.parse(files[".zcode/cli/config.json"]!)).toMatchObject({
+    ui: { theme: "dark", locale: "en-US" },
+    mcp: { servers: { "check-server": { type: "stdio", command: "node", args: ["check-server.mjs"] } } },
+    hooks: { enabled: true },
+  });
+  expect(files[".zcode/cli/config.json"]).toContain("/home/node/.canonfig/.runtime/hook-runner");
+  expect(files[".zcode/AGENTS.md"]).toContain("check-instructions");
+  expect(files[".zcode/agents/check-agent.md"]).toContain("name: check-agent");
+  expect(files[".zcode/commands/check-command.md"]).toContain("command-triggered");
+  expect(files[".agents/skills/check-skill/SKILL.md"]).toContain("name: check-skill");
 });
 
 it("handles separate settings paths on harnesses without a native seed", async () => {

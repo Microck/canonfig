@@ -26,6 +26,7 @@ const nativePreservedSeeds = new Map<string, Seed>([
   ["oh-my-pi", { text: "defaultThinkingLevel: low\n", path: ["defaultThinkingLevel"], expected: "low" }],
   ["grok-build", { text: "[compat.cursor]\nskills = false\n", path: ["compat", "cursor", "skills"], expected: false }],
   ["copilot-cli", { text: '{"theme":"dim"}\n', path: ["theme"], expected: "dim" }],
+  ["zcode", { text: '{"ui":{"theme":"dark"}}\n', path: ["ui", "theme"], expected: "dark" }],
 ]);
 
 function readSeedValue(document: ConfigDocument, path: readonly string[]) {
@@ -76,7 +77,7 @@ export async function syncFixture(adapter: HarnessAdapter, config: string, setti
   const mcpFile = join(home, config);
   const separateSettings = settingsConfig !== undefined && settingsConfig !== config;
   const nativeSeed = nativePreservedSeeds.get(id);
-  const usesSharedMcpSettings = ["codex", "opencode", "kilo", "qwen", "grok-build"].includes(id);
+  const usesSharedMcpSettings = ["codex", "opencode", "kilo", "qwen", "grok-build", "zcode"].includes(id);
   const mcpSeed = !separateSettings && usesSharedMcpSettings && nativeSeed ? nativeSeed : defaultSeed(config);
   await put(mcpFile, mcpSeed.text);
   const settingsFile = separateSettings && nativeSeed ? join(home, settingsConfig) : undefined;

@@ -240,6 +240,7 @@ describe("hook mapping", () => {
     ["devin", ["before_agent", "after_agent", "before_compact", "subagent_start", "subagent_stop"]],
     ["antigravity", ["session_end", "before_compact", "after_compact", "subagent_start", "subagent_stop"]],
     ["amp", ["session_end", "before_compact", "after_compact", "subagent_start", "subagent_stop"]],
+    ["zcode", ["session_end", "before_agent", "after_agent", "before_compact", "after_compact", "subagent_start", "subagent_stop"]],
   ] satisfies ReadonlyArray<readonly [TargetId, ReadonlyArray<HookEvent>]>)("projects every supported hook event for %s", (harness, expectedUnsupported) => {
     const allHooks: Array<Hook> = HOOK_EVENTS.map((event) => ({
       ...guard,
@@ -315,6 +316,12 @@ describe("MCP mapping", () => {
     expect(configValue(project("grok-build", input), "config", "mcp_servers")).toMatchObject({
       local: { env: { API_KEY: "${API_KEY}" }, startup_timeout_sec: 15, tool_timeout_sec: 15 },
     });
+    const zcode = project("zcode", input);
+    expect(configValue(zcode, "config", "mcp.servers")).toMatchObject({
+      docs: { type: "http", url: "https://example.invalid/mcp", headers: { Authorization: "${DOCS_MCP_TOKEN}", "X-Static": "safe-value" }, timeoutMs: 10_000 },
+      local: { type: "stdio", command: "fixture-tool", args: ["serve"], env: { API_KEY: "${API_KEY}", PLAIN_SETTING: "safe-value" }, timeoutMs: 15_000 },
+    });
+    expect(codes(zcode)).toContain("MCP_OPTION_UNSUPPORTED");
   });
 
   it("reports Codex environment renames and SSE servers Pi cannot load", () => {
@@ -394,6 +401,7 @@ describe("generated hook runtime", () => {
     ["devin", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
     ["kimi", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
     ["qwen", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
+    ["zcode", { prompt: "Draft release notes." }, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Draft release notes." } }],
     ["antigravity", { lastUserInput: "Draft release notes.", invocationNum: 0 }, { injectSteps: [{ systemMessage: { systemMessage: "Draft release notes." } }] }],
     ["hermes", { extra: { user_message: "Draft release notes." } }, { context: "Draft release notes." }],
     ["kilo", { prompt: "Draft release notes." }, { additionalContext: "Draft release notes." }],

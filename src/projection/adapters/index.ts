@@ -16,6 +16,7 @@ import { ompAdapter } from "./omp.ts";
 import { opencodeAdapter } from "./opencode.ts";
 import { piAdapter } from "./pi.ts";
 import { qwenAdapter } from "./qwen.ts";
+import { zcodeAdapter } from "./zcode.ts";
 
 export { hookCommand } from "./shared-hooks.ts";
 export {
@@ -35,6 +36,7 @@ export {
   opencodeAdapter,
   piAdapter,
   qwenAdapter,
+  zcodeAdapter,
 };
 
 const ADAPTERS = {
@@ -54,6 +56,7 @@ const ADAPTERS = {
   kilo: kiloAdapter,
   hermes: hermesAdapter,
   qwen: qwenAdapter,
+  zcode: zcodeAdapter,
 } satisfies Record<TargetId, HarnessAdapter>;
 
 /** Every adapter, in TARGET_IDS order. */
