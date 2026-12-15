@@ -8,6 +8,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 - Shield respects each harness’s selected categories and keeps linked plugin skills inactive until the package is reviewed.
 - Shield keeps native agents in place if permissions change during import, and lets you search documentation for installer commands.
+- Shield checks installer commands in shell conditionals and scripts passed to `sh -c`.
 - Kilo plugins can use default or named exports.
 
 - A sync plan shows the harness writes from pending Shield imports and leaves native installs in place if the plan changes before approval.

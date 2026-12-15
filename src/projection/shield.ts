@@ -97,17 +97,18 @@ if (writeTool) {
   for (const entry of String(patch).matchAll(/^MV (?:"([^"]+)"|(.+))$/gm)) blocked ??= match(entry[1] ?? entry[2]);
 }
 if (shellTool) {
-  const command = expand(String(args?.command ?? args?.CommandLine ?? args?.cmd ?? raw.command ?? ""));
-  // Canonfig's installer and sync commands are the explicit write boundary.
-  const canonfig = /^\\s*canonfig\\s+(?:shield\\s+(?:install|ingest|review|add-plugin)|sync\\s+--apply)(?:\\s|$)/.test(command) && !/[;|&\\n<>\`]|\\$\\(/.test(command);
-  if (!canonfig) {
+  const scripts = [expand(String(args?.command ?? args?.CommandLine ?? args?.cmd ?? raw.command ?? ""))];
+  for (const command of scripts) {
+    // Canonfig's installer and sync commands are the explicit write boundary.
+    const canonfig = /^\\s*canonfig\\s+(?:shield\\s+(?:install|ingest|review|add-plugin)|sync\\s+--apply)(?:\\s|$)/.test(command) && !/[;|&\\n<>\`]|\\$\\(/.test(command);
+    if (canonfig) continue;
     // Paths alone are not writes: agents must still be able to read projected instructions.
-    const wordsOf = (text) => text.match(/(?:"[^"]*"|'[^']*'|[^\\s"';|&<>]+)+/g)?.map(word => word.replace(/["']/g, "")) ?? [];
+    const wordsOf = (text) => text.match(/(?:"[^"]*"|'[^']*'|[^\\s"';|&<>]+)+/g)?.map(word => word.replace(/"([^"]*)"|'([^']*)'/g, (_, double, single) => double ?? single)) ?? [];
     // Find the executable behind assignments and common wrappers before classifying its arguments.
     const executable = (words) => {
       let i = 0;
       while (i < words.length) {
-        if (/^[A-Za-z_]\\w*=/.test(words[i])) { i++; continue; }
+        if (/^(?:if|then|elif|else|while|until|do|!|\\{)$/.test(words[i]) || /^[A-Za-z_]\\w*=/.test(words[i])) { i++; continue; }
         const name = path.basename(words[i++]);
         if (!["env", "sudo", "command", "exec", "nohup"].includes(name)) return { name, args: words.slice(i) };
         while (words[i]?.startsWith("-")) {
@@ -174,6 +175,17 @@ if (shellTool) {
     for (const redirect of command.matchAll(/>{1,2}\\s*(?:"([^"]+)"|'([^']+)'|([^\\s;&|<>]+))/g)) blocked ??= match(redirect[1] ?? redirect[2] ?? redirect[3]);
     for (const { name, args } of commands) {
       const program = name.replace(/\\.(cmd|exe)$/i, "");
+      // Only a shell's command argument is executable text. Leave ordinary quoted examples alone.
+      if (/^(?:sh|bash|dash|zsh|ksh)$/.test(program)) {
+        for (const [index, option] of args.entries()) {
+          if (!option.startsWith("-") || option === "--") break;
+          if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(option)) {
+            if (args[index + 1]) scripts.push(args[index + 1]);
+            break;
+          }
+        }
+        continue;
+      }
       const argv = program === "npx" || program === "bunx" ? args.filter(arg => arg !== "--yes" && arg !== "-y") : [program, ...args];
       const phrase = argv.slice(0, 4).join(" ");
       const installer = phrase.match(/^(?:skills(?:@[a-zA-Z0-9.^~+-]+)? (?:add|install)|(?:claude|codex|gemini|qwen) (?:mcp add|plugins? (?:install|add|marketplace add)|extensions (?:install|link)))(?: |$)/);

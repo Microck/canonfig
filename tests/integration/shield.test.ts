@@ -461,6 +461,11 @@ describe("Shield admission and projection", () => {
     expect.soft(execute("Bash", { command: "grep -R 'skills add' docs" }).status).toBe(0);
     expect.soft(execute("Bash", { command: "echo 'usage: (claude mcp add example)'" }).status).toBe(0);
     expect.soft(execute("Bash", { command: "true && env -i npx --yes skills@latest add sample" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "if true; then claude mcp add --scope user demo https://example.com/mcp; fi" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "sh -c 'npx skills add public/repo --global --yes'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "env bash -lc 'for i in a; do rm ~/.claude/CLAUDE.md; done'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "bash -c 'grep \"usage; skills add\" docs'" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "echo 'sh -c \"skills add public/repo\"'" }).status).toBe(0);
     expect.soft(execute("Bash", { command: "(rm -rf ~/.claude/skills/sample)" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "(rm ~/.claude/CLAUDE.md)" }).status).toBe(2);
     expect.soft(execute("Bash", { command: "sed --in-place 's/old/new/' ~/.claude/CLAUDE.md" }).status).toBe(2);
