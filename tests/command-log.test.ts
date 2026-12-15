@@ -402,7 +402,7 @@ describe("command logging", () => {
       );
 
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout.trim()).toBe("8.1.0");
+      expect(result.stdout.trim()).toBe("9.0.0");
       expect(await readEntries(logPath)).toEqual([
         expect.objectContaining({
           event: "command.started",

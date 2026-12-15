@@ -43,7 +43,7 @@ to date without a resident follower daemon.
 requires Node.js 24.15+ or 26+ and npm. install the same release on the source and every follower:
 
 ```sh
-npm install --global @microck/canonfig@8.1.0
+npm install --global @microck/canonfig@9.0.0
 canonfig --version
 canonfig doctor --no-input
 ```
@@ -173,7 +173,15 @@ canonfig harnesses exclude cursor
 see [choose harnesses](https://canonfig.micr.dev/docs/how-to/choose-harnesses/)
 and the [harness reference](https://canonfig.micr.dev/docs/reference/harnesses/).
 
+[Shield](https://canonfig.micr.dev/docs/how-to/keep-agent-installs-in-the-folder/)
+can redirect supported installs to the Canonical Folder on a Source or the
+local folder on a Follower. you can review native plugins before they run.
+
 ### backups and restore
+
+you can [schedule portable backups](https://canonfig.micr.dev/docs/how-to/back-up-and-restore/)
+to a local folder, Git or rclone, choose which harness files to include,
+verify each copy and test a restore.
 
 before its first write to a harness, and before `import --replace` replaces
 folder entries, canonfig snapshots what it replaces under
@@ -187,6 +195,11 @@ canonfig restore
 see [restore from a backup](https://canonfig.micr.dev/docs/how-to/restore-from-a-backup/).
 
 ### export and import
+
+canonfig 9 reads and writes version 2 archives only. make a fresh export on
+the original machine after upgrading, or follow the
+[version 1 recovery steps](https://canonfig.micr.dev/docs/how-to/export-and-import/#recover-from-a-version-1-export)
+if you only have the old archive.
 
 export writes the folder (plus `local/`) to one private `.tar.gz` with a
 `manifest.json` of every file's size, sha-256 and mode, signed with the source

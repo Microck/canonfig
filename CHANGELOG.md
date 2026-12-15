@@ -2,7 +2,11 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
-## Unreleased
+## v9.0.0 - 2026-12-15
+
+### Upgrading from v8.x
+
+- Canonfig now exports and imports only version 2 archives. If you still have the original machine, update Canonfig there and make a fresh export. If you only have a version 1 archive, keep the original and [recover from a copy](https://canonfig.micr.dev/docs/how-to/export-and-import/#recover-from-a-version-1-export) with Canonfig 8.1.0 in an empty account before updating and exporting again.
 
 ### Target Harnesses
 
@@ -17,21 +21,15 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Shield lets you move unrelated files into your home directory and checks both ends of a move, including uppercase PowerShell aliases.
 - Shield allows `dd` to read protected files and checks its output destination. Repeated changes to the same directory no longer count as separate possible locations.
 - Kilo plugins can use default or named exports.
-
 - A sync plan shows the harness writes from pending Shield imports and leaves native installs in place if the plan changes before approval.
-
 - Shield can redirect supported harness installs into the Canonical Folder on a Source or the local folder on a Follower and hold native plugins for review.
 - Shield stops sync before it can replace a native item that needs manual conversion.
 
 ### Backup
 
 - You can choose which harness files to back up, including sessions, settings, skills, agents, MCP servers, plugins, memory, history, caches and sign-in files.
-
 - Backups stage Canonical Folder files one at a time and check each file up to 256 MiB for credentials.
-
 - You can schedule portable backups to a local folder, Git or rclone, verify each copy and rehearse a restore. Save a paused policy with `backup configure --paused` to recover from a read-only destination.
-
-- Export and import now use archive version 2. If you only have a version 1 archive, import it with Canonfig 8.1.0 in an empty account, then update Canonfig there and export again.
 
 ### Shared secrets
 
