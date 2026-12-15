@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { Effect, Layer } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
@@ -323,6 +323,34 @@ describe("Shield admission and projection", () => {
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
     expect(JSON.parse(readFileSync(config, "utf8"))).toEqual(profile);
     expect(existsSync(native) && readFileSync(native, "utf8").includes("sample")).toBe(false);
+  });
+
+  it("leaves same-name Codex plugins from different marketplaces in place while syncing other items", async () => {
+    const f = fixture();
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code", "codex"], local: { appendLocal: ["skills"] } }));
+    const cache = join(f.home, ".codex", "plugins", "cache");
+    const bundled = join(cache, "openai-bundled", "visualize", "1.0.109");
+    const curated = join(cache, "openai-curated-remote", "visualize", "1.1.0");
+    for (const root of [bundled, curated]) {
+      write(join(root, ".codex-plugin", "plugin.json"), JSON.stringify({ name: "visualize", version: basename(root) }));
+    }
+    const source = join(curated, "skills", "sample");
+    write(join(source, "SKILL.md"), skill);
+    const alias = join(f.home, ".agents", "skills", "sample");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(source, alias, "dir");
+    write(join(f.home, ".claude", "skills", "other", "SKILL.md"), skill.replace("sample", "other"));
+
+    const plan = await f.sync("plan");
+    const applied = await f.sync();
+    expect(applied.planDigest).toBe(plan.planDigest);
+    expect(applied.outcome).toMatchObject({ outcome: "Converged" });
+    expect(applied.shield?.warnings).toContainEqual(expect.stringContaining("multiple cached"));
+    for (const root of [bundled, curated]) expect(existsSync(join(root, ".codex-plugin", "plugin.json"))).toBe(true);
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(f.folder, "skills", "sample"))).toBe(false);
+    expect(existsSync(join(f.folder, "skills", "other", "SKILL.md"))).toBe(true);
+    expect((await loadCanonicalFolder(f.folder)).model.plugins).toHaveLength(0);
   });
 
   it("leaves ambiguous plugin versions intact without blocking sync", async () => {

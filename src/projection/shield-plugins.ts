@@ -101,30 +101,34 @@ export const scanNativeInstalls = async (context: RootContext, model: CanonicalM
   const managed = (path: string) => applied.some((record) => path === record.target || record.ownership === "DirectoryEntries" && record.ownedFiles.some((file) => join(record.target, file.path).startsWith(path + sep)));
   for (const harness of NATIVE_PLUGIN_HARNESSES.filter((id) => model.harnesses.includes(id))) {
     const layout = adapterFor(harness).layout(context, model);
-    const collect = (install: NativeInstall) => {
+    const collect = (install: NativeInstall, candidates = installs) => {
       roots.push(install.path);
-      if (!managed(install.path)) installs.push(install);
+      if (!managed(install.path)) candidates.push(install);
     };
     if (harness === "claude-code" || harness === "codex") {
       const cache = join(layout.root, "plugins", "cache");
+      // A Canonfig plugin has one destination per harness and name, regardless of marketplace.
+      const cached = new Map<string, NativeInstall[]>();
       for (const market of await entries(cache)) {
         if (!market.isDirectory()) continue;
         for (const plugin of await entries(join(cache, market.name))) {
           if (!plugin.isDirectory()) continue;
           const directory = join(cache, market.name, plugin.name);
-          const versions = (await entries(directory)).filter((entry) => entry.isDirectory());
-          if (versions.length > 1) {
-            roots.push(directory);
-            warnings.push(`${directory}: multiple cached versions. Select one with canonfig shield add-plugin before removing old copies.`);
-            continue;
-          }
-          for (const version of versions) {
-            collect({ path: join(cache, market.name, plugin.name, version.name), harness,
+          const copies = cached.get(plugin.name) ?? [];
+          for (const version of await entries(directory)) {
+            if (!version.isDirectory()) continue;
+            collect({ path: join(directory, version.name), harness,
               disable: harness === "claude-code"
                 ? { path: join(layout.root, "settings.json"), format: "json", key: formatConfigPath(["enabledPlugins", `${plugin.name}@${market.name}`]) }
-                : { path: join(layout.root, "config.toml"), format: "toml", key: formatConfigPath(["plugins", `${plugin.name}@${market.name}`, "enabled"]) } });
+                : { path: join(layout.root, "config.toml"), format: "toml", key: formatConfigPath(["plugins", `${plugin.name}@${market.name}`, "enabled"]) } }, copies);
           }
+          cached.set(plugin.name, copies);
         }
+      }
+      for (const copies of cached.values()) {
+        if (copies.length > 1) {
+          warnings.push(`${copies.map(copy => copy.path).join(", ")}: multiple cached versions or marketplaces. Select one with canonfig shield add-plugin before removing old copies.`);
+        } else installs.push(...copies);
       }
       if (harness === "claude-code") {
         const skills = join(layout.root, "skills");

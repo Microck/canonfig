@@ -2,6 +2,12 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Shield
+
+- When Codex or Claude Code caches the same plugin from multiple marketplaces, Shield warns you and leaves the copies in place so other items can sync.
+
 ## v9.0.0 - 2026-12-15
 
 ### Upgrading from v8.x
