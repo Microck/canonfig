@@ -70,7 +70,7 @@ function whenLabel(schedule: BackupPolicy["schedule"]) {
 
 const categoryNames = {
   configuration: "Configuration", skills: "Skills", agents: "Agents", mcp: "MCP servers",
-  plugins: "Plugins, extensions and hooks", sessions: "Sessions", memory: "Memory", history: "History", caches: "Caches",
+  plugins: "Plugins and hooks", sessions: "Sessions", memory: "Memory", history: "History", caches: "Caches",
 } satisfies Record<BackupCategory, string>;
 
 function whatLabel(policy: BackupPolicy) {
@@ -209,8 +209,8 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
   const problem = !name ? "Enter a name." : taken ? `A backup called ${name} already exists.` : destinationLabel(destination).trim() === "" ? "Enter where to keep it."
     : !policy.folder && policy.harnesses.mode === "none" && !policy.sourceIdentity && !policy.sharedSecrets ? "Choose what to back up."
     : policy.harnesses.mode !== "none" && policy.harnesses.targets.length === 0 ? "Choose at least one harness."
-    : policy.harnesses.mode === "selected" && !categories.length && !policy.includeCredentials ? "Choose at least one harness category."
-    : unsupportedSessions ? "For sessions, remove Qwen and Antigravity or choose entire folders."
+    : policy.harnesses.mode === "selected" && !categories.length && !policy.includeCredentials ? "Choose at least one category or sign-in files."
+    : unsupportedSessions ? "Deselect Qwen or Antigravity for sessions, or choose Entire harness folders."
     : encrypted && savedAlias === undefined && password.length < 8 ? "Enter a password of at least 8 characters." : null;
   const [saving, setSaving] = useState(false);
   const busy = saving || backup.action.loading;
@@ -265,7 +265,7 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
               <span className="text-sm font-medium text-muted-foreground">Harness files</span>
               <Option name="harness-mode" checked={policy.harnesses.mode === "none"} onChange={() => changeMode("none")} title="None" />
               <Option name="harness-mode" checked={policy.harnesses.mode === "managed"} onChange={() => changeMode("managed")} title="Settings Canonfig manages">Only the files Canonfig writes into each harness. No sign-in data.</Option>
-              <Option name="harness-mode" checked={policy.harnesses.mode === "selected"} onChange={() => changeMode("selected")} title="Choose categories">Pick the files to save. A password is required.</Option>
+              <Option name="harness-mode" checked={policy.harnesses.mode === "selected"} onChange={() => changeMode("selected")} title="Choose categories">Pick which categories to save. Needs a password.</Option>
               <Option name="harness-mode" checked={policy.harnesses.mode === "full"} onChange={() => changeMode("full")} title="Entire harness folders">Everything, including sessions and history. Needs a password.</Option>
             </div>
             {policy.harnesses.mode !== "none" && (
@@ -287,14 +287,14 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
                 <legend className="text-sm font-medium text-muted-foreground">Categories</legend>
                 <div className="grid grid-cols-2 gap-x-3">
                   {backupCategories.map(category => (
-                    <label key={category} className="flex min-h-11 items-center gap-2 text-sm">
+                    <label key={category} className="flex min-h-11 cursor-pointer items-center gap-2 text-sm">
                       <Checkbox checked={categories.includes(category)} onCheckedChange={checked => set({ harnesses: { ...policy.harnesses,
                         categories: checked === true ? [...categories, category] : categories.filter(item => item !== category) } })} />
                       {categoryNames[category]}
                     </label>
                   ))}
                 </div>
-                <p className="text-sm text-muted-foreground">Shared files are saved whole. Settings may include MCP servers or hooks. Files that also store sign-in data need permission below. Each category must match at least one file across the chosen harnesses.</p>
+                <p className="text-sm text-muted-foreground">Files that hold more than one category (such as Configuration with MCP servers or hooks) are saved whole. Files with sign-in data require Include sign-in files, and each checked category must match at least one file.</p>
               </fieldset>
             )}
             {(policy.harnesses.mode === "full" || policy.harnesses.mode === "selected") && (
