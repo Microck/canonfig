@@ -329,11 +329,13 @@ describe("MCP mapping", () => {
       mcp: [
         ["plain-http", { transport: "streamable-http", url: "https://example.invalid/mcp", headers: { "X-Static": "safe-value" }, timeoutMs: 8_000 }],
         ["plain-stdio", { transport: "stdio", command: "fixture-tool", args: ["serve"], env: { PLAIN_SETTING: "safe-value" }, timeoutMs: 12_000 }],
+        ["docs", { transport: "stdio", command: "node", args: ["server.mjs", "mcp", "run", "docs"], cwd: "/srv/mcp", env: { MODE: "literal" } }],
       ],
     }));
     expect(configValue(literalOnly, "config", "mcp.servers")).toEqual({
       "plain-http": { type: "http", url: "https://example.invalid/mcp", headers: { "X-Static": "safe-value" }, timeoutMs: 8_000 },
       "plain-stdio": { type: "stdio", command: "fixture-tool", args: ["serve"], env: { PLAIN_SETTING: "safe-value" }, timeoutMs: 12_000 },
+      docs: { type: "stdio", command: "node", args: ["server.mjs", "mcp", "run", "docs"], cwd: "/srv/mcp", env: { MODE: "literal" } },
     });
   });
 
@@ -349,7 +351,7 @@ describe("MCP mapping", () => {
     expect(pi.contents.filter((entry) => entry.surface === "mcp")).toEqual([]);
   });
 
-  it("projects ZCode MCP selectors without empty-list inheritance and keeps frontmatter single-line", () => {
+  it("keeps ZCode subagent allowlists closed, warns on coarse MCP, and serializes flat frontmatter cleanly", () => {
     const fileText = (projection: HarnessProjection, surface: string, filePath: string): string => {
       const directory = projection.contents.find((entry) => entry.kind === "directory" && entry.surface === surface);
       if (!directory || directory.kind !== "directory") throw new Error(`Missing directory surface ${surface}`);
@@ -359,52 +361,47 @@ describe("MCP mapping", () => {
     };
 
     const withServers = project("zcode", model({
-      mcp: [
-        ["docs", { transport: "stdio", command: "node", args: ["docs.mjs"], env: {} }],
-        ["team:api", { transport: "stdio", command: "node", args: ["api.mjs"], env: {} }],
-      ],
+      mcp: [["docs", { transport: "stdio", command: "node", args: ["docs.mjs"], env: {} }]],
       agents: [
         { id: "mcp-only", description: "Query MCP only.\nReport #1: findings", model: "inherit", tools: ["mcp"], writable: false, content: "Use MCP." },
-        { id: "read-and-mcp", description: "Read and query", model: "inherit", tools: ["read", "mcp"], writable: false, content: "Read then query." },
+        { id: "read-and-mcp", description: 'Run "check"', model: "inherit", tools: ["read", "mcp"], writable: false, content: "Read then query." },
         { id: "closed", description: "No tools", model: "inherit", tools: [], writable: false, content: "Answer from prompt only." },
       ],
       commands: [
-        { id: "ship", description: "Ship release.\nCheck notes.", argumentHint: "[version]\n[channel]", content: "Ship it." },
+        { id: "ship", description: 'Ship "check".\nCheck notes.', argumentHint: '"[version]"\nC:\\dir', content: "Ship it." },
       ],
     }));
 
+    expect(codes(withServers)).toContain("AGENT_OPTION_UNSUPPORTED");
+
     const mcpOnlyRaw = fileText(withServers, "agents", "mcp-only.md");
-    expect(mcpOnlyRaw).not.toMatch(/^description:s*[|>]/mu);
+    expect(mcpOnlyRaw).not.toMatch(/^description:\s*[|>]/mu);
     const mcpOnly = parseMarkdownDocument(mcpOnlyRaw);
     expect(mcpOnly.data).toEqual({
       name: "mcp-only",
       description: "Query MCP only.\nReport #1: findings",
-      tools: ["mcp__docs__*", "mcp__team_api__*"],
+      tools: ["RespondToCoordinator"],
       disallowedTools: ["Edit", "Write", "ApplyPatch"],
-      mcpServers: ["docs", "team:api"],
     });
 
-    const readAndMcp = parseMarkdownDocument(fileText(withServers, "agents", "read-and-mcp.md"));
-    expect(readAndMcp.data.tools).toEqual(["Read", "mcp__docs__*", "mcp__team_api__*"]);
-    expect(readAndMcp.data.mcpServers).toEqual(["docs", "team:api"]);
+    const readAndMcpRaw = fileText(withServers, "agents", "read-and-mcp.md");
+    expect(readAndMcpRaw).toContain('description: Run "check"');
+    const readAndMcp = parseMarkdownDocument(readAndMcpRaw);
+    expect(readAndMcp.data.tools).toEqual(["Read"]);
+    expect(readAndMcp.data.mcpServers).toBeUndefined();
 
     const closed = parseMarkdownDocument(fileText(withServers, "agents", "closed.md"));
     expect(closed.data.tools).toEqual(["RespondToCoordinator"]);
     expect(closed.data.mcpServers).toBeUndefined();
 
     const shipRaw = fileText(withServers, "commands", "ship.md");
-    expect(shipRaw).not.toMatch(/^(?:description|argument-hint):s*[|>]/mu);
+    expect(shipRaw).not.toMatch(/^(?:description|argument-hint):\s*[|>]/mu);
+    expect(shipRaw).toContain('description: Ship "check". Check notes.');
+    expect(shipRaw).toContain(`argument-hint: '"[version]" C:\\dir'`);
     expect(parseMarkdownDocument(shipRaw).data).toEqual({
-      description: "Ship release. Check notes.",
-      "argument-hint": "[version] [channel]",
+      description: 'Ship "check". Check notes.',
+      "argument-hint": '"[version]" C:\\dir',
     });
-
-    const withoutServers = project("zcode", model({
-      agents: [{ id: "mcp-wildcard", description: "MCP agent", model: "inherit", tools: ["mcp"], writable: false, content: "Use MCP." }],
-    }));
-    const wildcard = parseMarkdownDocument(fileText(withoutServers, "agents", "mcp-wildcard.md"));
-    expect(wildcard.data.tools).toEqual(["mcp__*"]);
-    expect(wildcard.data.mcpServers).toBeUndefined();
   });
 });
 

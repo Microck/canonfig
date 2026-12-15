@@ -1,7 +1,8 @@
 import { Predicate } from "effect";
 
 import type { ConfigValue } from "../../domain/resource.ts";
-import type { HarnessAdapter, SurfaceContent } from "../harness.ts";
+import { scheduleCommand } from "../../schedule/schedule-command.ts";
+import type { Diagnostic, HarnessAdapter, SurfaceContent } from "../harness.ts";
 import { mcpRunLauncher, usesEnvReference } from "../mcp-launcher.ts";
 import type { AgentDocument, CommandDocument, McpServer } from "../model.ts";
 import {
@@ -20,17 +21,22 @@ import {
 } from "./shared.ts";
 import { nativeTools } from "./tools.ts";
 
-const PLAIN_YAML_SCALAR_UNSAFE = /^(?:true|false|yes|no|on|off|null|~|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)$|^[#\-?[\]{}>|!&*%@,`'"]|:\s|:$|\s#|["']$|\n/iu;
+const PLAIN_YAML_SCALAR_UNSAFE = /^(?:true|false|yes|no|on|off|null|~|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)$|^[#\-?[\]{}>|!&*%@,`'"]|:\s|:$|\s#|\n/iu;
 
 /**
- * ZCode's agent and command frontmatter parsers read one line per key and skip
- * indented block-scalar continuation lines. Keep every scalar on a single line:
- * plain when safe, double-quoted JSON (valid YAML 1.2) otherwise.
+ * ZCode's agent and command frontmatter parsers read one line per key, skip
+ * indented block-scalar lines, and strip only outer quotes without decoding
+ * backslash-escaped quotes or backslashes (agents additionally decode `\n`).
+ * Keep every scalar on one line and avoid backslash escapes whenever possible.
  */
 function zcodeSingleLineScalar(value: string): string {
   const normalized = value.replace(/\r\n?/gu, "\n");
   if (normalized.length > 0 && normalized.trim() === normalized && !PLAIN_YAML_SCALAR_UNSAFE.test(normalized)) {
     return normalized;
+  }
+  if (!normalized.includes("\n")) {
+    if (!normalized.includes('"') && !normalized.includes("\\")) return `"${normalized}"`;
+    if (!normalized.includes("'")) return `'${normalized}'`;
   }
   return JSON.stringify(normalized);
 }
@@ -52,18 +58,15 @@ function zcodeFrontmatter(
   return `---\n${lines.join("\n")}\n---\n${content.trim()}\n`;
 }
 
-/** Match ZCode's model-visible MCP server segment normalization (`toModelVisibleMcpNamePart`). */
-function zcodeMcpToolSegment(name: string): string {
-  const sanitized = name.replace(/[^a-zA-Z0-9_-]/gu, "_").replace(/_+/gu, "_");
-  return sanitized.length > 0 ? sanitized : "unknown";
-}
-
 function isMcpRunLauncher(server: McpServer, name: string): boolean {
+  const binding = scheduleCommand();
   return server.transport === "stdio"
-    && server.args.length >= 3
-    && server.args.at(-3) === "mcp"
-    && server.args.at(-2) === "run"
-    && server.args.at(-1) === name;
+    && server.command === binding.executable
+    && server.args.length === 4
+    && server.args[0] === binding.arguments[0]
+    && server.args[1] === "mcp"
+    && server.args[2] === "run"
+    && server.args[3] === name;
 }
 
 /**
@@ -103,19 +106,23 @@ function zcodeMcpServer(server: McpServer, name: string): ConfigTable {
 
 /**
  * Subagent markdown per packages/shared/src/subagent-profile-parser.ts:
- * requires single-line `name` and `description` (which unescapes `\n`), emits
- * native MCP tool selectors alongside `mcpServers` scoping, and never writes
- * `tools: []` because ZCode treats an empty allowlist as inheriting all parent tools.
+ * requires single-line `name` and `description` (which unescapes `\n`), and
+ * never writes `tools: []` because ZCode treats an empty allowlist as inheriting
+ * every parent tool. ZCode's `selectMcpTools` checks exact concrete tool names
+ * without wildcard expansion, so coarse `mcp` capability cannot be admitted
+ * statically without opening parent inheritance and is reported as a warning.
  */
-function zcodeAgentMarkdown(agent: AgentDocument, mcpPermissionNames: ReadonlyArray<string>): string {
-  const baseTools = nativeTools("zcode", agent).filter((tool) => tool !== "mcp__*");
-  const mcpSelectors = agent.tools.includes("mcp")
-    ? (mcpPermissionNames.length > 0
-      ? mcpPermissionNames.map((name) => `mcp__${zcodeMcpToolSegment(name)}__*`)
-      : ["mcp__*"])
-    : [];
-  const tools = [...new Set([...baseTools, ...mcpSelectors])];
-  // ZCode appends RespondToCoordinator to every subagent anyway; emitting it alone keeps an empty canonical tool list closed without inheriting parent tools.
+function zcodeAgentMarkdown(agent: AgentDocument, diagnostics: Array<Diagnostic>): string {
+  if (agent.tools.includes("mcp")) {
+    diagnostics.push({
+      level: "warning",
+      code: "AGENT_OPTION_UNSUPPORTED",
+      harness: "zcode",
+      message: `ZCode subagent tool allowlists match concrete mcp__<server>__<tool> names rather than wildcards, so the coarse mcp capability for agent ${agent.id} was omitted to avoid inheriting every parent tool.`,
+    });
+  }
+  const tools = nativeTools("zcode", agent);
+  // ZCode appends RespondToCoordinator to every subagent anyway; emitting it alone keeps an empty allowlist closed without inheriting parent tools.
   const effectiveTools = tools.length > 0 ? tools : ["RespondToCoordinator"];
   const data: Array<[string, string | ReadonlyArray<string>]> = [
     ["name", agent.id],
@@ -124,9 +131,6 @@ function zcodeAgentMarkdown(agent: AgentDocument, mcpPermissionNames: ReadonlyAr
   if (agent.model !== "inherit") data.push(["model", agent.model]);
   data.push(["tools", effectiveTools]);
   if (!agent.writable) data.push(["disallowedTools", ["Edit", "Write", "ApplyPatch"]]);
-  if (agent.tools.includes("mcp") && mcpPermissionNames.length > 0) {
-    data.push(["mcpServers", [...mcpPermissionNames]]);
-  }
   return zcodeFrontmatter(data, agent.content);
 }
 
@@ -204,7 +208,7 @@ export const zcodeAdapter: HarnessAdapter = {
       contents.push({
         kind: "directory",
         surface: "agents",
-        files: documentFiles(model.agents, ".md", (agent) => zcodeAgentMarkdown(agent, model.mcpPermissionNames)),
+        files: documentFiles(model.agents, ".md", (agent) => zcodeAgentMarkdown(agent, diagnostics)),
       });
     }
 

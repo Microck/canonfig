@@ -2020,15 +2020,10 @@ describe("adapter goldens", () => {
           - Read
           - Grep
           - Glob
-          - mcp__docs__*
-          - mcp__local__*
         disallowedTools:
           - Edit
           - Write
           - ApplyPatch
-        mcpServers:
-          - docs
-          - local
         ---
         Return severity-ranked findings.
     == directory commands
@@ -2088,6 +2083,7 @@ describe("adapter goldens", () => {
           }
         ]
       }
+    ! warning AGENT_OPTION_UNSUPPORTED: ZCode subagent tool allowlists match concrete mcp__<server>__<tool> names rather than wildcards, so the coarse mcp capability for agent reviewer was omitted to avoid inheriting every parent tool.
     "
   `));
 });

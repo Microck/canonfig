@@ -426,12 +426,11 @@ async function discoverZcode() {
     skills: skillEntry?.path === "/home/node/.agents/skills/check-skill/SKILL.md",
     agents: !agentParsed.diagnostic && agentParsed.profile?.name === "check-agent"
       && agentParsed.profile?.description === "check-agent agent-discovered\nsecond line detail"
-      && agentParsed.profile?.tools?.includes("mcp__check-server__*") === true
-      && agentParsed.profile?.mcpServers?.includes("check-server") === true
+      && agentParsed.profile?.tools?.includes("Read") === true
       && agentParsed.profile?.systemPrompt?.includes("Run check-agent.") === true,
     commands: cmdEntry?.path === "/home/node/.zcode/commands/check-command.md"
-      && cmdEntry?.description === "check-command second line detail"
-      && cmdEntry?.argumentHint === "[scope] [target]"
+      && cmdEntry?.description === 'check-command Run "check"'
+      && cmdEntry?.argumentHint === '"[scope]" [target]'
       && cmdLoaded?.content?.includes("command-triggered") === true
       && cmdOutcome.diagnostics.length === 0,
     hooks: noConfigErrors && parsed.config.hooks?.enabled === true
