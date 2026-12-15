@@ -1,11 +1,8 @@
-import { Schema } from "effect";
 import { adapterFor } from "./adapters/index.ts";
 import type { RootContext } from "./harness.ts";
 import type { CanonicalModel } from "./model.ts";
 import { shieldLogSegments } from "./shield-log.types.ts";
 
-export const ShieldPolicy = Schema.Struct({ enabled: Schema.Boolean, hard: Schema.Boolean });
-export type ShieldPolicy = typeof ShieldPolicy.Type;
 export const shieldHookId = "canonfig-shield";
 
 /** Only configuration surfaces and skill readers, never whole homes or credentials. */

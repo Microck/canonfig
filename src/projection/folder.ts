@@ -14,7 +14,6 @@ import { canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-cod
 import { isConfigScalar } from "../synchronization/config-value.ts";
 import { parseMarkdownDocument } from "./frontmatter.ts";
 import { NativePluginManifest, nativePluginDigest, nativePluginIssue, type NativePlugin } from "./native-plugin.ts";
-import { ShieldPolicy } from "./shield.ts";
 import { isMcpProxyUpstream, usesSharedSecret } from "./mcp-launcher.ts";
 import type { McpDiagnosticInput } from "./mcp-diagnostics.ts";
 import {
@@ -235,6 +234,7 @@ const LocalExclusions = Schema.Struct({
   /** Leave selected harnesses' native MCP configuration outside projection. */
   mcp: Schema.optional(Schema.Union([Schema.Boolean, Schema.NonEmptyArray(Schema.Literals(TARGET_IDS))])),
 });
+const ShieldPolicy = Schema.Struct({ enabled: Schema.Boolean, hard: Schema.Boolean });
 const LocalJsonc = Schema.Struct({
   mcp: Schema.optional(McpMap),
   settings: Schema.optional(SettingsMap),
@@ -282,7 +282,7 @@ export interface LocalPolicy {
   readonly preserveMcp: ReadonlySet<TargetId>;
   /** False turns takeover snapshots off on this machine. */
   readonly backups: boolean;
-  readonly shield?: ShieldPolicy | undefined;
+  readonly shield?: typeof ShieldPolicy.Type | undefined;
 }
 
 export interface LoadedFolder {
