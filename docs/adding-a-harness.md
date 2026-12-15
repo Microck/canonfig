@@ -28,7 +28,9 @@ Touch every file below that applies to the harness:
 | `src/projection/adapters/<name>.ts` | Implement `HarnessAdapter` (`descriptor`, `layout`, `project`). Set `verifiedAt: VERIFIED_AT`, declare `neverTouch` and `credentials`, set `sharedSkills`, and list every global reader in `skillSources` in the harness's real precedence order. |
 | `src/projection/adapters/index.ts` | Import, export, and register the adapter in `ADAPTERS` (checked by `satisfies Record<TargetId, HarnessAdapter>`). |
 | `src/projection/templates/runtime.ts` | Update `hookRunnerSource` if the harness accepts `SessionStart` or `UserPromptSubmit` `additionalContext`, needs custom blocking JSON instead of exit code 2, or requires a generated plugin/extension shim. |
-| `src/runtime/mcp-check.ts` | Update `startupTimeout` or `launchOf` if the harness uses a new MCP timeout field or non-standard SSE/stdio shape so `canonfig doctor` exercises it accurately. |
+| `src/runtime/mcp-check.ts` | Update `startupTimeout` or `launchOf` if the harness uses a new MCP timeout field, literal-only config values (no `${VAR}` expansion), or a non-standard SSE/stdio shape so `canonfig doctor` exercises it accurately. |
+| `src/backup/backup.types.ts` | Add the harness's relative session store paths (or `[]`) to `sessionStores` (checked by `satisfies Record<TargetId, readonly string[]>`). |
+| `src/backup/backup-categories.ts` | Add any harness-specific `configuration`, `plugins`, `memory`, `history`, `credentials`, or `caches` store paths to `stores`. |
 | `src/projection/detect.ts` | Only if the harness installs outside standard `PATH` / package-manager directories (such as T3-bundled Antigravity). |
 
 **Done when:** `npm run typecheck` passes with zero errors across `src/`.
