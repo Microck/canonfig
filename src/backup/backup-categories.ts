@@ -23,6 +23,7 @@ const stores = new Map<TargetId, Partial<Record<CaptureCategory, readonly string
   ["kimi", { history: ["user-history"], credentials: ["credentials"] }],
   ["hermes", { configuration: ["SOUL.md"], memory: ["memories"], credentials: ["auth.json", ".env"], caches: ["cache"] }],
   ["qwen", { memory: ["memory.md"], history: ["file-history"], credentials: ["oauth_creds.json", ".env"] }],
+  ["zcode", { plugins: ["cli/plugins"], credentials: ["credentials"] }],
 ]);
 
 export function selectedCategories(policy: BackupPolicy) {

@@ -162,7 +162,7 @@ and the [folder reference](https://canonfig.micr.dev/docs/reference/canonfig-fol
 
 canonfig projects into codex, claude-code, amp, oh-my-pi, pi, factory-droid,
 cursor, devin, opencode, grok-build, antigravity, copilot-cli, kimi, kilo,
-hermes and qwen. a machine projects the harnesses listed in `canonfig.jsonc`
+hermes, qwen and zcode. a machine projects the harnesses listed in `canonfig.jsonc`
 that are installed and not excluded locally:
 
 ```sh

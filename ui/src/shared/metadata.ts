@@ -173,7 +173,8 @@ export type HarnessId =
   | "kimi"
   | "kilo"
   | "hermes"
-  | "qwen";
+  | "qwen"
+  | "zcode";
 
 /** Display names, as each adapter in src/projection/adapters/ declares them. */
 export const HARNESS_NAMES: Record<HarnessId, string> = {
@@ -193,6 +194,7 @@ export const HARNESS_NAMES: Record<HarnessId, string> = {
   kilo: "Kilo Code CLI",
   hermes: "Hermes Agent",
   qwen: "Qwen Code",
+  zcode: "ZCode",
 };
 
 export const SURFACE_NAMES: Record<SurfaceCategory, string> = {

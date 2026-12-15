@@ -382,6 +382,66 @@ function discoverCursor() {
   };
 }
 
+async function discoverZcode() {
+  mkdirSync("work", { recursive: true });
+  const cli = "/app/apps/zcode-cli/packages/adapters/src";
+  const [{ parseConfigFileToRuntimePatchWithDiagnostics }, { createNodeCustomCommandAdapter }, { NodeSkillAdapter }, { createNodeContextSourceAdapter }, { parseAgentProfileFromMarkdown }, { resolveUserSubagentRoot }] = await Promise.all([
+    import(cli + "/config/schema.ts"),
+    import(cli + "/commands/index.ts"),
+    import(cli + "/skills/index.ts"),
+    import(cli + "/context/index.ts"),
+    import("/app/packages/shared/src/subagent-profile-parser.ts"),
+    import("/app/packages/services/src/subagents/subagentStorage.ts"),
+  ]);
+  const configPath = "/home/node/.zcode/cli/config.json";
+  const parsed = existsSync(configPath)
+    ? parseConfigFileToRuntimePatchWithDiagnostics(JSON.parse(readFileSync(configPath, "utf8")), "user")
+    : { config: {}, diagnostics: [{ severity: "error" }] };
+  const noConfigErrors = parsed.diagnostics.every((item: { severity: string }) => item.severity !== "error");
+  const server = parsed.config.mcp?.servers?.["check-server"];
+  const postHooks = parsed.config.hooks?.events?.PostToolUse ?? [];
+  const contextSnapshot = await createNodeContextSourceAdapter().resolveContextSources({
+    workingDirectory: "/home/node/work",
+    userInstructions: { workingDirectory: "/home/node/work" },
+  });
+  const instructionsContent = contextSnapshot.userInstructions?.content ?? "";
+  const hasUserInstructions = contextSnapshot.userInstructions?.sources?.some(
+    (source: { scope: string; filePath: string }) => source.scope === "user" && source.filePath === "/home/node/.zcode/AGENTS.md",
+  ) === true;
+  const cmdAdapter = createNodeCustomCommandAdapter();
+  const cmdOutcome = await cmdAdapter.discoverCommands({ workingDirectory: "/home/node/work" });
+  const cmdEntry = cmdOutcome.commands.find((item: { name: string }) => item.name === "check-command");
+  const cmdLoaded = cmdEntry ? await cmdAdapter.loadCommand({ name: "check-command", workingDirectory: "/home/node/work" }) : undefined;
+  const skillOutcome = await new NodeSkillAdapter().discoverSkills({ workingDirectory: "/home/node/work" });
+  const skillEntry = skillOutcome.skills.find((item: { name: string }) => item.name === "check-skill");
+  const subagentRoot = await resolveUserSubagentRoot({ homeDir: "/home/node" });
+  const agentPath = subagentRoot + "/check-agent.md";
+  const agentParsed = existsSync(agentPath)
+    ? parseAgentProfileFromMarkdown({ content: readFileSync(agentPath, "utf8"), path: agentPath, source: "user" })
+    : {};
+  return {
+    paths: hasUserInstructions && subagentRoot === "/home/node/.zcode/agents" && existsSync(configPath),
+    instructions: hasUserInstructions && instructionsContent.includes("check-instructions"),
+    rules: hasUserInstructions && instructionsContent.includes("check-rule"),
+    skills: skillEntry?.path === "/home/node/.agents/skills/check-skill/SKILL.md",
+    agents: !agentParsed.diagnostic && agentParsed.profile?.name === "check-agent"
+      && agentParsed.profile?.description === "check-agent agent-discovered\nsecond line detail"
+      && agentParsed.profile?.tools?.includes("Read") === true
+      && agentParsed.profile?.systemPrompt?.includes("Run check-agent.") === true,
+    commands: cmdEntry?.path === "/home/node/.zcode/commands/check-command.md"
+      && cmdEntry?.description === 'check-command Run "check"'
+      && cmdEntry?.argumentHint === '"[scope]" [target]'
+      && cmdLoaded?.content?.includes("command-triggered") === true
+      && cmdOutcome.diagnostics.length === 0,
+    hooks: noConfigErrors && parsed.config.hooks?.enabled === true
+      && postHooks.some((entry: { hooks?: Array<{ command?: string }> }) =>
+        entry.hooks?.some(item => item.command?.includes("hook") === true) === true),
+    mcp: noConfigErrors && server?.type === "stdio" && Array.isArray(server.args) && server.args.includes("check-server.mjs"),
+    settings: noConfigErrors && parsed.config.ui?.locale === "en-US",
+    preservation: noConfigErrors && parsed.config.ui?.theme === "dark",
+  };
+}
+
 function discoverAntigravity() {
   const agents = spawnSync("agy", ["agents"], { encoding: "utf8" });
   const out = agents.stdout + agents.stderr;
@@ -435,6 +495,7 @@ async function discover() {
   if (id === "devin") return discoverDevin();
   if (id === "cursor") return discoverCursor();
   if (id === "antigravity") return discoverAntigravity();
+  if (id === "zcode") return discoverZcode();
   const configRun = spawnSync(id!, ["debug", "config"], { encoding: "utf8" });
   if (configRun.error) throw configRun.error;
   if (configRun.status !== 0) {

@@ -372,6 +372,24 @@ describe("scanImports", () => {
     expect(scan.skipped.map((entry) => entry.path)).toEqual([path]);
   });
 
+  it("imports ZCode instructions, agents, commands, and nested mcp.servers", async () => {
+    const home = makeHome();
+    put(`${home}/.zcode/AGENTS.md`, "Use ZCode defaults.\n");
+    put(`${home}/.zcode/agents/reviewer.md`, "---\nname: reviewer\ndescription: Review diffs\n---\nCheck regressions.\n");
+    put(`${home}/.zcode/commands/ship.md`, "---\ndescription: Ship release\n---\nRun checks.\n");
+    put(`${home}/.zcode/cli/config.json`, JSON.stringify({
+      mcp: { servers: { docs: { type: "stdio", command: "node", args: ["docs.mjs"] } } },
+    }));
+    const scan = await scanImports({ context: context(home), harnesses: ["zcode"], folder: `${home}/.canonfig` });
+    expect(scan.candidates.map((entry) => [entry.source, entry.category, entry.name])).toEqual([
+      ["zcode", "agents", "reviewer"],
+      ["zcode", "commands", "ship"],
+      ["zcode", "instructions", "AGENTS.md"],
+      ["zcode", "mcp", "docs"],
+    ]);
+    expect(scan.skipped).toEqual([]);
+  });
+
   it("keeps the 1 MiB raw flat-skill limit before normalization", async () => {
     const home = makeHome();
     const path = `${home}/.agents/skills/flat.md`;
@@ -390,6 +408,7 @@ describe("scanImports", () => {
     ["qwen", ".qwen/skills"],
     ["kilo", ".kilo/skills"],
     ["opencode", ".config/opencode/skills"],
+    ["zcode", ".zcode/skills"],
   ])("imports native private skills read by %s", async (harness, root) => {
     const home = makeHome();
     put(`${home}/${root}/lint/SKILL.md`, skill("lint", "Native lint"));

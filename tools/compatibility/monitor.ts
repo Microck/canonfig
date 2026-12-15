@@ -9,7 +9,7 @@ import { isLiveTarget, isNativeTarget, packages, probe, probeLive, type NativeTa
 
 type ReleaseSources = Partial<Record<TargetId, string>>;
 const npmSources = {
-  cursor: undefined, devin: undefined, antigravity: undefined, hermes: undefined, kimi: undefined,
+  cursor: undefined, devin: undefined, antigravity: undefined, hermes: undefined, kimi: undefined, zcode: undefined,
   ...packages,
 } satisfies ReleaseSources;
 
@@ -27,6 +27,9 @@ const sourceFiles = new Map<string, string[]>(Object.entries({
     "packages/core/src/config/plugin/command.ts", "packages/core/src/config/plugin/instruction.ts", "packages/core/src/config/plugin/mcp.ts"],
   kilo: ["Kilo-Org/kilocode", "packages/opencode/src/kilocode/config/config.ts", "packages/core/src/v1/config/skills.ts"],
   kimi: ["MoonshotAI/kimi-cli", "src/kimi_cli/config.py", "src/kimi_cli/hooks/config.py"],
+  zcode: ["zai-org/ZCode", "apps/zcode-cli/packages/adapters/src/config/schema.ts",
+    "apps/zcode-cli/packages/adapters/src/commands/index.ts", "apps/zcode-cli/packages/adapters/src/skills/roots.ts",
+    "apps/zcode-cli/packages/adapters/src/context/index.ts", "packages/shared/src/subagent-profile-parser.ts"],
 }));
 
 export function stablePair(versions: string[], latest: string) {
@@ -61,12 +64,18 @@ export function stableGithubPair(
   return stablePair(stable, latestTag.slice(1));
 }
 
+const githubReleaseRepos = new Map<NativeTarget, string>([
+  ["hermes", "NousResearch/hermes-agent"],
+  ["zcode", "zai-org/ZCode"],
+]);
+
 async function versions(id: NativeTarget) {
-  if (id === "hermes") {
+  const githubRepo = githubReleaseRepos.get(id);
+  if (githubRepo) {
     const releaseSchema = Schema.Struct({ tag_name: Schema.String, prerelease: Schema.Boolean, draft: Schema.Boolean });
     const [releases, latest] = await Promise.all([
-      retrieve("https://api.github.com/repos/NousResearch/hermes-agent/releases?per_page=30").then(res => res.json()),
-      retrieve("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest").then(res => res.json()),
+      retrieve("https://api.github.com/repos/" + githubRepo + "/releases?per_page=30").then(res => res.json()),
+      retrieve("https://api.github.com/repos/" + githubRepo + "/releases/latest").then(res => res.json()),
     ]);
     return stableGithubPair(
       Schema.decodeUnknownSync(Schema.Array(releaseSchema))(releases),
@@ -100,6 +109,7 @@ async function monitor() {
     if (pkg && !Object.hasOwn(packages, id)) urls.push("https://registry.npmjs.org/" + pkg + "/latest");
     if (id === "kimi") urls.push("https://pypi.org/pypi/kimi-cli/json");
     if (id === "hermes") urls.push("https://api.github.com/repos/NousResearch/hermes-agent/releases/latest");
+    if (id === "zcode") urls.push("https://api.github.com/repos/zai-org/ZCode/releases/latest");
     const [repository, ...paths] = sourceFiles.get(id) ?? [];
     for (const path of paths) urls.push(`https://raw.githubusercontent.com/${repository}/HEAD/${path}`);
     const observations = await Promise.all([...new Set(urls)].map(async url => {
@@ -141,7 +151,7 @@ async function monitor() {
     if (files && isNativeTarget(id)) {
       try {
         const [previous, latest] = await versions(id);
-        if (id !== "hermes") {
+        if (id !== "hermes" && id !== "zcode") {
           const registry = "https://registry.npmjs.org/" + packages[id] + "/latest";
           state[registry] = latest;
           if (prior[registry] && prior[registry] !== latest) lines.push("- Changed " + registry + " " + latest);

@@ -36,6 +36,7 @@ export const sessionStores = {
   hermes: ["sessions", "state.db"],
   antigravity: [],
   qwen: [],
+  zcode: ["sessions", "cli/sessions", "cli/db/db.sqlite", "cli/artifacts"],
 } satisfies Record<TargetId, readonly string[]>;
 export const BackupPolicy = Schema.Struct({
   destination: BackupDestination,
