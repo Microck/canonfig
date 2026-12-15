@@ -14,7 +14,7 @@ import { ChangeGroupsDialog, InviteDialog, MachinesView } from "./machines";
 import { ProfileView } from "./profile";
 import { PublishDialog, RevisionsView, SecretsView, SourceOverview } from "./source";
 import { AgentPolicyView, DoctorView, ServiceView, SetupView, VersionView } from "./settings";
-import { BackupsView } from "./harnesses";
+import { BackupsView } from "./backups";
 // Local settings is shared by both roles. Load this chunk only when one of its screens opens.
 const follower = () => import("./follower");
 const FollowerOverview = lazy(() => follower().then((m) => ({ default: m.FollowerOverview })));

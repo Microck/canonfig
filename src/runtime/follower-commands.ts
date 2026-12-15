@@ -1,3 +1,5 @@
+import { backupCommand } from "../backup/backup.ts";
+import { reconcileBackupSchedules } from "../backup/backup-schedule.ts";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { hostname } from "node:os";
@@ -817,6 +819,16 @@ export const makeFollowerCommands = (
               const synchronize = Effect.gen(function*() {
                 const refreshed = yield* refreshSecrets;
                 const result = yield* run;
+                if (input.mode === "apply") {
+                  yield* reconcileBackupSchedules(dirname(statePath)).pipe(
+                    Effect.provideService(MachineState, machine),
+                    Effect.mapError((error) => new CliCommandFailure({
+                      category: commandFailure(error).category,
+                      message: `File synchronization completed, but backup schedule reconciliation failed: ${commandFailure(error).message}`,
+                      details: result,
+                    })),
+                  );
+                }
                 if (refreshed !== undefined && Result.isFailure(refreshed)) {
                   const error = refreshed.failure;
                   return yield* new CliCommandFailure({
@@ -877,6 +889,14 @@ export const makeFollowerCommands = (
           ),
           Effect.flatMap(outcomePayload),
         ),
+      backup: request => mapFailure(backupCommand({ statePath,
+        sourceSigner: loadSourceSigner(enrollment).pipe(Effect.map(({ archiveSigner }) => archiveSigner)),
+        environment: name => process.env[name],
+      }, request).pipe(
+        Effect.provideService(StateRepository, repository), Effect.provideService(MachineState, machine),
+        // A restore --apply carries the import's result; anything but a converged run fails the command like import does.
+      )).pipe(Effect.flatMap((value) => "outcome" in value && value.outcome !== undefined
+        ? Effect.flatMap(outcomePayload(value.outcome), () => Effect.succeed(payload(value))) : Effect.succeed(payload(value)))),
       exportArchive: (input) =>
         mapFailure(exportFolder({
           folder: dirname(statePath),

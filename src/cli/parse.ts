@@ -1,3 +1,4 @@
+import { BackupName, SnapshotId, type BackupRequest } from "../backup/backup.types.ts";
 import { Option, Schema } from "effect";
 
 import { isNestedCommandLauncher } from "../agent/agent-resolution.ts";
@@ -479,6 +480,55 @@ const evaluateRestoreCommand = ({ arguments_, format }: AreaContext): CliOutcome
   return command({ _tag: "Restore", snapshot: options.positionals[0] }, format);
 };
 
+const evaluateBackupCommand = ({ action, rest, format }: AreaContext): CliOutcome => {
+  if (action === "status" || action === "schedule") {
+    const options = parseOptions(rest, new Set(), new Set());
+    if (options.positionals.length !== 0) return invalid(`backup ${action} accepts no arguments`);
+    return command({ _tag: "Backup", request: { action } }, format);
+  }
+  if (action === "configure") {
+    const options = parseOptions(rest, new Set(["--policy"]), new Set(["--allow-credentials", "--paused"]));
+    if (options.positionals.length !== 1) return invalid("Usage: canonfig backup configure <name> --policy <policy.json> [--allow-credentials] [--paused]");
+    const name = decodeOption(Schema.decodeUnknownOption(BackupName), options.positionals[0]!, "backup policy name");
+    return command({ _tag: "Backup", request: { action: "configure-file", name, paused: options.switches.has("--paused"), file: one(options, "--policy", true)!, allowCredentials: options.switches.has("--allow-credentials") } }, format);
+  }
+  if (action === "password" || action === "disable" || action === "enable" || action === "allow-credentials" || action === "deny-credentials" || action === "owners" || action === "prune" || action === "run" || action === "check") {
+    const switches = action === "password" ? ["--stdin"] : action === "prune" ? ["--apply"] : action === "run" ? ["--scheduled"] : [];
+    const options = parseOptions(rest, new Set(), new Set(switches));
+    if (options.positionals.length !== 1) return invalid(`Usage: canonfig backup ${action} <name>${action === "password" ? " --stdin" : ""}`);
+    const name = decodeOption(Schema.decodeUnknownOption(BackupName), options.positionals[0]!, "backup name");
+    if (action === "password" && !options.switches.has("--stdin")) return invalid("Backup passwords must be piped through --stdin, never passed as arguments");
+    const request: BackupRequest = action === "prune" ? { action, name, apply: options.switches.has("--apply") }
+      : action === "run" ? { action, name, scheduled: options.switches.has("--scheduled") } : { action, name };
+    return command({ _tag: "Backup", request }, format);
+  }
+  if (action === "list" || action === "verify" || action === "drill" || action === "restore") {
+    const values = action === "restore" ? ["--owner", "--expect-key", "--to"] : action === "list" ? ["--owner"] : ["--owner", "--expect-key"];
+    const switches = action === "restore" ? ["--apply", "--dry-run", "--replace", "--recover-credentials"] : action === "drill" ? ["--scheduled"] : [];
+    const options = parseOptions(rest, new Set(values), new Set(switches));
+    if (options.positionals.length < 1 || options.positionals.length > (action === "list" ? 1 : 2)) return invalid(`Usage: canonfig backup ${action} <name>${action === "list" ? "" : " [<snapshot>]"}`);
+    const name = decodeOption(Schema.decodeUnknownOption(BackupName), options.positionals[0]!, "backup policy name");
+    const ownerValue = one(options, "--owner");
+    const owner = ownerValue === undefined ? undefined : decodeOption(Schema.decodeUnknownOption(BackupName), ownerValue, "backup owner");
+    if (action === "list") return command({ _tag: "Backup", request: { action, name, owner } }, format);
+    const snapshotValue = options.positionals[1];
+    const snapshot = snapshotValue === undefined ? undefined : decodeOption(Schema.decodeUnknownOption(SnapshotId), snapshotValue, "backup snapshot id");
+    const key = one(options, "--expect-key");
+    const expectKey = key === undefined ? undefined : decodeOption(Schema.decodeUnknownOption(SnapshotId), key, "Source key fingerprint");
+    if (action === "verify" || action === "drill") return command({ _tag: "Backup", request: { action, name, owner, snapshot, expectKey, scheduled: options.switches.has("--scheduled") } }, format);
+    const path = one(options, "--to");
+    const apply = options.switches.has("--apply");
+    if ((path === undefined) === !apply) return invalid("Choose exactly one restore destination: --to <new-home> or --apply");
+    if (path !== undefined && (options.switches.has("--replace") || options.switches.has("--dry-run"))) return invalid("--replace and --dry-run require --apply");
+    if (apply && options.switches.has("--recover-credentials")) return invalid("--recover-credentials requires offline recovery with --to");
+    const target = path === undefined
+      ? { kind: "apply" as const, replace: options.switches.has("--replace"), dryRun: options.switches.has("--dry-run") }
+      : { kind: "home" as const, path, recoverCredentials: options.switches.has("--recover-credentials") };
+    return command({ _tag: "Backup", request: { action, name, owner, snapshot, expectKey, target } }, format);
+  }
+  return invalid("Choose a backup command; run 'canonfig backup --help' for usage");
+};
+
 const evaluateExportCommand = ({ arguments_, format }: AreaContext): CliOutcome => {
   const options = parseOptions(arguments_.slice(1), new Set(["--output"]), new Set(["--include-harnesses", "--force"]));
   if (options.positionals.length > 0) {
@@ -782,6 +832,7 @@ const areaEvaluators = new Map<string, (context: AreaContext) => CliOutcome>([
   ["watch", evaluateWatchCommand],
   ["local", evaluateLocalCommand],
   ["restore", evaluateRestoreCommand],
+  ["backup", evaluateBackupCommand],
   ["export", evaluateExportCommand],
   ["import", evaluateImportCommand],
   ["harnesses", evaluateHarnessesCommand],

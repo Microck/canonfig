@@ -21,6 +21,11 @@ export const PAGE_TIPS: Record<"source" | "follower" | "unconfigured", Partial<R
       title: "Your machines at a glance",
       body: "The line colour shows each machine's state; hover a line to see why. Double-click a machine to open it, or use the brush to name it and pick an icon.",
     },
+    backups: {
+      target: ["page-help"],
+      title: "Restore any copy",
+      body: "Test a copy without changing anything, restore it into a new folder for a new machine, or put your Canonfig folder back. Before Canonfig holds the harness files Canonfig replaced.",
+    },
   },
   follower: {
     sync: {
@@ -35,8 +40,8 @@ export const PAGE_TIPS: Record<"source" | "follower" | "unconfigured", Partial<R
     },
     backups: {
       target: ["page-help"],
-      title: "What a restore does",
-      body: "Restoring puts back what a harness had before Canonfig first wrote to it, then excludes that harness on this machine so the next update leaves it alone.",
+      title: "Restore any copy",
+      body: "Test a copy without changing anything, or restore it into a new folder for a new machine. Before Canonfig holds the harness files Canonfig replaced; putting one back stops syncing that harness here.",
     },
   },
 };

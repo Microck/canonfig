@@ -92,6 +92,7 @@ export const mirrorItem = (
     case "mcp":
     case "settings":
     case "resources":
+    case "backupPolicies":
       return entryOf(resource.spec, `${category}.${rest}`);
     case "tools": {
       if (resource.kind !== "tool" || resource.spec.kind !== "tool") return undefined;

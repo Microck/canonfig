@@ -85,6 +85,7 @@ const recordingCommands = (
     unenroll: () => invoke("follower.unenroll"),
     synchronize: synchronize ?? ((input) => invoke("sync", input)),
     restore: (input) => invoke("restore", input),
+    backup: (request) => invoke("backup", request),
     exportArchive: (input) => invoke("export", input),
     importArchive: (input) => invoke("import", input),
     harnesses: (input) => invoke("harnesses", input),

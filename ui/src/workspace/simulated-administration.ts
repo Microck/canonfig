@@ -43,7 +43,7 @@ export function serviceStartedNow() {
   return `today ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}`;
 }
 
-export function useSimulatedAdministration(ws: Omit<Workspace, "admin">): AdministrationSlice {
+export function useSimulatedAdministration(ws: Omit<Workspace, "admin" | "backup">): AdministrationSlice {
   if (ws.role === "unconfigured") throw new Error("The demo requires a Source or Follower workspace.");
   const [, setInstalled] = useSharedState(serviceInstalledKey);
   const { serviceInstalled: installed } = ws;
