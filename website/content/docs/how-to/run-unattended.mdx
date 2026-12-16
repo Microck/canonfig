@@ -56,6 +56,7 @@ Platform requirements:
   launchd can bootstrap the user agent in `gui/<uid>`.
 - **Windows.** Task Scheduler runs the service under your user profile and reads
   credentials from `%LOCALAPPDATA%\canonfig\credentials`.
+  Windows Script Host keeps the console hidden. If you installed the service before 9.1.1, rerun `canonfig source service install` with the same options after upgrading.
 
 ### Read the service status
 

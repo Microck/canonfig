@@ -43,7 +43,7 @@ to date without a resident follower daemon.
 requires Node.js 24.15+ or 26+ and npm. install the same release on the source and every follower:
 
 ```sh
-npm install --global @microck/canonfig@9.1.0
+npm install --global @microck/canonfig@9.1.1
 canonfig --version
 canonfig doctor --no-input
 ```
@@ -180,6 +180,8 @@ On a Follower, enabling Shield starts a watcher that syncs new native installs
 into `~/.canonfig/local/`. If Shield was already on, run `canonfig watch enable` once.
 if private Codex skills conflict or cached plugins contain symlinks inside `node_modules/`,
 Shield warns you and keeps importing other items.
+
+On Windows, the watcher and Source service run without a console window. After upgrading from an earlier version, rerun `canonfig watch enable` or `canonfig source service install` with your existing settings to update the task.
 
 ### backups and restore
 
