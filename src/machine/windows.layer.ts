@@ -349,6 +349,18 @@ export const windowsScheduleLauncher = [
 /** Task Scheduler expands %SystemRoot%; the task XML keeps it literally. */
 const windowsScriptHost = String.raw`%SystemRoot%\System32\wscript.exe`;
 
+export const windowsLauncherPath = (localAppData: string): string => win32.join(
+  localAppData,
+  "canonfig",
+  "native",
+  `CanonfigScheduleLaunch-${createHash("sha256").update(windowsScheduleLauncher).digest("hex").slice(0, 16)}.js`,
+);
+
+export const windowsBackgroundAction = (launcher: string, executable: string, args: readonly string[]) => ({
+  executable: windowsScriptHost,
+  arguments: `//B //Nologo //E:jscript ${[launcher, executable, ...args].map(windowsCommandLineArgument).join(" ")}`,
+});
+
 const renderTaskSchedulerJob = (
   job: SchedulerJob,
   launcher: string,
@@ -367,7 +379,7 @@ const renderTaskSchedulerJob = (
       (argument, index) => validateSingleLine(argument, `arguments[${index}]`),
     );
     const trigger = yield* taskCalendar(job.calendar);
-    const commandLine = arguments_.map(windowsCommandLineArgument).join(" ");
+    const action = windowsBackgroundAction(launcher, executable.absolute, arguments_);
     const taskName = `Canonfig\\${job.name}`;
     const fingerprint = createHash("sha256")
       .update(JSON.stringify({
@@ -382,8 +394,8 @@ const renderTaskSchedulerJob = (
       mechanism: "task-scheduler",
       serviceName: taskName,
       service: [
-        `$Action = New-ScheduledTaskAction -Execute ${powershellLiteral(windowsScriptHost)} `
-          + `-Argument ${powershellLiteral(`//B //Nologo //E:jscript ${windowsCommandLineArgument(launcher)} ${windowsCommandLineArgument(executable.absolute)} ${commandLine}`)}`,
+        `$Action = New-ScheduledTaskAction -Execute ${powershellLiteral(action.executable)} `
+          + `-Argument ${powershellLiteral(action.arguments)}`,
         `$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive`,
         `$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)`,
         `$Settings.Priority = ${windowsTaskPriority}`,
@@ -579,6 +591,25 @@ export const windowsTaskProbeScript = (taskName: string): string => [
   "$TaskName=if($Separator -lt 0){$TaskPath}else{$TaskPath.Substring($Separator+1)}",
   "try{$Service=New-Object -ComObject 'Schedule.Service';$Service.Connect();$null=$Service.GetFolder($FolderPath).GetTask($TaskName);exit 0}catch{if($_.Exception.HResult -eq -2147024894){exit 3};exit 2}",
 ].join(";");
+
+// Scheduler Stop alone ends wscript but leaves its child running. Only target
+// the engine of this exact task, never every Node process in the session.
+export const windowsServiceStopScript = (taskName: string): string => [
+  "$ErrorActionPreference='Stop'",
+  `$Path=${powershellLiteral("\\" + taskName)}`,
+  "$Service=New-Object -ComObject 'Schedule.Service'",
+  "$Service.Connect()",
+  "foreach($Task in $Service.GetRunningTasks(1)){",
+  "  if($Task.Path -ne $Path){continue}",
+  "  $Engine=Get-Process -Id $Task.EnginePID",
+  "  if($Engine.ProcessName -eq 'wscript'){",
+  "    $Children=@(Get-CimInstance Win32_Process -Filter ('ParentProcessId='+$Engine.Id) | ForEach-Object {Get-Process -Id $_.ProcessId})",
+  "    & $env:SystemRoot\\System32\\taskkill.exe /PID $Engine.Id /T /F",
+  "    if($LASTEXITCODE -ne 0){throw 'Could not stop the service process tree'}",
+  "    foreach($Process in @($Engine)+$Children){if(!$Process.WaitForExit(5000)){throw 'Service process still running'}}",
+  "  }else{$Task.Stop()}",
+  "}",
+].join("\n");
 
 /** The native probe maps Task Scheduler's stable missing-object HRESULT to exit code 3. */
 export const windowsTaskProbeReportsAbsence = (
@@ -1037,12 +1068,7 @@ export const windowsMachineStateLayer = (
           ),
           Effect.catch(() => Effect.succeed("")),
         ));
-      const scheduleLauncher = win32.join(
-        localAppData,
-        "canonfig",
-        "native",
-        `CanonfigScheduleLaunch-${createHash("sha256").update(windowsScheduleLauncher).digest("hex").slice(0, 16)}.js`,
-      );
+      const scheduleLauncher = windowsLauncherPath(localAppData);
       const writeScheduleLauncher = Effect.tryPromise({
         try: async () => {
           await mkdir(win32.dirname(scheduleLauncher), { recursive: true });

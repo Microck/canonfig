@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CertificateFingerprint } from "../src/domain/brand.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { type NativeServiceSpecification, renderNativeService } from "../src/machine/native-service.ts";
+import { windowsScheduleLauncher } from "../src/machine/windows.layer.ts";
 import { makeSourceService, type SourceServiceClient } from "../src/source-service/source-service.ts";
 
 const decode = Schema.decodeUnknownSync;
@@ -106,18 +107,24 @@ describe("source service definitions", () => {
     );
   });
 
-  it("renders an at-logon Task Scheduler task without a time limit", async () => {
+  it("keeps background task windows hidden and waits for the child exit code", () => {
+    expect(windowsScheduleLauncher).toContain('.Run(words.join(" "), 0, true)');
+  });
+
+  it.each(["source", "watch"])("launches the Windows %s task without a visible console", async (command) => {
+    const args = command === "watch" ? ["watch"] : serveArguments.slice(1);
     const rendered = await Effect.runPromise(renderNativeService(specification({
       platform: "windows",
+      name: { ...specification({}).name, stem: `canonfig-${command}` },
       home: "C:\\Users\\Source User",
       executable: "C:\\Program Files\\nodejs\\node.exe",
-      arguments: ["C:\\Program Files\\canonfig\\dist\\runtime\\main.js", ...serveArguments.slice(1)],
+      arguments: ["C:\\Program Files\\canonfig\\dist\\runtime\\main.js", ...args],
       principal: "HOST\\Source User",
     })));
 
     expect(rendered).toMatchObject({
       mechanism: "task-scheduler-logon",
-      serviceName: "Canonfig\\canonfig-source",
+      serviceName: `Canonfig\\canonfig-${command}`,
     });
     expect(rendered.definition).toContain(
       "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>HOST\\Source User</UserId></LogonTrigger></Triggers>",
@@ -127,8 +134,10 @@ describe("source service definitions", () => {
       "<RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure>",
     );
     expect(rendered.definition).toContain(
-      "<Command>C:\\Program Files\\nodejs\\node.exe</Command>"
-        + "<Arguments>&quot;C:\\Program Files\\canonfig\\dist\\runtime\\main.js&quot; source serve --host 127.0.0.1 --port 17342</Arguments>",
+      String.raw`<Command>%SystemRoot%\System32\wscript.exe</Command><Arguments>//B //Nologo //E:jscript &quot;C:\Users\Source User\AppData\Local\canonfig\native\CanonfigScheduleLaunch-`,
+    );
+    expect(rendered.definition).toContain(
+      String.raw`.js&quot; &quot;C:\Program Files\nodejs\node.exe&quot; &quot;C:\Program Files\canonfig\dist\runtime\main.js&quot; ${args.join(" ")}</Arguments>`,
     );
     expect(rendered.definition).toContain(`[canonfig:${rendered.fingerprint}]`);
   });

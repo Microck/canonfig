@@ -2,6 +2,12 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Windows
+
+- The background watcher and Source service now run without opening a console window (for existing tasks, rerun `canonfig watch enable` or `canonfig source service install` with your current settings after upgrading).
+
 ## v9.1.0 - 2026-12-16
 
 ### Shield
