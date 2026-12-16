@@ -137,6 +137,21 @@ describe("portable backup recovery", () => {
     expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { files: 2 } });
   }, 60_000);
 
+  it("keeps a Canonical Folder file that looks like a credential only in an encrypted backup with credential consent", async () => {
+    const machine = fixture();
+    const hook = join(machine.folder, "hooks", "deploy.sh");
+    mkdirSync(join(machine.folder, "hooks"));
+    writeFileSync(hook, "#!/bin/sh\nexport API_TOKEN=folder-fixture-value\n");
+    await machine.configure();
+    expect(await machine.fail({ action: "run", name: "daily" })).toMatchObject({ message: expect.stringContaining("literal credential") });
+    await machine.run({ action: "password", name: "recovery", value: Redacted.make("orbit lantern quarry violet") });
+    await machine.configure({ passwordReference: "recovery", includeCredentials: true }, true);
+    await machine.run({ action: "run", name: "daily" });
+    const output = join(machine.root, "restored");
+    await machine.run({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: false } });
+    expect(readFileSync(join(output, ".canonfig", "hooks", "deploy.sh"))).toEqual(readFileSync(hook));
+  }, 60_000);
+
   it("keeps local retention inside the opened owner directories", async () => {
     const machine = fixture();
     const scratch = join(machine.root, "scratch");

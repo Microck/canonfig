@@ -27,31 +27,60 @@ const embeddedEnvironmentReference = `(?:(?:Bearer|Basic|Token)\\s+)?${environme
 
 const embeddedName = credentialName("(?![A-Za-z0-9_-])");
 const quotedValue = "\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'";
-export const assignedCredential = new RegExp(
-  `(?<![A-Za-z0-9_-])(--)?(${embeddedName})(\\s*[=:]\\s*)`
-  + `(\\[REDACTED\\]|${quotedValue}|${embeddedEnvironmentReference}|(?:${environmentSymbol}|[^\\s&,;\\]}])+)`,
-  "giu",
-);
+/**
+ * Gaps between a credential name and its value. Redaction (`wide`) keeps `\s`:
+ * masking something that isn't a credential costs nothing. Refusing a file
+ * (`admitted`) needs the name and value on one line, or the value on the next
+ * indented line as YAML allows; otherwise prose such as "without printing a
+ * token:" followed by a code fence reads as a literal credential and fails
+ * export, publication and every backup of that file.
+ */
+const wide = { around: "\\s*", after: "\\s*", flag: "\\s+" };
+const admitted = { around: "[ \\t]*", after: "[ \\t]*(?:\\r?\\n[ \\t]+)?", flag: "[ \\t]+" };
+
+const assignmentPatterns = (gap: typeof wide) => {
+  const assigned = new RegExp(
+    `(?<![A-Za-z0-9_-])(--)?(${embeddedName})(${gap.around}[=:]${gap.after})`
+    + `(\\[REDACTED\\]|${quotedValue}|${embeddedEnvironmentReference}|(?:${environmentSymbol}|[^\\s&,;\\]}])+)`,
+    "giu",
+  );
+  const spacedFlag = new RegExp(
+    `(--(?:${embeddedName}))(${gap.flag})(${quotedValue}|${embeddedEnvironmentReference}|\\S+)`,
+    "giu",
+  );
+  const authorization = new RegExp(
+    `(\\b(?:authorization|proxy-authorization)${gap.around}[:=]${gap.after})((?:Bearer|Basic)${gap.flag}(?:${environmentSymbol}(?=$|[\\s"',;}\\]])|(?:${environmentSymbol}|[^\\s"',;}\\]])+))`,
+    "giu",
+  );
+  return { assigned, spacedFlag, authorization };
+};
+
+const widePatterns = assignmentPatterns(wide);
+export const assignedCredential = widePatterns.assigned;
+// JSON values are quoted, so a JSON key can't take unrelated text as its value: both sets share this pattern.
 export const quotedCredentialKey = new RegExp(
   `("(?:${embeddedName})")(\\s*:\\s*)("(?:\\\\.|[^"\\\\])*"|true|false|null|-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)`,
   "giu",
 );
 export const commandFlag = /^--([A-Za-z][A-Za-z0-9_-]*)(?:=(.*))?$/su;
-export const spacedCredentialFlag = new RegExp(
-  `(--(?:${embeddedName}))(\\s+)(${quotedValue}|${embeddedEnvironmentReference}|\\S+)`,
-  "giu",
-);
+export const spacedCredentialFlag = widePatterns.spacedFlag;
 export const privateKeyBlock = /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z ]+ )?PRIVATE KEY-----/gu;
 export const urlUserInformation = /\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/]*@/giu;
-export const authorizationCredential = new RegExp(
-  `(\\b(?:authorization|proxy-authorization)\\s*[:=]\\s*)((?:Bearer|Basic)\\s+(?:${environmentSymbol}(?=$|[\\s"',;}\\]])|(?:${environmentSymbol}|[^\\s"',;}\\]])+))`,
-  "giu",
-);
+export const authorizationCredential = widePatterns.authorization;
+/** Patterns for masking output: match broadly, since an extra mask is harmless. */
 export const credentialAssignments = [
   [assignedCredential, 4],
   [quotedCredentialKey, 3],
   [spacedCredentialFlag, 3],
   [authorizationCredential, 2],
+] as const;
+const admittedPatterns = assignmentPatterns(admitted);
+/** Patterns for refusing a file: a value must belong to its name, since a false match fails the whole job. */
+const admittedCredentialAssignments = [
+  [admittedPatterns.assigned, 4],
+  [quotedCredentialKey, 3],
+  [admittedPatterns.spacedFlag, 3],
+  [admittedPatterns.authorization, 2],
 ] as const;
 const embeddedUrl = /\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/gu;
 
@@ -233,7 +262,7 @@ export const collectLiteralCredentialValues = (text: string): Array<string> => {
 /** Detect recognizable literal credentials without rewriting reviewed bytes. */
 export const containsLiteralCredential = (text: string): boolean => {
   if (text.matchAll(privateKeyBlock).next().done === false) return true;
-  for (const [pattern, valueGroup] of credentialAssignments) {
+  for (const [pattern, valueGroup] of admittedCredentialAssignments) {
     for (const match of text.matchAll(pattern)) {
       const value = unquote(match[valueGroup]!);
       if (value.length > 0 && !isEnvironmentReference(value)) return true;

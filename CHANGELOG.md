@@ -2,6 +2,13 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Backups
+
+- A backup with credential consent, which is always encrypted, now keeps Canonical Folder files that only look like they hold a credential, such as source code with `token: string`, instead of failing until each file is excluded.
+- Export and every backup no longer treat a credential name at the end of a line, such as "without printing a token:" before a code block, as a literal credential.
+
 ## v9.1.2 - 2026-12-16
 
 ### Synchronization

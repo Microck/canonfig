@@ -186,7 +186,9 @@ const capture = (context: BackupContext, opened: OpenBackup) => Effect.gen(funct
       || opened.policy.exclude.some(pattern => matchesGlob(path, pattern));
     const capture = yield* backupWork("Prepare backup files", () => beginBackupCapture(opened));
     const configuration = opened.policy.folder || opened.policy.harnesses.mode === "managed"
-      ? yield* collectArchiveConfiguration({ folder, stage: capture.stage, maximumBytes: opened.policy.maximumBytes, includeFolder: opened.policy.folder, includeHarnesses: opened.policy.harnesses.mode === "managed", skip: filtered, harnessOwners: owners })
+      ? yield* collectArchiveConfiguration({ folder, stage: capture.stage, maximumBytes: opened.policy.maximumBytes, includeFolder: opened.policy.folder, includeHarnesses: opened.policy.harnesses.mode === "managed", skip: filtered, harnessOwners: owners,
+        // requireCapturePermission above already checked consent and encryption for a credential-capturing policy.
+        allowLiteralCredentials: capturesCredentials(opened.policy) })
       : { folderFiles: [], harnesses: { files: [], skipped: [] } };
     const recovery = yield* captureRecovery({ folder, statePath: context.statePath, policy: opened.policy, scratch: opened.scratch });
     // A full capture takes the harness root plus what the adapter keeps outside it: state folders (OpenCode keeps
