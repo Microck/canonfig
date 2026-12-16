@@ -8,7 +8,7 @@ import { CliExitCode, cliFailureCategories, exitCodeForFailure } from "./exit-co
 
 export const programName = "canonfig";
 export const programDisplayName = "Canonfig";
-export const programVersion = "9.1.1";
+export const programVersion = "9.1.2";
 
 const helpHeader = `${programDisplayName} ${programVersion}`;
 
