@@ -9,6 +9,8 @@ import type { RootContext } from "./harness.ts";
 import type { CanonicalModel, SkillFile } from "./model.ts";
 import { NATIVE_PLUGIN_HARNESSES, nativeManifestPath, nativePluginDigest, nativePluginIssue, type NativePluginManifest, type NativePluginVariant } from "./native-plugin.ts";
 
+export class LinkedPluginDependency extends Error {}
+
 /** Preserve executable intent and bundled dependencies without following links into private state. */
 const readNativePackage = async (directory: string, operation: "copy" | "move"): Promise<ReadonlyArray<SkillFile>> => {
   const files: SkillFile[] = [];
@@ -24,6 +26,9 @@ const readNativePackage = async (directory: string, operation: "copy" | "move"):
       const stat = await lstat(path);
       if (stat.isDirectory()) await walk(path, `${relative}/`);
       else {
+        if (stat.isSymbolicLink() && relative.startsWith("node_modules/")) {
+          throw new LinkedPluginDependency(`${directory}: left in place because ${path} is a linked dependency`);
+        }
         if (!stat.isFile() || stat.nlink !== 1) throw new Error(`${path}: plugin payloads require independent regular files, not links`);
         bytes += stat.size;
         if (bytes > 128 * 1024 * 1024 || files.length >= 10000) throw new Error(`${directory}: plugin exceeds 128 MiB or 10000 files`);

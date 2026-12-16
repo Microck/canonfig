@@ -1,17 +1,19 @@
 import { lstat, readFile, realpath, rm } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { Effect, Schema } from "effect";
 import { formatConfigPath } from "../domain/config-path.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { asJson, canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
+import { adapterFor } from "./adapters/index.ts";
 import { previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked, type AuthoringChange, type AuthoringTarget } from "./authoring.ts";
 import { CanonicalFolderError, type FolderFile, type LoadedFolder } from "./folder.ts";
 import type { RootContext } from "./harness.ts";
 import { scanImports, readImportContent, type ImportCandidate } from "./import.ts";
+import type { TargetId } from "./model.ts";
 import { NativePluginManifest, nativePluginDigest } from "./native-plugin.ts";
-import { AmbiguousPiExtension, nativeInstallChange, scanNativeInstalls } from "./shield-plugins.ts";
+import { AmbiguousPiExtension, LinkedPluginDependency, nativeInstallChange, scanNativeInstalls } from "./shield-plugins.ts";
 import { homeRelative, recordShieldLog } from "./shield-log.ts";
 
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message: `Shield: ${message}` });
@@ -33,6 +35,7 @@ interface ShieldInput {
   readonly target: AuthoringTarget;
   readonly context: RootContext;
   readonly loaded: LoadedFolder;
+  readonly installed?: ReadonlySet<TargetId>;
   readonly mirror?: ReadonlyMap<string, FolderFile>;
   readonly applied: ReadonlyArray<AppliedResourceRecord>;
   /** Installer staging homes are also admitted through this same reader. */
@@ -47,6 +50,7 @@ const emptyAdmission = (warnings: string[] = []) => ({
   digest: undefined,
   preview: undefined,
   removed: [],
+  warnings,
   apply: Effect.succeed({ imported: [], digests: [], warnings }),
 });
 
@@ -85,7 +89,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   if (input.projection === "inspect" || (candidates.length === 0 && native.installs.length === 0)) return emptyAdmission(warnings);
   const { items, files: currentFiles } = yield* readAuthoringSnapshot(target);
   const changes = new Map<string, AuthoringChange>();
-  const sources: Array<ImportCandidate> = [];
+  const candidatesToAdmit: Array<ImportCandidate> = [];
   const plugins: Array<{
     install: typeof native.installs[number]; digest: string; target: string; aliases: Map<string, string>;
   }> = [];
@@ -94,7 +98,9 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     if (!input.installer && loaded.model.surfaces[install.harness]?.includes("plugins") === false) continue;
     const admission = yield* Effect.tryPromise({
       try: () => nativeInstallChange(install, context.platform, "move").catch((error) => {
-        if (!(error instanceof AmbiguousPiExtension)) throw error;
+        // Only marketplace caches sit outside the directories projection can replace.
+        const cached = !input.installer && install.disable !== undefined;
+        if (!(error instanceof AmbiguousPiExtension) && !(cached && error instanceof LinkedPluginDependency)) throw error;
         warnings.push(error.message);
         return undefined;
       }),
@@ -116,6 +122,25 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     } else changes.set(admission.change.path, admission.change);
     plugins.push({ install, digest: admission.digest, target: admission.change.path, aliases: new Map() });
   }
+  const projectedDirectories = new Set<string>();
+  const sharedRoot = join(context.home, ".agents", "skills");
+  let writesSharedSkills = false;
+  for (const harness of loaded.model.harnesses) {
+    const layout = adapterFor(harness).layout(context, loaded.model);
+    if (layout.sharedSkills) {
+      projectedDirectories.add(sharedRoot);
+      if (input.installed?.has(harness) && (loaded.model.surfaces[harness]?.includes("skills") ?? true)) writesSharedSkills = true;
+    }
+    for (const surface of layout.surfaces) {
+      if (surface.kind === "directory") projectedDirectories.add(surface.target);
+    }
+  }
+  const inProjection = (path: string) => {
+    for (const root of projectedDirectories) {
+      if (path.startsWith(root + sep)) return true;
+    }
+    return false;
+  };
   // A skill linked into a package must stay behind the package's review gate.
   if (native.roots.length) {
     const admitted = new Set(candidates.map(candidate => candidate.path));
@@ -128,15 +153,33 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       if (owner) {
         if (!admitted.has(candidate.path)) return yield* failure(candidate.path, "Replace this machine-kept skill link with an independent copy before syncing");
         owner.aliases.set(candidate.path, path);
+      } else if (!loaded.model.appendLocal.includes("skills") && inProjection(candidate.path)) {
+        return yield* failure(candidate.path, "Move this skill link outside the managed directory before syncing. It points into a skipped plugin and would be removed.");
       }
     }
   }
+  const retained = new Set<string>();
+  const sharedSkills = new Set(scan.candidates.filter(item => item.source === "agents" && item.category === "skills").map(item => item.path));
   const configPath = target.scope === "local" ? "local.jsonc" : "canonfig.jsonc";
   const configItem = items.find((item) => item.path === configPath);
   const configBefore = configItem?.files[0]?.content;
   let config = configBefore === undefined ? "{}\n" : new TextDecoder().decode(configBefore);
   for (const candidate of candidates) {
     if (candidate.notes.length > 0 || packageSkills.has(candidate.path)) continue;
+    if (candidate.category !== "mcp") {
+      // Only the shared reader may remove a skill reached through a directory junction.
+      const parent = yield* Effect.tryPromise({ try: () => realpath(dirname(candidate.path)), catch: error => failure(candidate.path, String(error)) });
+      if (parent !== dirname(candidate.path)) {
+        if (candidate.category === "skills" && candidate.source !== "agents"
+          && !inProjection(candidate.path) && sharedSkills.has(join(parent, basename(candidate.path)))) {
+          // Only hand off a path the active shared writer will recreate.
+          const sharedPath = join(parent, basename(candidate.path));
+          if (!writesSharedSkills || sharedPath !== join(sharedRoot, candidate.name)) retained.add(sharedPath);
+          continue;
+        }
+        return yield* failure(candidate.path, "the native path has a linked parent; replace it with a real directory before ingestion");
+      }
+    }
     if (candidate.secrets.length > 0) return yield* failure(candidate.path, `move ${candidate.name}'s credentials to the named environment references before ingestion; no credential literal was copied`);
     const content = yield* Effect.tryPromise({ try: () => readImportContent(candidate, context, target.folder), catch: (error) => failure(candidate.path, String(error)) });
     if (content.kind === "mcp") {
@@ -154,30 +197,35 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       if (existing !== undefined && (existing.length !== files.length || files.some((file) => {
         const prior = existing.find((entry) => entry.path === file.path);
         return prior === undefined || prior.executable !== file.executable || sha256BytesHex(prior.content) !== sha256BytesHex(file.content);
-      }))) return yield* failure(candidate.path, `${candidate.target} has different canonical content; nothing was replaced`);
+      }))) {
+        const message = `${candidate.target} has different canonical content; nothing was replaced`;
+        // Codex reads its private skills but Canonfig projects only to the shared directory.
+        if (input.installer || candidate.category !== "skills" || candidate.source !== "codex") return yield* failure(candidate.path, message);
+        warnings.push(`${candidate.path}: ${message}`);
+        continue;
+      }
       if (previous === undefined) changes.set(candidate.target, { path: candidate.target, expectedDigest: null, files });
-      // Never remove through a linked ancestor; unlinking the skill itself is safe.
-      const parent = yield* Effect.tryPromise({ try: () => realpath(dirname(candidate.path)), catch: (error) => failure(candidate.path, String(error)) });
-      if (parent !== dirname(candidate.path)) return yield* failure(candidate.path, "the native path has a linked parent; replace it with a real directory before ingestion");
     }
-    sources.push(candidate);
+    candidatesToAdmit.push(candidate);
   }
   if (config !== (configBefore === undefined ? "{}\n" : new TextDecoder().decode(configBefore))) {
     changes.set(configPath, { path: configPath, expectedDigest: configItem?.digest ?? null,
       files: [{ path: configPath, content: new TextEncoder().encode(config), executable: false }] });
   }
+  const sources = candidatesToAdmit.filter(item => !retained.has(item.path) || changes.has(item.target));
   if (!sources.length && !plugins.length) return emptyAdmission(warnings);
   const pending = [...sources.map(({ path, target, digest }) => ({ path, target, digest })), ...plugins.map(({ install, target, digest }) => ({ path: install.path, target, digest }))];
   const aliases = plugins.flatMap(plugin => [...plugin.aliases]);
-  const digest = sha256Hex(canonicalJson(asJson({ pending, aliases })));
   const preview = input.projection && changes.size > 0
     ? yield* previewAuthoringItems(target, currentFiles, [...changes.values()], input.mirror)
     : undefined;
+  const removable = sources.filter(source => source.category !== "mcp" && !retained.has(source.path));
   const removed = [
-    ...sources.filter(source => source.category !== "mcp").map(source => source.path),
+    ...removable.map(source => source.path),
     ...plugins.map(plugin => plugin.install.path),
     ...aliases.map(([path]) => path),
   ];
+  const digest = sha256Hex(canonicalJson(asJson({ pending, aliases, removed })));
   // A reviewed sync checks the digest before running any authoring or native cleanup.
   const apply = Effect.gen(function*() {
     if (changes.size > 0) yield* writeAuthoringItemsLocked(target, [...changes.values()]);
@@ -215,7 +263,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     // Copies are durable before cleanup. A failed cleanup leaves the admitted copy and reports the source.
     // Config keys stay for the normal three-way planner; matching desired values are adopted, never force-written.
     const removals = yield* Effect.tryPromise({
-      try: async () => Promise.all(sources.filter((entry) => entry.category !== "mcp").map(async (candidate) => {
+      try: async () => Promise.all(removable.map(async (candidate) => {
         await readImportContent(candidate, context, target.folder);
         return { candidate, stat: await lstat(candidate.path) };
       })), catch: (error) => failure(target.folder, `canonical copies saved, native cleanup refused: ${String(error)}`),
@@ -261,7 +309,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       warnings,
     };
   });
-  return { digest, preview, removed, apply };
+  return { digest, preview, removed, warnings, apply };
 });
 
 export const ingestShield = (input: ShieldInput) => prepareShield(input).pipe(Effect.flatMap(admission => admission.apply));

@@ -445,13 +445,13 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
       ...takeovers.map((entry) => entry.root),
     ]);
   }
-  const admission = yield* prepareShield({
-    target: { folder: loaded.model.folder, scope: "canonical", statePath }, context, loaded, applied, projection: "apply",
-  });
-  loaded = admission.preview ?? loaded;
   const installed = new Set((yield* detectHarnesses(context, loaded.model.folder))
     .filter((entry) => entry.installed)
     .map((entry) => entry.harness));
+  const admission = yield* prepareShield({
+    target: { folder: loaded.model.folder, scope: "canonical", statePath }, context, loaded, applied, installed, projection: "apply",
+  });
+  loaded = admission.preview ?? loaded;
   const notInstalled = loaded.model.harnesses.filter((harness) => !installed.has(harness));
   const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled, admission.removed);
   const backup = !options.noBackup && loaded.local.backups;

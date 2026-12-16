@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -59,7 +59,7 @@ export const makeLocalModesFixture = () => {
 
   /** One machine with its own HOME and a PATH holding only `harnesses`' fake executables. */
   const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine => {
-    const root = mkdtempSync(join(tmpdir(), `canonfig-local-modes-${name}-`));
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), `canonfig-local-modes-${name}-`)));
     roots.push(root);
     const home = join(root, "home");
     const bin = join(root, "bin");

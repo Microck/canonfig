@@ -52,6 +52,119 @@ function fixture() {
 }
 
 describe("Shield admission and projection", () => {
+  it("hands a shared skill to an installed writer on append-local sync", async () => {
+    const f = fixture();
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({
+      version: 1, harnesses: ["codex", "antigravity"], local: { appendLocal: ["skills"] },
+    }));
+    const shared = join(f.home, ".agents", "skills");
+    write(join(shared, "sample", "SKILL.md"), skill);
+    const alias = join(f.home, ".gemini", "antigravity-cli", "skills");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(shared, alias, "junction");
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    expect(readFileSync(join(alias, "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("refuses a nested skill under a linked Factory projection before cleanup", async () => {
+    const f = fixture();
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["factory-droid"] }));
+    const shared = join(f.home, ".agents", "skills");
+    const file = join(shared, "group", "sample", "SKILL.md");
+    write(file, skill);
+    const alias = join(f.home, ".factory", "skills");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(shared, alias, "junction");
+    await expect(f.ingest()).rejects.toThrow("linked parent");
+    expect(readFileSync(file, "utf8")).toBe(skill);
+  });
+
+  it("refuses takeover before replacing a skill alias into a skipped plugin", async () => {
+    const f = fixture();
+    const root = join(f.home, ".claude", "plugins", "cache", "store", "example", "1.0.0");
+    const manifest = join(root, ".claude-plugin", "plugin.json");
+    write(manifest, JSON.stringify({ name: "example" }));
+    const bin = join(root, "node_modules", ".bin", "tool");
+    mkdirSync(dirname(bin), { recursive: true });
+    symlinkSync(manifest, bin);
+    const source = join(root, "skills", "sample");
+    write(join(source, "SKILL.md"), skill);
+    const alias = join(f.home, ".claude", "skills", "sample");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(source, alias, "junction");
+    await expect(f.sync()).rejects.toThrow("skipped plugin");
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(alias, "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("leaves a conflicting private Codex skill alone while importing a new follower skill", async () => {
+    const f = fixture();
+    const local = join(f.folder, "local", "skills", "sample", "SKILL.md");
+    const privateSkill = join(f.home, ".codex", "skills", "sample", "SKILL.md");
+    write(local, skill);
+    write(privateSkill, skill + "Private edit.");
+    write(join(f.home, ".claude", "skills", "other", "SKILL.md"), skill.replace("sample", "other"));
+    const result = await f.ingest();
+    expect(result.imported).toEqual(["skills/other"]);
+    expect(result.warnings).toContainEqual(expect.stringContaining(`${dirname(privateSkill)}: skills/sample has different canonical content`));
+    expect(readFileSync(privateSkill, "utf8")).toBe(skill + "Private edit.");
+    expect(readFileSync(local, "utf8")).toBe(skill);
+  });
+
+  it("imports a shared skill once when another skills directory points to it", async () => {
+    const f = fixture();
+    const shared = join(f.home, ".agents", "skills");
+    write(join(shared, "sample", "SKILL.md"), skill);
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["codex", "antigravity"] }));
+    const alias = join(f.home, ".gemini", "antigravity-cli", "skills");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(shared, alias, "junction");
+    expect((await f.ingest()).imported).toEqual(["skills/sample"]);
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(alias, "sample", "SKILL.md"), "utf8")).toBe(skill);
+    expect((await f.ingest()).imported).toEqual([]);
+    expect(readFileSync(join(f.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("refuses a linked projection directory before removing shared skills", async () => {
+    const f = fixture();
+    const shared = join(f.home, ".agents", "skills");
+    write(join(shared, "sample", "SKILL.md"), skill);
+    const alias = join(f.home, ".claude", "skills");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(shared, alias, "junction");
+    await expect(f.sync()).rejects.toThrow("linked parent");
+    expect(readFileSync(join(shared, "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("refuses a linked plugin in a replaceable skills directory before takeover", async () => {
+    const f = fixture();
+    const root = join(f.home, ".claude", "skills", "example");
+    const manifest = join(root, ".claude-plugin", "plugin.json");
+    write(manifest, JSON.stringify({ name: "example" }));
+    const bin = join(root, "node_modules", ".bin", "tool");
+    mkdirSync(dirname(bin), { recursive: true });
+    symlinkSync(manifest, bin);
+    await expect(f.sync()).rejects.toThrow("linked dependency");
+    expect(lstatSync(bin).isSymbolicLink()).toBe(true);
+  });
+
+  it("leaves linked plugin dependencies intact and continues importing follower skills", async () => {
+    const f = fixture();
+    const root = join(f.home, ".codex", "plugins", "cache", "store", "sample", "1.0.0");
+    write(join(root, ".codex-plugin", "plugin.json"), JSON.stringify({ name: "sample", version: "1.0.0" }));
+    const bin = join(root, "node_modules", ".bin", "tool");
+    write(join(root, "tool"), "tool");
+    mkdirSync(dirname(bin), { recursive: true });
+    symlinkSync(join(root, "tool"), bin);
+    write(join(f.home, ".claude", "skills", "sample", "SKILL.md"), skill);
+    const result = await f.ingest();
+    expect(result.imported).toEqual(["skills/sample"]);
+    expect(result.warnings).toContainEqual(expect.stringContaining(bin));
+    expect(lstatSync(bin).isSymbolicLink()).toBe(true);
+  });
+
   it("redirects descendant skills install through a forwarded harness command", () => {
     const f = fixture();
     const executable = (name: string, body: string) => {
