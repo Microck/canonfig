@@ -43,7 +43,7 @@ to date without a resident follower daemon.
 requires Node.js 24.15+ or 26+ and npm. install the same release on the source and every follower:
 
 ```sh
-npm install --global @microck/canonfig@9.0.2
+npm install --global @microck/canonfig@9.1.0
 canonfig --version
 canonfig doctor --no-input
 ```
@@ -176,6 +176,8 @@ and the [harness reference](https://canonfig.micr.dev/docs/reference/harnesses/)
 [Shield](https://canonfig.micr.dev/docs/how-to/keep-agent-installs-in-the-folder/)
 can redirect supported installs to the Canonical Folder on a Source or the
 local folder on a Follower. you can review native plugins before they run.
+On a Follower, enabling Shield starts a watcher that syncs new native installs
+into `~/.canonfig/local/`. If Shield was already on, run `canonfig watch enable` once.
 if private Codex skills conflict or cached plugins contain symlinks inside `node_modules/`,
 Shield warns you and keeps importing other items.
 
