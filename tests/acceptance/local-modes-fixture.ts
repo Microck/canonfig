@@ -59,7 +59,7 @@ export const makeLocalModesFixture = () => {
 
   /** One machine with its own HOME and a PATH holding only `harnesses`' fake executables. */
   const machine = (name: string, harnesses: ReadonlyArray<TargetId> = []): Machine => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), `canonfig-local-modes-${name}-`)));
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), `canonfig-local-modes-${name}-`)));
     roots.push(root);
     const home = join(root, "home");
     const bin = join(root, "bin");
