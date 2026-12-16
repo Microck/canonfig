@@ -18,6 +18,7 @@ import {
   windowsBackgroundAction,
   windowsLauncherPath,
   windowsScheduleLauncher,
+  windowsServiceStopScript,
   windowsTaskProbeReportsAbsence,
   windowsTaskProbeScript,
   windowsTaskQueryReportsAbsence,
@@ -694,6 +695,19 @@ export const nativeServiceHost = (
               : "unknown"
           ),
         );
+      const stop = (rendered: RenderedNativeService) =>
+        Effect.gen(function*() {
+          const stopped = yield* run(powershell, [
+            "-NoProfile", "-NonInteractive", "-Command", windowsServiceStopScript(rendered.serviceName),
+          ]);
+          if (stopped.exitCode !== 0) return yield* unavailable(`stop the ${label} task`, stopped);
+          if ((yield* taskState(rendered)) === "Running") {
+            return yield* new NativeServiceManagerError({
+              operation: `stop the ${label} task`,
+              message: `${rendered.serviceName} is still running; the task is kept. Retry once it has stopped`,
+            });
+          }
+        });
       return {
         inspect: (rendered) =>
           Effect.gen(function*() {
@@ -719,6 +733,17 @@ export const nativeServiceHost = (
         install: (rendered) =>
           Effect.gen(function*() {
             yield* writeAtomically(rendered.launcherPath!, windowsScheduleLauncher);
+            // A disabled script host can exit successfully without running Node.
+            const probe = yield* run(win32.join(system32, "wscript.exe"), [
+              "//B", "//Nologo", "//E:jscript", rendered.launcherPath!, process.execPath, "-e", "process.exit(37)",
+            ]);
+            if (probe.exitCode !== 37) {
+              return yield* new NativeServiceManagerError({
+                operation: `check the ${label} launcher`,
+                message: "Windows Script Host could not run the background launcher. Check your script policy before retrying.",
+              });
+            }
+            yield* stop(rendered);
             const path = win32.join(
               environment.TEMP ?? tmpdir(),
               `.cf-${randomBytes(6).toString("hex")}.tmp`,
@@ -736,21 +761,12 @@ export const nativeServiceHost = (
               "/F",
             ]).pipe(Effect.ensuring(Effect.promise(() => rm(path, { force: true }))));
             if (created.exitCode !== 0) return yield* unavailable(`register the ${label} task`, created);
-            yield* run(schtasks, ["/End", "/TN", rendered.serviceName]).pipe(Effect.ignore);
             const started = yield* run(schtasks, ["/Run", "/TN", rendered.serviceName]);
             if (started.exitCode !== 0) return yield* unavailable(`start the ${label} task`, started);
           }),
         remove: (rendered) =>
           Effect.gen(function*() {
-            yield* run(schtasks, ["/End", "/TN", rendered.serviceName]).pipe(Effect.ignore);
-            // Deleting a task does not stop its running instance, and afterwards
-            // nothing would name it for a retry: delete only once it has stopped.
-            if ((yield* taskState(rendered)) === "Running") {
-              return yield* new NativeServiceManagerError({
-                operation: `stop the ${label} task`,
-                message: `${rendered.serviceName} is still running after Task Scheduler was asked to end it; the task is kept. Retry once it has stopped`,
-              });
-            }
+            yield* stop(rendered);
             const deleted = yield* run(schtasks, ["/Delete", "/TN", rendered.serviceName, "/F"]);
             if (deleted.exitCode === 0) return true;
             if (yield* taskAbsent(rendered, deleted, `delete the ${label} task`)) return false;
