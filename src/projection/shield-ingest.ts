@@ -48,6 +48,7 @@ const emptyAdmission = (warnings: string[] = []) => ({
   digest: undefined,
   preview: undefined,
   removed: [],
+  warnings,
   apply: Effect.succeed({ imported: [], digests: [], warnings }),
 });
 
@@ -86,7 +87,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   if (input.projection === "inspect" || (candidates.length === 0 && native.installs.length === 0)) return emptyAdmission(warnings);
   const { items, files: currentFiles } = yield* readAuthoringSnapshot(target);
   const changes = new Map<string, AuthoringChange>();
-  const sources: Array<ImportCandidate> = [];
+  const candidatesToAdmit: Array<ImportCandidate> = [];
   const plugins: Array<{
     install: typeof native.installs[number]; digest: string; target: string; aliases: Map<string, string>;
   }> = [];
@@ -119,6 +120,20 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     } else changes.set(admission.change.path, admission.change);
     plugins.push({ install, digest: admission.digest, target: admission.change.path, aliases: new Map() });
   }
+  const projectedDirectories = new Set<string>();
+  for (const harness of loaded.model.harnesses) {
+    const layout = adapterFor(harness).layout(context, loaded.model);
+    if (layout.sharedSkills) projectedDirectories.add(join(context.home, ".agents", "skills"));
+    for (const surface of layout.surfaces) {
+      if (surface.kind === "directory") projectedDirectories.add(surface.target);
+    }
+  }
+  const inProjection = (path: string) => {
+    for (const root of projectedDirectories) {
+      if (path.startsWith(root + sep)) return true;
+    }
+    return false;
+  };
   // A skill linked into a package must stay behind the package's review gate.
   if (native.roots.length) {
     const admitted = new Set(candidates.map(candidate => candidate.path));
@@ -131,12 +146,13 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       if (owner) {
         if (!admitted.has(candidate.path)) return yield* failure(candidate.path, "Replace this machine-kept skill link with an independent copy before syncing");
         owner.aliases.set(candidate.path, path);
+      } else if (!loaded.model.appendLocal.includes("skills") && inProjection(candidate.path)) {
+        return yield* failure(candidate.path, "Move this skill link outside the managed directory before syncing. It points into a skipped plugin and would be removed.");
       }
     }
   }
+  const retained = new Set<string>();
   const sharedSkills = new Set(scan.candidates.filter(item => item.source === "agents" && item.category === "skills").map(item => item.path));
-  const projectedDirectories = new Set(loaded.model.harnesses.flatMap(harness =>
-    adapterFor(harness).layout(context, loaded.model).surfaces.flatMap(surface => surface.kind === "directory" ? [surface.target] : [])));
   const configPath = target.scope === "local" ? "local.jsonc" : "canonfig.jsonc";
   const configItem = items.find((item) => item.path === configPath);
   const configBefore = configItem?.files[0]?.content;
@@ -148,7 +164,11 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       const parent = yield* Effect.tryPromise({ try: () => realpath(dirname(candidate.path)), catch: error => failure(candidate.path, String(error)) });
       if (parent !== dirname(candidate.path)) {
         if (candidate.category === "skills" && candidate.source !== "agents"
-          && !projectedDirectories.has(dirname(candidate.path)) && sharedSkills.has(join(parent, basename(candidate.path)))) continue;
+          && !inProjection(candidate.path) && sharedSkills.has(join(parent, basename(candidate.path)))) {
+          // A configured shared writer may be offline. Keep the alias usable until projection takes ownership.
+          retained.add(join(parent, basename(candidate.path)));
+          continue;
+        }
         return yield* failure(candidate.path, "the native path has a linked parent; replace it with a real directory before ingestion");
       }
     }
@@ -178,24 +198,26 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       }
       if (previous === undefined) changes.set(candidate.target, { path: candidate.target, expectedDigest: null, files });
     }
-    sources.push(candidate);
+    candidatesToAdmit.push(candidate);
   }
   if (config !== (configBefore === undefined ? "{}\n" : new TextDecoder().decode(configBefore))) {
     changes.set(configPath, { path: configPath, expectedDigest: configItem?.digest ?? null,
       files: [{ path: configPath, content: new TextEncoder().encode(config), executable: false }] });
   }
+  const sources = candidatesToAdmit.filter(item => !retained.has(item.path) || changes.has(item.target));
   if (!sources.length && !plugins.length) return emptyAdmission(warnings);
   const pending = [...sources.map(({ path, target, digest }) => ({ path, target, digest })), ...plugins.map(({ install, target, digest }) => ({ path: install.path, target, digest }))];
   const aliases = plugins.flatMap(plugin => [...plugin.aliases]);
-  const digest = sha256Hex(canonicalJson(asJson({ pending, aliases })));
   const preview = input.projection && changes.size > 0
     ? yield* previewAuthoringItems(target, currentFiles, [...changes.values()], input.mirror)
     : undefined;
+  const removable = sources.filter(source => source.category !== "mcp" && !retained.has(source.path));
   const removed = [
-    ...sources.filter(source => source.category !== "mcp").map(source => source.path),
+    ...removable.map(source => source.path),
     ...plugins.map(plugin => plugin.install.path),
     ...aliases.map(([path]) => path),
   ];
+  const digest = sha256Hex(canonicalJson(asJson({ pending, aliases, removed })));
   // A reviewed sync checks the digest before running any authoring or native cleanup.
   const apply = Effect.gen(function*() {
     if (changes.size > 0) yield* writeAuthoringItemsLocked(target, [...changes.values()]);
@@ -233,7 +255,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     // Copies are durable before cleanup. A failed cleanup leaves the admitted copy and reports the source.
     // Config keys stay for the normal three-way planner; matching desired values are adopted, never force-written.
     const removals = yield* Effect.tryPromise({
-      try: async () => Promise.all(sources.filter((entry) => entry.category !== "mcp").map(async (candidate) => {
+      try: async () => Promise.all(removable.map(async (candidate) => {
         await readImportContent(candidate, context, target.folder);
         return { candidate, stat: await lstat(candidate.path) };
       })), catch: (error) => failure(target.folder, `canonical copies saved, native cleanup refused: ${String(error)}`),
@@ -279,7 +301,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       warnings,
     };
   });
-  return { digest, preview, removed, apply };
+  return { digest, preview, removed, warnings, apply };
 });
 
 export const ingestShield = (input: ShieldInput) => prepareShield(input).pipe(Effect.flatMap(admission => admission.apply));

@@ -67,6 +67,14 @@ describe("what a follower keeps of its own", () => {
     expect(existsSync(native)).toBe(false);
     expect(existsSync(join(follower.folder, "skills", "notes"))).toBe(false);
     expect(existsSync(join(source.folder, "skills", "notes"))).toBe(false);
+    const edit = skill("notes", "Private Codex edit.");
+    write(native, edit);
+    const report = succeed(follower.run(["sync", "--apply"]), "report skipped private skill");
+    expect(report.data.diagnostics).toContainEqual(expect.objectContaining({
+      code: "SHIELD_WARNING", level: "warning", message: expect.stringContaining("skills/notes has different canonical content"),
+    }));
+    expect(read(native)).toBe(edit);
+    expect(read(join(follower.folder, "local", "skills", "notes", "SKILL.md"))).toBe(content);
   }, 600_000);
 
   it("keeps Codex's app server on the Follower when Shield syncs shared MCP servers", async () => {

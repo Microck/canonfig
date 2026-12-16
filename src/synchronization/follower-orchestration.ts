@@ -514,7 +514,10 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     // Rollback restores current ownership; see planFolder.
     appliedResources,
     takeovers: projection.takeovers,
-    diagnostics: projection.diagnostics,
+    diagnostics: [
+      ...projection.diagnostics,
+      ...(admission?.warnings ?? []).map(message => ({ code: "SHIELD_WARNING", level: "warning" as const, message })),
+    ],
     harnesses: projection.harnesses,
     notInstalled,
     backups: loaded.local.backups,

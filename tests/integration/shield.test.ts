@@ -52,6 +52,37 @@ function fixture() {
 }
 
 describe("Shield admission and projection", () => {
+  it("refuses a nested skill under a linked Factory projection before cleanup", async () => {
+    const f = fixture();
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["factory-droid"] }));
+    const shared = join(f.home, ".agents", "skills");
+    const file = join(shared, "group", "sample", "SKILL.md");
+    write(file, skill);
+    const alias = join(f.home, ".factory", "skills");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(shared, alias, "junction");
+    await expect(f.ingest()).rejects.toThrow("linked parent");
+    expect(readFileSync(file, "utf8")).toBe(skill);
+  });
+
+  it("refuses takeover before replacing a skill alias into a skipped plugin", async () => {
+    const f = fixture();
+    const root = join(f.home, ".claude", "plugins", "cache", "store", "example", "1.0.0");
+    const manifest = join(root, ".claude-plugin", "plugin.json");
+    write(manifest, JSON.stringify({ name: "example" }));
+    const bin = join(root, "node_modules", ".bin", "tool");
+    mkdirSync(dirname(bin), { recursive: true });
+    symlinkSync(manifest, bin);
+    const source = join(root, "skills", "sample");
+    write(join(source, "SKILL.md"), skill);
+    const alias = join(f.home, ".claude", "skills", "sample");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(source, alias, "junction");
+    await expect(f.sync()).rejects.toThrow("skipped plugin");
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(alias, "SKILL.md"), "utf8")).toBe(skill);
+  });
+
   it("leaves a conflicting private Codex skill alone while importing a new follower skill", async () => {
     const f = fixture();
     const local = join(f.folder, "local", "skills", "sample", "SKILL.md");
@@ -76,6 +107,8 @@ describe("Shield admission and projection", () => {
     symlinkSync(shared, alias, "junction");
     expect((await f.ingest()).imported).toEqual(["skills/sample"]);
     expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(alias, "sample", "SKILL.md"), "utf8")).toBe(skill);
+    expect((await f.ingest()).imported).toEqual([]);
     expect(readFileSync(join(f.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
   });
 
