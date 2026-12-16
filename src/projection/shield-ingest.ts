@@ -6,6 +6,7 @@ import type { AppliedResourceRecord } from "../domain/synchronization.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { asJson, canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
+import { adapterFor } from "./adapters/index.ts";
 import { previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked, type AuthoringChange, type AuthoringTarget } from "./authoring.ts";
 import { CanonicalFolderError, type FolderFile, type LoadedFolder } from "./folder.ts";
 import type { RootContext } from "./harness.ts";
@@ -94,7 +95,9 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     if (!input.installer && loaded.model.surfaces[install.harness]?.includes("plugins") === false) continue;
     const admission = yield* Effect.tryPromise({
       try: () => nativeInstallChange(install, context.platform, "move").catch((error) => {
-        if (!(error instanceof AmbiguousPiExtension) && (input.installer || !(error instanceof LinkedPluginDependency))) throw error;
+        // Only marketplace caches sit outside the directories projection can replace.
+        const cached = !input.installer && install.disable !== undefined;
+        if (!(error instanceof AmbiguousPiExtension) && !(cached && error instanceof LinkedPluginDependency)) throw error;
         warnings.push(error.message);
         return undefined;
       }),
@@ -132,6 +135,8 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     }
   }
   const sharedSkills = new Set(scan.candidates.filter(item => item.source === "agents" && item.category === "skills").map(item => item.path));
+  const projectedDirectories = new Set(loaded.model.harnesses.flatMap(harness =>
+    adapterFor(harness).layout(context, loaded.model).surfaces.flatMap(surface => surface.kind === "directory" ? [surface.target] : [])));
   const configPath = target.scope === "local" ? "local.jsonc" : "canonfig.jsonc";
   const configItem = items.find((item) => item.path === configPath);
   const configBefore = configItem?.files[0]?.content;
@@ -142,7 +147,8 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       // Only the shared reader may remove a skill reached through a directory junction.
       const parent = yield* Effect.tryPromise({ try: () => realpath(dirname(candidate.path)), catch: error => failure(candidate.path, String(error)) });
       if (parent !== dirname(candidate.path)) {
-        if (candidate.category === "skills" && sharedSkills.has(join(parent, basename(candidate.path)))) continue;
+        if (candidate.category === "skills" && candidate.source !== "agents"
+          && !projectedDirectories.has(dirname(candidate.path)) && sharedSkills.has(join(parent, basename(candidate.path)))) continue;
         return yield* failure(candidate.path, "the native path has a linked parent; replace it with a real directory before ingestion");
       }
     }

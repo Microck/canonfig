@@ -6,8 +6,8 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ### Shield
 
-- Shield leaves conflicting private Codex skills and plugins with linked dependencies in place, warns you, and continues importing other items.
-- Shield imports skills through the shared `~/.agents/skills/` directory when another harness links to it. New follower skills stay in `~/.canonfig/local/skills/`.
+- Shield leaves conflicting private Codex skills and cached plugins with linked dependencies in place, warns you, and continues importing other items.
+- Shield imports skills through the shared `~/.agents/skills/` directory when a read-only skill location links to it. New follower skills stay in `~/.canonfig/local/skills/`.
 
 ## v9.0.1 - 2026-12-16
 

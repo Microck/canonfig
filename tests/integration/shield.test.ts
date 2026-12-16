@@ -70,12 +70,36 @@ describe("Shield admission and projection", () => {
     const f = fixture();
     const shared = join(f.home, ".agents", "skills");
     write(join(shared, "sample", "SKILL.md"), skill);
-    const alias = join(f.home, ".claude", "skills");
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["codex", "antigravity"] }));
+    const alias = join(f.home, ".gemini", "antigravity-cli", "skills");
     mkdirSync(dirname(alias), { recursive: true });
     symlinkSync(shared, alias, "junction");
     expect((await f.ingest()).imported).toEqual(["skills/sample"]);
     expect(lstatSync(alias).isSymbolicLink()).toBe(true);
     expect(readFileSync(join(f.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("refuses a linked projection directory before removing shared skills", async () => {
+    const f = fixture();
+    const shared = join(f.home, ".agents", "skills");
+    write(join(shared, "sample", "SKILL.md"), skill);
+    const alias = join(f.home, ".claude", "skills");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(shared, alias, "junction");
+    await expect(f.sync()).rejects.toThrow("linked parent");
+    expect(readFileSync(join(shared, "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("refuses a linked plugin in a replaceable skills directory before takeover", async () => {
+    const f = fixture();
+    const root = join(f.home, ".claude", "skills", "example");
+    const manifest = join(root, ".claude-plugin", "plugin.json");
+    write(manifest, JSON.stringify({ name: "example" }));
+    const bin = join(root, "node_modules", ".bin", "tool");
+    mkdirSync(dirname(bin), { recursive: true });
+    symlinkSync(manifest, bin);
+    await expect(f.sync()).rejects.toThrow("linked dependency");
+    expect(lstatSync(bin).isSymbolicLink()).toBe(true);
   });
 
   it("leaves linked plugin dependencies intact and continues importing follower skills", async () => {
