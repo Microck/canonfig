@@ -280,6 +280,8 @@ export interface LocalPolicy {
   readonly excludeResources: ReadonlyArray<string>;
   /** Skill names this machine never projects, checks, or removes. */
   readonly excludeSkills: ReadonlyArray<string>;
+  /** Plugin ids this machine never projects; Shield also leaves their native installs where they are. */
+  readonly excludePlugins: ReadonlyArray<string>;
   /** Native MCP settings remain machine-owned, including unrepresentable options. */
   readonly preserveMcp: ReadonlySet<TargetId>;
   /** False turns takeover snapshots off on this machine. */
@@ -1315,6 +1317,7 @@ const loadFolderSource = async (source: FolderSource): Promise<LoadedFolder> => 
     excludeHarnesses: exclusions?.harnesses ?? [],
     excludeResources: [...excludedResources].sort(),
     excludeSkills: [...new Set(exclusions?.skills ?? [])].sort(),
+    excludePlugins: [...new Set(exclusions?.plugins ?? [])].sort(),
     preserveMcp: preservedMcpHarnesses(exclusions?.mcp),
     backups: localConfig.backups ?? true,
   };

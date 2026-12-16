@@ -230,7 +230,7 @@ intercept standalone installers or reliably interpret arbitrary shell programs.
 | `shield ingest` | Admit recognized foreign items without projecting them. `sync --apply` also ingests before projection. `sync` without `--apply` does not ingest. |
 | `shield add-plugin <directory> --harness <id> [--entry <module>]` | Import a native package for review. Module-based packages need an entry module. |
 | `shield review <id> --digest <sha256> --reviewer <name>` | Approve the exact native package digest after inspecting its files. Sync to activate it. |
-| `shield exclude <id>` | Decline a Native Plugin on this machine. Sync to remove its projection. The published item remains unchanged. |
+| `shield exclude <id>` | Decline a Native Plugin on this machine. Sync to remove its projection; Shield also stops copying the harness's own install of it into the folder. The published item remains unchanged. |
 | `shield include <id>` | Remove that machine-local exclusion. Sync to project a reviewed, compatible variant. |
 
 Supported installers are `skills add` or `install`, including `npx skills`,

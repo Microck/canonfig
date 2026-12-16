@@ -53,6 +53,26 @@ export interface NativeInstall {
 export class AmbiguousPiExtension extends Error {}
 
 /** Every admission clears review, even if a package shipped its own Canonfig manifest. */
+/** A native package's canonical plugin id: `<harness>-<package name>`, the folder under `plugins/`. */
+const nativePluginId = (harness: NativeInstall["harness"], name: string) =>
+  `${harness}-${name.replace(/^@/u, "").replace(/[^a-z0-9-]/gu, "-")}`;
+
+/**
+ * The canonical id a native install would be admitted under, read from its manifest alone so an install this
+ * machine excludes is never moved. Undefined when the manifest is missing or unreadable: admission then reports why.
+ */
+export const nativeInstallId = async (install: NativeInstall): Promise<string | undefined> => {
+  try {
+    if ((await lstat(install.path)).isFile()) return nativePluginId(install.harness, basename(install.path).replace(/\.[^.]+$/u, ""));
+    const manifest = await readFile(join(install.path, nativeManifestPath(install.harness)), "utf8").catch(() => undefined);
+    // A Pi package without package.json is named after its folder, as admission names it.
+    if (manifest === undefined) return install.harness === "pi" ? nativePluginId(install.harness, basename(install.path)) : undefined;
+    return nativePluginId(install.harness, Schema.decodeUnknownSync(packageIdentity)(JSON.parse(manifest)).name);
+  } catch {
+    return undefined;
+  }
+};
+
 export const nativeInstallChange = async (install: NativeInstall, platform: RootContext["platform"], operation: "copy" | "move") => {
   const stat = await lstat(install.path);
   let files: ReadonlyArray<SkillFile>;
@@ -77,8 +97,7 @@ export const nativeInstallChange = async (install: NativeInstall, platform: Root
   const pkg = Schema.decodeUnknownSync(packageIdentity)(metadata);
   const extensions = install.harness === "pi" ? Schema.decodeUnknownSync(piMetadata)(metadata).pi?.extensions : undefined;
   if (extensions && extensions.length > 1 && !install.entry) throw new AmbiguousPiExtension(`${install.path}: left in place. Select one Pi extension with shield add-plugin --entry`);
-  const name = pkg.name.replace(/^@/u, "").replace(/[^a-z0-9-]/gu, "-");
-  const path = `plugins/${install.harness}-${name}`;
+  const path = `plugins/${nativePluginId(install.harness, pkg.name)}`;
   const moduleHarness = !["claude-code", "codex", "qwen"].includes(install.harness);
   const entry = moduleHarness ? install.entry ?? (stat.isFile() ? basename(install.path) : (extensions?.[0] ?? pkg.main)?.replace(/^\.\//u, "") ?? files.find((file) => /^(index|plugin)\.(ts|js|mjs)$/u.test(file.path))?.path) : undefined;
   const declaration = { version: 1, variants: [{ id: install.harness, harness: install.harness, platforms: [platform], directory: "package", entry }] } satisfies NativePluginManifest;

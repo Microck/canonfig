@@ -39,10 +39,13 @@ interface Scenario {
 // the environment Canonfig starts it with.
 const FAKE_CODEX = String.raw`
 const { createHash } = require("node:crypto");
-const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
 const scenario = JSON.parse(readFileSync(join(__dirname, "scenario.json"), "utf8"));
-writeFileSync(scenario.record + ".pid", String(process.pid));
+// Rename into place so the pid file never exists empty: the test treats its
+// existence as "started", and a kill between create and write would read pid 0.
+writeFileSync(scenario.record + ".pid.tmp", String(process.pid));
+renameSync(scenario.record + ".pid.tmp", scenario.record + ".pid");
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
 const hash = (command) => "sha256:" + createHash("sha256").update(command).digest("hex");
 const hook = (key, command, sourcePath) => ({

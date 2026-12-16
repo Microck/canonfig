@@ -9,11 +9,15 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - A backup with credential consent, which is always encrypted, now keeps Canonical Folder files that only look like they hold a credential, such as source code with `token: string`, instead of failing until each file is excluded.
 - Export and every backup no longer treat a credential name at the end of a line, such as "without printing a token:" before a code block, as a literal credential.
 
-## v9.1.2 - 2026-12-16
-
 ### Synchronization
 
 - After each sync, Canonfig asks Codex to trust the hooks it projects into `~/.codex/hooks.json`, so they keep running without a visit to `/hooks`; if Codex cannot do that, the sync warns you to trust them in `/hooks` yourself.
+
+### Shield
+
+- Shield now leaves a native plugin you excluded with `canonfig shield exclude <id>` where it is, instead of copying it into the folder and failing the sync when the harness updates it. This covers plugins a harness will not let you uninstall, such as Codex's installed-by-default plugins.
+
+## v9.1.2 - 2026-12-16
 
 ### Windows
 

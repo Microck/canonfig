@@ -13,7 +13,7 @@ import type { RootContext } from "./harness.ts";
 import { scanImports, readImportContent, type ImportCandidate } from "./import.ts";
 import type { TargetId } from "./model.ts";
 import { NativePluginManifest, nativePluginDigest } from "./native-plugin.ts";
-import { AmbiguousPiExtension, LinkedPluginDependency, nativeInstallChange, scanNativeInstalls } from "./shield-plugins.ts";
+import { AmbiguousPiExtension, LinkedPluginDependency, nativeInstallChange, nativeInstallId, scanNativeInstalls } from "./shield-plugins.ts";
 import { homeRelative, recordShieldLog } from "./shield-log.ts";
 
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message: `Shield: ${message}` });
@@ -94,8 +94,18 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     install: typeof native.installs[number]; digest: string; target: string; aliases: Map<string, string>;
   }> = [];
   const packageSkills = new Set<string>();
+  const excludedInstalls: string[] = [];
   for (const install of native.installs) {
     if (!input.installer && loaded.model.surfaces[install.harness]?.includes("plugins") === false) continue;
+    // An excluded plugin is the machine's own, like an excluded skill: leave the native install in place rather than
+    // admitting it. A harness can keep reinstalling packages its user cannot uninstall, such as Codex's default plugins.
+    if (loaded.local.excludePlugins.length > 0) {
+      const id = yield* Effect.promise(() => nativeInstallId(install));
+      if (id !== undefined && loaded.local.excludePlugins.includes(id)) {
+        excludedInstalls.push(install.path);
+        continue;
+      }
+    }
     const admission = yield* Effect.tryPromise({
       try: () => nativeInstallChange(install, context.platform, "move").catch((error) => {
         // Only marketplace caches sit outside the directories projection can replace.
@@ -123,6 +133,8 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     plugins.push({ install, digest: admission.digest, target: admission.change.path, aliases: new Map() });
   }
   const projectedDirectories = new Set<string>();
+  // Directories this sync replaces wholesale: a selected category that the machine does not share via appendLocal.
+  const replacedDirectories = new Set<string>();
   const sharedRoot = join(context.home, ".agents", "skills");
   let writesSharedSkills = false;
   for (const harness of loaded.model.harnesses) {
@@ -132,7 +144,11 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       if (input.installed?.has(harness) && (loaded.model.surfaces[harness]?.includes("skills") ?? true)) writesSharedSkills = true;
     }
     for (const surface of layout.surfaces) {
-      if (surface.kind === "directory") projectedDirectories.add(surface.target);
+      if (surface.kind !== "directory") continue;
+      projectedDirectories.add(surface.target);
+      // Directory surface ids are their category names (skills, rules, agents...).
+      const selected = loaded.model.surfaces[harness]?.some((category) => category === surface.id) ?? true;
+      if (selected && !loaded.model.appendLocal.some((category) => category === surface.id)) replacedDirectories.add(surface.target);
     }
   }
   const inProjection = (path: string) => {
@@ -141,6 +157,12 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     }
     return false;
   };
+  // An excluded package is never copied into the folder, so a projection that replaces its parent directory, such
+  // as Claude's skills folder at takeover, would delete the only copy. Refuse only when this run projects: a plain
+  // `shield ingest` replaces nothing.
+  const doomed = input.projection === undefined ? undefined
+    : excludedInstalls.find((path) => [...replacedDirectories].some((root) => path.startsWith(root + sep)));
+  if (doomed !== undefined) return yield* failure(doomed, "Move this excluded plugin outside the managed directory before syncing. Canonfig does not keep a copy, so the projection would remove it.");
   // A skill linked into a package must stay behind the package's review gate.
   if (native.roots.length) {
     const admitted = new Set(candidates.map(candidate => candidate.path));
