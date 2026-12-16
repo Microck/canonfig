@@ -154,6 +154,8 @@ canonfig backup allow-credentials daily
 canonfig backup deny-credentials daily
 ```
 
+A policy with any of these options also keeps Canonical Folder files that only look like they hold a credential, such as source code with `token: string`. Export and policies without credential consent still refuse those files, because their copies can be plaintext.
+
 Source identity recovery includes the signing key, TLS identity, published revisions and Follower registry. Shared secrets are selected independently. Only a Source Machine can capture Source identity. A Source policy cannot grant a Follower permission to copy credentials.
 
 `include` and `exclude` contain globs against archive paths such as `folder/skills/**` or `harnesses/codex/.codex/sessions/**`. An empty `include` selects everything in the chosen capture mode. Exclusions take precedence. Credential exclusions still apply unless explicitly allowed. Recovery credentials are not filtered piecemeal.
