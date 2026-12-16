@@ -176,7 +176,7 @@ and the [harness reference](https://canonfig.micr.dev/docs/reference/harnesses/)
 [Shield](https://canonfig.micr.dev/docs/how-to/keep-agent-installs-in-the-folder/)
 can redirect supported installs to the Canonical Folder on a Source or the
 local folder on a Follower. you can review native plugins before they run.
-if private Codex skills conflict or cached plugins have linked dependencies,
+if private Codex skills conflict or cached plugins contain symlinks inside `node_modules/`,
 Shield warns you and keeps importing other items.
 
 ### backups and restore

@@ -34,8 +34,11 @@ until you approve the plugin. If a link you chose to keep on this machine
 points into the package, sync stops before moving it. Replace the link with
 an independent copy to keep the skill local.
 
-Shield leaves conflicting private Codex skills and cached plugins with linked
-dependencies in place. It warns you and continues importing other items.
+Shield leaves conflicting private Codex skills and cached plugins with symlinks
+inside `node_modules/` in place. It warns you and continues importing other items.
+If `node_modules` itself is a symlink, sync stops. Reinstall the plugin with a
+real `node_modules` directory and run `canonfig sync --plan` again.
+
 If a read-only skill directory links to `~/.agents/skills/`, Shield reads the
 skills there. On a Follower, new skills go to `~/.canonfig/local/skills/`.
 
