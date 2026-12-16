@@ -3,10 +3,7 @@ import { controlled, liveFeatures } from "./repair.ts";
 import { checkSurfaces } from "./surfaces.ts";
 import { syncFixture } from "./sync.ts";
 import { execFileSync, spawnSync } from "node:child_process";
-import { posix } from "node:path";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
-import { emptyModel } from "../../src/projection/detect.ts";
-import { renderConfigDocument } from "../../src/synchronization/config-codec.ts";
 
 const NODE_IMAGE = "node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8";
 const BUN_IMAGE = "oven/bun:1-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643";
@@ -34,27 +31,12 @@ export function isLiveTarget(id: string): id is LiveTarget {
 type Files = Record<string, string>;
 type Findings = Record<string, boolean>;
 
-const home = "/home/node";
-const marker = "canonfig-fixture.mjs";
-const name = "canonfig-check";
-
-export function fixture(id: keyof typeof clients) {
-  const adapter = adapterFor(id);
-  const folder = home + "/.canonfig";
-  const model = {
-    ...emptyModel(folder), harnesses: [id],
-    mcp: [[name, { transport: "stdio", command: "node", args: [marker], env: {} }]] as const,
-    mcpPermissionNames: [name],
-  };
-  const layout = adapter.layout({
-    platform: "linux", home, appData: home + "/.config", environment: () => undefined, join: posix.join,
-  }, model);
-  const projection = adapter.project(model, layout, { platform: "linux", folder, hookRunner: folder + "/runner" });
-  const config = projection.contents.find(item => item.kind === "config");
-  const surface = layout.surfaces.find(item => item.id === config?.surface);
-  if (!config || surface?.kind !== "config") throw new Error("Missing MCP projection for " + id);
-  return { path: surface.target, bytes: renderConfigDocument({ format: surface.format, keys: config.keys }) };
-}
+const mcpConfig = {
+  codex: ".codex/config.toml",
+  "claude-code": ".claude.json",
+} as const;
+const mcpFixtureName = "check-server";
+const mcpFixtureArgument = "check-server.mjs";
 
 function dockerBuild(dockerfile: string) {
   return execFileSync("docker", ["build", "--quiet", "-"], {
@@ -134,19 +116,24 @@ function inspectFile(image: string, script: string, args: string[], input: strin
   return run;
 }
 
-function inspectMcp(id: keyof typeof clients, image: string) {
-  const { path, bytes } = fixture(id);
+export function inspectSyncedMcp(
+  id: keyof typeof clients, image: string, files: Files, inspect = inspectFile,
+) {
+  const relativePath = mcpConfig[id];
+  const bytes = files[relativePath];
+  if (!bytes) return "inconclusive";
+  const path = "/home/node/" + relativePath;
   const cli = id === "codex" ? "codex" : "claude";
-  function inspect(native: boolean) {
-    const run = inspectFile(image,
+  function check(native: boolean) {
+    const run = inspect(image,
       native ? `"$1" mcp add ${id === "claude-code" ? "-s user" : ""} "$2" -- node "$3" >/dev/null; "$1" mcp get "$2"` :
         'mkdir -p "$(dirname "$4")"; cat > "$4"; "$1" mcp get "$2"',
-      [cli, name, marker, path], bytes);
-    return run.status === 0 && run.stdout.includes(marker);
+      [cli, mcpFixtureName, mcpFixtureArgument, path], native ? "" : bytes);
+    return run.status === 0 && run.stdout.includes(mcpFixtureArgument);
   }
-  if (inspect(false)) return "pass";
-  if (!inspect(true)) return "inconclusive";
-  return inspect(false) ? "inconclusive" : "rejected";
+  if (check(false)) return "pass";
+  if (!check(true)) return "inconclusive";
+  return check(false) ? "inconclusive" : "rejected";
 }
 
 const hermesReader = `
@@ -353,7 +340,7 @@ function runControlled(id: NativeTarget | LiveTarget, image: string, features: r
 export function probe(id: NativeTarget, version: string, files: Files) {
   const image = buildImage(id, version);
   const statuses: Record<string, Verdict> = {};
-  if (id === "codex" || id === "claude-code") statuses.mcp = inspectMcp(id, image);
+  if (id === "codex" || id === "claude-code") statuses.mcp = inspectSyncedMcp(id, image, files);
   const features = controlled[id].filter(feature => !Object.hasOwn(statuses, feature));
   runControlled(id, image, features, files, statuses);
   return statuses;
