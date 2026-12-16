@@ -54,10 +54,16 @@ function apply(shield: GuiShield, request: GuiShieldRequest): GuiShield {
 }
 
 /** The demo provider is keyed by role (simulated-app.tsx), so each role starts from its own seed. */
-export function useSimulatedShield(role: "source" | "follower", folder: string): ShieldSlice {
+export function useSimulatedShield(role: "source" | "follower", folder: string, setWatch?: (enabled: boolean) => Promise<boolean>): ShieldSlice {
   const [shield, setShield] = useState(() => seed(role, folder));
   return {
     data: { ...shield, plugins: shield.plugins.filter(({ id }) => !shield.status.excludedPlugins.includes(id)) }, state: READY, action: READY,
-    run: async (request) => { setShield((current) => apply(current, request)); return true; },
+    run: async (request) => {
+      if (role === "follower" && (request.action === "enable" || request.action === "disable")) {
+        await setWatch?.(request.action === "enable");
+      }
+      setShield((current) => apply(current, request));
+      return true;
+    },
   };
 }

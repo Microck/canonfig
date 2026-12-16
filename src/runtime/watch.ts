@@ -81,7 +81,12 @@ const watchInstallPaths = (changed: () => void, fail: (error: Error) => void) =>
     const parents = new Map<string, Set<string>>();
     const subscribe = (path: string, names?: Set<string>) => {
       const handle = watch(path, { recursive: !names }, (_, name) => {
-        if (!names || name === null || names.has(name)) changed();
+        if (names && name !== null && !names.has(name)) return;
+        changed();
+        // Catch writes below a newly created or replaced root during the quiet window.
+        if (names && handles.get(path) === handle) {
+          try { arm(paths); } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+        }
       });
       handle.on("error", (error) => {
         if ("code" in error && (error.code === "ENOENT" || error.code === "EPERM")) changed();

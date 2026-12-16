@@ -41,6 +41,30 @@ const countingPass = () => {
 const settle = () => delay(400);
 
 describe.skipIf(process.platform === "win32")("watchFolder", () => {
+  it("waits for writes inside a newly created install tree to settle", async () => {
+    const folder = await temporary();
+    const skills = join(folder, "skills");
+    const abort = new AbortController();
+    const passes = countingPass();
+    const startup = passes.next();
+    const running = watchFolder(folder, passes.pass, () => undefined, abort.signal, 200, [skills]);
+    try {
+      await startup;
+      const settled = passes.next();
+      await mkdir(skills);
+      for (let i = 0; i < 8; i++) {
+        await delay(50);
+        await writeFile(join(skills, "SKILL.md"), String(i));
+      }
+      expect(passes.count()).toBe(1);
+      await settled;
+      expect(passes.count()).toBe(2);
+    } finally {
+      abort.abort();
+      await running;
+    }
+  });
+
   it("follows new native install paths when the profile adds a harness", async () => {
     const folder = await temporary();
     const config = join(folder, "canonfig.jsonc");

@@ -426,11 +426,9 @@ function passTime(at: string) {
   return when.toDateString() === new Date().toDateString() ? `today at ${time}` : `${when.toLocaleDateString("en-GB")} at ${time}`;
 }
 
-/**
- * The folder watcher (`canonfig watch`): a native service on this Source that
- * applies the Canonfig folder about a second after each change.
- */
-function WatchSetting({ control }: { control: FolderWatch }) {
+function WatchSetting({ control, installs = false }: { control: FolderWatch; installs?: boolean }) {
+  const label = installs ? "Watch native installs" : "Apply changes automatically";
+  const watchingLabel = installs ? "Watching native installs" : "Watching the Canonfig folder";
   const [saving, setSaving] = useState(false);
   const { refreshWatch, watch, watchError, setWatch } = control;
   // The watcher runs in the background, so a later run's result (or a stopped
@@ -443,7 +441,7 @@ function WatchSetting({ control }: { control: FolderWatch }) {
   if (!watch) {
     // A failed status read keeps the section and says why, instead of the switch silently vanishing.
     return watchError && <div className="space-y-2 border-b border-border px-[18px] py-4">
-      <SectionLabel>Apply changes automatically</SectionLabel>
+      <SectionLabel>{label}</SectionLabel>
       <p role="alert" className="text-sm text-bad">Canonfig couldn't check the watcher: {watchError.failure.message}</p>
     </div>;
   }
@@ -457,16 +455,18 @@ function WatchSetting({ control }: { control: FolderWatch }) {
   return (
     <div className="space-y-2 border-b border-border px-[18px] py-4">
       <SectionLabel>
-        Apply changes automatically{" "}
-        <Hint label="applying changes automatically">
-          Canonfig applies this machine's Canonfig folder to its harnesses about a second after each change, including skills you add. Other machines still get changes only when you publish.
+        {label}{" "}
+        <Hint label={label}>
+          {installs
+            ? "Shield syncs new installs into the local folder. This can apply a new Source revision before the next scheduled sync."
+            : "Canonfig applies this machine's Canonfig folder to its harnesses about a second after each change, including skills you add. Other machines still get changes only when you publish."}
         </Hint>
       </SectionLabel>
       <div className="flex min-h-10 flex-wrap items-center gap-3 pointer-coarse:min-h-11">
-        <Switch aria-label="Apply changes automatically" checked={on} disabled={saving} onCheckedChange={(enabled) => { void change(enabled); }} />
+        <Switch aria-label={label} checked={on} disabled={saving} onCheckedChange={(enabled) => { void change(enabled); }} />
         {on && <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
           <StatusMark kind={healthy ? "ok" : "bad"} />
-          {healthy ? "Watching the Canonfig folder" : watch.state === "drifted" ? "Set up by another Canonfig installation" : "Not running"}
+          {healthy ? watchingLabel : watch.state === "drifted" ? "Set up by another Canonfig installation" : "Not running"}
         </span>}
         {on && !healthy && <Button variant="outline" size="sm" disabled={saving} onClick={() => { void change(true); }}>{saving ? "Starting…" : "Start watching"}</Button>}
       </div>
@@ -478,18 +478,13 @@ function WatchSetting({ control }: { control: FolderWatch }) {
   );
 }
 
-/**
- * A watcher installed while this machine was a Source or unenrolled. It can't
- * run on a Follower (it refuses and its service manager keeps restarting it),
- * so the Follower's Sync page offers to remove it.
- */
 function LeftoverWatcher({ live }: { live: FollowerLive }) {
   const [removing, setRemoving] = useState(false);
   if (!live.watch?.manager.installed) return null;
   return (
     <div className="space-y-2 border-t border-border px-[18px] py-5">
       <SectionLabel>Folder watcher</SectionLabel>
-      <p className="text-sm text-muted-foreground">A watcher from before this machine joined is still installed. It can't run on a follower, which gets changes when it syncs, so remove it.</p>
+      <p className="text-sm text-muted-foreground">Shield is off. Enable Shield to watch native installs or remove the unused watcher.</p>
       <Button variant="outline" size="sm" disabled={removing} onClick={() => {
         setRemoving(true);
         void live.setWatch(false).finally(() => { setRemoving(false); });
@@ -503,6 +498,7 @@ function SyncForm() {
   const live = ws.followerLive;
   const localProjection = ws.role !== "follower";
   const folderWatch = live ?? ws.demoWatch;
+  const shieldEnabled = live ? ws.status?.shield?.enabled : ws.shield.data?.status.enabled;
   const simulatedFollower = !live && !localProjection;
   const notSent = simulatedFollower
     ? ws.resources.filter((resource) => resource.groups.length > 0 && !resource.groups.some((group) => ws.selfFollower?.groups.includes(group))).length
@@ -593,7 +589,7 @@ function SyncForm() {
       >
         {localProjection && <p className="border-b border-border px-[18px] py-3 text-sm text-muted-foreground">Applies this machine's Canonical Folder to its installed, selected harnesses.</p>}
         {/* First on the page: with it on, planning and applying by hand become the fallback. */}
-        {localProjection && folderWatch && <WatchSetting control={folderWatch} />}
+        {(localProjection || shieldEnabled) && folderWatch && <WatchSetting control={folderWatch} installs={!localProjection} />}
         {live ? <>
           {!live.operation && <EmptyState title="No plan yet" body={localProjection ? "Plan local changes to see the affected files." : "Check for updates to see the affected files."} />}
           <FollowerOperationEvidence />
@@ -610,7 +606,7 @@ function SyncForm() {
             </SectionLabel>
             <Button variant="outline" size="sm" disabled={running || blocks.blocked !== null} onClick={live.createReview}>Write preview</Button>
           </div>
-          {!localProjection && <LeftoverWatcher live={live} />}
+          {!localProjection && ws.status && !shieldEnabled && <LeftoverWatcher live={live} />}
         </> : <>
         <section data-tour="sync-summary" className="relative isolate overflow-hidden border-b border-border" aria-live="polite">
           <StateBand tone={ws.phase === "plan" || held > 0 ? "warn" : "ok"} mode={running ? "running" : "idle"} className="-z-10 opacity-70" />
