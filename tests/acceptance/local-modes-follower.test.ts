@@ -1,3 +1,6 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -6,7 +9,7 @@ import { parse as parseToml } from "smol-toml";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { TARGET_IDS } from "../../src/projection/model.ts";
-import { makeLocalModesFixture } from "./local-modes-fixture.ts";
+import { cliEntry, makeLocalModesFixture } from "./local-modes-fixture.ts";
 
 /**
  * What a follower keeps of its own, end to end through the CLI: append-local
@@ -61,8 +64,19 @@ describe("what a follower keeps of its own", () => {
     succeed(follower.run(["shield", "enable"]), "enable Shield");
     const native = join(follower.home, ".codex", "skills", "notes", "SKILL.md");
     const content = skill("notes", "Private notes.");
-    write(native, content);
-    succeed(follower.run(["sync", "--apply"]), "admit the new skill");
+    const watcher = spawn(process.execPath, [...cliEntry, "watch", "--json"], { env: follower.environment });
+    const output = createInterface({ input: watcher.stdout });
+    const lines = output[Symbol.asyncIterator]();
+    const closed = once(watcher, "close");
+    try {
+      expect((await lines.next()).value).toContain("no pending Shield imports");
+      write(native, content);
+      expect((await lines.next()).value).toContain("applied Shield imports");
+    } finally {
+      watcher.kill();
+      await closed;
+      output.close();
+    }
     expect(read(join(follower.folder, "local", "skills", "notes", "SKILL.md"))).toBe(content);
     expect(existsSync(native)).toBe(false);
     expect(existsSync(join(follower.folder, "skills", "notes"))).toBe(false);

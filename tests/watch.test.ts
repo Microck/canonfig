@@ -41,6 +41,37 @@ const countingPass = () => {
 const settle = () => delay(400);
 
 describe.skipIf(process.platform === "win32")("watchFolder", () => {
+  it("follows new native install paths when the profile adds a harness", async () => {
+    const folder = await temporary();
+    const config = join(folder, "canonfig.jsonc");
+    const skills = join(folder, ".codex", "skills");
+    const abort = new AbortController();
+    const passes = countingPass();
+    let paths = [config];
+    const startup = passes.next();
+    const running = watchFolder(folder, arm => {
+      arm?.(paths);
+      return passes.pass();
+    }, () => undefined, abort.signal, 50, paths);
+    try {
+      await startup;
+      paths = [config, skills];
+      const reloaded = passes.next();
+      await writeFile(config, "{}");
+      await reloaded;
+      const created = passes.next();
+      await mkdir(skills, { recursive: true });
+      await created;
+      const installed = passes.next();
+      await writeFile(join(skills, "SKILL.md"), "new skill");
+      await installed;
+      expect(passes.count()).toBe(4);
+    } finally {
+      abort.abort();
+      await running;
+    }
+  });
+
   it("applies at start, after each quiet change to the watched entries, and never for Canonfig's own files", async () => {
     const folder = await temporary();
     await writeFile(join(folder, "AGENTS.md"), "v1\n");

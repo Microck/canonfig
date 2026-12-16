@@ -22,6 +22,17 @@ The hooks take effect after the next `sync --apply` and a restart of each
 running harness. Until then the page says so. On a Follower Machine, **Open
 Sync** takes you to the page that applies it.
 
+On a Follower, enabling Shield also starts a login service that watches native
+install paths. After half a second without writes, it checks for new items.
+If it finds any, it runs an unattended sync. This can apply a new Source
+revision before the next scheduled sync. The Source must be reachable.
+New items stay in `~/.canonfig/local/`. Plugin review and local policy still apply.
+
+If Shield was already on before you upgraded, run `canonfig watch enable`
+once. Check `canonfig watch status` for the latest result. Disabling Shield
+removes the follower watcher. With a temporary home or no login service,
+run `canonfig watch` in a terminal while Shield is enabled.
+
 The sync plan shows the writes that pending Shield imports would make in
 each harness. Canonfig checks those imports again
 before applying it. If an install has changed, review a fresh plan. Canonfig

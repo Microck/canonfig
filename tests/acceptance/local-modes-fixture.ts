@@ -15,7 +15,7 @@ import type { TargetId } from "../../src/projection/model.ts";
 const project = resolve(import.meta.dirname, "../..");
 // Cross-platform acceptance already built the exact CLI in the packed E2E step.
 // Developers and the regular source suite can still run without building first.
-const cliEntry = process.env.CANONFIG_ACCEPTANCE_PREBUILT_LOCAL_MODES === "1"
+export const cliEntry = process.env.CANONFIG_ACCEPTANCE_PREBUILT_LOCAL_MODES === "1"
   ? ["dist/runtime/main.js"]
   : ["--import", "tsx", "src/runtime/main.ts"];
 if (cliEntry.length === 1 && !existsSync(join(project, "dist/runtime/main.js"))) {

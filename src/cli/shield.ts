@@ -9,6 +9,7 @@ import { MachineState } from "../machine/machine-state.service.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { parseConfigDocument } from "../synchronization/config-codec.ts";
+import { detectHarnesses } from "../projection/detect.ts";
 import { adapterFor } from "../projection/adapters/index.ts";
 import { editAuthoringConfig, readAuthoringItem, writeAuthoringItems, type AuthoringTarget } from "../projection/authoring.ts";
 import { CanonicalFolderError, decodeLocalConfig, loadCanonicalFolder } from "../projection/folder.ts";
@@ -16,7 +17,7 @@ import { NativePluginManifest, NATIVE_PLUGIN_HARNESSES, nativePluginDigest } fro
 import { parseSurfaceResourceId } from "../domain/brand.ts";
 import { rootContext } from "../projection/plan.ts";
 import { TARGET_IDS } from "../projection/model.ts";
-import { ingestShield } from "../projection/shield-ingest.ts";
+import { ingestShield, prepareShield } from "../projection/shield-ingest.ts";
 import { addNativePlugin, installerKind, redirectInstaller, shieldLaunch } from "../projection/shield-install.ts";
 import { shieldExemptPaths, shieldPaths } from "../projection/shield.ts";
 
@@ -221,4 +222,24 @@ process.exit(result.status ?? 1);
     if (exitCode !== 0) return yield* new CanonicalFolderError({ path: folder, message: `Shield command exited ${exitCode}` });
     return { exitCode, hard: status.hard };
   }).pipe(Effect.ensuring(Effect.promise(() => rm(temporary, { recursive: true, force: true }))));
+});
+
+// A projection writes back into watched paths. Preview admission before
+// contacting the Source so those writes don't trigger another sync.
+export const followerShieldWatch = Effect.fn("Shield.watch")(function*(statePath: string) {
+  const repository = yield* StateRepository;
+  const configuration = yield* repository.getFollowerSynchronizationConfiguration();
+  if (!configuration) return undefined;
+  const folder = dirname(statePath);
+  const loaded = yield* Effect.tryPromise({ try: () => loadCanonicalFolder(folder), catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }) });
+  if (!loaded.local.shield?.enabled) return yield* new CanonicalFolderError({ path: folder, message: "Enable Shield before watching installs on a Follower." });
+  const context = yield* rootContext(name => process.env[name]);
+  const paths = [...shieldPaths(loaded.model, context), join(folder, "canonfig.jsonc"), join(folder, "local", "local.jsonc")];
+  const pending = Effect.gen(function*() {
+    const applied = yield* repository.loadAppliedResources(configuration.follower.id);
+    const installed = new Set((yield* detectHarnesses(context, folder)).filter(entry => entry.installed).map(entry => entry.harness));
+    const admission = yield* prepareShield({ target: { folder, statePath, scope: "local" }, context, loaded, installed, applied, projection: "apply" });
+    return admission.digest !== undefined;
+  });
+  return { paths, pending };
 });
