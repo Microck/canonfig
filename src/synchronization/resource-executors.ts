@@ -538,6 +538,7 @@ const prepareRemoval = (
             detail.keys,
             currentBytes,
             context.previouslyHeldSecrets,
+            { resource: context.resource.id, applied: context.applied },
           );
           const machine = yield* MachineState;
           yield* machine.atomicWrite({ path, content });

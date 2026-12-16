@@ -14,6 +14,7 @@ import { binaryDestination } from "./binary-artifact.ts";
 import {
   configFailureDetail,
   getConfigPath,
+  managedConfig,
   parseConfigDocument,
   secretConfigMode,
 } from "./config-codec.ts";
@@ -617,8 +618,11 @@ const verifyConfig = (
     });
     // Key order is not compared: digests use a canonical sorted form and the
     // follower file keeps the order its author wrote.
+    const managed = getConfigPath(desired, "mcp_servers.node_repl") === undefined
+      ? managedConfig(context.resource.id, observed, context.applied)
+      : observed;
     const passed = keys.every((key) =>
-      configValuesEqual(getConfigPath(observed, key), getConfigPath(desired, key))
+      configValuesEqual(getConfigPath(managed, key), getConfigPath(desired, key))
     );
     if (!holdsSecrets) return { passed, method: "config-keys" };
     const permissions = yield* machine.permissions(path);

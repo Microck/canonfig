@@ -13,6 +13,7 @@ import { sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import type { SyncSchedule } from "../schedule/schedule-manager.types.ts";
 import {
   configFailureDetail,
+  type ConfigOwnership,
   editConfigText,
   getConfigPath,
   parseConfigDocument,
@@ -230,9 +231,10 @@ export const configRemovalContent = (
   keys: ReadonlyArray<string>,
   currentBytes: Uint8Array,
   previouslyHeldSecrets?: boolean,
+  ownership?: ConfigOwnership,
 ): Effect.Effect<Uint8Array, SynchronizationExecutionInputError> =>
   Effect.try({
-    try: () => encoder.encode(editConfigText(config.format, decoder.decode(currentBytes), { removes: keys, sets: [] })),
+    try: () => encoder.encode(editConfigText(config.format, decoder.decode(currentBytes), { removes: keys, sets: [] }, ownership)),
     catch: (error) =>
       new InvalidExecutionPlanError({
         message: `cannot remove keys from config ${target}: ${
@@ -278,6 +280,7 @@ export const configMergeContent = (
               return value === undefined ? [] : [{ path: key, value }];
             }),
           },
+          { resource: context.resource.id, applied: context.applied },
         ),
       catch: (error) =>
         new InvalidExecutionPlanError({

@@ -53,6 +53,26 @@ describe("what a follower keeps of its own", () => {
     expect(jsonc(config).exclusions.mcp).toBe(false);
   }, 180_000);
 
+  it("keeps Codex's app server on the Follower when Shield syncs shared MCP servers", async () => {
+    const { source, endpoint } = await startSource({
+      harnesses: ["codex"],
+      mcp: { docs: { transport: "streamable-http", url: "https://docs.example.invalid/mcp" } },
+    }, {});
+    const follower = machine("codex-native", ["codex"]);
+    const codex = join(follower.home, ".codex", "config.toml");
+    enroll(source, endpoint, follower, "codex-native");
+    succeed(follower.run(["sync", "--apply"]), "apply shared servers");
+    write(codex, read(codex) + '\n[mcp_servers.node_repl]\ncommand = "codex-app"\nstartup_timeout_sec = 120\n');
+    succeed(follower.run(["shield", "enable"]), "enable Shield");
+    succeed(follower.run(["sync", "--plan"]), "plan with the app server");
+    succeed(follower.run(["sync", "--apply"]), "sync with the app server");
+    expect(parseToml(read(codex)).mcp_servers).toEqual({
+      docs: { url: "https://docs.example.invalid/mcp" },
+      node_repl: { command: "codex-app", startup_timeout_sec: 120 },
+    });
+    expect(jsonc(join(follower.folder, "local", "local.jsonc")).mcp).toBeUndefined();
+  }, 600_000);
+
   it("keeps follower Codex native across app updates while Claude receives Source MCP", async () => {
     const { source, endpoint } = await startSource({
       harnesses: ["codex", "claude-code"],

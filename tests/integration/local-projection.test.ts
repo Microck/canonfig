@@ -207,6 +207,61 @@ describe("local projection", () => {
     expect(Object.keys(JSON.parse(readFileSync(claude, "utf8")).mcpServers)).toEqual(["git"]);
   });
 
+  it("restores the original Codex takeover without replacing a later native node_repl", async () => {
+    const value = fixture(["codex"]);
+    const path = join(value.home, ".codex", "config.toml");
+    write(path, '[mcp_servers.before]\ncommand = "original"\n');
+    await sync(value, "apply");
+    const [original] = snapshots(value);
+    write(path, readFileSync(path, "utf8") + '\n[mcp_servers.node_repl]\ncommand = "app"\nstartup_timeout_sec = 120\n');
+    expect((await sync(value, "apply")).outcome.outcome).toBe("Converged");
+    expect((await restore(value, original)).outcome.outcome).toBe("Converged");
+    expect(parseToml(readFileSync(path, "utf8")).mcp_servers).toEqual({
+      before: { command: "original" }, node_repl: { command: "app", startup_timeout_sec: 120 },
+    });
+    expect(snapshots(value)).toEqual([original]);
+  });
+
+  it("keeps the latest Codex timeout when restoring a snapshot taken with node_repl present", async () => {
+    const value = fixture(["codex"]);
+    const path = join(value.home, ".codex", "config.toml");
+    write(path, '[mcp_servers.node_repl]\ncommand = "app"\nstartup_timeout_sec = 60\n');
+    await sync(value, "apply");
+    write(path, readFileSync(path, "utf8").replace("60", "120"));
+    expect((await restore(value, snapshots(value)[0]!)).outcome.outcome).toBe("Converged");
+    expect(parseToml(readFileSync(path, "utf8")).mcp_servers).toEqual({
+      node_repl: { command: "app", startup_timeout_sec: 120 },
+    });
+  });
+
+  it("restores the original app server after a profile takes over node_repl later", async () => {
+    const docs = { transport: "stdio", command: "docs" };
+    const value = fixture(["codex"], { hooks: [], mcp: { docs } });
+    const path = join(value.home, ".codex", "config.toml");
+    write(path, '[mcp_servers.node_repl]\ncommand = "app"\nstartup_timeout_sec = 120\n');
+    await sync(value, "apply");
+    const [original] = snapshots(value);
+    write(join(value.folder, "canonfig.jsonc"), JSON.stringify({
+      version: 1, harnesses: ["codex"], mcp: { docs, node_repl: { transport: "stdio", command: "managed" } },
+    }));
+    expect((await sync(value, "apply")).outcome.outcome).toBe("Converged");
+    expect(parseToml(readFileSync(path, "utf8")).mcp_servers).toMatchObject({ node_repl: { command: "managed" } });
+    expect((await restore(value, original)).outcome.outcome).toBe("Converged");
+    expect(parseToml(readFileSync(path, "utf8")).mcp_servers).toEqual({
+      node_repl: { command: "app", startup_timeout_sec: 120 },
+    });
+  });
+
+  it("projects valid server names that are reserved as config path segments beside node_repl", async () => {
+    const value = fixture(["codex"], { mcp: { prototype: { transport: "stdio", command: "tool" } } });
+    const path = join(value.home, ".codex", "config.toml");
+    write(path, '[mcp_servers.node_repl]\ncommand = "app"\n');
+    expect((await sync(value, "apply")).outcome.outcome).toBe("Converged");
+    expect(parseToml(readFileSync(path, "utf8")).mcp_servers).toEqual({
+      prototype: { command: "tool" }, node_repl: { command: "app" },
+    });
+  });
+
   it("preserves only selected native MCP maps and releases ownership before checking app updates", async () => {
     const value = fixture(["codex", "claude-code", "pi", "oh-my-pi", "factory-droid", "antigravity"]);
     const codex = join(value.home, ".codex", "config.toml");

@@ -30,7 +30,7 @@ import {
 } from "../profile/profile-codec.ts";
 import { loadNamedSecret } from "../secrets/secret-bindings.ts";
 import type { HarnessTakeover } from "../state/state-repository.types.ts";
-import { getConfigPath, parseConfigDocument, renderConfigDocument } from "../synchronization/config-codec.ts";
+import { getConfigPath, managedConfig, parseConfigDocument, renderConfigDocument } from "../synchronization/config-codec.ts";
 import type { ConfigJson } from "../synchronization/config-value.ts";
 import {
   observeFollowerResource,
@@ -1157,7 +1157,10 @@ export const planRestore = (
         const captured = new Set(entries.flatMap((entry) => entry.kind === "config" ? [entry.key] : []));
         const keys = entries.flatMap((entry) => {
           if (entry.kind !== "config" || entry.state === "absent") return [];
-          const value = snapshot.keys.get(entry.harness)?.get(entry.target)?.get(entry.key);
+          const saved = snapshot.keys.get(entry.harness)?.get(entry.target)?.get(entry.key);
+          const value = entry.key === "mcp_servers" && saved !== undefined
+            ? managedConfig(id, { mcp_servers: saved }, applied).mcp_servers
+            : saved;
           return value === undefined ? [] : [{ path: entry.key, value }];
         });
         // The preflight above requires ConfigKeys ownership for every captured key.
@@ -1172,7 +1175,7 @@ export const planRestore = (
         }
         // The drift check above proved the kept keys still hold what Canonfig
         // applied, so their current values are written back unchanged.
-        const current = yield* readConfig(first.target, first.format);
+        const current = managedConfig(id, yield* readConfig(first.target, first.format), applied);
         const keptValues = yield* Effect.forEach(kept, (key) => {
           const value = getConfigPath(current, key);
           return value === undefined
