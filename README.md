@@ -43,7 +43,7 @@ to date without a resident follower daemon.
 requires Node.js 24.15+ or 26+ and npm. install the same release on the source and every follower:
 
 ```sh
-npm install --global @microck/canonfig@9.1.2
+npm install --global @microck/canonfig@9.2.0
 canonfig --version
 canonfig doctor --no-input
 ```
@@ -190,6 +190,8 @@ If Shield blocked tool calls on Windows with `ENAMETOOLONG`, run `canonfig sync 
 you can [schedule portable backups](https://canonfig.micr.dev/docs/how-to/back-up-and-restore/)
 to a local folder, Git or rclone, choose which harness files to include,
 verify each copy and test a restore.
+
+if you excluded Canonical Folder files only because a backup reported a literal credential, remove those exclusions after upgrading to 9.2.0. a policy with credential consent, which is always encrypted, now keeps them.
 
 before its first write to a harness, and before `import --replace` replaces
 folder entries, canonfig snapshots what it replaces under

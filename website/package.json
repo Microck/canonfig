@@ -1,6 +1,6 @@
 {
   "name": "@canonfig/website",
-  "version": "9.1.2",
+  "version": "9.2.0",
   "private": true,
   "type": "module",
   "scripts": {
