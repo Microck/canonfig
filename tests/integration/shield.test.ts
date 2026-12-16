@@ -519,6 +519,38 @@ describe("Shield admission and projection", () => {
     expect((await loadCanonicalFolder(f.folder)).model.plugins).toHaveLength(0);
   });
 
+  it("leaves an excluded native plugin in place even after its canonical copy goes stale", async () => {
+    const f = fixture();
+    const cached = join(f.home, ".codex", "plugins", "cache", "openai-curated-remote", "video-tool", "0.3.5");
+    const manifest = join(cached, ".codex-plugin", "plugin.json");
+    write(manifest, JSON.stringify({ name: "video-tool", version: "0.3.5" }));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    const canonical = join(f.folder, "plugins", "codex-video-tool", "plugin.jsonc");
+    const admitted = readFileSync(canonical, "utf8");
+    // Codex reinstalls a default plugin it will not let the user uninstall, now at a new version.
+    write(manifest, JSON.stringify({ name: "video-tool", version: "0.3.6" }));
+    await expect(f.sync("plan")).rejects.toThrow("has different canonical code");
+    write(join(f.folder, "local", "local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { plugins: ["codex-video-tool"] } }));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBe("0.3.6");
+    expect(readFileSync(canonical, "utf8")).toBe(admitted);
+  });
+
+  it("refuses to take over Claude's skills folder while it holds an excluded plugin", async () => {
+    const f = fixture();
+    const manifest = join(f.home, ".claude", "skills", "example", ".claude-plugin", "plugin.json");
+    write(manifest, JSON.stringify({ name: "example" }));
+    write(join(f.folder, "local", "local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { plugins: ["claude-code-example"] } }));
+    await expect(f.sync()).rejects.toThrow("Move this excluded plugin outside the managed directory");
+    expect(existsSync(manifest)).toBe(true);
+    expect(existsSync(join(f.folder, "plugins", "claude-code-example"))).toBe(false);
+    // Ingest alone replaces nothing, and neither does a sync that leaves Claude's skills out.
+    expect((await f.ingest()).imported).not.toContain("plugins/claude-code-example");
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code", "codex"], surfaces: { "claude-code": ["plugins"] } }));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(existsSync(manifest)).toBe(true);
+  });
+
   it("leaves ambiguous plugin versions intact without blocking sync", async () => {
     const f = fixture();
     const cache = join(f.home, ".claude", "plugins", "cache", "market", "sample");

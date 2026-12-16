@@ -404,6 +404,9 @@ together. Followers put local packages under `local/plugins/<id>/`.
 A local package shadows the published package with the same id. A
 Follower can decline a published package with `canonfig shield exclude <id>`
 and sync, without editing its mirror. `shield include <id>` reverses that choice.
+Shield also leaves a native install of an excluded plugin in the harness instead
+of copying it into the folder, so a plugin the harness will not let you
+uninstall stays out of Canonfig.
 
 ## The local folder
 
