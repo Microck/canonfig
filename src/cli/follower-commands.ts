@@ -25,6 +25,8 @@ export interface FollowerEnrollInput {
 }
 
 export interface SynchronizeInput {
+  /** A Shield watcher may only apply to the enrollment it scanned. */
+  readonly expectedFollower?: string | undefined;
   readonly mode: "plan" | "apply";
   readonly noInput: boolean;
   /** Set by the rendered native job, so fired evidence is not fakeable. */

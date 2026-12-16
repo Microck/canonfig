@@ -1,9 +1,9 @@
-import { runShield, shieldStatus } from "../cli/shield.ts";
+import { followerShieldWatch, runShield, shieldStatus } from "../cli/shield.ts";
 import { backupCommand } from "../backup/backup.ts";
 import { reconcileBackupSchedules } from "../backup/backup-schedule.ts";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { hostname } from "node:os";
+import { hostname, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import { Effect, Option, Result, Schema } from "effect";
@@ -94,7 +94,7 @@ import {
 import { readFollowerFleet } from "./follower-fleet-update.ts";
 import { currentScheduleFires, describeUnattendedRuns } from "./readiness.ts";
 import { loadSourceSigner } from "./source-commands.ts";
-import { recordWatchPass, watchFolder, watchService } from "./watch.ts";
+import { readWatchPass, recordWatchPass, watchFolder, watchService } from "./watch.ts";
 
 /**
  * Agent policy belongs to an enrolled Follower Machine: only follower runs
@@ -119,15 +119,10 @@ export const makeFollowerCommands = (
     const stateDirectory = dirname(statePath);
     const watcherLease = join(stateDirectory, "watch");
     const watches = yield* watchService({ stateDirectory });
-    // A Follower's folder is its Source's mirror, applied on the sync schedule.
-    // Checked again before every pass, since the machine can enroll while a
-    // watcher runs.
-    const refuseFollowerWatch = mapFailure(repository.getFollowerSynchronizationConfiguration()).pipe(
-      Effect.flatMap((configuration) => configuration === undefined ? Effect.void : Effect.fail(new CliCommandFailure({
-        category: "usage-or-configuration",
-        message: `the folder watcher runs on a Source or an unenrolled machine, and this machine follows a Source; it applies its Source's revisions when it syncs. Choose when with \`canonfig schedule set\`, and remove a watcher installed earlier with \`canonfig watch disable\``,
-      }))),
-    );
+    const watchMode = mapFailure(followerShieldWatch(statePath).pipe(
+      Effect.provideService(StateRepository, repository),
+      Effect.provideService(MachineState, machine),
+    ));
     const withEnrollmentLock = <A>(operation: Effect.Effect<A, CliCommandFailure>) =>
       withRunLock(statePath, "change follower enrollment", operation).pipe(
         Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)),
@@ -789,6 +784,7 @@ export const makeFollowerCommands = (
             undefined,
             scheduled || input.noInput,
             endpointOverride,
+            { expectedFollower: input.expectedFollower },
           ).pipe(
             Effect.provideService(StateRepository, repository),
             Effect.provideService(MachineState, machine),
@@ -808,7 +804,7 @@ export const makeFollowerCommands = (
             const runSync = (endpointOverride?: string) => {
               // Dispatch from the role at execution time, after any follower update check.
               const run = mapFailure(repository.getFollowerSynchronizationConfiguration()).pipe(
-                Effect.flatMap((current) => current === undefined ? local : followerWithEndpoint(endpointOverride)),
+                Effect.flatMap((current) => current === undefined && input.expectedFollower === undefined ? local : followerWithEndpoint(endpointOverride)),
               );
               const refreshSecrets = input.mode === "apply"
                 ? synchronizeSharedSecrets(endpointOverride).pipe(
@@ -846,6 +842,9 @@ export const makeFollowerCommands = (
             };
             const prepared = Effect.gen(function*() {
               const configuration = yield* mapFailure(repository.getFollowerSynchronizationConfiguration());
+              if (input.expectedFollower !== undefined && configuration?.follower.id !== input.expectedFollower) {
+                return yield* new CliCommandFailure({ category: "conflict-or-drift", message: "Follower enrollment changed before sync." });
+              }
               if (configuration === undefined) return yield* runSync(undefined);
               return yield* withTunnel(
                 {
@@ -890,10 +889,29 @@ export const makeFollowerCommands = (
           ),
           Effect.flatMap(outcomePayload),
         ),
-      shield: (input) => mapFailure(runShield(statePath, input).pipe(
-        Effect.provideService(StateRepository, repository),
-        Effect.provideService(MachineState, machine),
-      )).pipe(Effect.map(payload)),
+      shield: (input) => {
+        const changesPolicy = input.action === "enable" || input.action === "disable";
+        const changePolicy = Effect.gen(function*() {
+          const result = yield* mapFailure(runShield(statePath, input).pipe(
+            Effect.provideService(StateRepository, repository),
+            Effect.provideService(MachineState, machine),
+          ));
+          if (changesPolicy &&
+            resolve(stateDirectory) === resolve(userInfo().homedir, ".canonfig") &&
+            (yield* mapFailure(repository.getFollowerSynchronizationConfiguration()))) {
+            const change = yield* Effect.result(input.action === "enable" ? watches.enable().pipe(Effect.asVoid) : watches.disable().pipe(Effect.asVoid));
+            if (Result.isFailure(change)) return yield* new CliCommandFailure({
+              category: "usage-or-configuration",
+              message: `Shield policy saved, but the login watcher could not be changed: ${change.failure.message}. Retry with canonfig watch ${input.action}.`,
+            });
+          }
+          return payload(result);
+        });
+        if (!changesPolicy) return changePolicy;
+        return withRunLock(join(stateDirectory, "shield-policy"), "change Shield and login watcher", changePolicy).pipe(
+          Effect.mapError(error => error instanceof CliCommandFailure ? error : commandFailure(error)),
+        );
+      },
       backup: request => mapFailure(backupCommand({ statePath,
         sourceSigner: loadSourceSigner(enrollment).pipe(Effect.map(({ archiveSigner }) => archiveSigner)),
         environment: name => process.env[name],
@@ -1262,19 +1280,34 @@ export const makeFollowerCommands = (
         ),
       watch: (input) => {
         const operation = Effect.gen(function*() {
-          // One pass is the ordinary unattended apply. A failed pass is reported
-          // and recorded, and the watcher waits for the next change; only a
-          // change of role, or a defect, stops it.
-          const pass = async (): Promise<WatchPass> => {
-            // Enrolling while the watcher runs turns this folder into a mirror: stop.
-            const refusal = await Effect.runPromise(refuseFollowerWatch.pipe(Effect.flip, Effect.option));
-            if (Option.isSome(refusal)) throw refusal.value;
-            const result = await Effect.runPromise(service.synchronize({ mode: "apply", noInput: true }).pipe(
-              Effect.match({
-                onSuccess: (): WatchPass => ({ at: new Date().toISOString(), outcome: "applied", message: "applied the Canonical Folder" }),
-                onFailure: (failure): WatchPass => ({ at: new Date().toISOString(), outcome: "failed", message: failure.message, category: failure.category }),
+          const initial = yield* watchMode;
+          const previous = initial ? yield* readWatchPass(stateDirectory) : undefined;
+          let retry = initial !== undefined && previous?.outcome === "failed" && previous.retryFollower === initial.follower;
+          const pass = async (arm?: (paths: readonly string[]) => void): Promise<WatchPass> => {
+            const current = await Effect.runPromise(Effect.result(watchMode));
+            if (Result.isSuccess(current) && initial?.follower !== current.success?.follower) {
+              throw new CliCommandFailure({ category: "usage-or-configuration", message: "Machine role changed. Restart the watcher." });
+            }
+            const result = await Effect.runPromise(Effect.gen(function*() {
+              if (Result.isFailure(current)) return yield* current.failure;
+              const mode = current.success;
+              if (mode) {
+                arm?.(mode.paths);
+                const pending = yield* mapFailure(mode.pending.pipe(Effect.provideService(MachineState, machine)));
+                if (!pending && !retry) return "no pending Shield imports";
+                // Admission may finish before a later step (e.g. backup scheduling) fails.
+                retry = true;
+              }
+              yield* service.synchronize({ mode: "apply", noInput: true, expectedFollower: mode?.follower });
+              retry = false;
+              return mode ? "completed follower sync" : "applied the Canonical Folder";
+            }).pipe(Effect.match({
+              onSuccess: (message): WatchPass => ({ at: new Date().toISOString(), outcome: "applied", message }),
+              onFailure: (failure): WatchPass => ({
+                at: new Date().toISOString(), outcome: "failed", message: failure.message, category: failure.category,
+                retryFollower: retry ? initial?.follower : undefined,
               }),
-            ));
+            })));
             await Effect.runPromise(recordWatchPass(stateDirectory, result).pipe(Effect.ignore));
             return result;
           };
@@ -1283,7 +1316,7 @@ export const makeFollowerCommands = (
           // tears down its layers. Effect.tryPromise would not wait.
           let stoppedBy: CliCommandFailure | undefined;
           yield* runCancellablePromise((signal) =>
-            watchFolder(folderOf(statePath), pass, input.report, signal).catch((cause: Error) => {
+            watchFolder(folderOf(statePath), pass, input.report, signal, undefined, initial?.paths).catch((cause: Error) => {
               stoppedBy = cause instanceof CliCommandFailure ? cause : new CliCommandFailure({
                 category: "internal",
                 message: `the folder watcher stopped: ${cause.message}`,
@@ -1293,8 +1326,7 @@ export const makeFollowerCommands = (
           if (stoppedBy !== undefined) return yield* stoppedBy;
           return payload({ stopped: true });
         });
-        return refuseFollowerWatch.pipe(
-          Effect.andThen(withRunLock(watcherLease, "watch", operation)),
+        return withRunLock(watcherLease, "watch", operation).pipe(
           Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)),
         );
       },
@@ -1309,7 +1341,7 @@ export const makeFollowerCommands = (
             details: payload(status),
           }))
       )),
-      enableWatch: () => refuseFollowerWatch.pipe(
+      enableWatch: () => watchMode.pipe(
         Effect.andThen(mapFailure(watches.enable())),
         Effect.map(payload),
       ),

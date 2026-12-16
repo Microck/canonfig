@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -17,7 +19,7 @@ import { makeLocalModesFixture } from "./local-modes-fixture.ts";
  * else. Nothing is mocked.
  */
 
-const { cleanup, enroll, jsonc, machine, publish, read, skill, startSource, succeed, write } = makeLocalModesFixture();
+const { watch, cleanup, enroll, jsonc, machine, publish, read, skill, startSource, succeed, write } = makeLocalModesFixture();
 afterEach(cleanup, 60_000);
 
 describe("what a follower keeps of its own", () => {
@@ -61,8 +63,27 @@ describe("what a follower keeps of its own", () => {
     succeed(follower.run(["shield", "enable"]), "enable Shield");
     const native = join(follower.home, ".codex", "skills", "notes", "SKILL.md");
     const content = skill("notes", "Private notes.");
-    write(native, content);
-    succeed(follower.run(["sync", "--apply"]), "admit the new skill");
+    const watcher = watch(follower);
+    const output = createInterface({ input: watcher.stdout });
+    const lines = output[Symbol.asyncIterator]();
+    const errors = createInterface({ input: watcher.stderr });
+    const failures = errors[Symbol.asyncIterator]();
+    const closed = once(watcher, "close");
+    try {
+      expect((await lines.next()).value).toContain("no pending Shield imports");
+      const policy = join(follower.folder, "local", "local.jsonc");
+      const original = read(policy);
+      write(policy, "{");
+      expect((await failures.next()).value).toContain("is not valid JSONC");
+      write(policy, original);
+      write(native, content);
+      expect((await lines.next()).value).toContain("completed follower sync");
+    } finally {
+      watcher.kill();
+      await closed;
+      output.close();
+      errors.close();
+    }
     expect(read(join(follower.folder, "local", "skills", "notes", "SKILL.md"))).toBe(content);
     expect(existsSync(native)).toBe(false);
     expect(existsSync(join(follower.folder, "skills", "notes"))).toBe(false);

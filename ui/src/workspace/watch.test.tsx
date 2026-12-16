@@ -31,7 +31,7 @@ function Fixture({ backend, role }: { backend: WorkspaceBackend; role: "source" 
 type WatchState = "not-installed" | "running" | "not-running";
 
 /** A real HTTP fixture that answers the Sync page's reads and the watcher's routes. */
-async function syncPage(initial: WatchState, role: "source" | "follower" = "source", statusFails = false) {
+async function syncPage(initial: WatchState, role: "source" | "follower" = "source", statusFails = false, shieldEnabled = false) {
   window.history.replaceState(null, "", `/${role}/sync`);
   let state: WatchState = initial;
   const writes: string[] = [];
@@ -48,7 +48,7 @@ async function syncPage(initial: WatchState, role: "source" | "follower" = "sour
     outgoing.setHeader("Access-Control-Allow-Methods", "GET, PUT, DELETE, OPTIONS");
     outgoing.setHeader("Access-Control-Allow-Headers", "content-type, x-canonfig-request, cache-control");
     if (incoming.method === "OPTIONS") { outgoing.end(); return; }
-    if (incoming.url === "/api/status") { outgoing.end(JSON.stringify({ machineRole: { role }, lifecycle: {}, tunnel: null })); return; }
+    if (incoming.url === "/api/status") { outgoing.end(JSON.stringify({ machineRole: { role }, lifecycle: {}, tunnel: null, shield: { enabled: shieldEnabled, scope: "local", hard: false, destination: "/tmp/watch-fixture/local", projected: [], excludedPlugins: [], note: "" } })); return; }
     if (incoming.url === "/api/tunnel") { outgoing.end(JSON.stringify({ lifecycle: "not-configured" })); return; }
     if (incoming.url !== "/api/watch") {
       outgoing.statusCode = 404; outgoing.end(JSON.stringify({ category: "internal", exitCode: 1, message: `Unexpected request ${incoming.url}` })); return;
@@ -141,12 +141,25 @@ it("says why the watcher's status couldn't be read instead of hiding the setting
 it("lets a follower remove a watcher it kept from before it joined", async () => {
   const page = await syncPage("not-running", "follower");
   try {
-    await page.until(() => page.text().includes("A watcher from before this machine joined is still installed"));
+    await page.until(() => page.text().includes("Shield is off."));
     assert.equal(document.querySelector('[role="switch"]'), null);
     const remove = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Remove watcher");
     assert.ok(remove, "No Remove watcher button");
     await act(async () => { remove.click(); });
-    await page.until(() => !page.text().includes("A watcher from before this machine joined"));
+    await page.until(() => !page.text().includes("Shield is off."));
     assert.deepEqual(page.writes, ["DELETE"]);
+  } finally { await page.close(); }
+});
+
+it("lets a Shield follower restart its install watcher", async () => {
+  const page = await syncPage("not-running", "follower", false, true);
+  try {
+    await page.until(() => page.text().includes("Watch native installs"));
+    assert.ok(!page.text().includes("Remove watcher"));
+    const start = Array.from(document.querySelectorAll("button")).find(button => button.textContent?.trim() === "Start watching");
+    assert.ok(start);
+    await act(async () => { start.click(); });
+    await page.until(() => page.text().includes("Watching native installs"));
+    assert.deepEqual(page.writes, ["PUT"]);
   } finally { await page.close(); }
 });

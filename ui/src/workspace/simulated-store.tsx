@@ -374,7 +374,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   );
   const [backups, setBackups] = useState(true);
   const [local, setLocal] = useState<LocalItem[]>(() => (joined ? [] : followerSelf.local));
-  const [watchEnabled, setWatchEnabled] = useState(false);
+  const [watchEnabled, setWatchEnabled] = useState(role === "follower");
   const [appliedSourceItems, setAppliedSourceItems] = useState(() => new Map<string, SourceProjectionItem>());
   const claude = harnessRows.find((harness) => harness.id === "claude-code");
   const sourceChanges = useMemo(() => {
@@ -510,10 +510,10 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     }, 140);
   }, [role, sourceChanges, targetRevision, followerCurrent, sendFollower]);
   useEffect(() => {
-    if (!watchEnabled || phase !== "plan" || sourceChanges.length === 0) return;
+    if (role !== "source" || !watchEnabled || phase !== "plan" || sourceChanges.length === 0) return;
     const debounce = window.setTimeout(applyPlan, 500);
     return () => window.clearTimeout(debounce);
-  }, [applyPlan, phase, sourceChanges.length, watchEnabled]);
+  }, [applyPlan, phase, role, sourceChanges.length, watchEnabled]);
   const [followerSchedule] = useSharedState(followerScheduleKey);
   const [secretsRefresh] = useSharedState(secretsRefreshKey);
   const [serviceInstalled] = useSharedState(serviceInstalledKey);
@@ -522,11 +522,11 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   return {
     ...navigation,
     demoProjection,
-    demoWatch: role === "source" ? {
+    demoWatch: {
       watch: { state: watchEnabled ? "running" : "not-installed", manager: { installed: watchEnabled }, logs: "" },
       watchError: null,
       setWatch: async (enabled) => { setWatchEnabled(enabled); return true; },
-    } : undefined,
+    },
     folderPath: machine.folder,
     version: APP_VERSION,
     reload: () => window.location.reload(),
@@ -671,7 +671,7 @@ function SimulatedWorkspace({ route, navigate, setup, children }: {
   const workspace = useWorkspaceState(route, navigate, setup);
   const admin = useSimulatedAdministration(workspace);
   if (route.role === "unconfigured") throw new Error("The demo requires a Source or Follower workspace.");
-  const shield = useSimulatedShield(route.role, workspace.folderPath);
+  const shield = useSimulatedShield(route.role, workspace.folderPath, workspace.demoWatch?.setWatch);
   const backup = useSimulatedBackups(route.role, workspace.machineName);
   return <WorkspaceContext value={{ ...workspace, admin, shield, backup }}><DemoScreenContext>{children}</DemoScreenContext></WorkspaceContext>;
 }

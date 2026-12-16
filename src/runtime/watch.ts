@@ -1,6 +1,6 @@
-import { type FSWatcher, statSync, watch } from "node:fs";
+import { type FSWatcher, lstatSync, statSync, watch } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import { Effect, Option, Schema } from "effect";
 
@@ -60,13 +60,62 @@ export const recordWatchPass = (stateDirectory: string, pass: WatchPass): Effect
   writeAtomically(join(stateDirectory, watchRecordFile), `${JSON.stringify(pass)}\n`);
 
 /** The latest recorded pass, or undefined before the first one. A damaged record reads as absent. */
-const readWatchPass = (stateDirectory: string): Effect.Effect<WatchPass | undefined> =>
+export const readWatchPass = (stateDirectory: string): Effect.Effect<WatchPass | undefined> =>
   Effect.promise(() =>
     readFile(join(stateDirectory, watchRecordFile), "utf8").then(
       (text) => Option.getOrUndefined(Schema.decodeUnknownOption(Schema.fromJsonString(WatchPass))(text)),
       () => undefined,
     )
   );
+
+// Watch parents as well as install trees: an installer can create a missing
+// skills directory or atomically replace a config file after startup.
+const watchInstallPaths = (changed: () => void, fail: (error: Error) => void) => {
+  const handles = new Map<string, FSWatcher>();
+  const close = () => {
+    for (const handle of handles.values()) handle.close();
+    handles.clear();
+  };
+  const arm = (paths: readonly string[]) => {
+    close();
+    const parents = new Map<string, Set<string>>();
+    const subscribe = (path: string, names?: Set<string>) => {
+      const handle = watch(path, { recursive: !names }, (_, name) => {
+        if (names && name !== null && !names.has(name)) return;
+        changed();
+        // Catch writes below a newly created or replaced root during the quiet window.
+        if (names && handles.get(path) === handle) {
+          try { arm(paths); } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+        }
+      });
+      handle.on("error", (error) => {
+        if ("code" in error && (error.code === "ENOENT" || error.code === "EPERM")) changed();
+        else fail(error);
+      });
+      handles.set(path, handle);
+    };
+    try {
+      for (const path of paths) {
+        let child = path;
+        while (dirname(child) !== child && !lstatSync(dirname(child), { throwIfNoEntry: false })) child = dirname(child);
+        const parent = dirname(child);
+        const names = parents.get(parent) ?? new Set<string>();
+        names.add(basename(child));
+        parents.set(parent, names);
+        if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) subscribe(path);
+      }
+      for (const [parent, names] of parents) if (!handles.has(parent)) subscribe(parent, names);
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        changed();
+        return;
+      }
+      close();
+      throw error;
+    }
+  };
+  return { arm, close };
+};
 
 /**
  * Run `pass` once at start and again after each quiet change to the watched
@@ -81,10 +130,11 @@ const readWatchPass = (stateDirectory: string): Effect.Effect<WatchPass | undefi
  */
 export const watchFolder = (
   folder: string,
-  pass: () => Promise<WatchPass>,
+  pass: (arm?: (paths: readonly string[]) => void) => Promise<WatchPass>,
   report: (pass: WatchPass) => void,
   signal: AbortSignal,
   quietMilliseconds = watchQuietMilliseconds,
+  installs?: readonly string[],
 ): Promise<void> =>
   new Promise((resolve, reject) => {
     const directories = new Map<string, FSWatcher>();
@@ -103,6 +153,7 @@ export const watchFolder = (
       stopped = true;
       signal.removeEventListener("abort", onAbort);
       clearTimeout(timer);
+      native?.close();
       top?.close();
       for (const watcher of directories.values()) watcher.close();
       directories.clear();
@@ -125,6 +176,7 @@ export const watchFolder = (
       retried = false;
       schedule(quietMilliseconds);
     };
+    const native = installs && watchInstallPaths(changed, fail);
     const fire = async () => {
       if (stopped) return;
       if (inflight !== undefined) {
@@ -134,7 +186,7 @@ export const watchFolder = (
       pending = false;
       let result: WatchPass;
       try {
-        inflight = pass();
+        inflight = pass(native ? paths => { if (!stopped) native.arm(paths); } : undefined);
         result = await inflight;
       } catch (error) {
         fail(error instanceof Error ? error : new Error(String(error)));
@@ -192,7 +244,8 @@ export const watchFolder = (
       return;
     }
     try {
-      top = watch(folder, (_event, filename) => {
+      if (native && installs) native.arm(installs);
+      else top = watch(folder, (_event, filename) => {
         // Some platforms omit the name; treat that as a change to everything.
         if (filename === null) {
           for (const name of WATCHED_ENTRIES) watchDirectory(name);
@@ -203,8 +256,8 @@ export const watchFolder = (
         watchDirectory(filename);
         changed();
       });
-      top.on("error", fail);
-      for (const name of WATCHED_ENTRIES) watchDirectory(name);
+      top?.on("error", fail);
+      if (!native) for (const name of WATCHED_ENTRIES) watchDirectory(name);
       if (stopped) return;
     } catch (error) {
       fail(error instanceof Error ? error : new Error(String(error)));
@@ -212,7 +265,7 @@ export const watchFolder = (
     }
     signal.addEventListener("abort", onAbort, { once: true });
     // Catch up on whatever changed while nothing was watching.
-    schedule(0);
+    schedule(native ? quietMilliseconds : 0);
   });
 
 const watchServiceName: NativeServiceName = {

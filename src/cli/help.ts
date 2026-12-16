@@ -432,7 +432,9 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "A failed pass is reported and the watcher waits for the next change.",
       "enable runs the watcher as a native user service (systemd user unit, launchd",
       "agent, or Task Scheduler logon task); disable removes it. Publishing to",
-      "Followers stays a separate source publish, and a Follower refuses watch.",
+      "Followers stays a separate source publish.",
+      "With Shield enabled on a Follower, watch checks native install paths and",
+      "runs an unattended sync only when Shield finds new items to import.",
     ],
   },
   {

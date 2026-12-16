@@ -169,5 +169,10 @@ export const makeLocalModesFixture = () => {
 
   const skill = (name: string, body: string) => `---\nname: ${name}\ndescription: ${name} skill\n---\n${body}\n`;
 
-  return { cleanup, enroll, jsonc, machine, publish, read, roots, skill, startSource, succeed, write };
+  const watch = (follower: Machine) => {
+    const child = spawn(process.execPath, [...cliEntry, "watch", "--json"], { env: follower.environment });
+    servers.push(child);
+    return child;
+  };
+  return { watch, cleanup, enroll, jsonc, machine, publish, read, roots, skill, startSource, succeed, write };
 };

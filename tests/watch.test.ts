@@ -41,6 +41,61 @@ const countingPass = () => {
 const settle = () => delay(400);
 
 describe.skipIf(process.platform === "win32")("watchFolder", () => {
+  it("waits for writes inside a newly created install tree to settle", async () => {
+    const folder = await temporary();
+    const skills = join(folder, "skills");
+    const abort = new AbortController();
+    const passes = countingPass();
+    const startup = passes.next();
+    const running = watchFolder(folder, passes.pass, () => undefined, abort.signal, 200, [skills]);
+    try {
+      await startup;
+      const settled = passes.next();
+      await mkdir(skills);
+      for (let i = 0; i < 8; i++) {
+        await delay(50);
+        await writeFile(join(skills, "SKILL.md"), String(i));
+      }
+      expect(passes.count()).toBe(1);
+      await settled;
+      expect(passes.count()).toBe(2);
+    } finally {
+      abort.abort();
+      await running;
+    }
+  });
+
+  it("follows new native install paths when the profile adds a harness", async () => {
+    const folder = await temporary();
+    const config = join(folder, "canonfig.jsonc");
+    const skills = join(folder, ".codex", "skills");
+    const abort = new AbortController();
+    const passes = countingPass();
+    let paths = [config];
+    const startup = passes.next();
+    const running = watchFolder(folder, arm => {
+      arm?.(paths);
+      return passes.pass();
+    }, () => undefined, abort.signal, 50, paths);
+    try {
+      await startup;
+      paths = [config, skills];
+      const reloaded = passes.next();
+      await writeFile(config, "{}");
+      await reloaded;
+      const created = passes.next();
+      await mkdir(skills, { recursive: true });
+      await created;
+      const installed = passes.next();
+      await writeFile(join(skills, "SKILL.md"), "new skill");
+      await installed;
+      expect(passes.count()).toBe(4);
+    } finally {
+      abort.abort();
+      await running;
+    }
+  });
+
   it("applies at start, after each quiet change to the watched entries, and never for Canonfig's own files", async () => {
     const folder = await temporary();
     await writeFile(join(folder, "AGENTS.md"), "v1\n");
@@ -239,7 +294,7 @@ describe.skipIf(process.platform === "win32")("systemd watch service", () => {
     // Running and current: enabling again changes nothing.
     expect(await run((service) => service.enable())).toMatchObject({ change: "unchanged" });
 
-    const pass: WatchPass = { at: "2026-11-24T10:00:00.000Z", outcome: "failed", message: "follower drift", category: "conflict-or-drift" };
+    const pass: WatchPass = { at: "2026-11-24T10:00:00.000Z", outcome: "failed", message: "follower drift", category: "conflict-or-drift", retryFollower: "follower-1" };
     await Effect.runPromise(recordWatchPass(stateDirectory, pass));
     expect(await run((service) => service.status())).toMatchObject({ state: "running", lastPass: pass });
 

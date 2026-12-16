@@ -141,9 +141,6 @@ export const synchronizationRoutes = ({ follower: commands, queries, operations 
     )),
     mutationRoute("PUT", "/api/schedule", GuiScheduleRequest, (input) => follower(commands.setSchedule(input))),
     mutationRoute("DELETE", "/api/schedule", EmptyBody, () => follower(commands.removeSchedule())),
-    // Every role can read and remove a watcher: a machine that enrolled after
-    // turning it on must be able to clean it up. enableWatch itself refuses on
-    // a Follower, whose folder is its Source's mirror.
     // An unhealthy watcher fails the CLI status with the report as details; the page shows that report.
     queryRoute("/api/watch", () => anyRole(commands.watchStatus().pipe(
       Effect.catch((error) => error.details === undefined ? Effect.fail(error) : Effect.succeed(error.details)),

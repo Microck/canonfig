@@ -2,6 +2,12 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Shield
+
+- On a Follower, enabling Shield starts a watcher that syncs new native installs into `~/.canonfig/local/` after writes settle.
+
 ## v9.0.2 - 2026-12-16
 
 ### Shield

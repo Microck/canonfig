@@ -14,6 +14,23 @@ test("Shield can be paused and enabled again on the Source", async ({ app, scree
   await expect(screen.getByRole("button", { name: "Exclude commit-helper" })).toBeVisible();
 });
 
+test("enabling Shield restarts the follower install watcher", async ({ app, screen }) => {
+  await app.open("/demo/follower/sync");
+  const watcher = screen.getByRole("switch", { name: "Watch native installs" });
+  await watcher.tap();
+  await expect(screen.getByRole("switch", { name: "Watch native installs", checked: false })).toBeVisible();
+  await screen.getByRole("link", { name: "Shield", exact: true }).tap();
+  const shield = screen.getByRole("switch", { name: "Shield", exact: true });
+  await shield.tap();
+  await expect(screen.getByRole("switch", { name: "Shield", checked: false })).toBeVisible();
+  await shield.tap();
+  await expect(screen.getByRole("switch", { name: "Shield", checked: true })).toBeVisible();
+  await screen.getByRole("link", { name: "Overview", exact: true }).tap();
+  await screen.getByRole("button", { name: "This machine: more actions" }).tap();
+  await screen.getByRole("menuitem", { name: "Open Sync" }).tap();
+  await expect(screen.getByText("Watching native installs", { exact: true })).toBeVisible();
+});
+
 test("the public demo automatically applies new Source changes", async ({ app, browser, screen }) => {
   await app.open("/demo/");
   await expect(browser).toHaveURL("/demo/source/overview");

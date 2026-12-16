@@ -21,6 +21,7 @@ export const WatchPass = Schema.Union([
   Schema.Struct({
     at: Schema.String,
     outcome: Schema.Literal("failed"),
+    retryFollower: Schema.optional(Schema.String),
     message: Schema.String,
     /** The CLI failure category, which sets the exit status a manual sync would have had. */
     category: Schema.Literals(cliFailureCategories),
