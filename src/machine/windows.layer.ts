@@ -349,6 +349,18 @@ export const windowsScheduleLauncher = [
 /** Task Scheduler expands %SystemRoot%; the task XML keeps it literally. */
 const windowsScriptHost = String.raw`%SystemRoot%\System32\wscript.exe`;
 
+export const windowsLauncherPath = (localAppData: string): string => win32.join(
+  localAppData,
+  "canonfig",
+  "native",
+  `CanonfigScheduleLaunch-${createHash("sha256").update(windowsScheduleLauncher).digest("hex").slice(0, 16)}.js`,
+);
+
+export const windowsBackgroundAction = (launcher: string, executable: string, args: readonly string[]) => ({
+  executable: windowsScriptHost,
+  arguments: `//B //Nologo //E:jscript ${[launcher, executable, ...args].map(windowsCommandLineArgument).join(" ")}`,
+});
+
 const renderTaskSchedulerJob = (
   job: SchedulerJob,
   launcher: string,
@@ -367,7 +379,7 @@ const renderTaskSchedulerJob = (
       (argument, index) => validateSingleLine(argument, `arguments[${index}]`),
     );
     const trigger = yield* taskCalendar(job.calendar);
-    const commandLine = arguments_.map(windowsCommandLineArgument).join(" ");
+    const action = windowsBackgroundAction(launcher, executable.absolute, arguments_);
     const taskName = `Canonfig\\${job.name}`;
     const fingerprint = createHash("sha256")
       .update(JSON.stringify({
@@ -382,8 +394,8 @@ const renderTaskSchedulerJob = (
       mechanism: "task-scheduler",
       serviceName: taskName,
       service: [
-        `$Action = New-ScheduledTaskAction -Execute ${powershellLiteral(windowsScriptHost)} `
-          + `-Argument ${powershellLiteral(`//B //Nologo //E:jscript ${windowsCommandLineArgument(launcher)} ${windowsCommandLineArgument(executable.absolute)} ${commandLine}`)}`,
+        `$Action = New-ScheduledTaskAction -Execute ${powershellLiteral(action.executable)} `
+          + `-Argument ${powershellLiteral(action.arguments)}`,
         `$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive`,
         `$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)`,
         `$Settings.Priority = ${windowsTaskPriority}`,
@@ -1037,12 +1049,7 @@ export const windowsMachineStateLayer = (
           ),
           Effect.catch(() => Effect.succeed("")),
         ));
-      const scheduleLauncher = win32.join(
-        localAppData,
-        "canonfig",
-        "native",
-        `CanonfigScheduleLaunch-${createHash("sha256").update(windowsScheduleLauncher).digest("hex").slice(0, 16)}.js`,
-      );
+      const scheduleLauncher = windowsLauncherPath(localAppData);
       const writeScheduleLauncher = Effect.tryPromise({
         try: async () => {
           await mkdir(win32.dirname(scheduleLauncher), { recursive: true });

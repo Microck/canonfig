@@ -15,6 +15,9 @@ import { linuxSystemExecutable } from "./system-executable.ts";
 import {
   decodeWindowsTaskXml,
   windowsAccountPrincipal,
+  windowsBackgroundAction,
+  windowsLauncherPath,
+  windowsScheduleLauncher,
   windowsTaskProbeReportsAbsence,
   windowsTaskProbeScript,
   windowsTaskQueryReportsAbsence,
@@ -100,6 +103,7 @@ export interface NativeServiceSpecification {
   readonly environment: ReadonlyArray<ProcessEnvironmentEntry>;
   /** launchd output file; systemd uses the journal and Task Scheduler its history. */
   readonly logPath: string;
+  readonly localAppData?: string | undefined;
   /** Windows account the logon trigger and principal name. */
   readonly principal?: string | undefined;
 }
@@ -111,6 +115,7 @@ export interface RenderedNativeService {
   readonly serviceName: string;
   /** Where the definition file lives; Task Scheduler keeps its own store. */
   readonly definitionPath?: string | undefined;
+  readonly launcherPath?: string;
   readonly definition: string;
   /** Fingerprint embedded where the manager rewrites the definition (Task Scheduler). */
   readonly fingerprint: string;
@@ -274,24 +279,6 @@ const renderLaunchd = (
     };
   });
 
-/** CommandLineToArgvW quoting, the convention Task Scheduler arguments are split by. */
-const windowsArgument = (value: string): string => {
-  if (value.length > 0 && !/[\s"]/u.test(value)) return value;
-  let output = "\"";
-  let backslashes = 0;
-  for (const character of value) {
-    if (character === "\\") {
-      backslashes += 1;
-      continue;
-    }
-    output += character === "\""
-      ? "\\".repeat(backslashes * 2 + 1) + "\""
-      : "\\".repeat(backslashes) + character;
-    backslashes = 0;
-  }
-  return output + "\\".repeat(backslashes * 2) + "\"";
-};
-
 /**
  * Task Scheduler rewrites the XML it stores, so a task's description carries
  * the definition fingerprint and inspection matches on it instead of the text.
@@ -318,10 +305,13 @@ const renderTaskScheduler = (
         }); set them in the user environment instead`,
       });
     }
-    const fingerprint = fingerprintOf(specification);
+    const launcherPath = windowsLauncherPath(specification.localAppData ?? win32.join(specification.home, "AppData", "Local"));
+    const action = windowsBackgroundAction(launcherPath, executable, arguments_);
+    const fingerprint = createHash("sha256").update(JSON.stringify(action)).digest("hex");
     return {
       platform: "windows",
       mechanism: "task-scheduler-logon",
+      launcherPath,
       serviceName: `Canonfig\\${specification.name.stem}`,
       definition: [
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>",
@@ -336,8 +326,8 @@ const renderTaskScheduler = (
         "<StartWhenAvailable>true</StartWhenAvailable>",
         "<RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure>",
         "<Enabled>true</Enabled><Hidden>true</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>",
-        `<Actions Context="Author"><Exec><Command>${xml(executable)}</Command>`,
-        `<Arguments>${xml(arguments_.map(windowsArgument).join(" "))}</Arguments>`,
+        `<Actions Context="Author"><Exec><Command>${xml(action.executable)}</Command>`,
+        `<Arguments>${xml(action.arguments)}</Arguments>`,
         `<WorkingDirectory>${xml(win32.normalize(specification.home))}</WorkingDirectory></Exec></Actions></Task>`,
       ].join(""),
       fingerprint,
@@ -719,7 +709,8 @@ export const nativeServiceHost = (
             const state = yield* taskState(rendered);
             return {
               installed: true,
-              matches: xml.includes(taskMarker(rendered.fingerprint)),
+              matches: xml.includes(taskMarker(rendered.fingerprint))
+                && (yield* readOptional(rendered.launcherPath!)) === windowsScheduleLauncher,
               enabled: !/<Enabled>false<\/Enabled>/u.test(settings),
               active: state === "Running",
               state,
@@ -727,6 +718,7 @@ export const nativeServiceHost = (
           }),
         install: (rendered) =>
           Effect.gen(function*() {
+            yield* writeAtomically(rendered.launcherPath!, windowsScheduleLauncher);
             const path = win32.join(
               environment.TEMP ?? tmpdir(),
               `.cf-${randomBytes(6).toString("hex")}.tmp`,
@@ -847,6 +839,7 @@ export const nativeServiceHost = (
         arguments: [fileURLToPath(new URL("../runtime/main.js", import.meta.url)), ...arguments_],
         environment: yield* serviceEnvironment(executable, installing),
         logPath,
+        localAppData: environment.LOCALAPPDATA,
         principal,
       });
     });
