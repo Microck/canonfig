@@ -31,7 +31,7 @@ import {
 import { loadNamedSecret } from "../secrets/secret-bindings.ts";
 import type { HarnessTakeover } from "../state/state-repository.types.ts";
 import { getConfigPath, managedConfig, parseConfigDocument, renderConfigDocument } from "../synchronization/config-codec.ts";
-import { type ConfigJson, isConfigObject } from "../synchronization/config-value.ts";
+import type { ConfigJson } from "../synchronization/config-value.ts";
 import {
   observeFollowerResource,
   removedResourceState,
@@ -498,8 +498,6 @@ const takeoverUnits = (projected: ProjectedSurface): ReadonlyArray<TakeoverUnit>
     kind: "config" as const,
     format,
     key: entry.path,
-    keepNativeServer: projected.harness === "codex" && entry.path === "mcp_servers"
-      && isConfigObject(entry.value) && !Object.hasOwn(entry.value, "node_repl"),
   }));
 };
 

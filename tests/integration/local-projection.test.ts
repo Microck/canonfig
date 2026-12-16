@@ -234,6 +234,24 @@ describe("local projection", () => {
     });
   });
 
+  it("restores the original app server after a profile takes over node_repl later", async () => {
+    const docs = { transport: "stdio", command: "docs" };
+    const value = fixture(["codex"], { hooks: [], mcp: { docs } });
+    const path = join(value.home, ".codex", "config.toml");
+    write(path, '[mcp_servers.node_repl]\ncommand = "app"\nstartup_timeout_sec = 120\n');
+    await sync(value, "apply");
+    const [original] = snapshots(value);
+    write(join(value.folder, "canonfig.jsonc"), JSON.stringify({
+      version: 1, harnesses: ["codex"], mcp: { docs, node_repl: { transport: "stdio", command: "managed" } },
+    }));
+    expect((await sync(value, "apply")).outcome.outcome).toBe("Converged");
+    expect(parseToml(readFileSync(path, "utf8")).mcp_servers).toMatchObject({ node_repl: { command: "managed" } });
+    expect((await restore(value, original)).outcome.outcome).toBe("Converged");
+    expect(parseToml(readFileSync(path, "utf8")).mcp_servers).toEqual({
+      node_repl: { command: "app", startup_timeout_sec: 120 },
+    });
+  });
+
   it("projects valid server names that are reserved as config path segments beside node_repl", async () => {
     const value = fixture(["codex"], { mcp: { prototype: { transport: "stdio", command: "tool" } } });
     const path = join(value.home, ".codex", "config.toml");
