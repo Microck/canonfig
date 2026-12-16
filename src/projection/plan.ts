@@ -761,6 +761,8 @@ export const planBuilt = (input: PlanBuiltInput) =>
 export interface FolderPlan extends LocalRevisionPlan {
   /** Surfaces (and config keys) this run takes over, not yet owned. */
   readonly takeovers: ReadonlyArray<TakeoverUnit>;
+  /** The harnesses this run projects, with their layouts. */
+  readonly harnesses: ReadonlyArray<HarnessPlan>;
 }
 
 /**

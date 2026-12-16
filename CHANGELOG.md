@@ -4,6 +4,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## v9.1.2 - 2026-12-16
 
+### Synchronization
+
+- After each sync, Canonfig asks Codex to trust the hooks it projects into `~/.codex/hooks.json`, so they keep running without a visit to `/hooks`; if Codex cannot do that, the sync warns you to trust them in `/hooks` yourself.
+
 ### Windows
 
 - Shield now runs its guard from a file so large configurations no longer block tool calls with `ENAMETOOLONG`.

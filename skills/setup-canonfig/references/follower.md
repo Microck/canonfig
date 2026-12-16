@@ -82,7 +82,9 @@ trust steps:
 
 - Claude Code: restart and review `/hooks` if notified, and trust project
   folders.
-- Codex: trust project folders and open `/hooks` to trust `~/.codex/hooks.json`.
+- Codex: trust project folders. Canonfig trusts the hooks in
+  `~/.codex/hooks.json` itself; if the sync warns that it could not, open
+  `/hooks` and trust them.
 - Antigravity: start `agy` in a project and invoke a managed MCP tool to verify
   it loaded.
 

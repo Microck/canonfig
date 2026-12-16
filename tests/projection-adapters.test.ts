@@ -292,6 +292,7 @@ describe("adapter invariants", () => {
     expect(reserved("grok-build")).toContain("model.*.api_key");
     expect(reserved("antigravity")).toEqual(expect.arrayContaining(["trustedWorkspaces", "gcp"]));
     expect(reserved("kimi")).toContain("providers");
+    expect(reserved("codex")).toContain("hooks.state");
   });
 
   it("resolves environment overrides", () => {
@@ -350,7 +351,7 @@ describe("adapter goldens", () => {
     file instructions ~/.codex/AGENTS.md
     directory agents ~/.codex/agents
     file hooks ~/.codex/hooks.json
-    config config ~/.codex/config.toml toml [mcp_servers] settings reserved []
+    config config ~/.codex/config.toml toml [mcp_servers] settings reserved [hooks.state]
     never ~/.codex/auth.json, ~/.codex/history.jsonl, ~/.codex/log, ~/.codex/sessions, ~/.codex/rules
     == file instructions
       # Instructions

@@ -4,7 +4,9 @@ import type { AppliedResourceRecord, PlannedAction } from "../domain/synchroniza
  * A step a client still needs from its user after Canonfig changed one of
  * its files.
  *
- * Codex runs a new or changed hook only after the user reviews it. A
+ * Codex runs a new or changed hook only after the user reviews it. Canonfig
+ * trusts the hooks it projects into `hooks.json` itself (`codex-hook-trust.ts`),
+ * but hooks declared as settings in `config.toml` still need that review. A
  * projected Antigravity MCP config needs an actual client invocation to
  * establish that its server loaded. Canonfig cannot infer either from the
  * written file, so `clientLoaded` stays not-verified until checked.
@@ -48,9 +50,8 @@ export const clientReviewSteps = (
     const segments = target.split(/[\\/]/u);
     const directory = segments.at(-2);
     const file = segments.at(-1);
-    // A whole-file write can carry any key; a merge names the keys it owns.
-    const review = directory === ".codex"
-        && (file === "hooks.json" || (file === "config.toml" && keys !== undefined && under(keys, "hooks")))
+    // A merge names the keys it owns; hooks.json is trusted after the run.
+    const review = directory === ".codex" && file === "config.toml" && keys !== undefined && under(keys, "hooks")
       ? codexHookReview
       : directory === ".agents" && file === "mcp_config.json" && (keys === undefined || under(keys, "mcpServers"))
       ? antigravityMcpReview

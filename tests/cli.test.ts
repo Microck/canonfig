@@ -796,9 +796,11 @@ describe("CLI rendering and exit semantics", () => {
   });
 
   // Converged means client files were written, not loaded by Codex or Antigravity.
+  // Canonfig trusts the hooks.json it projects itself, so only config.toml hooks need review.
   it("names client checks only for changed hooks and MCP servers", () => {
     const actions = Schema.decodeUnknownSync(Schema.Array(PlannedAction))([
       { kind: "write-file", target: "/home/u/.codex/hooks.json", digest: "d".repeat(64), textTransition: { kind: "whole-file" } },
+      { kind: "write-config", target: "/home/u/.codex/config.toml", keys: ["hooks.Stop"] },
       { kind: "write-config", target: "/home/u/.agents/mcp_config.json", keys: ["mcpServers.docs"] },
       { kind: "write-config", target: "/home/u/.agents/mcp_config.json", keys: ["mcpServers.more"] },
       { kind: "write-config", target: "/home/u/.agents/mcp_config.json", keys: ["theme"] },
@@ -808,7 +810,7 @@ describe("CLI rendering and exit semantics", () => {
     })));
     const steps = clientReviewSteps(plannedFileChanges(actions));
     expect(steps.map((step) => [step.client, step.target])).toEqual([
-      ["codex", "/home/u/.codex/hooks.json"],
+      ["codex", "/home/u/.codex/config.toml"],
       ["antigravity", "/home/u/.agents/mcp_config.json"],
     ]);
     const rendered = renderCliResult({
@@ -818,7 +820,7 @@ describe("CLI rendering and exit semantics", () => {
       data: { mode: "apply", outcome: { outcome: "Converged" }, clientSteps: steps.map((step) => ({ ...step })) },
     }, "human");
     expect(rendered).toContain("still to do in each client (Canonfig cannot check this; clientLoaded stays not-verified):");
-    expect(rendered).toContain("codex /home/u/.codex/hooks.json");
+    expect(rendered).toContain("codex /home/u/.codex/config.toml");
     expect(rendered).toContain("antigravity /home/u/.agents/mcp_config.json");
     expect(steps[1]?.step).toMatch(/invoke a managed MCP tool/u);
   });
