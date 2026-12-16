@@ -50,7 +50,7 @@ import type {
 } from "../synchronization/synchronization.types.ts";
 import { adapterFor } from "./adapters/index.ts";
 import { projectNativePlugins } from "./native-plugin.ts";
-import { shieldModel } from "./shield.ts";
+import { type ShieldGuard, shieldModel } from "./shield.ts";
 import { commandSkill, groupProjectedSkillNames, skillDirectoryFiles } from "./adapters/shared-documents.ts";
 import { resourceTargetFor, CanonicalFolderError, itemResourceId, type LoadedFolder, mapStoredSecrets, storedSecretNames } from "./folder.ts";
 import { diagnoseMcpConfiguration } from "./mcp-diagnostics.ts";
@@ -834,11 +834,14 @@ export const buildProjection = (
   redirectScope: "canonical" | "local" = "canonical",
 ) =>
   Effect.gen(function*() {
+    let guard: ShieldGuard | undefined;
     if (loaded.local.shield?.enabled) {
-      loaded = { ...loaded, model: yield* Effect.tryPromise({
+      const model = yield* Effect.tryPromise({
         try: () => shieldModel(loaded.model, context, redirectScope, loaded.local.excludeSkills),
         catch: (error) => new CanonicalFolderError({ path: loaded.model.folder, message: String(error) }),
-      }) };
+      });
+      guard = model.guard;
+      loaded = { ...loaded, model };
     }
     const ownedTakeovers = takeovers.filter((takeover) => takeover._tag === "Owned");
     if (loaded.local.excludeSkills.length > 0 && !loaded.model.appendLocal.includes("skills")) {
@@ -988,6 +991,8 @@ export const buildProjection = (
       // Install the runtime before any harness output can begin referring to it.
       const version = projected.runtimeVersion;
       const runtimeDependencies = [`runtime:hook-runner:${version}`, `runtime:hooks:${version}`].map((id) => Schema.decodeUnknownSync(ResourceId)(id));
+      const guardId = guard && Schema.decodeUnknownSync(ResourceId)(`runtime:shield:${guard.digest}`);
+      if (guardId) runtimeDependencies.push(guardId);
       for (let index = 0; index < built.length; index += 1) {
         const item = built[index]!;
         built[index] = { ...item, resource: { ...item.resource, dependsOn: [...item.resource.dependsOn, ...runtimeDependencies] } };
@@ -996,6 +1001,7 @@ export const buildProjection = (
         fileResource(runtimeDependencies[0]!, projected.runtime.hookRunner, "replace", encoder.encode(hookRunnerSource(`hooks.${version}.json`)), false),
         fileResource(runtimeDependencies[1]!, paths.join(folder, ".runtime", `hooks.${version}.json`), "replace", encoder.encode(hookRegistryJson(loaded.model.hooks)), false),
       );
+      if (guard && guardId) built.push(fileResource(guardId, guard.path, "replace", encoder.encode(guard.source), false));
     }
     return {
       built,
