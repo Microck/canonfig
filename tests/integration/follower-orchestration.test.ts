@@ -343,9 +343,10 @@ describe("production follower orchestration", () => {
     const before = await follower.plan();
     const pending = join(follower.home, ".claude", "skills", "local-proof", "SKILL.md");
     write(pending, foreign);
-    const applyReviewed = (expectedPlanDigest: string) => Effect.runPromise(synchronizeFollower(follower.state, "apply",
-      { environment: () => undefined, noBackup: false, expectedPlanDigest }, undefined, false, undefined, { scheduleManager: null })
+    const applyReviewed = (expectedPlanDigest: string, expectedFollower?: string) => Effect.runPromise(synchronizeFollower(follower.state, "apply",
+      { environment: () => undefined, noBackup: false, expectedPlanDigest }, undefined, false, undefined, { scheduleManager: null, expectedFollower })
       .pipe(Effect.provide(follower.application)));
+    await expect(applyReviewed(before.planDigest, "previous-enrollment")).rejects.toThrow("Follower enrollment changed");
     await expect(applyReviewed(before.planDigest)).rejects.toMatchObject({ _tag: "SynchronizationPlanChangedError" });
     expect(read(pending)).toBe(foreign);
     expect(existsSync(join(follower.folder, "local", "skills", "local-proof", "SKILL.md"))).toBe(false);

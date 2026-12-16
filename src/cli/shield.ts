@@ -241,5 +241,5 @@ export const followerShieldWatch = Effect.fn("Shield.watch")(function*(statePath
     const admission = yield* prepareShield({ target: { folder, statePath, scope: "local" }, context, loaded, installed, applied, projection: "apply" });
     return admission.digest !== undefined;
   });
-  return { paths, pending };
+  return { paths, pending, follower: configuration.follower.id };
 });

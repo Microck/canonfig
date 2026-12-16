@@ -294,7 +294,7 @@ describe.skipIf(process.platform === "win32")("systemd watch service", () => {
     // Running and current: enabling again changes nothing.
     expect(await run((service) => service.enable())).toMatchObject({ change: "unchanged" });
 
-    const pass: WatchPass = { at: "2026-11-24T10:00:00.000Z", outcome: "failed", message: "follower drift", category: "conflict-or-drift" };
+    const pass: WatchPass = { at: "2026-11-24T10:00:00.000Z", outcome: "failed", message: "follower drift", category: "conflict-or-drift", retryFollower: "follower-1" };
     await Effect.runPromise(recordWatchPass(stateDirectory, pass));
     expect(await run((service) => service.status())).toMatchObject({ state: "running", lastPass: pass });
 

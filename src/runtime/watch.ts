@@ -60,7 +60,7 @@ export const recordWatchPass = (stateDirectory: string, pass: WatchPass): Effect
   writeAtomically(join(stateDirectory, watchRecordFile), `${JSON.stringify(pass)}\n`);
 
 /** The latest recorded pass, or undefined before the first one. A damaged record reads as absent. */
-const readWatchPass = (stateDirectory: string): Effect.Effect<WatchPass | undefined> =>
+export const readWatchPass = (stateDirectory: string): Effect.Effect<WatchPass | undefined> =>
   Effect.promise(() =>
     readFile(join(stateDirectory, watchRecordFile), "utf8").then(
       (text) => Option.getOrUndefined(Schema.decodeUnknownOption(Schema.fromJsonString(WatchPass))(text)),

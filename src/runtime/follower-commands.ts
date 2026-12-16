@@ -94,7 +94,7 @@ import {
 import { readFollowerFleet } from "./follower-fleet-update.ts";
 import { currentScheduleFires, describeUnattendedRuns } from "./readiness.ts";
 import { loadSourceSigner } from "./source-commands.ts";
-import { recordWatchPass, watchFolder, watchService } from "./watch.ts";
+import { readWatchPass, recordWatchPass, watchFolder, watchService } from "./watch.ts";
 
 /**
  * Agent policy belongs to an enrolled Follower Machine: only follower runs
@@ -784,6 +784,7 @@ export const makeFollowerCommands = (
             undefined,
             scheduled || input.noInput,
             endpointOverride,
+            { expectedFollower: input.expectedFollower },
           ).pipe(
             Effect.provideService(StateRepository, repository),
             Effect.provideService(MachineState, machine),
@@ -803,7 +804,7 @@ export const makeFollowerCommands = (
             const runSync = (endpointOverride?: string) => {
               // Dispatch from the role at execution time, after any follower update check.
               const run = mapFailure(repository.getFollowerSynchronizationConfiguration()).pipe(
-                Effect.flatMap((current) => current === undefined ? local : followerWithEndpoint(endpointOverride)),
+                Effect.flatMap((current) => current === undefined && input.expectedFollower === undefined ? local : followerWithEndpoint(endpointOverride)),
               );
               const refreshSecrets = input.mode === "apply"
                 ? synchronizeSharedSecrets(endpointOverride).pipe(
@@ -841,6 +842,9 @@ export const makeFollowerCommands = (
             };
             const prepared = Effect.gen(function*() {
               const configuration = yield* mapFailure(repository.getFollowerSynchronizationConfiguration());
+              if (input.expectedFollower !== undefined && configuration?.follower.id !== input.expectedFollower) {
+                return yield* new CliCommandFailure({ category: "conflict-or-drift", message: "Follower enrollment changed before sync." });
+              }
               if (configuration === undefined) return yield* runSync(undefined);
               return yield* withTunnel(
                 {
@@ -885,22 +889,29 @@ export const makeFollowerCommands = (
           ),
           Effect.flatMap(outcomePayload),
         ),
-      shield: (input) => Effect.gen(function*() {
-        const result = yield* mapFailure(runShield(statePath, input).pipe(
-          Effect.provideService(StateRepository, repository),
-          Effect.provideService(MachineState, machine),
-        ));
-        if ((input.action === "enable" || input.action === "disable") &&
-          resolve(stateDirectory) === resolve(userInfo().homedir, ".canonfig") &&
-          (yield* mapFailure(repository.getFollowerSynchronizationConfiguration()))) {
-          const change = yield* Effect.result(input.action === "enable" ? watches.enable().pipe(Effect.asVoid) : watches.disable().pipe(Effect.asVoid));
-          if (Result.isFailure(change)) return yield* new CliCommandFailure({
-            category: "usage-or-configuration",
-            message: `Shield policy saved, but the login watcher could not be changed: ${change.failure.message}. Retry with canonfig watch ${input.action}.`,
-          });
-        }
-        return payload(result);
-      }),
+      shield: (input) => {
+        const changesPolicy = input.action === "enable" || input.action === "disable";
+        const changePolicy = Effect.gen(function*() {
+          const result = yield* mapFailure(runShield(statePath, input).pipe(
+            Effect.provideService(StateRepository, repository),
+            Effect.provideService(MachineState, machine),
+          ));
+          if (changesPolicy &&
+            resolve(stateDirectory) === resolve(userInfo().homedir, ".canonfig") &&
+            (yield* mapFailure(repository.getFollowerSynchronizationConfiguration()))) {
+            const change = yield* Effect.result(input.action === "enable" ? watches.enable().pipe(Effect.asVoid) : watches.disable().pipe(Effect.asVoid));
+            if (Result.isFailure(change)) return yield* new CliCommandFailure({
+              category: "usage-or-configuration",
+              message: `Shield policy saved, but the login watcher could not be changed: ${change.failure.message}. Retry with canonfig watch ${input.action}.`,
+            });
+          }
+          return payload(result);
+        });
+        if (!changesPolicy) return changePolicy;
+        return withRunLock(join(stateDirectory, "shield-policy"), "change Shield and login watcher", changePolicy).pipe(
+          Effect.mapError(error => error instanceof CliCommandFailure ? error : commandFailure(error)),
+        );
+      },
       backup: request => mapFailure(backupCommand({ statePath,
         sourceSigner: loadSourceSigner(enrollment).pipe(Effect.map(({ archiveSigner }) => archiveSigner)),
         environment: name => process.env[name],
@@ -1270,26 +1281,33 @@ export const makeFollowerCommands = (
       watch: (input) => {
         const operation = Effect.gen(function*() {
           const initial = yield* watchMode;
+          const previous = initial ? yield* readWatchPass(stateDirectory) : undefined;
+          let retry = initial !== undefined && previous?.outcome === "failed" && previous.retryFollower === initial.follower;
           const pass = async (arm?: (paths: readonly string[]) => void): Promise<WatchPass> => {
             const current = await Effect.runPromise(Effect.result(watchMode));
-            if (Result.isFailure(current)) throw current.failure;
-            const mode = current.success;
-            if ((initial === undefined) !== (mode === undefined)) throw new CliCommandFailure({
-              category: "usage-or-configuration", message: "Machine role changed. Restart the watcher.",
-            });
-            if (mode) arm?.(mode.paths);
-            const check = mode ? mapFailure(mode.pending.pipe(Effect.provideService(MachineState, machine))) : Effect.succeed(true);
-            const result = await Effect.runPromise(check.pipe(
-              Effect.flatMap((pending) => pending
-                ? service.synchronize({ mode: "apply", noInput: true }).pipe(
-                  Effect.as(mode ? "applied Shield imports" : "applied the Canonical Folder"),
-                )
-                : Effect.succeed("no pending Shield imports")),
-              Effect.match({
-                onSuccess: (message): WatchPass => ({ at: new Date().toISOString(), outcome: "applied", message }),
-                onFailure: (failure): WatchPass => ({ at: new Date().toISOString(), outcome: "failed", message: failure.message, category: failure.category }),
+            if (Result.isSuccess(current) && initial?.follower !== current.success?.follower) {
+              throw new CliCommandFailure({ category: "usage-or-configuration", message: "Machine role changed. Restart the watcher." });
+            }
+            const result = await Effect.runPromise(Effect.gen(function*() {
+              if (Result.isFailure(current)) return yield* current.failure;
+              const mode = current.success;
+              if (mode) {
+                arm?.(mode.paths);
+                const pending = yield* mapFailure(mode.pending.pipe(Effect.provideService(MachineState, machine)));
+                if (!pending && !retry) return "no pending Shield imports";
+                // Admission may finish before a later step (e.g. backup scheduling) fails.
+                retry = true;
+              }
+              yield* service.synchronize({ mode: "apply", noInput: true, expectedFollower: mode?.follower });
+              retry = false;
+              return mode ? "completed follower sync" : "applied the Canonical Folder";
+            }).pipe(Effect.match({
+              onSuccess: (message): WatchPass => ({ at: new Date().toISOString(), outcome: "applied", message }),
+              onFailure: (failure): WatchPass => ({
+                at: new Date().toISOString(), outcome: "failed", message: failure.message, category: failure.category,
+                retryFollower: retry ? initial?.follower : undefined,
               }),
-            ));
+            })));
             await Effect.runPromise(recordWatchPass(stateDirectory, result).pipe(Effect.ignore));
             return result;
           };

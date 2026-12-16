@@ -15,7 +15,7 @@ import type { TargetId } from "../../src/projection/model.ts";
 const project = resolve(import.meta.dirname, "../..");
 // Cross-platform acceptance already built the exact CLI in the packed E2E step.
 // Developers and the regular source suite can still run without building first.
-export const cliEntry = process.env.CANONFIG_ACCEPTANCE_PREBUILT_LOCAL_MODES === "1"
+const cliEntry = process.env.CANONFIG_ACCEPTANCE_PREBUILT_LOCAL_MODES === "1"
   ? ["dist/runtime/main.js"]
   : ["--import", "tsx", "src/runtime/main.ts"];
 if (cliEntry.length === 1 && !existsSync(join(project, "dist/runtime/main.js"))) {
@@ -169,5 +169,10 @@ export const makeLocalModesFixture = () => {
 
   const skill = (name: string, body: string) => `---\nname: ${name}\ndescription: ${name} skill\n---\n${body}\n`;
 
-  return { cleanup, enroll, jsonc, machine, publish, read, roots, skill, startSource, succeed, write };
+  const watch = (follower: Machine) => {
+    const child = spawn(process.execPath, [...cliEntry, "watch", "--json"], { env: follower.environment });
+    servers.push(child);
+    return child;
+  };
+  return { watch, cleanup, enroll, jsonc, machine, publish, read, roots, skill, startSource, succeed, write };
 };

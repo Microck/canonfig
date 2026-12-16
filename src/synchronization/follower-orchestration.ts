@@ -942,6 +942,7 @@ export const synchronizeFollower = Effect.fn(
   scheduled = false,
   endpointOverride?: string,
   overrides?: {
+    readonly expectedFollower?: string | undefined;
     readonly agentResolution?: AgentResolver | undefined;
     readonly scheduleManager?: ScheduleManagerService | null | undefined;
   },
@@ -955,6 +956,9 @@ export const synchronizeFollower = Effect.fn(
   const configuration = yield* loadFollowerSynchronizationConfiguration(
     stateLocation,
   );
+  if (overrides?.expectedFollower !== undefined && configuration.follower.id !== overrides.expectedFollower) {
+    return yield* configurationError("stale", "Follower enrollment changed before the watcher could sync.");
+  }
   const selected = yield* selectedRevision(configuration, undefined, signal, endpointOverride);
   const fetched = yield* fetchRevision({
     ...transportInput(configuration, signal, endpointOverride),
