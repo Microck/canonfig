@@ -52,6 +52,47 @@ function fixture() {
 }
 
 describe("Shield admission and projection", () => {
+  it("leaves a conflicting private Codex skill alone while importing a new follower skill", async () => {
+    const f = fixture();
+    const local = join(f.folder, "local", "skills", "sample", "SKILL.md");
+    const privateSkill = join(f.home, ".codex", "skills", "sample", "SKILL.md");
+    write(local, skill);
+    write(privateSkill, skill + "Private edit.");
+    write(join(f.home, ".claude", "skills", "other", "SKILL.md"), skill.replace("sample", "other"));
+    const result = await f.ingest();
+    expect(result.imported).toEqual(["skills/other"]);
+    expect(result.warnings).toContainEqual(expect.stringContaining(`${dirname(privateSkill)}: skills/sample has different canonical content`));
+    expect(readFileSync(privateSkill, "utf8")).toBe(skill + "Private edit.");
+    expect(readFileSync(local, "utf8")).toBe(skill);
+  });
+
+  it("imports a shared skill once when another skills directory points to it", async () => {
+    const f = fixture();
+    const shared = join(f.home, ".agents", "skills");
+    write(join(shared, "sample", "SKILL.md"), skill);
+    const alias = join(f.home, ".claude", "skills");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(shared, alias, "junction");
+    expect((await f.ingest()).imported).toEqual(["skills/sample"]);
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(f.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
+  it("leaves linked plugin dependencies intact and continues importing follower skills", async () => {
+    const f = fixture();
+    const root = join(f.home, ".codex", "plugins", "cache", "store", "sample", "1.0.0");
+    write(join(root, ".codex-plugin", "plugin.json"), JSON.stringify({ name: "sample", version: "1.0.0" }));
+    const bin = join(root, "node_modules", ".bin", "tool");
+    write(join(root, "tool"), "tool");
+    mkdirSync(dirname(bin), { recursive: true });
+    symlinkSync(join(root, "tool"), bin);
+    write(join(f.home, ".claude", "skills", "sample", "SKILL.md"), skill);
+    const result = await f.ingest();
+    expect(result.imported).toEqual(["skills/sample"]);
+    expect(result.warnings).toContainEqual(expect.stringContaining(bin));
+    expect(lstatSync(bin).isSymbolicLink()).toBe(true);
+  });
+
   it("redirects descendant skills install through a forwarded harness command", () => {
     const f = fixture();
     const executable = (name: string, body: string) => {

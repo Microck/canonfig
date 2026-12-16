@@ -1,5 +1,5 @@
 import { lstat, readFile, realpath, rm } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { Effect, Schema } from "effect";
 import { formatConfigPath } from "../domain/config-path.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
@@ -11,7 +11,7 @@ import { CanonicalFolderError, type FolderFile, type LoadedFolder } from "./fold
 import type { RootContext } from "./harness.ts";
 import { scanImports, readImportContent, type ImportCandidate } from "./import.ts";
 import { NativePluginManifest, nativePluginDigest } from "./native-plugin.ts";
-import { AmbiguousPiExtension, nativeInstallChange, scanNativeInstalls } from "./shield-plugins.ts";
+import { AmbiguousPiExtension, LinkedPluginDependency, nativeInstallChange, scanNativeInstalls } from "./shield-plugins.ts";
 import { homeRelative, recordShieldLog } from "./shield-log.ts";
 
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message: `Shield: ${message}` });
@@ -94,7 +94,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     if (!input.installer && loaded.model.surfaces[install.harness]?.includes("plugins") === false) continue;
     const admission = yield* Effect.tryPromise({
       try: () => nativeInstallChange(install, context.platform, "move").catch((error) => {
-        if (!(error instanceof AmbiguousPiExtension)) throw error;
+        if (!(error instanceof AmbiguousPiExtension) && (input.installer || !(error instanceof LinkedPluginDependency))) throw error;
         warnings.push(error.message);
         return undefined;
       }),
@@ -131,12 +131,21 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       }
     }
   }
+  const sharedSkills = new Set(scan.candidates.filter(item => item.source === "agents" && item.category === "skills").map(item => item.path));
   const configPath = target.scope === "local" ? "local.jsonc" : "canonfig.jsonc";
   const configItem = items.find((item) => item.path === configPath);
   const configBefore = configItem?.files[0]?.content;
   let config = configBefore === undefined ? "{}\n" : new TextDecoder().decode(configBefore);
   for (const candidate of candidates) {
     if (candidate.notes.length > 0 || packageSkills.has(candidate.path)) continue;
+    if (candidate.category !== "mcp") {
+      // Only the shared reader may remove a skill reached through a directory junction.
+      const parent = yield* Effect.tryPromise({ try: () => realpath(dirname(candidate.path)), catch: error => failure(candidate.path, String(error)) });
+      if (parent !== dirname(candidate.path)) {
+        if (candidate.category === "skills" && sharedSkills.has(join(parent, basename(candidate.path)))) continue;
+        return yield* failure(candidate.path, "the native path has a linked parent; replace it with a real directory before ingestion");
+      }
+    }
     if (candidate.secrets.length > 0) return yield* failure(candidate.path, `move ${candidate.name}'s credentials to the named environment references before ingestion; no credential literal was copied`);
     const content = yield* Effect.tryPromise({ try: () => readImportContent(candidate, context, target.folder), catch: (error) => failure(candidate.path, String(error)) });
     if (content.kind === "mcp") {
@@ -154,11 +163,14 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       if (existing !== undefined && (existing.length !== files.length || files.some((file) => {
         const prior = existing.find((entry) => entry.path === file.path);
         return prior === undefined || prior.executable !== file.executable || sha256BytesHex(prior.content) !== sha256BytesHex(file.content);
-      }))) return yield* failure(candidate.path, `${candidate.target} has different canonical content; nothing was replaced`);
+      }))) {
+        const message = `${candidate.target} has different canonical content; nothing was replaced`;
+        // Codex reads its private skills but Canonfig projects only to the shared directory.
+        if (input.installer || candidate.category !== "skills" || candidate.source !== "codex") return yield* failure(candidate.path, message);
+        warnings.push(`${candidate.path}: ${message}`);
+        continue;
+      }
       if (previous === undefined) changes.set(candidate.target, { path: candidate.target, expectedDigest: null, files });
-      // Never remove through a linked ancestor; unlinking the skill itself is safe.
-      const parent = yield* Effect.tryPromise({ try: () => realpath(dirname(candidate.path)), catch: (error) => failure(candidate.path, String(error)) });
-      if (parent !== dirname(candidate.path)) return yield* failure(candidate.path, "the native path has a linked parent; replace it with a real directory before ingestion");
     }
     sources.push(candidate);
   }

@@ -53,6 +53,22 @@ describe("what a follower keeps of its own", () => {
     expect(jsonc(config).exclusions.mcp).toBe(false);
   }, 180_000);
 
+  it("redirects new Codex skills to the follower's local folder on sync", async () => {
+    const { source, endpoint } = await startSource({ harnesses: ["codex"], local: { appendLocal: ["skills"] } }, {});
+    const follower = machine("local-skills", ["codex"]);
+    enroll(source, endpoint, follower, "local-skills");
+    succeed(follower.run(["sync", "--apply"]), "apply the profile");
+    succeed(follower.run(["shield", "enable"]), "enable Shield");
+    const native = join(follower.home, ".codex", "skills", "notes", "SKILL.md");
+    const content = skill("notes", "Private notes.");
+    write(native, content);
+    succeed(follower.run(["sync", "--apply"]), "admit the new skill");
+    expect(read(join(follower.folder, "local", "skills", "notes", "SKILL.md"))).toBe(content);
+    expect(existsSync(native)).toBe(false);
+    expect(existsSync(join(follower.folder, "skills", "notes"))).toBe(false);
+    expect(existsSync(join(source.folder, "skills", "notes"))).toBe(false);
+  }, 600_000);
+
   it("keeps Codex's app server on the Follower when Shield syncs shared MCP servers", async () => {
     const { source, endpoint } = await startSource({
       harnesses: ["codex"],
