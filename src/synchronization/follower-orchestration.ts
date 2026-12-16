@@ -455,17 +455,17 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }),
   });
   const policyCurrent = diskConfig !== undefined && Buffer.from(configContent).equals(diskConfig);
+  const installed = new Set((yield* detectHarnesses(context, folder))
+    .filter((entry) => entry.installed)
+    .map((entry) => entry.harness));
   const admission = loaded.local.shield?.enabled ? yield* prepareShield({
     target: { folder, scope: "local", statePath: configuration.stateLocation },
-    context, loaded, mirror: mirrorFiles, applied: appliedResources, projection: policyCurrent ? "apply" : "inspect",
+    context, loaded, installed, mirror: mirrorFiles, applied: appliedResources, projection: policyCurrent ? "apply" : "inspect",
   }) : undefined;
   loaded = admission?.preview ?? loaded;
   const takeovers = yield* repository.loadHarnessTakeovers();
   // A listed harness projects only once installed; until then it is reported
   // and its earlier outputs are held, and the run can still converge.
-  const installed = new Set((yield* detectHarnesses(context, folder))
-    .filter((entry) => entry.installed)
-    .map((entry) => entry.harness));
   const notInstalled = loaded.model.harnesses.filter((harness) => !installed.has(harness));
   const projectionApplied = releaseExcludedSkillRecords(appliedResources, loaded.local.excludeSkills);
   const projection = yield* buildProjection(loaded, context, takeovers, projectionApplied, notInstalled, "local");

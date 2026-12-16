@@ -11,6 +11,7 @@ import { previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked
 import { CanonicalFolderError, type FolderFile, type LoadedFolder } from "./folder.ts";
 import type { RootContext } from "./harness.ts";
 import { scanImports, readImportContent, type ImportCandidate } from "./import.ts";
+import type { TargetId } from "./model.ts";
 import { NativePluginManifest, nativePluginDigest } from "./native-plugin.ts";
 import { AmbiguousPiExtension, LinkedPluginDependency, nativeInstallChange, scanNativeInstalls } from "./shield-plugins.ts";
 import { homeRelative, recordShieldLog } from "./shield-log.ts";
@@ -34,6 +35,7 @@ interface ShieldInput {
   readonly target: AuthoringTarget;
   readonly context: RootContext;
   readonly loaded: LoadedFolder;
+  readonly installed?: ReadonlySet<TargetId>;
   readonly mirror?: ReadonlyMap<string, FolderFile>;
   readonly applied: ReadonlyArray<AppliedResourceRecord>;
   /** Installer staging homes are also admitted through this same reader. */
@@ -121,9 +123,14 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     plugins.push({ install, digest: admission.digest, target: admission.change.path, aliases: new Map() });
   }
   const projectedDirectories = new Set<string>();
+  const sharedRoot = join(context.home, ".agents", "skills");
+  let writesSharedSkills = false;
   for (const harness of loaded.model.harnesses) {
     const layout = adapterFor(harness).layout(context, loaded.model);
-    if (layout.sharedSkills) projectedDirectories.add(join(context.home, ".agents", "skills"));
+    if (layout.sharedSkills) {
+      projectedDirectories.add(sharedRoot);
+      if (input.installed?.has(harness) && (loaded.model.surfaces[harness]?.includes("skills") ?? true)) writesSharedSkills = true;
+    }
     for (const surface of layout.surfaces) {
       if (surface.kind === "directory") projectedDirectories.add(surface.target);
     }
@@ -165,8 +172,9 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       if (parent !== dirname(candidate.path)) {
         if (candidate.category === "skills" && candidate.source !== "agents"
           && !inProjection(candidate.path) && sharedSkills.has(join(parent, basename(candidate.path)))) {
-          // A configured shared writer may be offline. Keep the alias usable until projection takes ownership.
-          retained.add(join(parent, basename(candidate.path)));
+          // Only hand off a path the active shared writer will recreate.
+          const sharedPath = join(parent, basename(candidate.path));
+          if (!writesSharedSkills || sharedPath !== join(sharedRoot, candidate.name)) retained.add(sharedPath);
           continue;
         }
         return yield* failure(candidate.path, "the native path has a linked parent; replace it with a real directory before ingestion");

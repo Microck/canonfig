@@ -52,6 +52,21 @@ function fixture() {
 }
 
 describe("Shield admission and projection", () => {
+  it("hands a shared skill to an installed writer on append-local sync", async () => {
+    const f = fixture();
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({
+      version: 1, harnesses: ["codex", "antigravity"], local: { appendLocal: ["skills"] },
+    }));
+    const shared = join(f.home, ".agents", "skills");
+    write(join(shared, "sample", "SKILL.md"), skill);
+    const alias = join(f.home, ".gemini", "antigravity-cli", "skills");
+    mkdirSync(dirname(alias), { recursive: true });
+    symlinkSync(shared, alias, "junction");
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    expect(readFileSync(join(alias, "sample", "SKILL.md"), "utf8")).toBe(skill);
+  });
+
   it("refuses a nested skill under a linked Factory projection before cleanup", async () => {
     const f = fixture();
     write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["factory-droid"] }));
