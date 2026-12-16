@@ -71,6 +71,8 @@ watcher. Its logs are in the location `logs` names: `journalctl --user -u
 canonfig-watch.service` on Linux, `~/.canonfig/watch.log` on macOS, and Task
 Scheduler history on Windows. Run `canonfig watch enable` to start it again.
 
+On Windows, the watcher uses Windows Script Host to run without a console window. If you installed the watcher before 9.1.1, rerun `canonfig watch enable` after upgrading.
+
 On Linux the watcher runs while you have a login session. To keep it running
 after you log out, run `loginctl enable-linger "$USER"`.
 
