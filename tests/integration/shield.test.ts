@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -28,6 +28,12 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const write = (file: string, content: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, content); };
 const skill = "---\nname: sample\ndescription: Sample skill\n---\nUse the reviewed command.\n";
+
+async function installedShield(...args: Parameters<typeof shieldModel>) {
+  const model = await shieldModel(...args);
+  write(model.guard.path, model.guard.source);
+  return model;
+}
 
 function fixture() {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "canonfig-shield-test-")));
@@ -579,9 +585,25 @@ describe("Shield admission and projection", () => {
     expect(nativePluginDigest(plugin!.manifest, plugin!.files.map((file) => file.path.endsWith("hooks.json") ? { ...file, executable: !file.executable } : file))).not.toBe(plugin!.digest);
   });
 
+  it("runs the projected Shield guard without putting its source on the command line", async () => {
+    const f = fixture();
+    await f.sync();
+    const runtime = join(f.folder, ".runtime");
+    const registry = readdirSync(runtime).find(name => name.startsWith("hooks."))!;
+    const { hooks } = JSON.parse(readFileSync(join(runtime, registry), "utf8"));
+    const [node, script, ...args] = hooks[0].run;
+    expect([node, ...args]).toEqual(["node"]);
+    expect(dirname(script)).toBe(runtime);
+    const result = spawnSync(process.execPath, [script], {
+      input: JSON.stringify({ toolName: "Bash", toolInput: { command: "echo ok" }, cwd: f.home }),
+      encoding: "utf8", cwd: f.home,
+    });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it.each(["canonical", "local"] as const)("directs global instruction edits to the exact %s source", async (scope) => {
     const f = fixture();
-    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, scope, []);
+    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, scope, []);
     const destination = join(f.folder, ...(scope === "local" ? ["local"] : []), "AGENTS.md");
     expect(model.instructions).toContain(`Edit global instructions in ${destination}`);
     const hook = model.hooks[0]!;
@@ -610,7 +632,7 @@ describe("Shield admission and projection", () => {
     const nested = join(root, "category", "kept", "SKILL.md");
     write(flat, skill.replace("name: sample", "name: flat"));
     write(nested, skill.replace("name: sample", "name: kept"));
-    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["pi"] }, f.context, "local", ["flat", "kept"]);
+    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["pi"] }, f.context, "local", ["flat", "kept"]);
     const edit = (path: string) => spawnSync(process.execPath, model.hooks[0]!.run.slice(1), {
       input: JSON.stringify({ toolName: "Write", toolInput: { path }, cwd: f.home }), encoding: "utf8", cwd: f.home,
     }).status;
@@ -623,7 +645,7 @@ describe("Shield admission and projection", () => {
     const f = fixture();
     mkdirSync(join(f.home, ".claude", "skills"), { recursive: true });
     symlinkSync(join(f.home, ".claude", "skills"), join(f.home, "alias"), "dir");
-    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, "local", ["kept"]);
+    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, "local", ["kept"]);
     const hook = model.hooks[0]!;
     const execute = (toolName: string, toolInput: Record<string, string> | string) => spawnSync(process.execPath, hook.run.slice(1), {
       input: JSON.stringify({ toolName, toolInput, cwd: f.home }), encoding: "utf8", cwd: f.home, timeout: 10_000,
@@ -747,7 +769,7 @@ describe("Shield admission and projection", () => {
 
   it("returns native denial envelopes and redirects Antigravity file and command writes", async () => {
     const f = fixture();
-    const model = await shieldModel({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local", []);
+    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local", []);
     const hook = model.hooks[0]!;
     const runner = join(f.folder, ".runtime", "hook-runner.mjs");
     write(runner, hookRunnerSource("hooks.json"));

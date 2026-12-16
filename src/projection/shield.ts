@@ -1,3 +1,4 @@
+import { sha256Hex } from "../profile/profile-codec.ts";
 import { adapterFor } from "./adapters/index.ts";
 import type { RootContext } from "./harness.ts";
 import type { CanonicalModel } from "./model.ts";
@@ -308,7 +309,9 @@ if (blocked) {
 }
 `;
 
-export const shieldModel = async (model: CanonicalModel, context: RootContext, scope: "canonical" | "local", keptSkills: ReadonlyArray<string>): Promise<CanonicalModel> => {
+export interface ShieldGuard { readonly digest: string; readonly path: string; readonly source: string }
+
+export const shieldModel = async (model: CanonicalModel, context: RootContext, scope: "canonical" | "local", keptSkills: ReadonlyArray<string>): Promise<CanonicalModel & { readonly guard: ShieldGuard }> => {
   if (model.hooks.some((hook) => hook.id === shieldHookId) || model.skills.some((skill) => skill.name === shieldHookId)) {
     throw new Error(`${shieldHookId} is reserved while Shield is enabled`);
   }
@@ -316,12 +319,19 @@ export const shieldModel = async (model: CanonicalModel, context: RootContext, s
   const instructionPaths = model.harnesses.flatMap((harness) => adapterFor(harness).layout(context, model).surfaces
     .filter((surface) => surface.id === "instructions").map((surface) => surface.target));
   const instructions = `## Canonfig Shield\n\nInstall skills, MCP servers and native plugins through \`canonfig shield install -- <original command>\`. Never install into harness configuration folders or ~/.agents. Edit global instructions in ${context.join(destination, "AGENTS.md")}. Author skills under ${destination}/skills/, documents in the matching category, and MCP entries in ${destination}/${scope === "local" ? "local.jsonc" : "canonfig.jsonc"}. Run \`canonfig sync --apply\` after changes. Review native plugin bytes with \`canonfig shield review <id> --digest <sha256> --reviewer <name>\` before activation. Redirected changes are not permission to publish.\n`;
+  const source = guardSource(
+    shieldPaths(model, context), await shieldExemptPaths(model, context, keptSkills),
+    instructionPaths, context.home, destination, context.join(model.folder, ...shieldLogSegments),
+  );
+  const digest = sha256Hex(source);
+  const guard = { source, digest, path: context.join(model.folder, ".runtime", `shield.${digest}.mjs`) };
   return {
     ...model,
+    guard,
     instructions: `${model.instructions === undefined ? "" : model.instructions + "\n"}${instructions}`,
     skills: [...model.skills, { name: shieldHookId, description: "Install agent configuration through Canonfig without contaminating harness folders.",
       files: [{ path: "SKILL.md", executable: false, content: new TextEncoder().encode(`---\nname: ${shieldHookId}\ndescription: Install skills, MCP servers and native plugins through Canonfig.\n---\n\n${instructions}`) }] }],
     hooks: [{ id: shieldHookId, event: "before_tool", matcher: { capabilities: [], tools: [] },
-      run: ["node", "--input-type=module", "-e", guardSource(shieldPaths(model, context), await shieldExemptPaths(model, context, keptSkills), instructionPaths, context.home, destination, context.join(model.folder, ...shieldLogSegments))], timeoutMs: 5000, onFailure: "block" }, ...model.hooks],
+      run: ["node", guard.path], timeoutMs: 5000, onFailure: "block" }, ...model.hooks],
   };
 };
