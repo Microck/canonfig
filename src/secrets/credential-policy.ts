@@ -27,8 +27,14 @@ const embeddedEnvironmentReference = `(?:(?:Bearer|Basic|Token)\\s+)?${environme
 
 const embeddedName = credentialName("(?![A-Za-z0-9_-])");
 const quotedValue = "\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'";
+// A name and its value share a line. `\s` would let `token:` at the end of a
+// line take the next line as its value, so prose such as "without printing a
+// token:" followed by a code fence read as a literal credential. JSON keys
+// (quotedCredentialKey) keep `\s`: their values are quoted, so they can't run
+// into unrelated text.
+const sameLine = "[ \\t]";
 export const assignedCredential = new RegExp(
-  `(?<![A-Za-z0-9_-])(--)?(${embeddedName})(\\s*[=:]\\s*)`
+  `(?<![A-Za-z0-9_-])(--)?(${embeddedName})(${sameLine}*[=:]${sameLine}*)`
   + `(\\[REDACTED\\]|${quotedValue}|${embeddedEnvironmentReference}|(?:${environmentSymbol}|[^\\s&,;\\]}])+)`,
   "giu",
 );
@@ -38,13 +44,13 @@ export const quotedCredentialKey = new RegExp(
 );
 export const commandFlag = /^--([A-Za-z][A-Za-z0-9_-]*)(?:=(.*))?$/su;
 export const spacedCredentialFlag = new RegExp(
-  `(--(?:${embeddedName}))(\\s+)(${quotedValue}|${embeddedEnvironmentReference}|\\S+)`,
+  `(--(?:${embeddedName}))(${sameLine}+)(${quotedValue}|${embeddedEnvironmentReference}|\\S+)`,
   "giu",
 );
 export const privateKeyBlock = /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z ]+ )?PRIVATE KEY-----/gu;
 export const urlUserInformation = /\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/]*@/giu;
 export const authorizationCredential = new RegExp(
-  `(\\b(?:authorization|proxy-authorization)\\s*[:=]\\s*)((?:Bearer|Basic)\\s+(?:${environmentSymbol}(?=$|[\\s"',;}\\]])|(?:${environmentSymbol}|[^\\s"',;}\\]])+))`,
+  `(\\b(?:authorization|proxy-authorization)${sameLine}*[:=]${sameLine}*)((?:Bearer|Basic)${sameLine}+(?:${environmentSymbol}(?=$|[\\s"',;}\\]])|(?:${environmentSymbol}|[^\\s"',;}\\]])+))`,
   "giu",
 );
 export const credentialAssignments = [

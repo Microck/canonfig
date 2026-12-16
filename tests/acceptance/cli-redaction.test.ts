@@ -25,6 +25,20 @@ describe("credential-safe CLI output", () => {
     expect(containsLiteralCredential('{"\\u0074oken":"${MY_ENV}"}')).toBe(false);
   });
 
+  it("never takes the next line as the value of a name that ends its line", () => {
+    // Prose like this in a skill once failed every backup of the Canonical Folder.
+    expect(containsLiteralCredential("Check auth without printing a token:\n\n```bash\nasc auth status\n```\n")).toBe(false);
+    expect(containsLiteralCredential("password =\n  hunter2-fixture")).toBe(false);
+    expect(containsLiteralCredential("Pass --token\n```sh\nrun\n```")).toBe(false);
+    expect(containsLiteralCredential("Authorization:\nBearer fixture-value")).toBe(false);
+    // The same assignments on one line are still credentials.
+    expect(containsLiteralCredential("token: fixture-value")).toBe(true);
+    expect(containsLiteralCredential("password =\thunter2-fixture")).toBe(true);
+    expect(containsLiteralCredential("run --token fixture-value")).toBe(true);
+    expect(containsLiteralCredential("Authorization: Bearer fixture-value")).toBe(true);
+    expect(containsLiteralCredential("token: fixture-value\r\nnext: line")).toBe(true);
+  });
+
   it("skips quoted JSON bodies and checks the next escaped credential key", () => {
     const notes = JSON.stringify(['"'.repeat(8192), '{"token":"example"}']);
     expect(containsLiteralCredential(notes)).toBe(false);

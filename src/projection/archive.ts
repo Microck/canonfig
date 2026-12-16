@@ -527,8 +527,10 @@ type StageFile = (file: ArchiveFile) => Promise<void>;
  * and the ones archived. The directory listings refuse links and anything
  * resolving outside the folder, as publication does; the reads are anchored
  * at the folder, so an ancestor swapped for a link after listing is refused.
+ * `allowLiteralCredentials` skips only the whole-file heuristic, for a backup
+ * whose owner consented to capture credentials into an encrypted copy.
  */
-const collectFolder = (folder: string, budget: ContentBudget, skip: (path: string) => boolean = () => false, stage?: StageFile) =>
+const collectFolder = (folder: string, budget: ContentBudget, skip: (path: string) => boolean = () => false, stage?: StageFile, allowLiteralCredentials = false) =>
   Effect.gen(function*() {
     const realFolder = yield* archiveWork(folder, () => realpath(folder));
     const files: Array<ArchiveFile> = [];
@@ -553,7 +555,7 @@ const collectFolder = (folder: string, budget: ContentBudget, skip: (path: strin
           return yield* new ArchiveRequestError({ path: absolute, message: "disappeared while the export read the folder; run the export again" });
         }
         const text = new TextDecoder().decode(content);
-        if (containsLiteralCredential(text)) return yield* literalCredentialError(absolute, "");
+        if (!allowLiteralCredentials && containsLiteralCredential(text)) return yield* literalCredentialError(absolute, "");
         if (file.path === "canonfig.jsonc" || file.path === "local/local.jsonc") {
           const config = yield* checkedConfiguration(absolute, text, file.path === "canonfig.jsonc");
           if (config) enabledScripts = enabledHookScripts(config, absolute);
@@ -795,11 +797,16 @@ export const collectArchiveConfiguration = (input: {
   readonly skip?: (path: string) => boolean;
   /** The harnesses whose managed files to collect; absent means every harness. */
   readonly harnessOwners?: ReadonlySet<string>;
+  /**
+   * Keep Canonical Folder files the literal-credential heuristic flags. Only a backup with credential consent sets
+   * it: `validateBackupPolicy` requires that backup to be encrypted. Export never sets it, since its archive is plaintext.
+   */
+  readonly allowLiteralCredentials?: boolean;
 }) => Effect.gen(function*() {
   const repository = yield* StateRepository;
   const identity = yield* machineIdentity;
   const budget: ContentBudget = { maximumBytes: input.maximumBytes, remaining: input.maximumBytes ?? MAXIMUM_CONTENT_BYTES };
-  const folderFiles = input.includeFolder ? yield* collectFolder(input.folder, budget, input.skip, input.stage) : [];
+  const folderFiles = input.includeFolder ? yield* collectFolder(input.folder, budget, input.skip, input.stage, input.allowLiteralCredentials) : [];
   const harnesses = input.includeHarnesses
     ? yield* collectHarnesses(yield* repository.loadAppliedResources(identity.follower), budget, input.harnessOwners, input.skip ?? (() => false))
     : { files: [], skipped: [] };
