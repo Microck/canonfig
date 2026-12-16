@@ -149,8 +149,9 @@ every script under `hooks/` before you publish. Each hook and MCP server is its
 own item in the revision (`hooks:<id>`, `mcp:<name>`), so a Follower Machine's
 `canonfig sync --plan` names each one it is about to receive, and its mirrored
 `~/.canonfig/canonfig.jsonc` shows the full definition after apply. Some
-harnesses add their own check: Codex runs a new or changed hook only after you
-trust it in `/hooks`, and Hermes asks once before each new hook command.
+harnesses add their own check: Codex runs a new or changed hook only after it
+is trusted, which Canonfig does for the hooks it projects (so review them before
+you publish), and Hermes asks once before each new hook command.
 
 ## Source keys
 

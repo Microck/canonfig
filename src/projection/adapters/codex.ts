@@ -128,7 +128,9 @@ export const codexAdapter: HarnessAdapter = {
         { id: "hooks", kind: "file", target: context.join(root, "hooks.json") },
         {
           id: "config", kind: "config", target: context.join(root, "config.toml"), format: "toml",
-          keys: ["mcp_servers"], settings: { reserved: [] },
+          // Codex records hook trust in hooks.state, and Canonfig asks it to after
+          // each sync (codex-hook-trust.ts); settings there would drift every run.
+          keys: ["mcp_servers"], settings: { reserved: ["hooks.state"] },
         },
       ],
       // Codex also keeps SQLite state in the root; its file names are not documented.

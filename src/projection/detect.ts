@@ -81,6 +81,10 @@ const findExecutable = (name: string, methods: ReadonlyArray<InstallDestinationH
     );
   });
 
+/** Where `name` resolves through the search detection uses, or undefined. Nothing is run. */
+export const findDetectableExecutable = (name: string, platform: MachinePlatform) =>
+  findExecutable(name, DETECTION_METHODS[platform].map((method) => ({ method })));
+
 const activeRelease = Schema.fromJsonString(Schema.Struct({
   releaseId: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
 }));
@@ -100,7 +104,6 @@ const findT3Antigravity = (context: RootContext) =>
 
 const detectOne = (adapter: HarnessAdapter, context: RootContext, folder: string) =>
   Effect.gen(function*() {
-    const methods = DETECTION_METHODS[context.platform].map((method) => ({ method }));
     const root = adapter.layout(context, emptyModel(folder)).root;
     const rootExists = yield* pathExists(root);
     const generic = new Set(adapter.descriptor.genericExecutables ?? []);
@@ -108,7 +111,7 @@ const detectOne = (adapter: HarnessAdapter, context: RootContext, folder: string
       // A generic name on PATH may belong to another tool; it counts only
       // next to the harness's own root.
       if (generic.has(name) && !rootExists) continue;
-      const executable = yield* findExecutable(name, methods);
+      const executable = yield* findDetectableExecutable(name, context.platform);
       if (executable !== undefined) {
         return { harness: adapter.descriptor.id, installed: true, executable, root, rootExists };
       }

@@ -101,7 +101,7 @@ the harness has no global place for. Canonfig reports them in the plan as
 - **Keys:** `config.toml`: `mcp_servers`, declared settings.
 - **Never touches:** `auth.json`, `history.jsonl`, `log/`, `sessions/`, `rules/` (the execution policy Codex writes).
 - **Subagent permissions:** Subagents always inherit the parent sandbox, so a subagent without `writable` can still write; the plan warns about it.
-- **After apply:** Codex runs a new or changed hook only after you review it. Open Codex, run `/hooks`, and trust each Canonfig hook.
+- **After apply:** Codex runs a new or changed hook only after it is trusted. Canonfig asks Codex to trust the hooks it wrote to `hooks.json`, which records them under `hooks.state` in `config.toml`. Hooks from other sources stay as they are. If Codex is too old or does not answer, the sync warns you: open Codex, run `/hooks`, and trust each Canonfig hook.
 
 ### `claude-code`
 

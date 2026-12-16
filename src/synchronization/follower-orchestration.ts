@@ -1095,6 +1095,7 @@ export const synchronizeFollower = Effect.fn(
     snapshot: result.snapshot,
     outcome,
     schedule,
+    warnings: result.warnings,
     clientSteps: clientSteps.length === 0 ? undefined : clientSteps,
   };
 }, (effect, ...args) =>

@@ -26,6 +26,7 @@ import type {
   SynchronizationArtifact,
   SynchronizationRunInput,
 } from "../synchronization/synchronization.types.ts";
+import { trustProjectedCodexHooks } from "./codex-hook-trust.ts";
 import { detectHarnesses, harnessReport } from "./detect.ts";
 import { adapterFor } from "./adapters/index.ts";
 import { CanonicalFolderError, holdsEntries, loadCanonicalFolder } from "./folder.ts";
@@ -352,7 +353,20 @@ export const runProjection = (input: ProjectionRunInput) =>
       planned.revision,
       attemptedMutations,
     );
-    return { outcome, snapshot: finished.snapshotDeleted ? undefined : snapshot };
+    // After the run wrote hooks.json (and config.toml), and still under the run
+    // lock. Only hooks whose command Codex reads back equal to a projected one
+    // are trusted, so a run that never wrote the file trusts nothing new.
+    const warnings = outcome.outcome === "Interrupted" ? [] : yield* trustProjectedCodexHooks({
+      harnesses: planned.harnesses,
+      desired: planned.revision.desired,
+      artifacts: planned.artifacts,
+      home: input.home,
+    });
+    return {
+      outcome,
+      snapshot: finished.snapshotDeleted ? undefined : snapshot,
+      warnings: warnings.length === 0 ? undefined : warnings,
+    };
   });
 
 /**
@@ -484,7 +498,7 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
     backup,
     home: context.home,
   });
-  return { ...base, snapshot: result.snapshot, outcome: result.outcome };
+  return { ...base, snapshot: result.snapshot, outcome: result.outcome, warnings: result.warnings };
 }, (effect, statePath, mode) => mode === "plan" ? effect : withRunLock(statePath, "sync --apply", effect));
 
 /**
