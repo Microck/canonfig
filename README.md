@@ -43,7 +43,7 @@ to date without a resident follower daemon.
 requires Node.js 24.15+ or 26+ and npm. install the same release on the source and every follower:
 
 ```sh
-npm install --global @microck/canonfig@9.1.1
+npm install --global @microck/canonfig@9.1.2
 canonfig --version
 canonfig doctor --no-input
 ```
@@ -182,6 +182,8 @@ if private Codex skills conflict or cached plugins contain symlinks inside `node
 Shield warns you and keeps importing other items.
 
 On Windows, the watcher and Source service run without a console window. After upgrading from an earlier version, rerun `canonfig watch enable` or `canonfig source service install` with your existing settings to update the task.
+
+If Shield blocked tool calls on Windows with `ENAMETOOLONG`, run `canonfig sync --apply` after upgrading and restart the affected agents.
 
 ### backups and restore
 
