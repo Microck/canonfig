@@ -1,4 +1,5 @@
 import type { NativeHook } from "../adapters/shared-hooks.ts";
+import { trimMarkdownBody } from "../frontmatter.ts";
 import type { AgentDocument, Hook, HookEvent } from "../model.ts";
 
 /**
@@ -341,7 +342,7 @@ function ampAgentRegistration({ agent, tools }: AmpAgent): Array<string> {
     `  const ${variable} = amp.createAgent({`,
     `    name: ${JSON.stringify(agent.id)},`,
     ...model,
-    `    instructions: ${JSON.stringify(agent.content.trim())},`,
+    `    instructions: ${JSON.stringify(trimMarkdownBody(agent.content))},`,
     `    tools: ${JSON.stringify(tools)},`,
     "  });",
     "  amp.registerTool({",

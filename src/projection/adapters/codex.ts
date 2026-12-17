@@ -2,6 +2,7 @@ import { Predicate } from "effect";
 import { stringify as stringifyToml } from "smol-toml";
 
 import type { ConfigValue } from "../../domain/resource.ts";
+import { trimMarkdownBody } from "../frontmatter.ts";
 import type { Diagnostic, HarnessAdapter, SurfaceContent } from "../harness.ts";
 import type { AgentDocument, McpServer, SecretValue } from "../model.ts";
 import { usesSharedSecret } from "../mcp-launcher.ts";
@@ -89,7 +90,7 @@ function codexMcpDiagnostics(servers: ReadonlyArray<readonly [string, McpServer]
 function codexAgentToml(agent: AgentDocument): string {
   const fields: Array<[string, string]> = [["name", agent.id], ["description", agent.description]];
   if (agent.model !== "inherit") fields.push(["model", agent.model]);
-  fields.push(["developer_instructions", agent.content.trim()]);
+  fields.push(["developer_instructions", trimMarkdownBody(agent.content)]);
   return `${stringifyToml(Object.fromEntries(fields))}\n`;
 }
 

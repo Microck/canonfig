@@ -2,6 +2,18 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Synchronization
+
+- Markdown document bodies in commands, rules, agents, and `AGENTS.md` now keep indentation on their first non-blank line instead of stripping leading spaces or tabs during `canonfig sync`.
+- Claude Code and GitHub Copilot CLI now honor explicit `activation: always` rules without adding path filters, and skip `manual`, `model`, or empty-path `path` rules with a `RULE_ACTIVATION_UNSUPPORTED` warning instead of projecting them globally.
+
+### Setup
+
+- Source setup now reports projected skill name collisions between commands and skills only when at least one selected harness translates commands into a shared or private skill directory for that category.
+- Source setup now maps Devin and Antigravity rule `trigger` values (`always_on`, `glob`, `manual`, and `model_decision`) to canonical `activation` values during import so the next `canonfig sync` keeps the original trigger.
+
 ## v9.2.0 - 2026-12-16
 
 ### Backups

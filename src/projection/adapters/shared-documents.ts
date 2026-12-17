@@ -1,12 +1,13 @@
 import { sha256Hex } from "../../profile/profile-codec.ts";
-import type { ProjectedFile } from "../harness.ts";
-import { type FrontmatterData, markdownWithFrontmatter } from "../frontmatter.ts";
+import type { Diagnostic, ProjectedFile } from "../harness.ts";
+import { type FrontmatterData, markdownWithFrontmatter, trimMarkdownBody } from "../frontmatter.ts";
 import type {
   AgentDocument,
   CanonicalModel,
   CommandDocument,
   RuleDocument,
   SkillTree,
+  TargetId,
 } from "../model.ts";
 
 type Activation = NonNullable<RuleDocument["activation"]>;
@@ -14,6 +15,36 @@ type Activation = NonNullable<RuleDocument["activation"]>;
 /** A rule without an explicit activation is path-scoped when it names paths. */
 export function ruleActivation(rule: RuleDocument): Activation {
   return rule.activation ?? (rule.paths.length > 0 ? "path" : "always");
+}
+
+/**
+ * Filter rules for harnesses whose native rule files only support always-on or
+ * path-scoped loading. Unsupported activations and empty path lists are warned
+ * and skipped rather than silently turning into global rules.
+ */
+export function pathOrAlwaysRules(
+  harness: TargetId,
+  name: string,
+  rules: ReadonlyArray<RuleDocument>,
+  diagnostics: Array<Diagnostic>,
+): Array<{ readonly rule: RuleDocument; readonly activation: "always" | "path" }> {
+  const projected: Array<{ readonly rule: RuleDocument; readonly activation: "always" | "path" }> = [];
+  for (const rule of rules) {
+    const activation = ruleActivation(rule);
+    if (activation === "always" || (activation === "path" && rule.paths.length > 0)) {
+      projected.push({ rule, activation });
+    } else {
+      diagnostics.push({
+        level: "warning",
+        code: "RULE_ACTIVATION_UNSUPPORTED",
+        harness,
+        message: activation === "path"
+          ? `${name} requires at least one path pattern for path-scoped rules, so rule ${rule.id} was not projected.`
+          : `${name} supports only always and path rule activation, so ${activation} rule ${rule.id} was not projected.`,
+      });
+    }
+  }
+  return projected;
 }
 
 function ruleScope(rule: RuleDocument): string {
@@ -36,7 +67,7 @@ function ruleScope(rule: RuleDocument): string {
  */
 export function instructionsText(model: CanonicalModel, linkRules: boolean): string | undefined {
   const sections: Array<string> = [];
-  const instructions = model.instructions?.trim();
+  const instructions = model.instructions === undefined ? "" : trimMarkdownBody(model.instructions);
   if (instructions) sections.push(instructions);
   if (linkRules && model.rules.length > 0) {
     sections.push([

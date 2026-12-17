@@ -14,6 +14,7 @@ import {
   mcpGapDiagnostics,
   mcpTable,
   nativeHooks,
+  pathOrAlwaysRules,
   secretTable,
   skillDirectoryFiles,
   under,
@@ -107,13 +108,17 @@ export const copilotAdapter: HarnessAdapter = {
 
     const instructions = instructionsText(model, false);
     if (instructions) contents.push({ kind: "file", surface: "instructions", content: instructions });
-    if (model.rules.length > 0) {
+    const rules = pathOrAlwaysRules("copilot-cli", "GitHub Copilot CLI", model.rules, diagnostics);
+    if (rules.length > 0) {
       contents.push({
         kind: "directory", surface: "rules",
-        files: documentFiles(model.rules, ".instructions.md", (rule) => markdownWithFrontmatter({
-          description: rule.description ?? `Canonfig rule: ${rule.id}`,
-          applyTo: rule.paths.length > 0 ? rule.paths.join(",") : "**",
-        }, rule.content)),
+        files: rules.map(({ rule, activation }) => ({
+          path: `${rule.id}.instructions.md`,
+          content: markdownWithFrontmatter({
+            description: rule.description ?? `Canonfig rule: ${rule.id}`,
+            applyTo: activation === "path" ? rule.paths.join(",") : "**",
+          }, rule.content),
+        })),
       });
     }
     if (model.skills.length > 0) contents.push({ kind: "directory", surface: "skills", files: skillDirectoryFiles(model.skills) });

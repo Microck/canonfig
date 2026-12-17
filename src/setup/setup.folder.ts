@@ -24,6 +24,7 @@ import {
   type ImportScan,
   type ImportSelection,
   type ImportSource,
+  type ProjectedSkillScope,
 } from "../projection/import.ts";
 import { maxImportContentBytes } from "../projection/import-skills.ts";
 import { TARGET_IDS, type TargetId } from "../projection/model.ts";
@@ -116,7 +117,11 @@ const importSelection = (request: SetupImportRequest): ImportSelection => {
 
 
 /** Scan the harnesses not yet taken over and apply the operator's import choice. */
-const reviewImports = (input: SourceFolderInput, selected: ReadonlyArray<TargetId>) =>
+const reviewImports = (
+  input: SourceFolderInput,
+  selected: ReadonlyArray<TargetId>,
+  surfaces: ProjectedSkillScope["surfaces"],
+) =>
   Effect.gen(function*() {
     const nothing: ReadonlyArray<ImportCandidate> = [];
     if (input.imports.kind === "none") {
@@ -143,7 +148,7 @@ const reviewImports = (input: SourceFolderInput, selected: ReadonlyArray<TargetI
       try: () => Promise.all([existingFolderItems(input.folder), readFolderSkillNames(input.folder)]),
       catch: (error) => folderFailure(error instanceof Error ? error : new Error(String(error))),
     });
-    const choice = selectImports(scan, existing, importSelection(input.imports), folderSkills);
+    const choice = selectImports(scan, existing, importSelection(input.imports), folderSkills, { harnesses: selected, surfaces });
     if (choice.unknown.length > 0) {
       return yield* fail(
         "setup harnesses",
@@ -231,7 +236,7 @@ export const planSourceFolder = (input: SourceFolderInput) =>
     const harnesses = flagged ?? listed ?? detected;
     const origin = flagged !== undefined ? "--harness" : listed !== undefined ? "the existing canonfig.jsonc" : "detection";
     const profile = current?.profile === undefined ? scaffoldProfile(hostname()) : undefined;
-    const imports = yield* reviewImports(input, harnesses);
+    const imports = yield* reviewImports(input, harnesses, current?.surfaces);
     const items: Array<SetupPlanItem> = [{
       id: "canonfig-folder",
       kind: "folder-scaffold",
@@ -249,7 +254,7 @@ export const planSourceFolder = (input: SourceFolderInput) =>
         scope: "machine",
         optional: false,
         dependsOn: ["canonfig-folder"],
-        detail: { folder: input.folder, items: asJson(imports.chosen) },
+        detail: { folder: input.folder, harnesses, items: asJson(imports.chosen) },
       });
     }
     return {
@@ -296,6 +301,7 @@ const ImportCandidateSchema = Schema.Struct({
 
 const ImportDetail = Schema.Struct({
   folder: Schema.String,
+  harnesses: Schema.optional(Schema.Array(Schema.Literals(TARGET_IDS))),
   items: Schema.Array(ImportCandidateSchema),
 });
 
@@ -483,11 +489,14 @@ export const executeHarnessImport = (item: SetupPlanItem, environment: Environme
       yield* assertFree(detail.folder, candidate);
       contents.push([candidate, content]);
     }
-    const folderSkills = yield* Effect.tryPromise({
-      try: () => readFolderSkillNames(detail.folder),
+    const [folderSkills, currentConfig] = yield* Effect.tryPromise({
+      try: () => Promise.all([readFolderSkillNames(detail.folder), readFolderConfig(detail.folder)]),
       catch: (cause) => applyFailure(`the Canonical Folder skill names could not be checked: ${String(cause)}`),
     });
-    const conflicts = projectedImportCollisions(folderSkills, detail.items);
+    const conflicts = projectedImportCollisions(folderSkills, detail.items, {
+      harnesses: currentConfig?.harnesses ?? detail.harnesses ?? TARGET_IDS,
+      surfaces: currentConfig?.surfaces,
+    });
     if (conflicts.length > 0) {
       const names = conflicts.map(({ target, candidates, folderItems }) =>
         `${[...candidates, ...folderItems ?? []].join(" and ")} project to ${target}`);
