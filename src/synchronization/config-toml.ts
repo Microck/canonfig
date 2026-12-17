@@ -143,10 +143,10 @@ const createTomlScanner = (text: string) => {
         segments.push(text.slice(position + 1, end));
         position = end + 1;
       } else {
-        const match = /^[A-Za-z0-9_-]+/u.exec(text.slice(position, position + 4096));
-        if (match === null) fail("expected a key");
-        segments.push(match![0]);
-        position += match![0].length;
+        const start = position;
+        while (position < text.length && /[A-Za-z0-9_-]/u.test(text[position]!)) position += 1;
+        if (position === start) fail("expected a key");
+        segments.push(text.slice(start, position));
       }
       skipBlanks();
       if (text[position] !== ".") return segments;

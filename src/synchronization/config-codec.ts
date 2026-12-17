@@ -121,6 +121,7 @@ const ExactConfigValueSchema: Schema.Codec<ExactConfigValue> = Schema.suspend(()
 const ExactConfigDocumentSchema = Schema.Record(Schema.String, ExactConfigValueSchema);
 
 const isExactBigInt = Schema.is(Schema.BigInt);
+const isExactNumber = Schema.is(Schema.Number);
 const isExactArray = (value: ExactConfigValue | undefined): value is ReadonlyArray<ExactConfigValue> =>
   Array.isArray(value);
 const isExactScalar = Schema.is(Schema.Union([Schema.String, Schema.Number, Schema.Boolean, Schema.BigInt]));
@@ -152,6 +153,10 @@ const exactToConfigJson = (value: ExactConfigValue): ConfigJson => {
 
 const exactValuesEqual = (left: ExactConfigValue | undefined, right: ExactConfigValue | undefined): boolean => {
   if (Object.is(left, right)) return true;
+  if (left !== undefined && right !== undefined) {
+    if (isExactBigInt(left) && isExactNumber(right)) return Number.isInteger(right) && left === BigInt(right);
+    if (isExactNumber(left) && isExactBigInt(right)) return Number.isInteger(left) && BigInt(left) === right;
+  }
   if (Array.isArray(left)) {
     return Array.isArray(right)
       && left.length === right.length

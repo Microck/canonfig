@@ -270,6 +270,10 @@ describe("in-place config edits", () => {
     expect(updated).toBe('profiles.work = { temperature = 1.0, cutoff = 2025-12-01, id = 9007199254740993, model = "large" }\n');
     const removed = editConfigText("toml", updated, { removes: ["profiles.work.model"], sets: [] });
     expect(removed).toBe(text);
+    const longKey = "k".repeat(4097);
+    const withLongKey = `profiles.work = { ${longKey} = 1.0, model = "old" }\n`;
+    expect(editConfigText("toml", withLongKey, { sets: sets({ "profiles.work.model": "new" }) }))
+      .toBe(`profiles.work = { ${longKey} = 1.0, model = "new" }\n`);
   });
 
   it("keeps YAML comments and anchors and quotes YAML 1.1 keywords it writes", () => {
@@ -299,11 +303,12 @@ describe("in-place config edits", () => {
     expect(serializeConfigDocument("yaml", { off: "off" })).toBe("\"off\": \"off\"\n");
   });
 
-  it("keeps unowned 64-bit YAML integers exact when editing sibling keys", () => {
+  it("keeps unowned 64-bit YAML integers exact and allows owned exact large integers", () => {
     const text = "chat_id: 9007199254740993\n";
-    const edited = editConfigText("yaml", text, { sets: sets({ model: "small" }) });
-    expect(edited).toBe("chat_id: 9007199254740993\nmodel: small\n");
-    const removed = editConfigText("yaml", edited, { removes: ["model"], sets: [] });
+    const edited = editConfigText("yaml", text, { sets: sets({ model: "small", limit: 9007199254740992 }) });
+    expect(edited).toBe("chat_id: 9007199254740993\nmodel: small\nlimit: 9007199254740992\n");
+    expect(editConfigText("yaml", edited, { sets: sets({ limit: 9007199254740992 }) })).toBe(edited);
+    const removed = editConfigText("yaml", edited, { removes: ["model", "limit"], sets: [] });
     expect(removed).toBe("chat_id: 9007199254740993\n");
   });
 
