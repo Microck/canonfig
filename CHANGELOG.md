@@ -10,6 +10,11 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Takeover snapshots and `canonfig restore` now preserve native TOML date/time values and 64-bit TOML and YAML integers instead of converting dates to strings or rounding large integers.
 - Filtered backups now validate an unselected `canonfig.jsonc` without deducting its bytes from the backup's `maximumBytes` budget.
 
+### Hooks
+
+- A hook's `additionalContext` now reaches the model on every event where the harness supports it, including `after_tool` in Claude Code, Codex, Grok Build, Factory Droid, Devin, Qwen, ZCode, Cursor, GitHub Copilot CLI, Pi, Oh My Pi, OpenCode and Kilo, and is dropped with a warning on other events instead of being shown as output.
+- A `stop` or `subagent_stop` hook that blocks now keeps GitHub Copilot CLI, Devin, ZCode, Antigravity and Cursor working with the hook's `reason`, as it already did in Claude Code, Codex, Qwen, Grok Build, Factory Droid, Kimi, Amp and Oh My Pi; Pi, OpenCode, Kilo and Hermes still cannot resume a stopped agent.
+
 ### Synchronization
 
 - In-place YAML config edits now preserve exact unowned 64-bit integer values instead of rounding them to JavaScript safe-integer precision.

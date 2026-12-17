@@ -488,11 +488,11 @@ describe("generated hook runtime", () => {
     expect(JSON.parse(child.stdout)).toEqual(expected);
   });
 
-  it("leaves failed and non-prompt advice out of model context while preserving message output", async () => {
+  it("drops failed advice and advice on events without a context channel, keeping message output", async () => {
     const { folder, runner } = await folderWithRunner();
     const hooks: Hook[] = [
       { ...promptHook, run: ["node", "-e", `${promptHook.run[2]}; process.exitCode = 1`] },
-      { ...promptHook, id: "legacy", event: "before_tool", run: ["node", "-e", 'console.log(JSON.stringify({ additionalContext: "ignored", message: "tool note" }))'] },
+      { ...promptHook, id: "session-end", event: "session_end", run: ["node", "-e", 'console.log(JSON.stringify({ additionalContext: "dropped", message: "session note" }))'] },
       { ...promptHook, id: "deny", run: ["node", "-e", 'console.log(JSON.stringify({ additionalContext: "ignored", decision: "deny", reason: "denied" }))'] },
     ];
     await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson(hooks));
@@ -504,7 +504,7 @@ describe("generated hook runtime", () => {
     });
     expect(outcomes).toEqual([
       { status: 0, stdout: "", stderr: "" },
-      { status: 0, stdout: "tool note", stderr: "" },
+      { status: 0, stdout: "session note", stderr: "codex has no way to add hook context on session_end, so the additionalContext from hook session-end was dropped." },
       { status: 2, stdout: "", stderr: "denied" },
     ]);
   });
@@ -677,6 +677,132 @@ describe("generated hook runtime", () => {
     });
     expect(child.status, child.stderr).toBe(0);
     expect(JSON.parse(child.stdout)).toEqual(expected);
+  });
+
+  it.each([
+    ["codex", { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Re-read AGENTS.md." } }],
+    ["claude-code", { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Re-read AGENTS.md." } }],
+    ["grok-build", { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Re-read AGENTS.md." } }],
+    ["factory-droid", { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Re-read AGENTS.md." } }],
+    ["devin", { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Re-read AGENTS.md." } }],
+    ["qwen", { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Re-read AGENTS.md." } }],
+    ["zcode", { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Re-read AGENTS.md." } }],
+    ["cursor", { additional_context: "Re-read AGENTS.md." }],
+    ["copilot-cli", { additionalContext: "Re-read AGENTS.md." }],
+    ["pi", { additionalContext: "Re-read AGENTS.md." }],
+    ["opencode", { additionalContext: "Re-read AGENTS.md." }],
+  ] as const)("returns native after_tool context for %s", async (target, expected) => {
+    const { folder, runner } = await folderWithRunner();
+    const hook: Hook = {
+      ...promptHook,
+      id: "remind",
+      event: "after_tool",
+      run: [process.execPath, "-e", 'console.log(JSON.stringify({ additionalContext: "Re-read AGENTS.md." }));'],
+    };
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([hook]));
+    const child = spawnSync(process.execPath, [runner, "--hook", hook.id, "--target", target, "--event", hook.event], {
+      input: JSON.stringify({ tool_name: "bash" }), encoding: "utf8", timeout: 10_000,
+    });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual(expected);
+  });
+
+  it.each([
+    ["kimi", "after_tool"],
+    ["antigravity", "after_tool"],
+    ["hermes", "after_tool"],
+    ["grok-build", "prompt_submit"],
+    ["factory-droid", "before_tool"],
+    ["claude-code", "stop"],
+  ] as const)("drops %s %s context with a warning instead of showing it", async (target, event) => {
+    const { folder, runner } = await folderWithRunner();
+    const hook: Hook = { ...promptHook, id: "remind", event, run: [process.execPath, "-e", 'console.log(JSON.stringify({ additionalContext: "Re-read AGENTS.md." }));'] };
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([hook]));
+    const child = spawnSync(process.execPath, [runner, "--hook", hook.id, "--target", target, "--event", event], {
+      input: JSON.stringify({ tool_name: "bash", invocationNum: 0 }), encoding: "utf8", timeout: 10_000,
+    });
+    expect({ status: child.status, stdout: child.stdout, stderr: child.stderr.trim() }).toEqual({
+      status: 0, stdout: "", stderr: `${target} has no way to add hook context on ${event}, so the additionalContext from hook remind was dropped.`,
+    });
+  });
+
+  it.each([
+    ["claude-code", "stop", 2, "", "Run the tests first."],
+    ["codex", "subagent_stop", 2, "", "Run the tests first."],
+    ["copilot-cli", "stop", 0, { decision: "block", reason: "Run the tests first." }, ""],
+    ["copilot-cli", "subagent_stop", 0, { decision: "block", reason: "Run the tests first." }, ""],
+    ["devin", "stop", 0, { decision: "block", reason: "Run the tests first." }, ""],
+    ["zcode", "stop", 0, { decision: "block", reason: "Run the tests first." }, ""],
+    ["antigravity", "stop", 0, { decision: "continue", reason: "Run the tests first." }, ""],
+    ["cursor", "stop", 0, { followup_message: "Run the tests first." }, ""],
+    ["cursor", "subagent_stop", 0, { followup_message: "Run the tests first." }, ""],
+  ] as const)("keeps %s going when a %s hook denies the stop", async (target, event, status, stdout, stderr) => {
+    const { folder, runner } = await folderWithRunner();
+    const hook: Hook = { ...promptHook, id: "not-done", event, run: [process.execPath, "-e", 'console.log(JSON.stringify({ decision: "deny", reason: "Run the tests first." }));'] };
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([hook]));
+    const child = spawnSync(process.execPath, [runner, "--hook", hook.id, "--target", target, "--event", event], {
+      input: "{}", encoding: "utf8", timeout: 10_000,
+    });
+    expect({ status: child.status, stdout: child.stdout.trim() ? JSON.parse(child.stdout) : "", stderr: child.stderr.trim() })
+      .toEqual({ status, stdout, stderr });
+  });
+
+  it("adds after_tool context to the tool result in Pi, Oh My Pi and OpenCode plugins", async () => {
+    const { root, folder, runner } = await folderWithRunner();
+    const remind: Hook = {
+      ...promptHook,
+      id: "remind",
+      event: "after_tool",
+      run: [process.execPath, "-e", 'console.log(JSON.stringify({ additionalContext: "Re-read AGENTS.md." }));'],
+    };
+    const guard: Hook = { ...remind, id: "guard", event: "before_tool" };
+    const hooks = [remind, guard];
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson(hooks));
+    const local = { ...runtime, hookRunner: runner };
+    const files = {
+      pi: path.join(root, "pi.ts"),
+      omp: path.join(root, "omp.ts"),
+      v1: path.join(root, "opencode-v1.ts"),
+      v2: path.join(root, "opencode-v2.mjs"),
+    };
+    await writeFile(files.pi, fileText(project("pi", model({ hooks }), local), "extension"));
+    await writeFile(files.omp, fileText(project("oh-my-pi", model({ hooks }), local), "extension"));
+    await writeFile(files.v1, fileText(project("opencode", model({ hooks }), local), "plugin"));
+    await writeFile(files.v2, fileText(project("opencode", model({ hooks }), local), "prompt-plugin"));
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
+      `const { default: pi } = await import(${JSON.stringify(pathToFileURL(files.pi).href)});`,
+      `const { default: omp } = await import(${JSON.stringify(pathToFileURL(files.omp).href)});`,
+      `const { CanonfigPlugin } = await import(${JSON.stringify(pathToFileURL(files.v1).href)});`,
+      `const { default: v2 } = await import(${JSON.stringify(pathToFileURL(files.v2).href)});`,
+      "const piH = new Map(); pi({ on: (name, fn) => piH.set(name, fn) });",
+      "const ompH = new Map(); omp({ on: (name, fn) => ompH.set(name, fn) });",
+      "const v1 = await CanonfigPlugin();",
+      "const v1Output = { title: \"bash\", output: \"ok\", metadata: {} };",
+      "await v1[\"tool.execute.after\"]({ tool: \"bash\", sessionID: \"s\", callID: \"c\", args: {} }, v1Output);",
+      "const toolHooks = new Map();",
+      `await v2.setup({ tool: { hook: (name, fn) => toolHooks.set(name, fn) }, location: { directory: ${JSON.stringify(root)} } });`,
+      "const done = { tool: \"bash\", input: {}, sessionID: \"s\", status: \"completed\", result: { content: [{ type: \"text\", text: \"ok\" }] } };",
+      "await toolHooks.get(\"execute.after\")(done);",
+      "console.log(JSON.stringify({",
+      "  pi: await piH.get(\"tool_result\")({ toolName: \"bash\", content: [{ type: \"text\", text: \"ok\" }], structuredContent: { ok: true }, isError: false }),",
+      "  piBefore: await piH.get(\"tool_call\")({ toolName: \"bash\", input: {} }) ?? null,",
+      "  omp: await ompH.get(\"tool_result\")({ toolName: \"bash\", content: [], isError: false }),",
+      "  ompBefore: await ompH.get(\"tool_call\")({ toolName: \"bash\", input: {} }),",
+      "  v1: v1Output.output,",
+      "  v2: done.result.content,",
+      "}));",
+    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 20_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({
+      pi: { content: [{ type: "text", text: "ok" }, { type: "text", text: "Re-read AGENTS.md." }], structuredContent: { ok: true } },
+      piBefore: null,
+      omp: { additionalContext: "Re-read AGENTS.md." },
+      ompBefore: { additionalContext: "Re-read AGENTS.md." },
+      v1: "ok\n\nRe-read AGENTS.md.",
+      v2: [{ type: "text", text: "ok" }, { type: "text", text: "Re-read AGENTS.md." }],
+    });
+    expect(child.stderr).toContain("pi has no way to add hook context on before_tool");
   });
 
   it("handles Amp stop continuation, Pi compaction cancel, and Oh My Pi stop/subagent blocks", async () => {
