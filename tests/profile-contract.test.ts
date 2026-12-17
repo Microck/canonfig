@@ -14,6 +14,7 @@ import {
   ResourceSpecInputSchema,
   ScheduleDefault,
   validateProfileResources,
+  validateResourcePathConflicts,
   type ProfileResourceInput,
 } from "../src/domain/profile.ts";
 
@@ -465,5 +466,16 @@ describe("resource graph validation", () => {
       configResource("upper", "dir#A/settings.json"),
       configResource("lower", "dir#a/Settings.json"),
     ], undefined, "windows").map((error) => error._tag)).toEqual(["ConflictingResourceTargetError"]);
+
+    // Literal `#` in real config filenames must remain distinct files in both
+    // profile validation and follower planning (where synthetic fragments are off).
+    expect(validateProfileResources([
+      configResource("primary", "~/.app/settings.json"),
+      configResource("backup", "~/.app/settings.json#backup"),
+    ], undefined, "linux")).toEqual([]);
+    expect(validateResourcePathConflicts([
+      { id: "primary", kind: "config", target: "/home/u/.app/settings.json", entries: [] },
+      { id: "backup", kind: "config", target: "/home/u/.app/settings.json#backup", entries: [] },
+    ], "linux")).toEqual([]);
   });
 });

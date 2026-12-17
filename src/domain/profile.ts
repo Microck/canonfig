@@ -935,6 +935,7 @@ const canonicalResourcePathClaims = (
 export const validateResourcePathConflicts = (
   resources: ReadonlyArray<ResourcePathResource>,
   platform: Platform = "windows",
+  syntheticConfigFragments = false,
 ): ReadonlyArray<ProfileValidationError> => {
   const errors: Array<ProfileValidationError> = [];
   const orderedResources = [...resources].sort((left, right) =>
@@ -955,16 +956,15 @@ export const validateResourcePathConflicts = (
     claimsByResource.set(resource.id, result.claims);
   }
   const splitTarget = (resource: ResourcePathResource) => {
-    // Config resources can carry a synthetic `<file>#<key>` fragment (such as
-    // `canonfig.jsonc#mcp.Docs`). Normalize the file path for the target OS
-    // while keeping the JSON key fragment case-sensitive.
-    if (resource.kind === "config") {
-      const separator = Math.max(resource.target.lastIndexOf("/"), resource.target.lastIndexOf("\\"));
-      const hash = resource.target.indexOf("#", separator + 1);
-      if (hash > separator + 1 && hash < resource.target.length - 1) {
-        const fileName = resource.target.slice(separator + 1, hash);
-        if (fileName !== "." && fileName !== "..") {
-          const filePath = normalizedTargetPath(resource.target.slice(0, hash), platform);
+    // Published folder JSON items use synthetic `canonfig.jsonc#<key>` targets.
+    // Split only those at the profile boundary so literal `#` in real config
+    // filenames (such as `~/.app/settings.json#backup`) stays a distinct path.
+    if (syntheticConfigFragments && resource.kind === "config") {
+      const hash = resource.target.indexOf("#");
+      if (hash > 0 && hash < resource.target.length - 1) {
+        const rawFile = resource.target.slice(0, hash);
+        if (normalizedTargetPath(rawFile, "windows") === "canonfig.jsonc") {
+          const filePath = normalizedTargetPath(rawFile, platform);
           const fragment = resource.target.slice(hash + 1);
           return { filePath, fragment, path: `${filePath}#${fragment}` };
         }
@@ -1087,6 +1087,7 @@ const validateResourceTargetConflicts = (
   validateResourcePathConflicts(
     resources.map(pathClaimsResource),
     platform,
+    true,
   );
 
 const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/u;
