@@ -576,6 +576,9 @@ describe("adapter goldens", () => {
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
       }
+      function adviceOf(result) {
+        try { const output = JSON.parse(result.stdout); return typeof output?.additionalContext === "string" ? output.additionalContext : undefined; } catch { return undefined; }
+      }
 
       export default function canonfig(amp: PluginAPI) {
         amp.on("tool.call", async (payload) => { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) return { action: "reject-and-continue", message: result.reason }; });
@@ -713,9 +716,12 @@ describe("adapter goldens", () => {
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
       }
+      function adviceOf(result) {
+        try { const output = JSON.parse(result.stdout); return typeof output?.additionalContext === "string" ? output.additionalContext : undefined; } catch { return undefined; }
+      }
 
       export default function canonfig(pi: ExtensionAPI) {
-        pi.on("tool_call", async (payload) => { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) return { block: true, reason: result.reason }; });
+        pi.on("tool_call", async (payload) => { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) return { block: true, reason: result.reason }; const advice = adviceOf(result); if (advice) return { additionalContext: advice }; });
         pi.on("session_start", async (payload) => { const result = await runCanonfig("greet", "session_start", payload, 2000); if (result.blocked) throw new Error(result.reason); });
       }
     == config mcp
@@ -813,6 +819,9 @@ describe("adapter goldens", () => {
           child.stdin?.on("error", () => {});
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
+      }
+      function adviceOf(result) {
+        try { const output = JSON.parse(result.stdout); return typeof output?.additionalContext === "string" ? output.additionalContext : undefined; } catch { return undefined; }
       }
 
       export default function canonfig(pi: ExtensionAPI) {
@@ -1189,6 +1198,9 @@ describe("adapter goldens", () => {
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
       }
+      function adviceOf(result) {
+        try { const output = JSON.parse(result.stdout); return typeof output?.additionalContext === "string" ? output.additionalContext : undefined; } catch { return undefined; }
+      }
 
       const sessionAdviceBySession = new Map();
       export const CanonfigPlugin = async () => ({
@@ -1213,9 +1225,8 @@ describe("adapter goldens", () => {
                 for (const hook of [{"id":"greet","timeoutMs":2000}]) {
                   const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
                   if (result.blocked) { console.warn(result.reason); continue; }
-                  let output;
-                  try { output = JSON.parse(result.stdout); } catch { continue; }
-                  if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                  const text = adviceOf(result);
+                  if (text !== undefined) advice.push(text);
                 }
                 finish(advice);
                 if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
@@ -1257,6 +1268,9 @@ describe("adapter goldens", () => {
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
       }
+      function adviceOf(result) {
+        try { const output = JSON.parse(result.stdout); return typeof output?.additionalContext === "string" ? output.additionalContext : undefined; } catch { return undefined; }
+      }
 
       export default {
         id: "canonfig.prompt-hooks",
@@ -1297,9 +1311,8 @@ describe("adapter goldens", () => {
                       for (const hook of [{"id":"greet","timeoutMs":2000}]) {
                         const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
                         if (result.blocked) { console.warn(result.reason); continue; }
-                        let output;
-                        try { output = JSON.parse(result.stdout); } catch { continue; }
-                        if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                        const text = adviceOf(result);
+                        if (text !== undefined) advice.push(text);
                       }
                       finish(advice);
                       if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);
@@ -1777,6 +1790,9 @@ describe("adapter goldens", () => {
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
       }
+      function adviceOf(result) {
+        try { const output = JSON.parse(result.stdout); return typeof output?.additionalContext === "string" ? output.additionalContext : undefined; } catch { return undefined; }
+      }
 
       const sessionAdviceBySession = new Map();
       export const CanonfigPlugin = async () => ({
@@ -1801,9 +1817,8 @@ describe("adapter goldens", () => {
                 for (const hook of [{"id":"greet","timeoutMs":2000}]) {
                   const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
                   if (result.blocked) { console.warn(result.reason); continue; }
-                  let output;
-                  try { output = JSON.parse(result.stdout); } catch { continue; }
-                  if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);
+                  const text = adviceOf(result);
+                  if (text !== undefined) advice.push(text);
                 }
                 finish(advice);
                 if (sessionID && advice.length === 0 && sessionAdviceBySession.get(sessionID) === ready) sessionAdviceBySession.delete(sessionID);

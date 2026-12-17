@@ -78,7 +78,11 @@ export function authoredItems(snapshot: GuiProfileSnapshot): AuthoredItem[] {
   const membership = (id: string) => Object.entries(object(snapshot.config.groups)).filter(([, members]) => strings(members).includes(id)).map(([group]) => group);
   const items: AuthoredItem[] = snapshot.items.filter((item) => item.path !== "canonfig.jsonc").map((item) => {
     const category = (item.path === "AGENTS.md" ? "instructions" : item.path.startsWith("files/") ? "resources" : item.path.split("/")[0]) as ItemCategory;
-    const id = category === "instructions" ? "instructions" : item.path.replace(/\.md$/, "");
+    const id = category === "instructions"
+      ? "instructions"
+      : category === "rules" || category === "agents" || category === "commands"
+        ? item.path.replace(/\.md$/, "")
+        : item.path;
     const files = draftFiles(item.files);
     let detail: Record<string, string> = {};
     let exact = true;
@@ -211,7 +215,7 @@ function preserveUnchangedConfigFields(
   const prior = object(originalValue);
   const updated = object(nextValue);
   for (const [key, label] of Object.entries(fields[category] ?? {})) {
-    if (key !== "id" && key !== "keys" && key !== "target" && Object.hasOwn(prior, key) && before.detail[label] === next.detail[label]) {
+    if (!fieldSkippedForCategory(next, key) && key !== "id" && key !== "keys" && key !== "target" && Object.hasOwn(prior, key) && before.detail[label] === next.detail[label]) {
       updated[key] = prior[key]!;
     }
   }
@@ -225,7 +229,7 @@ function writeConfigItem(
   next: Resource,
   exact: ExactDraft | undefined,
   remove: boolean,
-): { edits: ConfigEdit[]; changes: FileChange[] } {
+): { edits: ConfigEdit[]; changes: FileChange[]; nextId: string } {
   const edits: ConfigEdit[] = [];
   const name = next.id.slice(next.category.length + 1);
   const path = original?.configPath
@@ -235,6 +239,15 @@ function writeConfigItem(
     : exact?.json !== undefined
     ? Schema.decodeUnknownSync(Schema.Json)(JSON.parse(exact.json))
     : fieldValue(next);
+  let nextId = next.id;
+  if (!remove && next.category === "hooks" && exact?.json !== undefined && value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const entries = object(value);
+    if (before === undefined || before.id !== next.id) {
+      value = { ...entries, id: name };
+    } else if (typeof entries.id === "string" && entries.id.length > 0) {
+      nextId = `hooks/${entries.id}`;
+    }
+  }
   if (!remove && exact?.json === undefined && before && value !== undefined) {
     value = preserveUnchangedConfigFields(next.category, before, next, original?.value, value);
   }
@@ -247,14 +260,20 @@ function writeConfigItem(
   const changes = exact && !remove
     ? exactFileChanges(snapshot, (original?.exact?.files ?? []).map((file) => file.path), exact.files, false)
     : [];
-  return { edits, changes };
+  return { edits, changes, nextId };
 }
 
 function itemFilePath(original: AuthoredItem | undefined, next: Resource): string {
   if (next.category === "instructions") return "AGENTS.md";
-  if (next.category === "skills") return next.id;
+  if (next.category === "skills" || next.category === "plugins") return next.id;
   if (original?.exact) return original.itemPath!;
   return `${next.id}.md`;
+}
+
+function rewriteRenamedPath(filePath: string, previousPath: string, nextPath: string): string {
+  if (filePath === previousPath) return nextPath;
+  if (filePath.startsWith(`${previousPath}/`)) return `${nextPath}${filePath.slice(previousPath.length)}`;
+  return filePath;
 }
 
 function renderMarkdownItemFiles(
@@ -297,7 +316,7 @@ function writeFileItem(
   const path = itemFilePath(original, next);
   const previous = snapshot.items.find((item) => item.path === original?.itemPath);
   const files = exact?.files ?? renderMarkdownItemFiles(previous, before, next, path);
-  if (exact && next.category !== "skills") {
+  if (exact && next.category !== "skills" && next.category !== "plugins") {
     return exactFileChanges(snapshot, previous?.files.map((file) => file.path) ?? [], files, remove);
   }
   const changes: FileChange[] = [];
@@ -308,7 +327,7 @@ function writeFileItem(
     expectedDigest: previous?.path === path ? previous.digest : null,
     files: remove
       ? []
-      : files.map((file) => encodeDraftFile(file, renamed ? file.path.replace(previous.path, path) : file.path)),
+      : files.map((file) => encodeDraftFile(file, renamed && exact ? rewriteRenamedPath(file.path, previous.path, path) : file.path)),
   });
   return changes;
 }
@@ -342,14 +361,16 @@ export function itemWrite(
   const isConfig = original?.configPath !== undefined || (!original?.itemPath && CONFIG_CATEGORIES.has(next.category));
   const edits: ConfigEdit[] = [];
   const changes: FileChange[] = [];
+  let nextResource = next;
   if (isConfig) {
     const result = writeConfigItem(snapshot, original, before, next, exact, remove);
     edits.push(...result.edits);
     changes.push(...result.changes);
+    if (result.nextId !== next.id) nextResource = { ...next, id: result.nextId };
   } else {
     changes.push(...writeFileItem(snapshot, original, before, next, exact, remove));
   }
-  edits.push(...groupMembershipEdits(snapshot, before, next, remove));
+  edits.push(...groupMembershipEdits(snapshot, before, nextResource, remove));
   return {
     expectedDigest: snapshot.items.find((item) => item.path === "canonfig.jsonc")?.digest ?? null,
     edits,

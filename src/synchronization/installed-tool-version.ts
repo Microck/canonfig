@@ -91,8 +91,8 @@ const compareNumericDotted = (left: string, right: string): number | undefined =
 /**
  * Order an installed version against a recipe's pin: negative when older, zero
  * when equivalent, positive when newer. Returns undefined when a version falls
- * outside SemVer or dotted-numeric order; the planner then treats it as not
- * satisfying the pin and reinstalls.
+ * outside the installer's supported version grammar; the planner then treats
+ * it as not satisfying the pin and reinstalls.
  */
 const compareBrewVersion = (left: string, right: string): number | undefined => {
   const split = /^(\d+(?:\.\d+)*)(?:_(\d+))?$/u;
@@ -104,14 +104,78 @@ const compareBrewVersion = (left: string, right: string): number | undefined => 
   return compareDigits(a[2] ?? "0", b[2] ?? "0");
 };
 
+const isAsciiDigit = (code: number): boolean => code >= 0x30 && code <= 0x39;
+
+const isAsciiLetter = (code: number): boolean =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+
+/**
+ * Character order for non-digit runs in deb-version(7) (`verrevcmp`): `~`
+ * sorts before end-of-string (and digits), end-of-string sorts before ASCII
+ * letters, and punctuation (`.`, `+`, `-`, `:`) sorts after letters.
+ */
+const debianCharOrder = (code: number | undefined): number => {
+  if (code === undefined || isAsciiDigit(code)) return 0;
+  if (code === 0x7e) return -1;
+  if (isAsciiLetter(code)) return code;
+  return code + 256;
+};
+
+/**
+ * Compare one Debian upstream or revision segment per deb-version(7),
+ * alternating lexical non-digit runs with arbitrary-precision numeric runs.
+ */
+const compareDebianSegment = (left: string, right: string): number => {
+  let i = 0;
+  let j = 0;
+  while (i < left.length || j < right.length) {
+    while (
+      (i < left.length && !isAsciiDigit(left.charCodeAt(i)))
+      || (j < right.length && !isAsciiDigit(right.charCodeAt(j)))
+    ) {
+      const a = debianCharOrder(i < left.length ? left.charCodeAt(i) : undefined);
+      const b = debianCharOrder(j < right.length ? right.charCodeAt(j) : undefined);
+      if (a !== b) return a - b;
+      i += 1;
+      j += 1;
+    }
+    const leftStart = i;
+    while (i < left.length && isAsciiDigit(left.charCodeAt(i))) i += 1;
+    const rightStart = j;
+    while (j < right.length && isAsciiDigit(right.charCodeAt(j))) j += 1;
+    const order = compareDigits(left.slice(leftStart, i) || "0", right.slice(rightStart, j) || "0");
+    if (order !== 0) return order;
+  }
+  return 0;
+};
+
+const parseAptVersion = (
+  value: string,
+): { readonly epoch: string; readonly upstream: string; readonly revision: string } | undefined => {
+  const colon = value.indexOf(":");
+  const hasEpoch = colon >= 0;
+  const epoch = hasEpoch ? value.slice(0, colon) : "0";
+  if (hasEpoch && !/^\d+$/u.test(epoch)) return undefined;
+  const rest = hasEpoch ? value.slice(colon + 1) : value;
+  const hyphen = rest.lastIndexOf("-");
+  const upstream = hyphen >= 0 ? rest.slice(0, hyphen) : rest;
+  const revision = hyphen >= 0 ? rest.slice(hyphen + 1) : "";
+  if (hyphen >= 0 && !/^[0-9A-Za-z.+~]+$/u.test(revision)) return undefined;
+  const upstreamPattern = hasEpoch ? /^\d[0-9A-Za-z.+~:-]*$/u : /^\d[0-9A-Za-z.+~-]*$/u;
+  if (!upstreamPattern.test(upstream)) return undefined;
+  return { epoch, upstream, revision };
+};
+
+/** Debian version precedence (`[epoch:]upstream[-revision]`) per deb-version(7). */
 const compareAptVersion = (left: string, right: string): number | undefined => {
-  const split = /^(\d+(?:\.\d+)*)(?:-(\d+))?$/u;
-  const a = split.exec(left);
-  const b = split.exec(right);
-  if (a === null || b === null) return undefined;
-  const base = compareNumericDotted(a[1]!, b[1]!);
-  if (base === undefined || base !== 0) return base;
-  return compareDigits(a[2] ?? "0", b[2] ?? "0");
+  const a = parseAptVersion(left);
+  const b = parseAptVersion(right);
+  if (a === undefined || b === undefined) return undefined;
+  const epoch = compareDigits(a.epoch, b.epoch);
+  if (epoch !== 0) return epoch;
+  const upstream = compareDebianSegment(a.upstream, b.upstream);
+  if (upstream !== 0) return upstream;
+  return compareDebianSegment(a.revision, b.revision);
 };
 
 export const compareInstalledVersion = (method: string, installed: string, pinned: string): number | undefined => {
@@ -194,9 +258,9 @@ export const parseCargoInstalls = (text: string, packageName: string): string | 
  */
 export const parseWingetList = (output: string, packageId: string): string | undefined => {
   const wanted = packageId.toLowerCase();
-  for (const rawLine of output.split("\n")) {
+  for (const rawLine of output.split(/\r?\n/u)) {
     // Progress spinners are overwritten in place with carriage returns.
-    const line = rawLine.split("\r").at(-1) ?? "";
+    const line = rawLine.replace(/\r+$/u, "").split("\r").at(-1) ?? "";
     const tokens = line.trim().split(/\s+/u);
     const index = tokens.findIndex((token) => token.toLowerCase() === wanted);
     const version = index < 0 ? undefined : tokens[index + 1];
@@ -207,10 +271,18 @@ export const parseWingetList = (output: string, packageId: string): string | und
   return undefined;
 };
 
-/** `dpkg-query -W -f='${db:Status-Abbrev}|${Version}'`: only an installed (`ii`) package counts. */
+/**
+ * `dpkg-query -W -f='${db:Status-Abbrev}|${Version}'`: any cleanly installed
+ * package (`<desired>i ` with no `R` reinst-required flag, including held `hi `).
+ */
 export const parseDpkgQuery = (output: string): string | undefined => {
-  const [status, version] = output.trim().split("|");
-  return status?.startsWith("ii") === true && version !== undefined && version.length > 0
+  const [status, version, extra] = output.trim().split("|");
+  return extra === undefined
+    && status !== undefined
+    && /^[uihrp]i ?$/u.test(status)
+    && version !== undefined
+    && version.length > 0
+    && !/\s/u.test(version)
     ? version
     : undefined;
 };

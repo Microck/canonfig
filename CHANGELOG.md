@@ -4,10 +4,39 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Hooks
+
+- A hook's `additionalContext` now reaches the model on every event where the harness supports it, including `after_tool` in Claude Code, Codex, Grok Build, Factory Droid, Devin, Qwen, ZCode, Cursor, GitHub Copilot CLI, Pi, Oh My Pi, OpenCode and Kilo, and is dropped with a warning on other events instead of being shown as output.
+- A `stop` or `subagent_stop` hook that blocks now keeps GitHub Copilot CLI, Devin, ZCode, Antigravity and Cursor working with the hook's `reason`, as it already did in Claude Code, Codex, Qwen, Grok Build, Factory Droid, Kimi, Amp and Oh My Pi; Pi, OpenCode, Kilo and Hermes still cannot resume a stopped agent.
+
 ### Synchronization
 
+- In-place YAML config edits now preserve exact unowned 64-bit integer values instead of rounding them to JavaScript safe-integer precision.
+- In-place TOML inline-table edits now splice only owned keys so unowned float, datetime, and 64-bit integer siblings keep their original spelling and types.
+- JSONC comment stripping now preserves UTF-16 character offsets so comments containing emoji or other surrogate pairs before trailing commas parse cleanly.
+- `apt` tool recipes with `versionPolicy` set to `at-least` now compare versions using Debian `deb-version(7)` precedence so installed versions below the Debian minimum (such as `1.2` against `1.2.0`) are upgraded instead of kept.
+- `apt` tool detection now recognizes held and other cleanly installed `dpkg-query` statuses (such as `hi `) while ignoring packages flagged as needing reinstallation (`R`).
+- `winget` installed-version detection now handles CRLF-terminated rows in `winget list` output instead of discarding the version after a trailing carriage return.
 - Markdown document bodies in commands, rules, agents, and `AGENTS.md` now keep indentation on their first non-blank line instead of stripping leading spaces or tabs during `canonfig sync`.
 - Claude Code and GitHub Copilot CLI now honor explicit `activation: always` rules without adding path filters, and skip `manual`, `model`, or empty-path `path` rules with a `RULE_ACTIVATION_UNSUPPORTED` warning instead of projecting them globally.
+
+### Skills
+
+- `canonfig skills update --apply` now succeeds when an upstream skill replaces a regular file with a directory (or a directory with a regular file) instead of failing with `ENOTDIR` during staging.
+
+### Browser interface
+
+- Selecting, editing, or removing a Markdown file under `files/` or `hooks/` in the Source Profile editor now keeps its `.md` extension instead of colliding with an extensionless sibling file.
+- Switching an MCP server's transport or a resource's type in the Source Profile editor now drops hidden fields from the previous mode, such as `command` and `args` after switching from `stdio` to `sse`.
+- Editing or removing a native plugin under `plugins/` in the Source Profile editor now writes the whole plugin directory as one item so saves and removals succeed.
+- Renaming a hook in exact JSON mode in the Source Profile editor now updates `id` in `canonfig.jsonc` and keeps the Name field and JSON editor synchronized.
+- Renaming a skill to a name that starts with its previous name, such as `review` to `review-pr`, now writes `SKILL.md` under the new directory instead of duplicating the suffix.
+
+### Publication
+
+- Publishing with `canonfig source publish` no longer treats case-distinct JSON item names in `canonfig.jsonc`, such as `mcp.Docs` and `mcp.docs`, as overlapping filesystem paths.
+- Publishing with `canonfig source publish` now accepts Windows absolute local paths (drive-qualified and UNC) in `backupPolicies`, so a Linux or macOS Source can publish backup policies grouped for Windows Followers while local backup runs still require a path valid for the current operating system.
+- Publishing and loading `canonfig.jsonc` hooks now recognize both POSIX and Windows absolute executable paths, so a Linux or macOS Source can publish Windows hooks without failing script validation under `hooks/`.
 
 ### Setup
 
