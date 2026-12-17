@@ -114,6 +114,8 @@ const ManifestEntry = Schema.Union([
     state: Schema.Literals(["absent", "present"]),
     format: Schema.Literals(["json", "toml", "yaml"]),
     key: Schema.String,
+    /** Set when the prior value is recorded as a native-format snippet in `<owner>/native-keys.json`. */
+    native: Schema.optional(Schema.Literal(true)),
   }),
 ]);
 export type SnapshotEntry = typeof ManifestEntry.Type;
@@ -266,6 +268,9 @@ export const readSnapshot = (
     const nativeKeys = new Map<string, Map<string, Map<string, string>>>();
     // keys.json exists only for harnesses with at least one key that had a value.
     const withValues = manifest.entries.filter((entry) => entry.kind === "config" && entry.state === "present");
+    const withNativeValues = new Set(
+      withValues.filter((entry) => entry.kind === "config" && entry.native === true).map((entry) => entry.harness),
+    );
     for (const harness of new Set(withValues.map((entry) => entry.harness))) {
       const decoded = yield* Effect.tryPromise({
         try: async () => JSON.parse(await readFile(join(directory, harness, "keys.json"), "utf8")),
@@ -279,20 +284,11 @@ export const readSnapshot = (
         ),
       );
       keys.set(harness, new Map(Object.entries(decoded).map(([target, values]) => [target, new Map(Object.entries(values))])));
-      const nativeRaw = yield* Effect.tryPromise({
-        try: async (): Promise<string | undefined> => {
-          try {
-            return await readFile(join(directory, harness, "native-keys.json"), "utf8");
-          } catch (error) {
-            if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-            throw error;
-          }
-        },
-        catch: (error) => new SnapshotNotFoundError({ snapshot: id, message: `${harness}/native-keys.json is unreadable: ${String(error)}` }),
-      });
-      if (nativeRaw !== undefined) {
-        const decodedNative = yield* Effect.try({
-          try: () => JSON.parse(nativeRaw),
+      // Only read native-keys.json when the manifest declares native entries for this owner,
+      // so legacy snapshots that copied ~/native-keys.json at <owner>/native-keys.json stay untouched.
+      if (withNativeValues.has(harness)) {
+        const decodedNative = yield* Effect.tryPromise({
+          try: async () => JSON.parse(await readFile(join(directory, harness, "native-keys.json"), "utf8")),
           catch: (error) => new SnapshotNotFoundError({ snapshot: id, message: `${harness}/native-keys.json is unreadable: ${String(error)}` }),
         }).pipe(
           Effect.flatMap((value) => Schema.decodeUnknownEffect(NativeKeyValues)(value)),
@@ -359,19 +355,26 @@ export const dropSnapshotEntries = (
         continue;
       }
       // keys.json and native-keys.json hold the kept keys that had a value, or go away.
+      const hadNativeMetadata = snapshot.manifest.entries.some(
+        (entry) => entry.harness === harness && entry.kind === "config" && entry.state === "present" && entry.native === true,
+      );
       const values: Record<string, Record<string, ConfigJson>> = {};
       const nativeValues: Record<string, Record<string, string>> = {};
       for (const entry of kept) {
         if (entry.harness !== harness || entry.kind !== "config" || entry.state !== "present") continue;
         const value = snapshot.keys.get(harness)?.get(entry.target)?.get(entry.key);
         if (value !== undefined) values[entry.target] = { ...values[entry.target], [entry.key]: value };
-        const nativeValue = snapshot.nativeKeys.get(harness)?.get(entry.target)?.get(entry.key);
-        if (nativeValue !== undefined) nativeValues[entry.target] = { ...nativeValues[entry.target], [entry.key]: nativeValue };
+        if (entry.native === true) {
+          const nativeValue = snapshot.nativeKeys.get(harness)?.get(entry.target)?.get(entry.key);
+          if (nativeValue !== undefined) nativeValues[entry.target] = { ...nativeValues[entry.target], [entry.key]: nativeValue };
+        }
       }
       if (Object.keys(values).length === 0) yield* remove(`${harness}/keys.json`);
       else yield* write(`${harness}/keys.json`, values);
-      if (Object.keys(nativeValues).length === 0) yield* remove(`${harness}/native-keys.json`);
-      else yield* write(`${harness}/native-keys.json`, nativeValues);
+      if (hadNativeMetadata) {
+        if (Object.keys(nativeValues).length === 0) yield* remove(`${harness}/native-keys.json`);
+        else yield* write(`${harness}/native-keys.json`, nativeValues);
+      }
       for (const entry of dropped) {
         if (entry.harness !== harness || entry.state !== "present") continue;
         if (entry.kind === "file" && entry.object === "regular") yield* remove(entry.copy);
@@ -476,12 +479,17 @@ export const writeTakeoverSnapshot = (
           } else if (object !== "absent") {
             return yield* fail(unit.target, `is a ${object}, not a regular file`);
           }
-          entries.push({ ...base, kind: "config", state: nativeValue === undefined ? "absent" : "present", format, key });
+          const native = format !== "json" && nativeValue !== undefined && isNativeLossyForJson(nativeValue);
+          entries.push(
+            native
+              ? { ...base, kind: "config", state: "present", format, key, native: true }
+              : { ...base, kind: "config", state: nativeValue === undefined ? "absent" : "present", format, key },
+          );
           if (nativeValue !== undefined) {
             const byTarget = keys.get(unit.harness) ?? {};
             byTarget[unit.target] = { ...byTarget[unit.target], [key]: nativeToConfigJson(nativeValue) };
             keys.set(unit.harness, byTarget);
-            if (format !== "json" && isNativeLossyForJson(nativeValue)) {
+            if (native) {
               const snippet = new TextDecoder().decode(
                 renderNativeConfigDocument({ format, keys: [{ path: key, value: nativeValue }] }),
               );

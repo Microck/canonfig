@@ -21,7 +21,7 @@ import {
   synchronizeLocal,
   writeAdoptionReviews,
 } from "../../src/projection/sync.ts";
-import { discardSnapshotStaging, listSnapshots, pruneSnapshots, readSnapshot, writeTakeoverSnapshot, type TakeoverUnit } from "../../src/projection/takeover.ts";
+import { discardSnapshotStaging, dropSnapshotEntries, listSnapshots, pruneSnapshots, readSnapshot, writeTakeoverSnapshot, type TakeoverUnit } from "../../src/projection/takeover.ts";
 import { RunId } from "../../src/domain/brand.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
@@ -1531,7 +1531,7 @@ describe("takeover snapshots", () => {
           kind: "config",
           format: "toml",
           target: "~/tool.toml",
-          keys: { cutoff: "latest", account: 42, "nested.stamp": "now" },
+          keys: { cutoff: "latest", account: 42, limit: 10, floor: 0, missing: 1, "nested.stamp": "now" },
         },
         yamlTool: {
           kind: "config",
@@ -1548,6 +1548,9 @@ describe("takeover snapshots", () => {
       [
         "cutoff = 2025-12-01",
         "account = 9007199254740993",
+        "limit = inf",
+        "floor = -inf",
+        "missing = nan",
         "font = \"mono\"",
         "nested = { stamp = 2025-12-01T10:20:30+02:00, ratio = 1.0 }",
         "",
@@ -1557,6 +1560,7 @@ describe("takeover snapshots", () => {
 
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     expect(readFileSync(tomlTarget, "utf8")).toContain('cutoff = "latest"');
+    expect(readFileSync(tomlTarget, "utf8")).toContain("limit = 10");
     expect(readFileSync(tomlTarget, "utf8")).toContain("ratio = 1.0");
     expect(readFileSync(yamlTarget, "utf8")).toContain("account: 42");
 
@@ -1565,6 +1569,9 @@ describe("takeover snapshots", () => {
     expect(restoredToml).toContain("cutoff = 2025-12-01");
     expect(restoredToml).not.toContain('cutoff = "2025-12-01"');
     expect(restoredToml).toContain("account = 9007199254740993");
+    expect(restoredToml).toContain("limit = inf");
+    expect(restoredToml).toContain("floor = -inf");
+    expect(restoredToml).toContain("missing = nan");
     expect(restoredToml).toContain("font = \"mono\"");
     expect(restoredToml).toContain("stamp = 2025-12-01T10:20:30");
     expect(restoredToml).not.toContain('stamp = "2025-12-01');
@@ -1573,5 +1580,58 @@ describe("takeover snapshots", () => {
     const restoredYaml = readFileSync(yamlTarget, "utf8");
     expect(restoredYaml).toContain("account: 9007199254740993");
     expect(restoredYaml).toContain("font: mono");
+  }, 60_000);
+
+  it("does not mistake a legacy copied ~/native-keys.json file for native-key metadata", async () => {
+    const value = fixture([]);
+    const backups = join(value.folder, ".backups");
+    const id = "2026-12-17T00-00-00-000Z";
+    const snapshotDir = join(backups, id);
+    const copiedContent = '{"user":"legacy file"}\n';
+    const copiedTarget = join(value.home, "native-keys.json");
+    const configTarget = join(value.home, "settings.json");
+    write(join(snapshotDir, "resources", "native-keys.json"), copiedContent);
+    write(join(snapshotDir, "resources", "keys.json"), JSON.stringify({ [configTarget]: { model: "first" } }));
+    write(join(snapshotDir, "manifest.json"), JSON.stringify({
+      version: 1,
+      snapshot: id,
+      run: "legacy-run",
+      createdAt: "2026-12-17T00:00:00.000Z",
+      entries: [
+        {
+          harness: "resources",
+          surface: "notes",
+          root: value.home,
+          target: copiedTarget,
+          kind: "file",
+          state: "present",
+          object: "regular",
+          mode: 0o644,
+          sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          copy: "resources/native-keys.json",
+        },
+        {
+          harness: "resources",
+          surface: "app#model",
+          root: value.home,
+          target: configTarget,
+          kind: "config",
+          state: "present",
+          format: "json",
+          key: "model",
+        },
+      ],
+    }));
+
+    const loaded = await Effect.runPromise(readSnapshot(backups, id));
+    expect(loaded.nativeKeys.size).toBe(0);
+    expect(loaded.keys.get("resources")?.get(configTarget)?.get("model")).toBe("first");
+
+    // Dropping the config entry leaves the legacy copied file untouched.
+    const deleted = await Effect.runPromise(
+      dropSnapshotEntries(backups, id, [{ harness: "resources", surface: "app#model" }]).pipe(Effect.provide(layer(value))),
+    );
+    expect(deleted).toBe(false);
+    expect(readFileSync(join(snapshotDir, "resources", "native-keys.json"), "utf8")).toBe(copiedContent);
   }, 60_000);
 });

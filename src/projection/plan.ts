@@ -1181,9 +1181,14 @@ export const planRestore = (
         const keys: Array<{ readonly path: string; readonly value: NativeConfigValue }> = [];
         for (const entry of entries) {
           if (entry.kind !== "config" || entry.state === "absent") continue;
-          const nativeSnippet = snapshot.nativeKeys.get(entry.harness)?.get(entry.target)?.get(entry.key);
           let saved: NativeConfigValue | undefined;
-          if (nativeSnippet !== undefined) {
+          if (entry.native === true) {
+            const nativeSnippet = snapshot.nativeKeys.get(entry.harness)?.get(entry.target)?.get(entry.key);
+            if (nativeSnippet === undefined) {
+              return yield* new ProjectionHumanActionError({
+                message: `snapshot ${snapshot.id} is missing native metadata for ${entry.target}#${entry.key}`,
+              });
+            }
             saved = yield* Effect.try({
               try: () => getNativeConfigPath(parseNativeConfigDocument(entry.format, nativeSnippet), entry.key),
               catch: (error) => new ProjectionHumanActionError({

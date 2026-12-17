@@ -42,9 +42,9 @@ export const isConfigObject = (value: ConfigJson | undefined): value is ConfigOb
 export const isNativeObject = (value: NativeConfigValue | undefined): value is NativeConfigObject =>
   value !== undefined && value !== null && !Array.isArray(value) && !(value instanceof TomlDate) && !isNativeScalar(value);
 
-/** Whether converting `value` to JSON would lose native type or integer precision. */
+/** Whether converting `value` to JSON would lose native type, non-finite float, or integer precision. */
 export const isNativeLossyForJson = (value: NativeConfigValue): boolean => {
-  if (value instanceof TomlDate) return true;
+  if (value instanceof TomlDate || (isNativeNumber(value) && !Number.isFinite(value))) return true;
   if (isNativeBigInt(value)) return value < MIN_SAFE_BIGINT || value > MAX_SAFE_BIGINT;
   if (Array.isArray(value)) return value.some(isNativeLossyForJson);
   return isNativeObject(value) && Object.values(value).some(isNativeLossyForJson);
@@ -54,6 +54,7 @@ export const isNativeLossyForJson = (value: NativeConfigValue): boolean => {
 export const nativeToConfigJson = (value: NativeConfigValue): ConfigJson => {
   if (value instanceof TomlDate) return value.toISOString();
   if (isNativeBigInt(value)) return Number(value);
+  if (isNativeNumber(value) && !Number.isFinite(value)) return null;
   if (isNativeArray(value)) return value.map(nativeToConfigJson);
   if (isNativeObject(value)) {
     return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, nativeToConfigJson(entry)]));
