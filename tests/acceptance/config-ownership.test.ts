@@ -220,6 +220,15 @@ describe("in-place config edits", () => {
     expect(() => parseConfigDocument("json", "{\n  // comment\n  \"a\": }\n")).toThrow(/line 3 column 8/u);
   });
 
+  it("parses and edits JSONC with surrogate-pair emoji in comments before trailing commas", () => {
+    const text = '{ // 📚\n"theme": "local", /* 🚀 */\n}\n';
+    expect(parseConfigDocument("json", text)).toEqual({ theme: "local" });
+    const edited = editConfigText("json", text, { sets: sets({ model: "small" }) });
+    expect(edited).toContain("// 📚");
+    expect(edited).toContain("/* 🚀 */");
+    expect(parseConfigDocument("json", edited)).toEqual({ theme: "local", model: "small" });
+  });
+
   it("keeps TOML comments, float literals and unrelated values byte-exact", () => {
     const text = [
       "# Local Codex settings - keep this comment",
@@ -253,6 +262,16 @@ describe("in-place config edits", () => {
       .toThrow(/TOML has no null value/u);
   });
 
+  it("keeps unowned TOML inline-table floats, dates and 64-bit integers exact when editing a sibling", () => {
+    const text = 'profiles.work = { temperature = 1.0, cutoff = 2025-12-01, id = 9007199254740993 }\n';
+    const edited = editConfigText("toml", text, { sets: sets({ "profiles.work.model": "small" }) });
+    expect(edited).toBe('profiles.work = { temperature = 1.0, cutoff = 2025-12-01, id = 9007199254740993, model = "small" }\n');
+    const updated = editConfigText("toml", edited, { sets: sets({ "profiles.work.model": "large" }) });
+    expect(updated).toBe('profiles.work = { temperature = 1.0, cutoff = 2025-12-01, id = 9007199254740993, model = "large" }\n');
+    const removed = editConfigText("toml", updated, { removes: ["profiles.work.model"], sets: [] });
+    expect(removed).toBe(text);
+  });
+
   it("keeps YAML comments and anchors and quotes YAML 1.1 keywords it writes", () => {
     const text = [
       "# Hermes local config - keep this comment",
@@ -278,6 +297,14 @@ describe("in-place config edits", () => {
     expect(edited).toContain("\"on\": \"on\"");
     expect(edited).toContain("date: \"2001-12-14\"");
     expect(serializeConfigDocument("yaml", { off: "off" })).toBe("\"off\": \"off\"\n");
+  });
+
+  it("keeps unowned 64-bit YAML integers exact when editing sibling keys", () => {
+    const text = "chat_id: 9007199254740993\n";
+    const edited = editConfigText("yaml", text, { sets: sets({ model: "small" }) });
+    expect(edited).toBe("chat_id: 9007199254740993\nmodel: small\n");
+    const removed = editConfigText("yaml", edited, { removes: ["model"], sets: [] });
+    expect(removed).toBe("chat_id: 9007199254740993\n");
   });
 
   it("fails rather than change a YAML alias that shares an owned value", () => {

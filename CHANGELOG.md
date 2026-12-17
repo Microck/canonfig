@@ -2,6 +2,14 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Synchronization
+
+- In-place YAML config edits now preserve exact unowned 64-bit integer values instead of rounding them to JavaScript safe-integer precision.
+- In-place TOML inline-table edits now splice only owned keys so unowned float, datetime, and 64-bit integer siblings keep their original spelling and types.
+- JSONC comment stripping now preserves UTF-16 character offsets so comments containing emoji or other surrogate pairs before trailing commas parse cleanly.
+
 ## v9.2.0 - 2026-12-16
 
 ### Backups

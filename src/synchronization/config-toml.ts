@@ -48,6 +48,14 @@ interface ScannedToml {
   readonly pairs: ReadonlyArray<TomlPair>;
 }
 
+interface InlineTableEntry {
+  readonly start: number;
+  readonly key: ReadonlyArray<string>;
+  readonly valueStart: number;
+  readonly valueEnd: number;
+  readonly comma?: number | undefined;
+}
+
 const BasicEscape = Schema.Literals(["b", "t", "n", "f", "r", "e", "\"", "\\"]);
 
 const basicEscapes = {
@@ -61,10 +69,7 @@ const basicEscapes = {
   "\\": "\\",
 } satisfies Record<typeof BasicEscape.Type, string>;
 
-const scanToml = (text: string): ScannedToml => {
-  const headers: Array<TomlHeader> = [];
-  const pairs: Array<TomlPair> = [];
-  const arrayTables: Array<ReadonlyArray<string>> = [];
+const createTomlScanner = (text: string) => {
   let position = 0;
   const fail = (message: string): never => {
     const before = text.slice(0, position);
@@ -74,6 +79,20 @@ const scanToml = (text: string): ScannedToml => {
   };
   const skipBlanks = (): void => {
     while (text[position] === " " || text[position] === "\t") position += 1;
+  };
+  const skipTrivia = (): void => {
+    while (position < text.length) {
+      const character = text[position];
+      if (character === " " || character === "\t" || character === "\r" || character === "\n") {
+        position += 1;
+        continue;
+      }
+      if (character === "#") {
+        while (position < text.length && text[position] !== "\n") position += 1;
+        continue;
+      }
+      return;
+    }
   };
   const skipLineRest = (): number => {
     skipBlanks();
@@ -193,27 +212,43 @@ const scanToml = (text: string): ScannedToml => {
     }
     if (position === start) fail("expected a value");
   };
+  return {
+    get position() { return position; },
+    set position(next: number) { position = next; },
+    fail,
+    skipBlanks,
+    skipTrivia,
+    skipLineRest,
+    scanKey,
+    scanValue,
+  };
+};
 
+const scanToml = (text: string): ScannedToml => {
+  const headers: Array<TomlHeader> = [];
+  const pairs: Array<TomlPair> = [];
+  const arrayTables: Array<ReadonlyArray<string>> = [];
+  const scanner = createTomlScanner(text);
   let table: ReadonlyArray<string> = [];
   let tableInArray = false;
-  while (position < text.length) {
-    const character = text[position]!;
+  while (scanner.position < text.length) {
+    const character = text[scanner.position]!;
     if (character === " " || character === "\t" || character === "\r" || character === "\n" || character === "\uFEFF") {
-      position += 1;
+      scanner.position += 1;
       continue;
     }
     if (character === "#") {
-      skipLineRest();
+      scanner.skipLineRest();
       continue;
     }
-    const start = position;
+    const start = scanner.position;
     if (character === "[") {
-      const array = text[position + 1] === "[";
-      position += array ? 2 : 1;
-      const path = scanKey();
-      if (!text.startsWith(array ? "]]" : "]", position)) fail("expected the end of a table header");
-      position += array ? 2 : 1;
-      const lineEnd = skipLineRest();
+      const array = text[scanner.position + 1] === "[";
+      scanner.position += array ? 2 : 1;
+      const path = scanner.scanKey();
+      if (!text.startsWith(array ? "]]" : "]", scanner.position)) scanner.fail("expected the end of a table header");
+      scanner.position += array ? 2 : 1;
+      const lineEnd = scanner.skipLineRest();
       const inArray = array || arrayTables.some((entry) => entry.length < path.length && segmentsStartWith(path, entry));
       if (array) arrayTables.push(path);
       headers.push({ path, array, inArray, start, lineEnd });
@@ -221,14 +256,14 @@ const scanToml = (text: string): ScannedToml => {
       tableInArray = inArray;
       continue;
     }
-    const key = scanKey();
-    if (text[position] !== "=") fail("expected '=' after a key");
-    position += 1;
-    skipBlanks();
-    const valueStart = position;
-    scanValue();
-    const valueEnd = position;
-    const lineEnd = skipLineRest();
+    const key = scanner.scanKey();
+    if (text[scanner.position] !== "=") scanner.fail("expected '=' after a key");
+    scanner.position += 1;
+    scanner.skipBlanks();
+    const valueStart = scanner.position;
+    scanner.scanValue();
+    const valueEnd = scanner.position;
+    const lineEnd = scanner.skipLineRest();
     pairs.push({
       table,
       path: [...table, ...key],
@@ -241,6 +276,40 @@ const scanToml = (text: string): ScannedToml => {
     });
   }
   return { headers, pairs };
+};
+
+const scanInlineTable = (tableText: string): ReadonlyArray<InlineTableEntry> => {
+  const scanner = createTomlScanner(tableText);
+  if (tableText[0] !== "{") scanner.fail("expected '{' to start an inline table");
+  scanner.position = 1;
+  const entries: Array<InlineTableEntry> = [];
+  for (;;) {
+    scanner.skipTrivia();
+    if (tableText[scanner.position] === "}") {
+      scanner.position += 1;
+      return entries;
+    }
+    const start = scanner.position;
+    const key = scanner.scanKey();
+    scanner.skipTrivia();
+    if (tableText[scanner.position] !== "=") scanner.fail("expected '=' after an inline table key");
+    scanner.position += 1;
+    scanner.skipTrivia();
+    const valueStart = scanner.position;
+    scanner.scanValue();
+    const valueEnd = scanner.position;
+    scanner.skipTrivia();
+    let comma: number | undefined;
+    if (tableText[scanner.position] === ",") {
+      comma = scanner.position;
+      scanner.position += 1;
+    }
+    entries.push({ start, key, valueStart, valueEnd, comma });
+    if (comma === undefined) {
+      scanner.skipTrivia();
+      if (tableText[scanner.position] !== "}") scanner.fail("expected ',' or '}' inside an inline table");
+    }
+  }
 };
 
 const readTomlRaw = (text: string): TomlTable => parseToml(text, { integersAsBigInt: "asNeeded" });
@@ -361,12 +430,137 @@ const rerenderPair = (text: string, pair: TomlPair, target: ConfigObject): strin
   return replacePairValue(text, pair, value);
 };
 
+const removeInlineEntry = (
+  tableText: string,
+  entries: ReadonlyArray<InlineTableEntry>,
+  index: number,
+): string => {
+  if (entries.length === 1) return "{}";
+  if (index < entries.length - 1) {
+    return tableText.slice(0, entries[index]!.start) + tableText.slice(entries[index + 1]!.start);
+  }
+  const previous = entries[index - 1]!;
+  const current = entries[index]!;
+  const end = current.comma !== undefined ? current.comma + 1 : current.valueEnd;
+  return tableText.slice(0, previous.valueEnd) + tableText.slice(end);
+};
+
+/** Remove a nested path from a TOML inline table without rewriting unrelated siblings. */
+const deleteInInlineTable = (tableText: string, path: ReadonlyArray<string>): string => {
+  const entries = scanInlineTable(tableText);
+  const containerIndex = entries.findIndex((entry) =>
+    entry.key.length < path.length && segmentsStartWith(path, entry.key)
+  );
+  if (containerIndex !== -1) {
+    const container = entries[containerIndex]!;
+    if (tableText[container.valueStart] !== "{") return tableText;
+    const updated = deleteInInlineTable(
+      tableText.slice(container.valueStart, container.valueEnd),
+      path.slice(container.key.length),
+    );
+    if (scanInlineTable(updated).length === 0) return removeInlineEntry(tableText, entries, containerIndex);
+    return tableText.slice(0, container.valueStart) + updated + tableText.slice(container.valueEnd);
+  }
+  let next = tableText;
+  for (;;) {
+    const current = scanInlineTable(next);
+    const index = current.findIndex((entry) => segmentsStartWith(entry.key, path));
+    if (index === -1) return next;
+    next = removeInlineEntry(next, current, index);
+  }
+};
+
+const updateInlineTableObject = (
+  tableText: string,
+  current: ConfigObject,
+  value: ConfigObject,
+): string => {
+  let updated = tableText;
+  for (const [key, entry] of Object.entries(value)) updated = setInInlineTable(updated, [key], entry);
+  for (const key of Object.keys(current)) {
+    if (!Object.hasOwn(value, key)) updated = deleteInInlineTable(updated, [key]);
+  }
+  return updated;
+};
+
+/** Set a path inside a TOML inline table while leaving untouched siblings byte-exact. */
+const setInInlineTable = (tableText: string, path: ReadonlyArray<string>, value: ConfigJson): string => {
+  const entries = scanInlineTable(tableText);
+  const exact = entries.find((entry) => segmentsEqual(entry.key, path));
+  if (exact !== undefined) {
+    if (tableText[exact.valueStart] === "{" && isConfigObject(value)) {
+      const nestedText = tableText.slice(exact.valueStart, exact.valueEnd);
+      const nested = readTomlDocument(`v = ${nestedText}`)["v"];
+      if (isConfigObject(nested)) {
+        return tableText.slice(0, exact.valueStart)
+          + updateInlineTableObject(nestedText, nested, value)
+          + tableText.slice(exact.valueEnd);
+      }
+    }
+    const previousLiteral = tableText.slice(exact.valueStart, exact.valueEnd);
+    const previousRaw = readTomlRaw(`v = ${previousLiteral}`)["v"];
+    if (previousRaw !== undefined && !lossyForJson(previousRaw) && configValuesEqual(toConfigJson(previousRaw), value)) {
+      return tableText;
+    }
+    return tableText.slice(0, exact.valueStart) + inlineValue(value, previousLiteral) + tableText.slice(exact.valueEnd);
+  }
+  const container = entries.find((entry) => entry.key.length < path.length && segmentsStartWith(path, entry.key));
+  if (container !== undefined) {
+    const updated = setInInlineTable(
+      tableText.slice(container.valueStart, container.valueEnd),
+      path.slice(container.key.length),
+      value,
+    );
+    return tableText.slice(0, container.valueStart) + updated + tableText.slice(container.valueEnd);
+  }
+  if (entries.some((entry) => entry.key.length > path.length && segmentsStartWith(entry.key, path))) {
+    if (isConfigObject(value)) {
+      let updated = tableText;
+      for (const [key, entry] of Object.entries(value)) updated = setInInlineTable(updated, [...path, key], entry);
+      const currentSub = configValueAt(readTomlDocument(`v = ${updated}`)["v"], path);
+      if (isConfigObject(currentSub)) {
+        for (const key of Object.keys(currentSub)) {
+          if (!Object.hasOwn(value, key)) updated = deleteInInlineTable(updated, [...path, key]);
+        }
+      }
+      return Object.keys(value).length === 0 && configValueAt(readTomlDocument(`v = ${updated}`)["v"], path) === undefined
+        ? setInInlineTable(updated, path, {})
+        : updated;
+    }
+    return setInInlineTable(deleteInInlineTable(tableText, path), path, value);
+  }
+  // Use a dotted key when a sibling already opened a prefix table via dotted keys.
+  const sharesDottedPrefix = path.length > 1 && entries.some((entry) => entry.key[0] === path[0]);
+  const pairText = sharesDottedPrefix || path.length === 1
+    ? `${tomlKey(path)} = ${inlineValue(value)}`
+    : `${tomlKey([path[0]!])} = ${inlineValue(nestConfigValue(path.slice(1), value))}`;
+  if (entries.length === 0) return `{ ${pairText} }`;
+  const last = entries.at(-1)!;
+  if (last.comma !== undefined) {
+    return `${tableText.slice(0, last.comma + 1)} ${pairText}${tableText.slice(last.comma + 1)}`;
+  }
+  return `${tableText.slice(0, last.valueEnd)}, ${pairText}${tableText.slice(last.valueEnd)}`;
+};
+
 const deleteSubtree = (text: string, path: ReadonlyArray<string>, target: ConfigObject): string => {
   const scanned = scanToml(text);
   const container = scanned.pairs.find((pair) =>
     !pair.inArray && pair.path.length < path.length && segmentsStartWith(path, pair.path)
   );
-  if (container !== undefined) return rerenderPair(text, container, target);
+  if (container !== undefined) {
+    if (text[container.valueStart] === "{") {
+      const updated = deleteInInlineTable(
+        text.slice(container.valueStart, container.valueEnd),
+        path.slice(container.path.length),
+      );
+      if (scanInlineTable(updated).length === 0) {
+        const [start, end] = pairLineSpan(text, container);
+        return text.slice(0, start) + text.slice(end);
+      }
+      return text.slice(0, container.valueStart) + updated + text.slice(container.valueEnd);
+    }
+    return rerenderPair(text, container, target);
+  }
   const ranges: Array<readonly [number, number]> = [];
   scanned.headers.forEach((header, index) => {
     if (segmentsStartWith(header.path, path)) {
@@ -479,9 +673,26 @@ export const setTomlValue = (
   const container = scanned.pairs.find((pair) =>
     !pair.inArray && pair.path.length < path.length && segmentsStartWith(path, pair.path)
   );
-  if (container !== undefined) return rerenderPair(text, container, target);
+  if (container !== undefined) {
+    if (text[container.valueStart] === "{") {
+      const updated = setInInlineTable(
+        text.slice(container.valueStart, container.valueEnd),
+        path.slice(container.path.length),
+        value,
+      );
+      return text.slice(0, container.valueStart) + updated + text.slice(container.valueEnd);
+    }
+    return rerenderPair(text, container, target);
+  }
   const exact = scanned.pairs.find((pair) => !pair.inArray && segmentsEqual(pair.path, path));
-  if (exact !== undefined) return replacePairValue(text, exact, value);
+  if (exact !== undefined) {
+    if (text[exact.valueStart] === "{" && isConfigObject(value) && isConfigObject(current)) {
+      return text.slice(0, exact.valueStart)
+        + updateInlineTableObject(text.slice(exact.valueStart, exact.valueEnd), current, value)
+        + text.slice(exact.valueEnd);
+    }
+    return replacePairValue(text, exact, value);
+  }
   if (isConfigObject(value) && isConfigObject(current)) {
     // A table defined by a header or dotted keys is edited key by key, so
     // comments and untouched values inside it survive.
