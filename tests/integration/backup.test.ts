@@ -672,4 +672,27 @@ describe("backup preflight on save, enable and check", () => {
       expect(permissionError).toMatchObject({ code: "BACKUP_INVALID", message: "Local backup destination must be an absolute path" });
     }
   });
+
+  it("does not charge an unselected canonfig.jsonc against a filtered backup maximumBytes budget", async () => {
+    const machine = fixture();
+    writeFileSync(
+      join(machine.folder, "canonfig.jsonc"),
+      `// ${"Generated default settings. ".repeat(100)}\n{"version":1,"harnesses":[]}\n`,
+    );
+    const notes = "Reference line.\n".repeat(96);
+    writeFileSync(join(machine.folder, "AGENTS.md"), notes);
+    await machine.configure({
+      folder: true,
+      harnesses: { mode: "none", targets: [] },
+      include: ["folder/AGENTS.md"],
+      exclude: [],
+      maximumBytes: 4096,
+      maximumFiles: 4,
+    });
+    expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { files: 1 } });
+    const output = join(machine.root, "restored");
+    await machine.run({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: false } });
+    expect(readFileSync(join(output, ".canonfig", "AGENTS.md"), "utf8")).toBe(notes);
+    expect(existsSync(join(output, ".canonfig", "canonfig.jsonc"))).toBe(false);
+  }, 60_000);
 });

@@ -15,8 +15,9 @@ import {
   configFailureDetail,
   type ConfigOwnership,
   editConfigText,
-  getConfigPath,
-  parseConfigDocument,
+  editNativeConfigText,
+  getNativeConfigPath,
+  parseNativeConfigDocument,
 } from "./config-codec.ts";
 import type { ArtifactHttpRequest } from "./binary-artifact.ts";
 import {
@@ -258,7 +259,7 @@ export const configMergeContent = (
     const desiredBytes = yield* artifact(context.artifacts, config.digest);
     const desired = yield* Effect.try({
       try: () =>
-        parseConfigDocument(
+        parseNativeConfigDocument(
           config.format,
           decoder.decode(desiredBytes),
         ),
@@ -270,13 +271,13 @@ export const configMergeContent = (
     });
     const text = yield* Effect.try({
       try: () =>
-        editConfigText(
+        editNativeConfigText(
           config.format,
           currentBytes === undefined ? undefined : decoder.decode(currentBytes),
           {
             removes,
             sets: keys.flatMap((key) => {
-              const value = getConfigPath(desired, key);
+              const value = getNativeConfigPath(desired, key);
               return value === undefined ? [] : [{ path: key, value }];
             }),
           },

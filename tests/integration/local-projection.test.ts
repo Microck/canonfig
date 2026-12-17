@@ -21,7 +21,7 @@ import {
   synchronizeLocal,
   writeAdoptionReviews,
 } from "../../src/projection/sync.ts";
-import { discardSnapshotStaging, listSnapshots, pruneSnapshots, readSnapshot, writeTakeoverSnapshot, type TakeoverUnit } from "../../src/projection/takeover.ts";
+import { discardSnapshotStaging, dropSnapshotEntries, listSnapshots, pruneSnapshots, readSnapshot, writeTakeoverSnapshot, type TakeoverUnit } from "../../src/projection/takeover.ts";
 import { RunId } from "../../src/domain/brand.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
@@ -899,7 +899,7 @@ describe("local projection", () => {
     expect(takeoverRows(value).some((row) => row.harness === "qwen" && row.surface === "settings")).toBe(false);
     expect(snapshots(value)).toHaveLength(1);
     const snapshot = snapshots(value)[0]!;
-    expect(readFileSync(join(value.folder, ".backups", snapshot, "claude-code", ".claude", "CLAUDE.md"), "utf8"))
+    expect(readFileSync(join(value.folder, ".backups", snapshot, "claude-code", "files", ".claude", "CLAUDE.md"), "utf8"))
       .toBe("old instructions\n");
     expect((await restore(value, snapshot)).outcome).toMatchObject({ outcome: "Converged" });
     expect(readFileSync(instructions, "utf8")).toBe("old instructions\n");
@@ -1125,14 +1125,14 @@ describe("local projection", () => {
     expect(retried.takeovers.map((entry) => entry.harness)).toEqual(["qwen"]);
     expect(readFileSync(join(value.home, ".qwen", "QWEN.md"), "utf8")).toContain("Prefer small diffs.");
     const retrySnapshot = join(value.folder, ".backups", snapshots(value).at(-1)!);
-    expect(readFileSync(join(retrySnapshot, "qwen", ".qwen", "QWEN.md"), "utf8")).toBe("old qwen\n");
+    expect(readFileSync(join(retrySnapshot, "qwen", "files", ".qwen", "QWEN.md"), "utf8")).toBe("old qwen\n");
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
 
     expect(rowsAfterStop).toContain("amp");
     expect(rowsAfterStop).not.toContain("qwen");
     expect([...new Set(stoppedEntries.map((entry: { harness: string }) => entry.harness))].sort()).toEqual(["agents", "amp"]);
     expect(existsSync(join(stoppedSnapshot, "qwen"))).toBe(false);
-    expect(readFileSync(join(stoppedSnapshot, "amp", ".config", "amp", "AGENTS.md"), "utf8")).toBe("old amp\n");
+    expect(readFileSync(join(stoppedSnapshot, "amp", "files", ".config", "amp", "AGENTS.md"), "utf8")).toBe("old amp\n");
   }, 120_000);
 
   it("deletes the snapshot of a stopped run that applied none of its takeovers", async () => {
@@ -1260,7 +1260,7 @@ describe("takeover snapshots", () => {
 
     expect(await Effect.runPromise(pruneSnapshots(backups))).toEqual([ids[1]]);
     expect(await Effect.runPromise(listSnapshots(backups))).toEqual([ids[0], ...ids.slice(2)]);
-    expect(readFileSync(join(backups, ids[0]!, "claude-code", ".claude", "CLAUDE.md"), "utf8")).toBe("original\n");
+    expect(readFileSync(join(backups, ids[0]!, "claude-code", "files", ".claude", "CLAUDE.md"), "utf8")).toBe("original\n");
     expect(existsSync(join(backups, `.tmp-${ids[0]}`))).toBe(true);
   }, 60_000);
 
@@ -1313,7 +1313,7 @@ describe("takeover snapshots", () => {
     expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("original pre-canonfig notes\n");
     expect(snapshots(value)).toHaveLength(1);
     const [originalSnapshot] = snapshots(value);
-    expect(readFileSync(join(value.folder, ".backups", originalSnapshot!, "claude-code", ".claude", "skills", "deploy", "SKILL.md"), "utf8"))
+    expect(readFileSync(join(value.folder, ".backups", originalSnapshot!, "claude-code", "files", ".claude", "skills", "deploy", "SKILL.md"), "utf8"))
       .toBe("original pre-canonfig skill\n");
     expect(takeoverRows(value)).toEqual([
       expect.objectContaining({ harness: "claude-code", surface: "skills", snapshot: originalSnapshot, phase: "Reserved" }),
@@ -1512,5 +1512,151 @@ describe("takeover snapshots", () => {
     const applied = await sync(value, "apply");
     expect(applied.outcome).toMatchObject({ outcome: "Converged" });
     expect(existsSync(strayStaging)).toBe(false);
+  }, 60_000);
+
+  it("keeps copied files separate from keys.json and verifies snapshot digests before restoring", async () => {
+    const value = fixture([], {
+      resources: {
+        bindings: { kind: "file", target: "~/keys.json", source: "files/shortcuts.json" },
+        app: { kind: "config", target: "~/settings.json", format: "json", keys: { model: "second" } },
+      },
+    });
+    write(join(value.folder, "files", "shortcuts.json"), '{"bindings":{"ctrl+k":"explain"}}\n');
+    write(join(value.home, "keys.json"), '{"bindings":{"ctrl+k":"close"}}\n');
+    write(join(value.home, "settings.json"), '{"model":"first","theme":"dark"}\n');
+
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const [id] = snapshots(value);
+    const snapshot = join(value.folder, ".backups", id!);
+    expect(readFileSync(join(snapshot, "resources", "files", "keys.json"), "utf8")).toBe('{"bindings":{"ctrl+k":"close"}}\n');
+    expect(JSON.parse(readFileSync(join(snapshot, "resources", "keys.json"), "utf8"))).toEqual({
+      [join(value.home, "settings.json")]: { model: "first" },
+    });
+
+    // Tampering with the snapshot copy is refused by digest verification before writing.
+    const copiedKeys = join(snapshot, "resources", "files", "keys.json");
+    write(copiedKeys, '{"corrupted":true}\n');
+    const tampered = await Effect.runPromise(
+      restoreLocal(value.statePath, id, localProjectionFollower).pipe(Effect.flip, Effect.provide(layer(value))),
+    );
+    expect(tampered.message).toContain("expected");
+    expect(readFileSync(join(value.home, "keys.json"), "utf8")).toBe('{"bindings":{"ctrl+k":"explain"}}\n');
+
+    // Restoring intact snapshot bytes puts both ~/keys.json and ~/settings.json back.
+    write(copiedKeys, '{"bindings":{"ctrl+k":"close"}}\n');
+    expect((await restore(value, id)).outcome).toMatchObject({ outcome: "Converged" });
+    expect(JSON.parse(readFileSync(join(value.home, "keys.json"), "utf8"))).toEqual({ bindings: { "ctrl+k": "close" } });
+    expect(JSON.parse(readFileSync(join(value.home, "settings.json"), "utf8"))).toEqual({ model: "first", theme: "dark" });
+  }, 60_000);
+
+  it("restores native TOML dates and 64-bit TOML and YAML integers without type or precision loss", async () => {
+    const value = fixture([], {
+      resources: {
+        tomlTool: {
+          kind: "config",
+          format: "toml",
+          target: "~/tool.toml",
+          keys: { cutoff: "latest", account: 42, limit: 10, floor: 0, missing: 1, "nested.stamp": "now" },
+        },
+        yamlTool: {
+          kind: "config",
+          format: "yaml",
+          target: "~/tool.yaml",
+          keys: { account: 42 },
+        },
+      },
+    });
+    const tomlTarget = join(value.home, "tool.toml");
+    const yamlTarget = join(value.home, "tool.yaml");
+    write(
+      tomlTarget,
+      [
+        "cutoff = 2025-12-01",
+        "account = 9007199254740993",
+        "limit = inf",
+        "floor = -inf",
+        "missing = nan",
+        "font = \"mono\"",
+        "nested = { stamp = 2025-12-01T10:20:30+02:00, ratio = 1.0 }",
+        "",
+      ].join("\n"),
+    );
+    write(yamlTarget, "account: 9007199254740993\nfont: mono\n");
+
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(tomlTarget, "utf8")).toContain('cutoff = "latest"');
+    expect(readFileSync(tomlTarget, "utf8")).toContain("limit = 10");
+    expect(readFileSync(tomlTarget, "utf8")).toContain("ratio = 1.0");
+    expect(readFileSync(yamlTarget, "utf8")).toContain("account: 42");
+
+    expect((await restore(value)).outcome).toMatchObject({ outcome: "Converged" });
+    const restoredToml = readFileSync(tomlTarget, "utf8");
+    expect(restoredToml).toContain("cutoff = 2025-12-01");
+    expect(restoredToml).not.toContain('cutoff = "2025-12-01"');
+    expect(restoredToml).toContain("account = 9007199254740993");
+    expect(restoredToml).toContain("limit = inf");
+    expect(restoredToml).toContain("floor = -inf");
+    expect(restoredToml).toContain("missing = nan");
+    expect(restoredToml).toContain("font = \"mono\"");
+    expect(restoredToml).toContain("stamp = 2025-12-01T10:20:30");
+    expect(restoredToml).not.toContain('stamp = "2025-12-01');
+    expect(restoredToml).toContain("ratio = 1.0");
+
+    const restoredYaml = readFileSync(yamlTarget, "utf8");
+    expect(restoredYaml).toContain("account: 9007199254740993");
+    expect(restoredYaml).toContain("font: mono");
+  }, 60_000);
+
+  it("does not mistake a legacy copied ~/native-keys.json file for native-key metadata", async () => {
+    const value = fixture([]);
+    const backups = join(value.folder, ".backups");
+    const id = "2026-12-17T00-00-00-000Z";
+    const snapshotDir = join(backups, id);
+    const copiedContent = '{"user":"legacy file"}\n';
+    const copiedTarget = join(value.home, "native-keys.json");
+    const configTarget = join(value.home, "settings.json");
+    write(join(snapshotDir, "resources", "native-keys.json"), copiedContent);
+    write(join(snapshotDir, "resources", "keys.json"), JSON.stringify({ [configTarget]: { model: "first" } }));
+    write(join(snapshotDir, "manifest.json"), JSON.stringify({
+      version: 1,
+      snapshot: id,
+      run: "legacy-run",
+      createdAt: "2026-12-17T00:00:00.000Z",
+      entries: [
+        {
+          harness: "resources",
+          surface: "notes",
+          root: value.home,
+          target: copiedTarget,
+          kind: "file",
+          state: "present",
+          object: "regular",
+          mode: 0o644,
+          sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          copy: "resources/native-keys.json",
+        },
+        {
+          harness: "resources",
+          surface: "app#model",
+          root: value.home,
+          target: configTarget,
+          kind: "config",
+          state: "present",
+          format: "json",
+          key: "model",
+        },
+      ],
+    }));
+
+    const loaded = await Effect.runPromise(readSnapshot(backups, id));
+    expect(loaded.nativeKeys.size).toBe(0);
+    expect(loaded.keys.get("resources")?.get(configTarget)?.get("model")).toBe("first");
+
+    // Dropping the config entry leaves the legacy copied file untouched.
+    const deleted = await Effect.runPromise(
+      dropSnapshotEntries(backups, id, [{ harness: "resources", surface: "app#model" }]).pipe(Effect.provide(layer(value))),
+    );
+    expect(deleted).toBe(false);
+    expect(readFileSync(join(snapshotDir, "resources", "native-keys.json"), "utf8")).toBe(copiedContent);
   }, 60_000);
 });

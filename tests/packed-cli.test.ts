@@ -1217,7 +1217,7 @@ describe("packed Canonfig executable", () => {
     const snapshots = readdirSync(resolve(workstation.folder, ".backups"));
     expect(snapshots).toHaveLength(1);
     expect(existsSync(resolve(workstation.folder, ".backups", snapshots[0]!, "manifest.json"))).toBe(true);
-    expect(readText(resolve(workstation.folder, ".backups", snapshots[0]!, "claude-code", ".claude", "CLAUDE.md")))
+    expect(readText(resolve(workstation.folder, ".backups", snapshots[0]!, "claude-code", "files", ".claude", "CLAUDE.md")))
       .toBe("# The workstation's own instructions\n");
 
     // Native scheduling is reconciled only after the first successful apply;

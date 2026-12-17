@@ -18,15 +18,25 @@ import type { AppliedResourceRecord } from "../domain/synchronization.ts";
 import { configPathSegments } from "../domain/config-path.ts";
 import { sha256BytesHex } from "../profile/profile-codec.ts";
 import { parseJsoncObject, removeJsoncValue, setJsoncValue } from "./config-jsonc.ts";
-import { readTomlDocument, rejectNull, removeTomlValue, setTomlValue } from "./config-toml.ts";
+import { readTomlNativeDocument, rejectNull, removeTomlValue, setTomlValue } from "./config-toml.ts";
 import {
+  cloneNativeObject,
+  cloneNativeValue,
   type ConfigJson,
   type ConfigObject,
   ConfigRepresentationError,
   configValueAt,
   configValuesEqual,
   isConfigObject,
-  nestConfigValue,
+  isNativeBigInt,
+  isNativeNumber,
+  isNativeObject,
+  type NativeConfigObject,
+  type NativeConfigValue,
+  nativeToConfigJson,
+  nativeValueAt,
+  nativeValuesEqual,
+  nestNativeValue,
 } from "./config-value.ts";
 
 export { ConfigRepresentationError } from "./config-value.ts";
@@ -96,157 +106,58 @@ const quoteCreatedYamlStrings = (document: Document): void => {
   });
 };
 
-type ExactConfigValue =
+type YamlExactValue =
   | string
   | number
   | boolean
   | null
   | bigint
-  | ReadonlyArray<ExactConfigValue>
-  | { readonly [key: string]: ExactConfigValue };
+  | ReadonlyArray<YamlExactValue>
+  | { readonly [key: string]: YamlExactValue };
 
-type MutableExactDocument = { [key: string]: ExactConfigValue };
-
-const ExactConfigValueSchema: Schema.Codec<ExactConfigValue> = Schema.suspend(() =>
+const YamlExactValueSchema: Schema.Codec<YamlExactValue> = Schema.suspend(() =>
   Schema.Union([
     Schema.String,
     Schema.Finite,
     Schema.Boolean,
     Schema.Null,
     Schema.BigInt,
-    Schema.Array(ExactConfigValueSchema),
-    Schema.Record(Schema.String, ExactConfigValueSchema),
+    Schema.Array(YamlExactValueSchema),
+    Schema.Record(Schema.String, YamlExactValueSchema),
   ])
 );
-const ExactConfigDocumentSchema = Schema.Record(Schema.String, ExactConfigValueSchema);
-
-const isExactBigInt = Schema.is(Schema.BigInt);
-const isExactNumber = Schema.is(Schema.Number);
-const isExactArray = (value: ExactConfigValue | undefined): value is ReadonlyArray<ExactConfigValue> =>
-  Array.isArray(value);
-const isExactScalar = Schema.is(Schema.Union([Schema.String, Schema.Number, Schema.Boolean, Schema.BigInt]));
-const isExactObject = (value: ExactConfigValue | undefined): value is Readonly<Record<string, ExactConfigValue>> =>
-  value !== undefined && value !== null && !Array.isArray(value) && !isExactScalar(value);
+const YamlExactDocumentSchema = Schema.Record(Schema.String, YamlExactValueSchema);
 
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
-const normalizeYamlExact = (value: ExactConfigValue): ExactConfigValue => {
-  if (isExactBigInt(value)) {
+const normalizeYamlExact = (value: NativeConfigValue): NativeConfigValue => {
+  if (isNativeBigInt(value)) {
     return value >= MIN_SAFE_BIGINT && value <= MAX_SAFE_BIGINT ? Number(value) : value;
   }
-  if (isExactArray(value)) return value.map(normalizeYamlExact);
-  if (isExactObject(value)) {
+  if (Array.isArray(value)) return value.map(normalizeYamlExact);
+  if (isNativeObject(value)) {
     return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, normalizeYamlExact(entry)]));
   }
   return value;
 };
 
 /**
- * Convert an owned JSON value to the exact value YAML produces when emitted
- * and re-parsed with `intAsBigInt: true`. Unsafe integral numbers whose JS
- * decimal text has no exponent (such as `1000000000000000100`) emit as those
- * decimal digits and re-parse as `BigInt(String(value))`.
+ * Convert a native value to the exact value YAML produces when emitted and
+ * re-parsed with `intAsBigInt: true`. Unsafe integral numbers whose JS decimal
+ * text has no exponent (such as `1000000000000000100`) emit as those decimal
+ * digits and re-parse as `BigInt(String(value))`.
  */
-const yamlOwnedExactValue = (value: ConfigJson): ExactConfigValue => {
-  if (isExactNumber(value) && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+const yamlOwnedExactValue = (value: NativeConfigValue): NativeConfigValue => {
+  if (isNativeNumber(value) && Number.isInteger(value) && !Number.isSafeInteger(value)) {
     const decimal = String(value);
     if (/^-?\d+$/u.test(decimal)) return BigInt(decimal);
   }
   if (Array.isArray(value)) return value.map(yamlOwnedExactValue);
-  if (isConfigObject(value)) {
+  if (isNativeObject(value)) {
     return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, yamlOwnedExactValue(entry)]));
   }
   return value;
-};
-
-const exactToConfigJson = (value: ExactConfigValue): ConfigJson => {
-  if (isExactBigInt(value)) return Number(value);
-  if (isExactArray(value)) return value.map(exactToConfigJson);
-  if (isExactObject(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, exactToConfigJson(entry)]));
-  }
-  return value;
-};
-
-const exactValuesEqual = (left: ExactConfigValue | undefined, right: ExactConfigValue | undefined): boolean => {
-  if (Object.is(left, right)) return true;
-  if (left !== undefined && right !== undefined) {
-    if (isExactBigInt(left) && isExactNumber(right)) return Number.isInteger(right) && left === BigInt(right);
-    if (isExactNumber(left) && isExactBigInt(right)) return Number.isInteger(left) && BigInt(left) === right;
-  }
-  if (Array.isArray(left)) {
-    return Array.isArray(right)
-      && left.length === right.length
-      && left.every((entry, index) => exactValuesEqual(entry, right[index]));
-  }
-  if (isExactObject(left) && isExactObject(right)) {
-    const leftKeys = Object.keys(left);
-    return leftKeys.length === Object.keys(right).length
-      && leftKeys.every((key) => Object.hasOwn(right, key) && exactValuesEqual(left[key], right[key]));
-  }
-  return false;
-};
-
-const exactValueAt = (
-  document: ExactConfigValue | undefined,
-  segments: ReadonlyArray<string>,
-): ExactConfigValue | undefined => {
-  let value = document;
-  for (const segment of segments) {
-    if (!isExactObject(value) || !Object.hasOwn(value, segment)) return undefined;
-    value = value[segment];
-  }
-  return value;
-};
-
-const cloneExactObject = (value: Readonly<Record<string, ExactConfigValue>>): MutableExactDocument =>
-  Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, cloneExactValue(entry)]));
-
-const cloneExactValue = (value: ExactConfigValue): ExactConfigValue =>
-  Array.isArray(value) ? value.map(cloneExactValue) : isExactObject(value) ? cloneExactObject(value) : value;
-
-const setExactPath = (document: MutableExactDocument, path: string, value: ConfigJson): void => {
-  const segments = configPathSegments(path);
-  const parsedValue = yamlOwnedExactValue(Schema.decodeUnknownSync(Schema.MutableJson)(value));
-  let parent = document;
-  for (const segment of segments.slice(0, -1)) {
-    const child = parent[segment];
-    if (child === undefined || child === null) {
-      const created: MutableExactDocument = {};
-      parent[segment] = created;
-      parent = created;
-      continue;
-    }
-    if (!isExactObject(child)) {
-      throw new TypeError(`config key path crosses a non-object value: ${path}`);
-    }
-    const mutableNested = cloneExactObject(child);
-    parent[segment] = mutableNested;
-    parent = mutableNested;
-  }
-  parent[segments.at(-1)!] = parsedValue;
-};
-
-const removeExactPath = (document: MutableExactDocument, path: string): void => {
-  const segments = configPathSegments(path);
-  const parents: Array<{ readonly document: MutableExactDocument; readonly segment: string }> = [];
-  let current = document;
-  for (const segment of segments.slice(0, -1)) {
-    const nested = current[segment];
-    if (!isExactObject(nested)) return;
-    parents.push({ document: current, segment });
-    const mutableNested = cloneExactObject(nested);
-    current[segment] = mutableNested;
-    current = mutableNested;
-  }
-  delete current[segments.at(-1)!];
-  for (const parent of parents.reverse()) {
-    const child = parent.document[parent.segment];
-    if (isExactObject(child) && Object.keys(child).length === 0) {
-      delete parent.document[parent.segment];
-    }
-  }
 };
 
 // Parse integers as BigInt so 64-bit unowned scalars keep their exact digits on re-serialization.
@@ -262,47 +173,59 @@ const parseYaml = (text: string): Document.Parsed => {
  * BigInt; an empty document is an empty mapping. A root that is not an object
  * is a SyntaxError, checked before its values are decoded.
  */
-const yamlExactMapping = (document: Document): MutableExactDocument => {
+const yamlExactMapping = (document: Document): NativeConfigObject => {
   if (document.contents === null) return {};
   const value: unknown = document.toJS();
   if (!(value instanceof Object) || Array.isArray(value)) {
     throw new SyntaxError(`the ${formatName.yaml} document root is not a mapping`);
   }
-  const decoded = Schema.decodeUnknownSync(ExactConfigDocumentSchema)(value);
+  const decoded = Schema.decodeUnknownSync(YamlExactDocumentSchema)(value);
   return Object.fromEntries(Object.entries(decoded).map(([key, entry]) => [key, normalizeYamlExact(entry)]));
 };
 
-const yamlMapping = (document: Document): ConfigDocument => {
-  const exact = yamlExactMapping(document);
-  return Schema.decodeUnknownSync(ConfigDocumentSchema)(
-    Object.fromEntries(Object.entries(exact).map(([key, entry]) => [key, exactToConfigJson(entry)])),
-  );
-};
-
 const eolOf = (text: string): string => text.includes("\r\n") ? "\r\n" : "\n";
+
+/**
+ * Parse config text preserving native TOML `TomlDate` and TOML/YAML 64-bit
+ * `bigint` values. JSON files are read as JSONC; whitespace-only text is empty.
+ */
+export const parseNativeConfigDocument = (
+  format: ConfigFormat,
+  text: string,
+): NativeConfigObject => {
+  if (text.trim().length === 0) return {};
+  return format === "json"
+    ? { ...Schema.decodeUnknownSync(ConfigDocumentSchema)(parseJsoncObject(text)) }
+    : format === "toml"
+    ? readTomlNativeDocument(text)
+    : yamlExactMapping(parseYaml(text));
+};
 
 /** Parse config text. JSON files are read as JSONC; whitespace-only text is an empty document. */
 export const parseConfigDocument = (
   format: ConfigFormat,
   text: string,
 ): ConfigDocument => {
-  if (text.trim().length === 0) return {};
-  const value = format === "json"
-    ? parseJsoncObject(text)
-    : format === "toml"
-    ? readTomlDocument(text)
-    : yamlMapping(parseYaml(text));
-  return { ...Schema.decodeUnknownSync(ConfigDocumentSchema)(value) };
+  const native = parseNativeConfigDocument(format, text);
+  return {
+    ...Schema.decodeUnknownSync(ConfigDocumentSchema)(
+      Object.fromEntries(Object.entries(native).map(([key, entry]) => [key, nativeToConfigJson(entry)])),
+    ),
+  };
 };
 
-/** Serialize a document from scratch, for a new file or a digest of owned values. */
-export const serializeConfigDocument = (
+/** Serialize a native document from scratch, preserving TOML dates and 64-bit bigints. */
+export const serializeNativeConfigDocument = (
   format: ConfigFormat,
-  document: ConfigDocument,
+  document: NativeConfigObject,
 ): string => {
   switch (format) {
     case "json":
-      return `${JSON.stringify(document, undefined, 2)}\n`;
+      return `${JSON.stringify(
+        Object.fromEntries(Object.entries(document).map(([key, entry]) => [key, nativeToConfigJson(entry)])),
+        undefined,
+        2,
+      )}\n`;
     case "toml":
       rejectNull(document, []);
       return stringifyToml(document);
@@ -314,12 +237,88 @@ export const serializeConfigDocument = (
   }
 };
 
-const sortedKeys = (value: ConfigJson): ConfigJson =>
+/** Serialize a document from scratch, for a new file or a digest of owned values. */
+export const serializeConfigDocument = (
+  format: ConfigFormat,
+  document: ConfigDocument,
+): string => serializeNativeConfigDocument(format, document);
+
+const sortedNativeKeys = (value: NativeConfigValue): NativeConfigValue =>
   Array.isArray(value)
-    ? value.map(sortedKeys)
-    : isConfigObject(value)
-    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortedKeys(value[key]!)]))
+    ? value.map(sortedNativeKeys)
+    : isNativeObject(value)
+    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortedNativeKeys(value[key]!)]))
     : value;
+
+export const getNativeConfigPath = (
+  document: NativeConfigObject,
+  path: string,
+): NativeConfigValue | undefined => nativeValueAt(document, configPathSegments(path));
+
+export const setNativeConfigPath = (
+  document: NativeConfigObject,
+  path: string,
+  value: NativeConfigValue,
+): void => {
+  const segments = configPathSegments(path);
+  const cloned = cloneNativeValue(value);
+  let parent = document;
+  for (const segment of segments.slice(0, -1)) {
+    const child = parent[segment];
+    if (child === undefined || child === null) {
+      const created: NativeConfigObject = {};
+      parent[segment] = created;
+      parent = created;
+      continue;
+    }
+    if (!isNativeObject(child)) {
+      throw new TypeError(`config key path crosses a non-object value: ${path}`);
+    }
+    const mutableNested = cloneNativeObject(child);
+    parent[segment] = mutableNested;
+    parent = mutableNested;
+  }
+  parent[segments.at(-1)!] = cloned;
+};
+
+export const removeNativeConfigPath = (
+  document: NativeConfigObject,
+  path: string,
+): void => {
+  const segments = configPathSegments(path);
+  const parents: Array<{ readonly document: NativeConfigObject; readonly segment: string }> = [];
+  let current = document;
+  for (const segment of segments.slice(0, -1)) {
+    const nested = current[segment];
+    if (!isNativeObject(nested)) return;
+    parents.push({ document: current, segment });
+    const mutableNested = cloneNativeObject(nested);
+    current[segment] = mutableNested;
+    current = mutableNested;
+  }
+  delete current[segments.at(-1)!];
+  for (const parent of parents.reverse()) {
+    const child = parent.document[parent.segment];
+    if (isNativeObject(child) && Object.keys(child).length === 0) {
+      delete parent.document[parent.segment];
+    }
+  }
+};
+
+/**
+ * The canonical bytes of a config resource's owned keys, preserving native
+ * TOML dates and 64-bit bigints while producing identical bytes for JSON values.
+ */
+export const renderNativeConfigDocument = (spec: {
+  readonly format: ConfigFormat;
+  readonly keys: ReadonlyArray<{ readonly path: string; readonly value: NativeConfigValue }>;
+}): Uint8Array => {
+  const document: NativeConfigObject = {};
+  for (const entry of [...spec.keys].sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0)) {
+    setNativeConfigPath(document, entry.path, sortedNativeKeys(entry.value));
+  }
+  return new TextEncoder().encode(serializeNativeConfigDocument(spec.format, document));
+};
 
 /**
  * The canonical bytes of a config resource's owned keys, as published, as
@@ -331,12 +330,21 @@ const sortedKeys = (value: ConfigJson): ConfigJson =>
 export const renderConfigDocument = (spec: {
   readonly format: ConfigFormat;
   readonly keys: ReadonlyArray<{ readonly path: string; readonly value: ConfigJson }>;
-}): Uint8Array => {
-  const document: ConfigDocument = {};
-  for (const entry of [...spec.keys].sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0)) {
-    setConfigPath(document, entry.path, sortedKeys(Schema.decodeUnknownSync(Schema.MutableJson)(entry.value)));
-  }
-  return new TextEncoder().encode(serializeConfigDocument(spec.format, document));
+}): Uint8Array => renderNativeConfigDocument({
+  format: spec.format,
+  keys: spec.keys.map((entry) => ({ path: entry.path, value: Schema.decodeUnknownSync(Schema.MutableJson)(entry.value) })),
+});
+
+export const nativeConfigKeysDigest = (
+  format: ConfigFormat,
+  document: NativeConfigObject,
+  keys: ReadonlyArray<string>,
+): string | undefined => {
+  const present = keys.flatMap((key) => {
+    const value = getNativeConfigPath(document, key);
+    return value === undefined ? [] : [{ path: key, value }];
+  });
+  return present.length === 0 ? undefined : sha256BytesHex(renderNativeConfigDocument({ format, keys: present }));
 };
 
 /**
@@ -348,13 +356,7 @@ export const configKeysDigest = (
   format: ConfigFormat,
   document: ConfigObject,
   keys: ReadonlyArray<string>,
-): string | undefined => {
-  const present = keys.flatMap((key) => {
-    const value = getConfigPath(document, key);
-    return value === undefined ? [] : [{ path: key, value }];
-  });
-  return present.length === 0 ? undefined : sha256BytesHex(renderConfigDocument({ format, keys: present }));
-};
+): string | undefined => nativeConfigKeysDigest(format, document, keys);
 
 export const setConfigPath = (
   document: ConfigDocument,
@@ -420,6 +422,12 @@ export interface ConfigTextEdit {
   readonly sets: ReadonlyArray<{ readonly path: string; readonly value: ConfigJson }>;
 }
 
+export interface NativeConfigTextEdit {
+  /** Owned paths to delete first; emptied parent objects go with them. */
+  readonly removes?: ReadonlyArray<string> | undefined;
+  readonly sets: ReadonlyArray<{ readonly path: string; readonly value: NativeConfigValue }>;
+}
+
 // Keep the table as one ownership and snapshot key. Codex can change its app
 // server independently unless the applied profile explicitly managed it.
 export interface ConfigOwnership {
@@ -429,6 +437,20 @@ export interface ConfigOwnership {
 
 const keepsNativeServer = (resource: string | undefined, applied?: AppliedResourceRecord) =>
   resource === "harness:codex:config" && !(applied?.ownership === "ConfigKeys" && applied.mcpNames?.includes("node_repl"));
+
+export const managedNativeConfig = (
+  resource: string | undefined,
+  document: NativeConfigObject,
+  applied?: AppliedResourceRecord,
+): NativeConfigObject => {
+  if (!keepsNativeServer(resource, applied) || !isNativeObject(document.mcp_servers)
+    || !Object.hasOwn(document.mcp_servers, "node_repl")) return document;
+  const { node_repl: _native, ...servers } = document.mcp_servers;
+  const managed = { ...document };
+  if (Object.keys(servers).length) managed.mcp_servers = servers;
+  else delete managed.mcp_servers;
+  return managed;
+};
 
 export const managedConfig = (resource: string | undefined, document: ConfigObject, applied?: AppliedResourceRecord): ConfigObject => {
   if (!keepsNativeServer(resource, applied) || !isConfigObject(document.mcp_servers)
@@ -440,9 +462,9 @@ export const managedConfig = (resource: string | undefined, document: ConfigObje
   return managed;
 };
 
-const keepNativeServer = (native: ConfigJson, edit: ConfigTextEdit): ConfigTextEdit => {
+const keepNativeServer = (native: NativeConfigValue, edit: NativeConfigTextEdit): NativeConfigTextEdit => {
   const key = "mcp_servers";
-  const sets = edit.sets.map(entry => entry.path === key && isConfigObject(entry.value)
+  const sets = edit.sets.map(entry => entry.path === key && isNativeObject(entry.value)
     ? { path: key, value: { node_repl: native, ...entry.value } } : entry);
   if (!edit.removes?.includes(key)) return { ...edit, sets };
   return { removes: edit.removes.filter(path => path !== key), sets: [...sets, { path: key, value: { node_repl: native } }] };
@@ -487,18 +509,18 @@ const removeYaml = (document: Document, requested: ReadonlyArray<string>): void 
   }
 };
 
-const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: ConfigJson): void => {
+const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: NativeConfigValue): void => {
   const { path, parents, existing } = yamlPath(document, requested);
   const depth = parents.length;
   // Write the mapping where the null lived so the parent node's comment and
   // anchor can be preserved by the same replacement code as any other edit.
   const nullParent = depth < requested.length && isScalar(existing) && existing.value === null;
   const segments = nullParent ? requested.slice(0, depth) : requested;
-  const value = nullParent ? nestConfigValue(requested.slice(depth), desired) : desired;
-  const current = exactValueAt(yamlExactMapping(document), segments);
+  const value = nullParent ? nestNativeValue(requested.slice(depth), desired) : desired;
+  const current = nativeValueAt(yamlExactMapping(document), segments);
   const exactDesired = yamlOwnedExactValue(value);
-  if (current !== undefined && exactValuesEqual(current, exactDesired)) return;
-  if (isMap(existing) && isConfigObject(value) && isExactObject(current)) {
+  if (current !== undefined && nativeValuesEqual(current, exactDesired)) return;
+  if (isMap(existing) && isNativeObject(value) && isNativeObject(current)) {
     // Edit a mapping key by key so its anchor, comments and untouched entries stay.
     for (const [key, entry] of Object.entries(value)) setYaml(document, [...segments, key], entry);
     existing.items = existing.items.filter((pair) => {
@@ -533,7 +555,7 @@ const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: 
 const editYaml = (
   text: string,
   removes: ReadonlyArray<ReadonlyArray<string>>,
-  sets: ReadonlyArray<{ readonly segments: ReadonlyArray<string>; readonly value: ConfigJson }>,
+  sets: ReadonlyArray<{ readonly segments: ReadonlyArray<string>; readonly value: NativeConfigValue }>,
 ): string => {
   const document: Document = parseYaml(text);
   if (document.contents === null) document.contents = document.createNode({});
@@ -545,46 +567,42 @@ const editYaml = (
 };
 
 /**
- * Apply owned-key edits to existing config text in place. Comments, anchors,
+ * Apply owned-key edits to existing config text in place, preserving native
+ * TOML `TomlDate` and TOML/YAML 64-bit `bigint` values. Comments, anchors,
  * layout and the literal spelling of every value outside the owned keys are
  * kept. The result is parsed again and must equal the parsed original with
  * exactly these edits applied; otherwise this throws a
  * ConfigRepresentationError rather than write a file that means something else.
  * `undefined` or whitespace-only text is written as a fresh document.
  */
-export const editConfigText = (
+export const editNativeConfigText = (
   format: ConfigFormat,
   text: string | undefined,
-  edit: ConfigTextEdit,
+  edit: NativeConfigTextEdit,
   ownership?: ConfigOwnership,
 ): string => {
-  const current = text === undefined ? {} : parseConfigDocument(format, text);
+  const current = text === undefined ? {} : parseNativeConfigDocument(format, text);
   if (ownership && keepsNativeServer(ownership.resource, ownership.applied)) {
-    const native = getConfigPath(current, "mcp_servers.node_repl");
+    const native = getNativeConfigPath(current, "mcp_servers.node_repl");
     if (native !== undefined) edit = keepNativeServer(native, edit);
   }
-  const expected: ConfigDocument = structuredClone(current);
+  const expected: NativeConfigObject = cloneNativeObject(current);
   const removes = edit.removes ?? [];
-  for (const path of removes) removeConfigPath(expected, path);
-  for (const entry of edit.sets) setConfigPath(expected, entry.path, entry.value);
-  const currentYamlExact = format === "yaml" && text !== undefined && text.trim().length > 0
-    ? yamlExactMapping(parseYaml(text))
-    : undefined;
-  let expectedYamlExact: MutableExactDocument | undefined;
-  if (currentYamlExact !== undefined) {
-    expectedYamlExact = cloneExactObject(currentYamlExact);
-    for (const path of removes) removeExactPath(expectedYamlExact, path);
-    for (const entry of edit.sets) setExactPath(expectedYamlExact, entry.path, entry.value);
+  for (const path of removes) removeNativeConfigPath(expected, path);
+  for (const entry of edit.sets) {
+    const nextValue = format === "yaml"
+      ? yamlOwnedExactValue(entry.value)
+      : format === "json"
+      ? Schema.decodeUnknownSync(Schema.MutableJson)(nativeToConfigJson(entry.value))
+      : entry.value;
+    setNativeConfigPath(expected, entry.path, nextValue);
   }
-  const unchanged = currentYamlExact !== undefined && expectedYamlExact !== undefined
-    ? exactValuesEqual(currentYamlExact, expectedYamlExact)
-    : configValuesEqual(current, expected);
-  if (text !== undefined && unchanged) return text;
-  if (text === undefined || text.trim().length === 0) return serializeConfigDocument(format, expected);
+  if (text !== undefined && nativeValuesEqual(current, expected)) return text;
+  if (text === undefined || text.trim().length === 0) return serializeNativeConfigDocument(format, expected);
   const removeSegments = removes.map(configPathSegments);
   const sets = edit.sets.map((entry) => ({
     segments: configPathSegments(entry.path),
-    value: Schema.decodeUnknownSync(Schema.MutableJson)(entry.value),
+    value: cloneNativeValue(entry.value),
   }));
   let output = text;
   try {
@@ -592,8 +610,11 @@ export const editConfigText = (
       case "json":
         for (const segments of removeSegments) output = removeJsoncValue(output, segments);
         for (const { segments, value } of sets) {
+          const jsonValue = Schema.decodeUnknownSync(Schema.MutableJson)(nativeToConfigJson(value));
           const present = configValueAt(parseJsoncObject(output), segments);
-          if (present === undefined || !configValuesEqual(present, value)) output = setJsoncValue(output, segments, value);
+          if (present === undefined || !configValuesEqual(present, jsonValue)) {
+            output = setJsoncValue(output, segments, jsonValue);
+          }
         }
         break;
       case "toml":
@@ -610,19 +631,28 @@ export const editConfigText = (
       `cannot edit the ${formatName[format]} file in place: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  let written: ConfigDocument;
+  let written: NativeConfigObject;
   try {
-    written = parseConfigDocument(format, output);
+    written = parseNativeConfigDocument(format, output);
   } catch (error) {
     throw new ConfigRepresentationError(
       `editing the ${formatName[format]} file in place produced invalid ${formatName[format]} (${error instanceof Error ? error.message : String(error)})`,
     );
   }
-  if (
-    !configValuesEqual(written, expected)
-    || (expectedYamlExact !== undefined && !exactValuesEqual(yamlExactMapping(parseYaml(output)), expectedYamlExact))
-  ) {
+  if (!nativeValuesEqual(written, expected)) {
     throw new ConfigOwnershipError(format, [...removes, ...edit.sets.map(({ path }) => path)]);
   }
   return output;
 };
+
+/**
+ * Apply owned-key edits to existing config text in place. Comments, anchors,
+ * layout and the literal spelling of every value outside the owned keys are
+ * kept.
+ */
+export const editConfigText = (
+  format: ConfigFormat,
+  text: string | undefined,
+  edit: ConfigTextEdit,
+  ownership?: ConfigOwnership,
+): string => editNativeConfigText(format, text, edit, ownership);

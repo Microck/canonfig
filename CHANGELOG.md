@@ -4,6 +4,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Backups
+
+- Takeover snapshots now store copied files under `<owner>/files/` instead of `<owner>/` and verify copied file digests before writing during `canonfig restore`, so managing `~/keys.json` alongside config keys no longer collides with `keys.json` metadata.
+- Takeover snapshots and `canonfig restore` now preserve native TOML date/time values and 64-bit TOML and YAML integers instead of converting dates to strings or rounding large integers.
+- Filtered backups now validate an unselected `canonfig.jsonc` without deducting its bytes from the backup's `maximumBytes` budget.
+
 ### Hooks
 
 - A hook's `additionalContext` now reaches the model on every event where the harness supports it, including `after_tool` in Claude Code, Codex, Grok Build, Factory Droid, Devin, Qwen, ZCode, Cursor, GitHub Copilot CLI, Pi, Oh My Pi, OpenCode and Kilo, and is dropped with a warning on other events instead of being shown as output.

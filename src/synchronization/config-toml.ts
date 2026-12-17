@@ -3,14 +3,17 @@ import { parse as parseToml, stringify as stringifyToml, TomlDate, type TomlTabl
 
 import { formatConfigPath } from "../domain/config-path.ts";
 import {
-  type ConfigJson,
   type ConfigObject,
   ConfigRepresentationError,
-  configValueAt,
-  configValuesEqual,
-  isConfigObject,
-  isConfigScalar,
-  nestConfigValue,
+  isNativeBigInt,
+  isNativeObject,
+  isNativeScalar,
+  type NativeConfigObject,
+  type NativeConfigValue,
+  nativeToConfigJson,
+  nativeValueAt,
+  nativeValuesEqual,
+  nestNativeValue,
   segmentsEqual,
   segmentsStartWith,
 } from "./config-value.ts";
@@ -314,30 +317,29 @@ const scanInlineTable = (tableText: string): ReadonlyArray<InlineTableEntry> => 
 
 const readTomlRaw = (text: string): TomlTable => parseToml(text, { integersAsBigInt: "asNeeded" });
 
-const isTomlBigInt = Schema.is(Schema.BigInt);
-
-const lossyForJson = (value: TomlValue): boolean => {
-  if (value instanceof TomlDate || isTomlBigInt(value)) return true;
-  if (Array.isArray(value)) return value.some(lossyForJson);
-  return !isConfigScalar(value) && Object.values(value).some(lossyForJson);
+const toNativeValue = (value: TomlValue): NativeConfigValue => {
+  if (value instanceof TomlDate || isNativeBigInt(value) || isNativeScalar(value)) return value;
+  if (Array.isArray(value)) return value.map(toNativeValue);
+  return toNativeObject(value);
 };
 
-const toConfigJson = (value: TomlValue): ConfigJson => {
-  if (value instanceof TomlDate) return value.toISOString();
-  if (isTomlBigInt(value)) return Number(value);
-  if (Array.isArray(value)) return value.map(toConfigJson);
-  return isConfigScalar(value) ? value : toConfigObject(value);
-};
-
-const toConfigObject = (table: TomlTable): ConfigObject =>
-  Object.fromEntries(Object.entries(table).map(([key, entry]) => [key, toConfigJson(entry)]));
+const toNativeObject = (table: TomlTable): NativeConfigObject =>
+  Object.fromEntries(Object.entries(table).map(([key, entry]) => [key, toNativeValue(entry)]));
 
 /**
- * Parse a TOML document into config values. Datetimes read as their TOML text
- * and integers outside the safe range as the nearest number: both are only
- * compared, and an edit never rewrites them through this model.
+ * Parse a TOML document preserving native `TomlDate` and out-of-range 64-bit
+ * `bigint` values.
  */
-export const readTomlDocument = (text: string): ConfigObject => toConfigObject(readTomlRaw(text));
+export const readTomlNativeDocument = (text: string): NativeConfigObject => toNativeObject(readTomlRaw(text));
+
+/**
+ * Parse a TOML document into JSON-shaped config values. Datetimes read as their
+ * TOML text and integers outside the safe range as the nearest number.
+ */
+export const readTomlDocument = (text: string): ConfigObject =>
+  Object.fromEntries(
+    Object.entries(readTomlNativeDocument(text)).map(([key, entry]) => [key, nativeToConfigJson(entry)]),
+  );
 
 const eolOf = (text: string): string => text.includes("\r\n") ? "\r\n" : "\n";
 
@@ -356,22 +358,22 @@ const floatLiteral = (literal: string): boolean =>
   || (/^[+-]?\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?$/u.test(literal) && /[.eE]/u.test(literal));
 
 /** Throw a ConfigRepresentationError naming the key when a value holds null, which TOML cannot write. */
-export const rejectNull = (value: ConfigJson, path: ReadonlyArray<string>): void => {
+export const rejectNull = (value: NativeConfigValue, path: ReadonlyArray<string>): void => {
   if (value === null) {
     throw new ConfigRepresentationError(`TOML has no null value, so ${formatConfigPath(path)} cannot be written`);
   }
-  if (Array.isArray(value)) value.forEach((entry: ConfigJson) => rejectNull(entry, path));
-  else if (isConfigObject(value)) {
+  if (Array.isArray(value)) value.forEach((entry: NativeConfigValue) => rejectNull(entry, path));
+  else if (isNativeObject(value)) {
     for (const [key, entry] of Object.entries(value)) rejectNull(entry, [...path, key]);
   }
 };
 
 /** An inline TOML value; an integral number replacing a float literal stays a float. */
-const inlineValue = (value: ConfigJson, previousLiteral?: string): string => {
+const inlineValue = (value: NativeConfigValue, previousLiteral?: string): string => {
   if (Array.isArray(value)) {
-    return value.length === 0 ? "[]" : `[ ${value.map((entry: ConfigJson) => inlineValue(entry)).join(", ")} ]`;
+    return value.length === 0 ? "[]" : `[ ${value.map((entry: NativeConfigValue) => inlineValue(entry)).join(", ")} ]`;
   }
-  if (isConfigObject(value)) {
+  if (isNativeObject(value)) {
     const entries = Object.entries(value);
     return entries.length === 0
       ? "{}"
@@ -388,7 +390,7 @@ const inlineValue = (value: ConfigJson, previousLiteral?: string): string => {
   return stringifyToml({ v: value }).slice(4).trimEnd();
 };
 
-const replacePairValue = (text: string, pair: TomlPair, value: ConfigJson): string => {
+const replacePairValue = (text: string, pair: TomlPair, value: NativeConfigValue): string => {
   rejectNull(value, pair.path);
   return text.slice(0, pair.valueStart)
     + inlineValue(value, text.slice(pair.valueStart, pair.valueEnd))
@@ -415,14 +417,8 @@ const regionEnd = (text: string, scanned: ScannedToml, index: number): number =>
 };
 
 /** A pair inside an inline value takes its whole new value from the target document. */
-const rerenderPair = (text: string, pair: TomlPair, target: ConfigObject): string => {
-  const previous = readTomlRaw(`v = ${text.slice(pair.valueStart, pair.valueEnd)}`)["v"];
-  if (lossyForJson(previous)) {
-    throw new ConfigRepresentationError(
-      `cannot rewrite the inline TOML value ${formatConfigPath(pair.path)} without changing a datetime or large integer inside it`,
-    );
-  }
-  const value = configValueAt(target, pair.path);
+const rerenderPair = (text: string, pair: TomlPair, target: NativeConfigObject): string => {
+  const value = nativeValueAt(target, pair.path);
   if (value === undefined) {
     const [start, end] = pairLineSpan(text, pair);
     return text.slice(0, start) + text.slice(end);
@@ -472,8 +468,8 @@ const deleteInInlineTable = (tableText: string, path: ReadonlyArray<string>): st
 
 const updateInlineTableObject = (
   tableText: string,
-  current: ConfigObject,
-  value: ConfigObject,
+  current: NativeConfigObject,
+  value: NativeConfigObject,
 ): string => {
   let updated = tableText;
   for (const [key, entry] of Object.entries(value)) updated = setInInlineTable(updated, [key], entry);
@@ -484,14 +480,14 @@ const updateInlineTableObject = (
 };
 
 /** Set a path inside a TOML inline table while leaving untouched siblings byte-exact. */
-const setInInlineTable = (tableText: string, path: ReadonlyArray<string>, value: ConfigJson): string => {
+const setInInlineTable = (tableText: string, path: ReadonlyArray<string>, value: NativeConfigValue): string => {
   const entries = scanInlineTable(tableText);
   const exact = entries.find((entry) => segmentsEqual(entry.key, path));
   if (exact !== undefined) {
-    if (tableText[exact.valueStart] === "{" && isConfigObject(value)) {
+    if (tableText[exact.valueStart] === "{" && isNativeObject(value)) {
       const nestedText = tableText.slice(exact.valueStart, exact.valueEnd);
-      const nested = readTomlDocument(`v = ${nestedText}`)["v"];
-      if (isConfigObject(nested)) {
+      const nested = readTomlNativeDocument(`v = ${nestedText}`)["v"];
+      if (isNativeObject(nested)) {
         return tableText.slice(0, exact.valueStart)
           + updateInlineTableObject(nestedText, nested, value)
           + tableText.slice(exact.valueEnd);
@@ -499,7 +495,7 @@ const setInInlineTable = (tableText: string, path: ReadonlyArray<string>, value:
     }
     const previousLiteral = tableText.slice(exact.valueStart, exact.valueEnd);
     const previousRaw = readTomlRaw(`v = ${previousLiteral}`)["v"];
-    if (previousRaw !== undefined && !lossyForJson(previousRaw) && configValuesEqual(toConfigJson(previousRaw), value)) {
+    if (previousRaw !== undefined && nativeValuesEqual(toNativeValue(previousRaw), value)) {
       return tableText;
     }
     return tableText.slice(0, exact.valueStart) + inlineValue(value, previousLiteral) + tableText.slice(exact.valueEnd);
@@ -514,16 +510,16 @@ const setInInlineTable = (tableText: string, path: ReadonlyArray<string>, value:
     return tableText.slice(0, container.valueStart) + updated + tableText.slice(container.valueEnd);
   }
   if (entries.some((entry) => entry.key.length > path.length && segmentsStartWith(entry.key, path))) {
-    if (isConfigObject(value)) {
+    if (isNativeObject(value)) {
       let updated = tableText;
       for (const [key, entry] of Object.entries(value)) updated = setInInlineTable(updated, [...path, key], entry);
-      const currentSub = configValueAt(readTomlDocument(`v = ${updated}`)["v"], path);
-      if (isConfigObject(currentSub)) {
+      const currentSub = nativeValueAt(readTomlNativeDocument(`v = ${updated}`)["v"], path);
+      if (isNativeObject(currentSub)) {
         for (const key of Object.keys(currentSub)) {
           if (!Object.hasOwn(value, key)) updated = deleteInInlineTable(updated, [...path, key]);
         }
       }
-      return Object.keys(value).length === 0 && configValueAt(readTomlDocument(`v = ${updated}`)["v"], path) === undefined
+      return Object.keys(value).length === 0 && nativeValueAt(readTomlNativeDocument(`v = ${updated}`)["v"], path) === undefined
         ? setInInlineTable(updated, path, {})
         : updated;
     }
@@ -533,7 +529,7 @@ const setInInlineTable = (tableText: string, path: ReadonlyArray<string>, value:
   const sharesDottedPrefix = path.length > 1 && entries.some((entry) => entry.key[0] === path[0]);
   const pairText = sharesDottedPrefix || path.length === 1
     ? `${tomlKey(path)} = ${inlineValue(value)}`
-    : `${tomlKey([path[0]!])} = ${inlineValue(nestConfigValue(path.slice(1), value))}`;
+    : `${tomlKey([path[0]!])} = ${inlineValue(nestNativeValue(path.slice(1), value))}`;
   if (entries.length === 0) return `{ ${pairText} }`;
   const last = entries.at(-1)!;
   if (last.comma !== undefined) {
@@ -542,7 +538,7 @@ const setInInlineTable = (tableText: string, path: ReadonlyArray<string>, value:
   return `${tableText.slice(0, last.valueEnd)}, ${pairText}${tableText.slice(last.valueEnd)}`;
 };
 
-const deleteSubtree = (text: string, path: ReadonlyArray<string>, target: ConfigObject): string => {
+const deleteSubtree = (text: string, path: ReadonlyArray<string>, target: NativeConfigObject): string => {
   const scanned = scanToml(text);
   const container = scanned.pairs.find((pair) =>
     !pair.inArray && pair.path.length < path.length && segmentsStartWith(path, pair.path)
@@ -604,15 +600,15 @@ const sectionPosition = (text: string, scanned: ScannedToml, path: ReadonlyArray
   return best === -1 ? text.length : regionEnd(text, scanned, best);
 };
 
-const insertValue = (text: string, path: ReadonlyArray<string>, value: ConfigJson): string => {
+const insertValue = (text: string, path: ReadonlyArray<string>, value: NativeConfigValue): string => {
   rejectNull(value, path);
   const scanned = scanToml(text);
-  const asSection = isConfigObject(value)
-    || (Array.isArray(value) && value.length > 0 && value.every(isConfigObject));
+  const asSection = isNativeObject(value)
+    || (Array.isArray(value) && value.length > 0 && value.every(isNativeObject));
   if (asSection) {
-    const section = isConfigObject(value) && Object.keys(value).length === 0
+    const section = isNativeObject(value) && Object.keys(value).length === 0
       ? `[${tomlKey(path)}]\n`
-      : stringifyToml(nestConfigValue(path, value));
+      : stringifyToml(nestNativeValue(path, value));
     return insertBlock(text, sectionPosition(text, scanned, path), section);
   }
   const parent = path.slice(0, -1);
@@ -663,12 +659,12 @@ const insertValue = (text: string, path: ReadonlyArray<string>, value: ConfigJso
 export const setTomlValue = (
   text: string,
   path: ReadonlyArray<string>,
-  value: ConfigJson,
-  target: ConfigObject,
+  value: NativeConfigValue,
+  target: NativeConfigObject,
 ): string => {
   rejectNull(value, path);
-  const current = configValueAt(readTomlDocument(text), path);
-  if (current !== undefined && configValuesEqual(current, value)) return text;
+  const current = nativeValueAt(readTomlNativeDocument(text), path);
+  if (current !== undefined && nativeValuesEqual(current, value)) return text;
   const scanned = scanToml(text);
   const container = scanned.pairs.find((pair) =>
     !pair.inArray && pair.path.length < path.length && segmentsStartWith(path, pair.path)
@@ -686,14 +682,14 @@ export const setTomlValue = (
   }
   const exact = scanned.pairs.find((pair) => !pair.inArray && segmentsEqual(pair.path, path));
   if (exact !== undefined) {
-    if (text[exact.valueStart] === "{" && isConfigObject(value) && isConfigObject(current)) {
+    if (text[exact.valueStart] === "{" && isNativeObject(value) && isNativeObject(current)) {
       return text.slice(0, exact.valueStart)
         + updateInlineTableObject(text.slice(exact.valueStart, exact.valueEnd), current, value)
         + text.slice(exact.valueEnd);
     }
     return replacePairValue(text, exact, value);
   }
-  if (isConfigObject(value) && isConfigObject(current)) {
+  if (isNativeObject(value) && isNativeObject(current)) {
     // A table defined by a header or dotted keys is edited key by key, so
     // comments and untouched values inside it survive.
     let next = text;
@@ -701,7 +697,7 @@ export const setTomlValue = (
     for (const key of Object.keys(current)) {
       if (!Object.hasOwn(value, key)) next = deleteSubtree(next, [...path, key], target);
     }
-    return configValueAt(readTomlDocument(next), path) === undefined ? insertValue(next, path, {}) : next;
+    return nativeValueAt(readTomlNativeDocument(next), path) === undefined ? insertValue(next, path, {}) : next;
   }
   return insertValue(current === undefined ? text : deleteSubtree(text, path, target), path, value);
 };
@@ -710,18 +706,18 @@ export const setTomlValue = (
  * Remove the value at literal key segments, then every ancestor table left
  * empty, matching removeConfigPath on the parsed document.
  */
-export const removeTomlValue = (text: string, path: ReadonlyArray<string>, target: ConfigObject): string => {
-  const document = readTomlDocument(text);
+export const removeTomlValue = (text: string, path: ReadonlyArray<string>, target: NativeConfigObject): string => {
+  const document = readTomlNativeDocument(text);
   for (let depth = 1; depth < path.length; depth += 1) {
-    if (!isConfigObject(configValueAt(document, path.slice(0, depth)))) return text;
+    if (!isNativeObject(nativeValueAt(document, path.slice(0, depth)))) return text;
   }
   let next = deleteSubtree(text, path, target);
-  let remaining: ConfigObject | undefined;
+  let remaining: NativeConfigObject | undefined;
   for (let depth = path.length - 1; depth > 0; depth -= 1) {
-    remaining ??= readTomlDocument(next);
-    const ancestor = configValueAt(remaining, path.slice(0, depth));
+    remaining ??= readTomlNativeDocument(next);
+    const ancestor = nativeValueAt(remaining, path.slice(0, depth));
     if (ancestor === undefined) continue;
-    if (!isConfigObject(ancestor) || Object.keys(ancestor).length > 0) break;
+    if (!isNativeObject(ancestor) || Object.keys(ancestor).length > 0) break;
     next = deleteSubtree(next, path.slice(0, depth), target);
     remaining = undefined;
   }
