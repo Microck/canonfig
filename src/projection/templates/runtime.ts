@@ -1,5 +1,5 @@
-import type { NativeHook } from "../adapters/shared-hooks.ts";
-import type { AgentDocument, Hook, HookEvent } from "../model.ts";
+import { CLAUDE_EVENTS, type NativeHook } from "../adapters/shared-hooks.ts";
+import type { AgentDocument, Hook, HookEvent, TargetId } from "../model.ts";
 
 /**
  * Generated runtime files. The hook runner lives at
@@ -58,6 +58,39 @@ export const OPENCODE_PLUGIN_EVENTS: ReadonlyMap<HookEvent, string> = new Map([
 /** Kilo keeps the OpenCode v1 plugin API. */
 export const KILO_PLUGIN_EVENTS = OPENCODE_PLUGIN_EVENTS;
 
+/**
+ * Canonical events on which a hook's `additionalContext` reaches the model,
+ * per harness, from each harness's own hook docs or source. The runner writes
+ * the native shape for these and drops context, with a warning on stderr,
+ * everywhere else. Stop events are left out on purpose: a hook keeps the agent
+ * going by denying the stop with a `reason`, which every stop event takes.
+ *
+ * Left out because the harness has no context channel there:
+ * Kimi, Antigravity and Amp `after_tool` can only replace the whole tool
+ * result; Hermes `post_tool_call` and `on_session_start` ignore hook output;
+ * Grok Build reads only tool-event context; Factory and Devin read
+ * `PreToolUse` context nowhere.
+ */
+export const HOOK_CONTEXT_EVENTS = {
+  "codex": ["session_start", "prompt_submit", "before_tool", "after_tool", "subagent_start"],
+  "claude-code": ["session_start", "prompt_submit", "before_tool", "after_tool", "subagent_start"],
+  "qwen": ["session_start", "prompt_submit", "before_tool", "after_tool", "subagent_start"],
+  "zcode": ["session_start", "prompt_submit", "before_tool", "after_tool"],
+  "grok-build": ["before_tool", "after_tool"],
+  "factory-droid": ["session_start", "prompt_submit", "after_tool"],
+  "devin": ["session_start", "prompt_submit", "after_tool"],
+  "kimi": ["session_start", "prompt_submit"],
+  "cursor": ["session_start", "after_tool"],
+  "copilot-cli": ["session_start", "prompt_submit", "after_tool", "subagent_start"],
+  "antigravity": ["session_start", "prompt_submit", "before_agent", "after_agent"],
+  "hermes": ["prompt_submit"],
+  "amp": ["prompt_submit"],
+  "pi": ["prompt_submit", "after_tool"],
+  "oh-my-pi": ["prompt_submit", "before_tool", "after_tool"],
+  "opencode": ["session_start", "prompt_submit", "after_tool"],
+  "kilo": ["session_start", "prompt_submit", "after_tool"],
+} as const satisfies Record<TargetId, ReadonlyArray<HookEvent>>;
+
 export function hookRegistryJson(hooks: ReadonlyArray<Hook>): string {
   return `${JSON.stringify({ version: 1, hooks }, null, 2)}\n`;
 }
@@ -73,9 +106,12 @@ export function hookRegistryJson(hooks: ReadonlyArray<Hook>): string {
  * call of a turn and restarts `invocationNum` at 0 for each user prompt, so a
  * prompt hook runs on the first call only. Antigravity's PreInvocation and
  * Hermes's pre_llm_call ignore exit code 2, so blocks on those events are
- * written as the stdout JSON they honor. A prompt hook's `additionalContext`
- * is written in the shape each harness adds to the model's context; the
- * generated plugins (`pluginTargets`) read plain JSON and translate it.
+ * written as the stdout JSON they honor. A denied `stop` or `subagent_stop`
+ * keeps the agent going with `reason`: exit code 2 does that for Claude-style
+ * harnesses, and Copilot, Devin, ZCode, Antigravity and Cursor get their own
+ * continuation JSON. A hook's `additionalContext` is written in the shape each
+ * harness adds to the model's context on the events in `HOOK_CONTEXT_EVENTS`;
+ * the generated plugins (`pluginTargets`) read plain JSON and translate it.
  *
  * Comments here stay out of the template: it ships as text in the package,
  * which has a size budget (tools/release/validate-release.ts).
@@ -171,71 +207,40 @@ const denied = result.status === 2 || output?.decision === "deny" || output?.per
 const failed = result.error || result.status === null || (result.status !== 0 && result.status !== 2);
 const pluginTargets = new Set(["amp", "pi", "oh-my-pi", "kilo", "opencode"]);
 const modelEvent = event === "prompt_submit" || event === "before_agent";
+const stopEvent = event === "stop" || event === "subagent_stop";
+const deny = (response) => { console.log(JSON.stringify(response)); process.exit(0); };
 if (denied || (failed && hook.onFailure === "block")) {
-  if (target === "copilot-cli" && event === "before_tool") {
-    console.log(JSON.stringify({ permissionDecision: "deny", permissionDecisionReason: reason }));
-    process.exit(0);
-  }
-  if (target === "antigravity" && event === "before_tool") {
-    console.log(JSON.stringify({ decision: "deny", reason }));
-    process.exit(0);
-  }
-  if (target === "cursor" && event === "before_tool") {
-    console.log(JSON.stringify({ permission: "deny", user_message: reason, agent_message: reason }));
-    process.exit(0);
-  }
-  if (modelEvent && target === "antigravity") {
-    console.log(JSON.stringify({ injectSteps: [{ errorMessage: { userMessage: reason } }], terminationBehavior: "terminate" }));
-    process.exit(0);
-  }
-  if (modelEvent && target === "hermes") {
-    console.log(JSON.stringify({ decision: "block", reason }));
-    process.exit(0);
-  }
+  if (target === "copilot-cli" && event === "before_tool") deny({ permissionDecision: "deny", permissionDecisionReason: reason });
+  if (target === "antigravity" && event === "before_tool") deny({ decision: "deny", reason });
+  if (target === "cursor" && event === "before_tool") deny({ permission: "deny", user_message: reason, agent_message: reason });
+  if (modelEvent && target === "antigravity") deny({ injectSteps: [{ errorMessage: { userMessage: reason } }], terminationBehavior: "terminate" });
+  if (modelEvent && target === "hermes") deny({ decision: "block", reason });
+  if (stopEvent && (target === "copilot-cli" || target === "devin" || target === "zcode")) deny({ decision: "block", reason });
+  if (stopEvent && target === "antigravity") deny({ decision: "continue", reason });
+  if (stopEvent && target === "cursor") deny({ followup_message: reason });
   console.error(reason);
   process.exit(2);
 }
 if (failed && hook.onFailure === "warn") console.error(reason);
 
-const additionalContext = output?.additionalContext;
-const promptHook = hook.event === "prompt_submit" && event === hook.event;
-const sessionStartHook = hook.event === "session_start" && event === hook.event;
+const contextEvent = (${JSON.stringify(HOOK_CONTEXT_EVENTS)}[target] ?? []).includes(event);
+const additionalContext = failed ? undefined : output?.additionalContext;
 let advisory;
-if ((promptHook || sessionStartHook) && !failed && typeof additionalContext === "string" && additionalContext.trim()) {
-  switch (target) {
-    case "codex":
-    case "claude-code":
-    case "factory-droid":
-    case "devin":
-    case "kimi":
-    case "qwen":
-    case "zcode":
-      advisory = {
-        hookSpecificOutput: {
-          hookEventName: sessionStartHook ? "SessionStart" : "UserPromptSubmit",
-          additionalContext,
-        },
-      };
-      break;
-    case "antigravity":
-      advisory = { injectSteps: [{ systemMessage: { systemMessage: additionalContext } }] };
-      break;
-    case "hermes":
-      if (promptHook) advisory = { context: additionalContext };
-      break;
-    case "copilot-cli":
-      if (sessionStartHook) advisory = { additionalContext };
-      // userPromptTransformed replaces the model-facing content; the displayed prompt stays as typed.
-      else if (typeof raw.transformedPrompt === "string") {
-        advisory = { modifiedTransformedPrompt: \`\${raw.transformedPrompt}\\n\\n\${additionalContext}\` };
-      }
-      break;
-    default:
-      if (pluginTargets.has(target)) advisory = { additionalContext };
+if (typeof additionalContext === "string" && additionalContext.trim()) {
+  if (!contextEvent) console.error(\`\${target} has no way to add hook context on \${event}, so the additionalContext from hook \${hook.id} was dropped.\`);
+  else if (pluginTargets.has(target)) advisory = { additionalContext };
+  else if (target === "antigravity") advisory = { injectSteps: [{ systemMessage: { systemMessage: additionalContext } }] };
+  else if (target === "hermes") advisory = { context: additionalContext };
+  else if (target === "cursor") advisory = { additional_context: additionalContext };
+  // userPromptTransformed replaces the model-facing content; the displayed prompt stays as typed.
+  else if (target === "copilot-cli" && event === "prompt_submit") {
+    if (typeof raw.transformedPrompt === "string") advisory = { modifiedTransformedPrompt: \`\${raw.transformedPrompt}\\n\\n\${additionalContext}\` };
   }
+  else if (target === "copilot-cli") advisory = { additionalContext };
+  else advisory = { hookSpecificOutput: { hookEventName: ${JSON.stringify(Object.fromEntries(CLAUDE_EVENTS))}[event], additionalContext } };
 }
 if (advisory) console.log(JSON.stringify(advisory));
-else if ((!promptHook && !sessionStartHook) || !pluginTargets.has(target)) {
+else if (!contextEvent || !pluginTargets.has(target)) {
   // Cursor and Antigravity read stdout as exactly one JSON permission object, so a hook's own text goes to stderr there.
   const permission = event === "before_tool" && (target === "cursor" || target === "antigravity");
   const say = permission ? (text) => process.stderr.write(text) : (text) => process.stdout.write(text);
@@ -282,6 +287,9 @@ function runCanonfig(hookId, event, payload, timeoutMs) {
     child.stdin?.end(JSON.stringify(payload ?? {}));
   });
 }
+function adviceOf(result) {
+  try { const output = JSON.parse(result.stdout); return typeof output?.additionalContext === "string" ? output.additionalContext : undefined; } catch { return undefined; }
+}
 `;
 }
 
@@ -306,9 +314,8 @@ function contextHookLoop(
     `for (const hook of ${list}) {`,
     `  const result = await runCanonfig(hook.id, ${JSON.stringify(event)}, payload, hook.timeoutMs);`,
     `  if (result.blocked) ${onBlock}`,
-    "  let output;",
-    "  try { output = JSON.parse(result.stdout); } catch { continue; }",
-    '  if (typeof output?.additionalContext === "string") advice.push(output.additionalContext);',
+    "  const text = adviceOf(result);",
+    "  if (text !== undefined) advice.push(text);",
     "}",
   ].map((line) => indent + line).join("\n");
 }
@@ -393,14 +400,25 @@ export function ampPluginSource(
 /** Pi or Oh My Pi extension carrying hooks. */
 export function piPluginSource(target: "pi" | "oh-my-pi", runner: string, hooks: ReadonlyArray<NativeHook>): string {
   const { prompts, others } = splitPromptHooks(hooks);
+  // Pi can only add a text part to the tool result; Oh My Pi takes additionalContext on both tool events.
+  const toolAdvice = target === "pi"
+    ? "{ content: [...payload.content, { type: \"text\", text: advice }], structuredContent: payload.structuredContent }"
+    : "{ additionalContext: advice }";
+  const withAdvice = `const advice = adviceOf(result); if (advice) return ${toolAdvice};`;
+  const contextEvents: ReadonlyArray<HookEvent> = HOOK_CONTEXT_EVENTS[target];
+  const outcome = (hook: Hook, event: string): string => {
+    const block = "if (result.blocked) return { block: true, reason: result.reason };";
+    const fail = "if (result.blocked) throw new Error(result.reason);";
+    const advise = contextEvents.includes(hook.event) ? ` ${withAdvice}` : "";
+    if (hook.event === "before_tool") return `${block}${advise}`;
+    if (hook.event === "after_tool") return `${fail}${advise}`;
+    if (hook.event === "subagent_start") return block;
+    if (hook.event === "before_compact") return "if (result.blocked) return { cancel: true };";
+    if (hook.event === "stop" && event === "session_stop") return "if (result.blocked) return { decision: \"block\", reason: result.reason };";
+    return fail;
+  };
   const registrations = others.map(({ hook, event }) => {
-    const result = hook.event === "before_tool" || hook.event === "subagent_start"
-      ? "if (result.blocked) return { block: true, reason: result.reason };"
-      : hook.event === "before_compact"
-        ? "if (result.blocked) return { cancel: true };"
-        : hook.event === "stop" && event === "session_stop"
-          ? "if (result.blocked) return { decision: \"block\", reason: result.reason };"
-          : "if (result.blocked) throw new Error(result.reason);";
+    const result = outcome(hook, event);
     return `  pi.on(${JSON.stringify(event)}, async (payload) => { ${runCall(hook)} ${result} });`;
   });
   // before_agent_start adds a hidden message to the run, but it reports a thrown
@@ -601,15 +619,16 @@ export function openCodePluginSource(target: "opencode" | "kilo", runner: string
   if (grouped.sessionStart.length > 0) stateLines.push("const sessionAdviceBySession = new Map();");
   if (grouped.trackChildren) stateLines.push("const childSessions = new Set();");
 
-  const directHandler = (nativeEvent: string, entries: ReadonlyArray<Hook>): Array<string> => entries.length === 0 ? [] : [
+  const directHandler = (nativeEvent: string, entries: ReadonlyArray<Hook>, after = ""): Array<string> => entries.length === 0 ? [] : [
     `  ${JSON.stringify(nativeEvent)}: async (input, output) => {`,
-    ...entries.map((hook) => `    { const payload = { ...input, ...output }; ${runCall(hook)} if (result.blocked) throw new Error(result.reason); }`),
+    ...entries.map((hook) => `    { const payload = { ...input, ...output }; ${runCall(hook)} if (result.blocked) throw new Error(result.reason);${after} }`),
     "  },",
   ];
 
+  // The model reads `output.output`, the tool's text result, so tool context is appended there.
   const handlers: Array<string> = [
     ...directHandler("tool.execute.before", grouped.beforeTool),
-    ...directHandler("tool.execute.after", grouped.afterTool),
+    ...directHandler("tool.execute.after", grouped.afterTool, " const advice = adviceOf(result); if (advice) output.output = `${output.output}\\n\\n${advice}`;"),
     ...directHandler("chat.params", grouped.beforeAgent),
     ...directHandler("experimental.session.compacting", grouped.beforeCompact),
   ];
@@ -681,7 +700,16 @@ export function openCodePromptPluginSource(runner: string, hooks: ReadonlyArray<
     setupLines.push(
       '    await tool.hook("execute.after", async (item) => {',
       "      const payload = { ...item, tool_name: item.tool, tool_input: item.input, session_id: item.sessionID, cwd: location.directory };",
-      ...runHooksLines(grouped.afterTool, "throw new Error(result.reason);", "      "),
+      // Only a completed call has a result to add to; a failed call carries an error instead.
+      ...grouped.afterTool.map((hook) => [
+        `      { ${runCall(hook)} if (result.blocked) throw new Error(result.reason);`,
+        "        const advice = adviceOf(result);",
+        '        if (advice && item.status === "completed") {',
+        "          const content = item.result.content;",
+        '          item.result.content = typeof content === "string" ? `${content}\\n\\n${advice}` : [...content, { type: "text", text: advice }];',
+        "        } else if (advice) console.warn(`OpenCode has no result to add hook context to after a failed ${item.tool} call.`);",
+        "      }",
+      ].join("\n")),
       "    });",
     );
   }

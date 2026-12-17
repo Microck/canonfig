@@ -237,6 +237,42 @@ which runs `run`. A script under `hooks/` is run by its absolute path in the fol
 works from any directory. An event a harness does not emit is reported as a
 warning for that harness.
 
+#### Hook output
+
+A hook reads one JSON object on stdin and may print one JSON object on stdout.
+The runner turns these fields into each harness's own format:
+
+| Field | Meaning |
+| --- | --- |
+| `decision: "deny"`, `permission: "deny"`, or `block: true` | Blocks the event. Exit code `2` does the same. `reason` (or stderr) says why. |
+| `reason` | Why the hook blocked. On `stop` and `subagent_stop`, a block keeps the agent working and gives it `reason` as its next instruction. |
+| `additionalContext` | Text for the model, on the events listed below. |
+| `message` | Text shown as the hook's output. |
+
+A harness reads `additionalContext` only on some events. On any other event
+the runner drops it and prints a warning on stderr, so the text never shows
+up as plain output. On a stop event, block with `reason` instead.
+
+| Harness | Events that take `additionalContext` |
+| --- | --- |
+| Claude Code, Codex, Qwen | `session_start`, `prompt_submit`, `before_tool`, `after_tool`, `subagent_start` |
+| ZCode | `session_start`, `prompt_submit`, `before_tool`, `after_tool` |
+| GitHub Copilot CLI | `session_start`, `prompt_submit`, `after_tool`, `subagent_start` |
+| Factory Droid, Devin, OpenCode, Kilo | `session_start`, `prompt_submit`, `after_tool` |
+| Antigravity | `session_start`, `prompt_submit`, `before_agent`, `after_agent` |
+| Oh My Pi | `prompt_submit`, `before_tool`, `after_tool` |
+| Pi | `prompt_submit`, `after_tool` |
+| Cursor | `session_start`, `after_tool` |
+| Grok Build | `before_tool`, `after_tool` |
+| Kimi | `session_start`, `prompt_submit` |
+| Amp, Hermes | `prompt_submit` |
+
+Pi and OpenCode add `after_tool` context to the end of the tool's result.
+OpenCode cannot add it when the tool call failed. Kimi, Antigravity and Amp
+can only replace a tool's whole result after it runs, and Hermes ignores
+what its `post_tool_call` hooks print, so none of them takes `after_tool`
+context.
+
 ### Settings
 
 ```jsonc
