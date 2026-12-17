@@ -322,7 +322,8 @@ async function stageSkillUpdates(
       await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
       const previous = path.join(destination, file.path);
       const previousStat = await fs.lstat(previous).catch((cause: unknown) => {
-        if (errnoCode(cause) === "ENOENT") return undefined;
+        const code = errnoCode(cause);
+        if (code === "ENOENT" || code === "ENOTDIR") return undefined;
         throw cause;
       });
       const permissions = previousStat?.isFile() ? (previousStat.mode & 0o666) : 0o600;

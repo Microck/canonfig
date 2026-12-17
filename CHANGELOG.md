@@ -2,6 +2,18 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Synchronization
+
+- `apt` tool recipes with `versionPolicy` set to `at-least` now compare versions using Debian `deb-version(7)` precedence so installed versions below the Debian minimum (such as `1.2` against `1.2.0`) are upgraded instead of kept.
+- `apt` tool detection now recognizes held and other cleanly installed `dpkg-query` statuses (such as `hi `) while ignoring packages flagged as needing reinstallation (`R`).
+- `winget` installed-version detection now handles CRLF-terminated rows in `winget list` output instead of discarding the version after a trailing carriage return.
+
+### Skills
+
+- `canonfig skills update --apply` now succeeds when an upstream skill replaces a regular file with a directory (or a directory with a regular file) instead of failing with `ENOTDIR` during staging.
+
 ## v9.2.0 - 2026-12-16
 
 ### Backups

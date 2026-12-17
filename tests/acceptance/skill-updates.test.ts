@@ -55,6 +55,32 @@ describe("tracked upstream skill updates", () => {
     expect((await checkSkills(location, []))[0]?.status).toBe("unchanged");
     expect((await listSkills(location)).skills[0]?.commit).toBe(git(upstream, "rev-parse", "HEAD"));
   });
+  it("updates cleanly when upstream replaces a file with a directory and back", async () => {
+    const { location, input, upstream } = await fixture();
+    await write(upstream, "skills/demo/agents", "flat agent file\n");
+    git(upstream, "add", "-A"); git(upstream, "commit", "-m", "add flat agents file");
+    await cp(path.join(upstream, "skills", "demo", "agents"), path.join(location.root, input.path, "agents"));
+    await trackSkill(location, input);
+
+    await rm(path.join(upstream, "skills/demo/agents"));
+    await write(upstream, "skills/demo/agents/openai.yaml", "name: demo\n");
+    git(upstream, "add", "-A"); git(upstream, "commit", "-m", "replace file with directory");
+
+    const [preview] = await checkSkills(location, []);
+    expect(preview?.status).toBe("update-available");
+    expect(preview?.added).toEqual(["agents/openai.yaml"]);
+    expect(preview?.removed).toEqual(["agents"]);
+    await updateSkills(location, ["demo"]);
+    expect(await readFile(path.join(location.root, input.path, "agents/openai.yaml"), "utf8")).toBe("name: demo\n");
+    expect((await checkSkills(location, []))[0]?.status).toBe("unchanged");
+
+    await rm(path.join(upstream, "skills/demo/agents"), { recursive: true });
+    await write(upstream, "skills/demo/agents", "flat again\n");
+    git(upstream, "add", "-A"); git(upstream, "commit", "-m", "replace directory with file");
+    await updateSkills(location, ["demo"]);
+    expect(await readFile(path.join(location.root, input.path, "agents"), "utf8")).toBe("flat again\n");
+    expect((await checkSkills(location, []))[0]?.status).toBe("unchanged");
+  });
   it("preserves local edits and blocks the complete selected update", async () => {
     const { location, input, upstream } = await fixture(); await trackSkill(location, input);
     await cp(path.join(location.root, input.path), path.join(location.root, "skills/second"), { recursive: true });
