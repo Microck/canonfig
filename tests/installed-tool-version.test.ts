@@ -61,6 +61,12 @@ describe("installed tool version listings", () => {
       "ripgrep              BurntSushi.ripgrep.MSVC  14.1.0  14.1.1    winget",
     ].join("\r\n");
     expect(parseWingetList(output, "BurntSushi.ripgrep.MSVC")).toBe("14.1.0");
+    expect(parseWingetList(`${output}\r\n`, "BurntSushi.ripgrep.MSVC")).toBe("14.1.0");
+    expect(parseWingetList(
+      "\r   - \r   \\ \rripgrep  BurntSushi.ripgrep.MSVC  14.1.0  14.1.1  winget\r\n",
+      "BurntSushi.ripgrep.MSVC",
+    )).toBe("14.1.0");
+    expect(parseWingetList("ripgrep  BurntSushi.ripgrep.MSVC  14.1.0\r", "BurntSushi.ripgrep.MSVC")).toBe("14.1.0");
     expect(parseWingetList("Name Id Version\n---\nTool Vendor.Tool Unknown\n", "Vendor.Tool")).toBeUndefined();
     expect(parseWingetList("Name Id Version\n---\nTool Vendor.Tool < 2.0\n", "Vendor.Tool")).toBeUndefined();
     expect(parseWingetList("No installed package found matching input criteria.\n", "Vendor.Tool")).toBeUndefined();
@@ -70,6 +76,18 @@ describe("installed tool version listings", () => {
     expect(parseDpkgQuery("ii |14.1.0-1")).toBe("14.1.0-1");
     expect(parseDpkgQuery("rc |14.1.0-1")).toBeUndefined();
     expect(parseDpkgQuery("un |")).toBeUndefined();
+  });
+
+  it("recognizes held and other cleanly installed dpkg statuses while rejecting reinst-required", () => {
+    expect(parseDpkgQuery("hi |14.1.0-1")).toBe("14.1.0-1");
+    expect(parseDpkgQuery("ri |14.1.0-1")).toBe("14.1.0-1");
+    expect(parseDpkgQuery("pi |14.1.0-1")).toBe("14.1.0-1");
+    expect(parseDpkgQuery("ui |14.1.0-1")).toBe("14.1.0-1");
+    expect(parseDpkgQuery("hi |1:2.0~rc1-1ubuntu1\n")).toBe("1:2.0~rc1-1ubuntu1");
+    expect(parseDpkgQuery("iiR|14.1.0-1")).toBeUndefined();
+    expect(parseDpkgQuery("hiR|14.1.0-1")).toBeUndefined();
+    expect(parseDpkgQuery("iU |14.1.0-1")).toBeUndefined();
+    expect(parseDpkgQuery("hi |")).toBeUndefined();
   });
 
   it("reads the linked Homebrew keg rather than the available formula or an older installed keg", () => {
@@ -147,10 +165,44 @@ describe("installed tool version listings", () => {
   });
 
   it.each([
+    ["1.2", "1.2.0", -1],
+    ["1.2.0", "1.2", 1],
+    ["1.2", "1.2-0", 0],
+    ["1.2.0", "1.2.0-1", -1],
+    ["1.2~rc1", "1.2", -1],
+    ["1.2~~", "1.2~", -1],
+    ["1.2~", "1.2", -1],
+    ["1.2", "1.2+1", -1],
+    ["1.2.0", "1.2+1", 1],
+    ["1.01", "1.1", 0],
+    ["0:1.2", "1.2", 0],
+    ["01:01.02-00", "1:1.2", 0],
+    ["1:1.0", "2.0", 1],
+    ["1:1.0:2-1", "1:1.0:1-1", 1],
+    ["1.0-1ubuntu1", "1.0-1ubuntu2", -1],
+    ["1.0+dfsg-1", "1.0+dfsg-1+deb12u1", -1],
+    ["1.0-0a", "1.0-a", -1],
+    ["1.0-0~a", "1.0", -1],
+    ["1.0A", "1.0a", -1],
+    ["1.0a", "1.0.", -1],
+    ["1.0-1~bpo12+1", "1.0-1", -1],
+  ])("orders apt versions by deb-version(7) precedence: %s against %s", (installed, pinned, expected) => {
+    expect(order("apt", installed, pinned)).toBe(expected);
+  });
+
+  it.each([
     ["uv", "6.0.0rc1", "5.13.2"],
     ["winget", "Unknown", "1.0.0"],
     ["npm", "latest", "1.0.0"],
     ["apt", "14.1.0-1", "not a version"],
+    ["apt", "1.0.0", ""],
+    ["apt", "1.0.0", "1.0-"],
+    ["apt", "1.0.0", ":1.0"],
+    ["apt", "1.0.0", "1:"],
+    ["apt", "1.0.0", "1.0:1"],
+    ["apt", "1.0.0", "1:1.0-1:2"],
+    ["apt", "1.0.0", "1.0_1"],
+    ["apt", "1.0.0", "a1.0"],
     ["binary", "1.0.0", "0.9.0"],
     ["source", "abc123", "def456"],
   ])("cannot order %s versions %s against %s", (method, installed, pinned) => {

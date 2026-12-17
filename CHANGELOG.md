@@ -14,6 +14,13 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - In-place YAML config edits now preserve exact unowned 64-bit integer values instead of rounding them to JavaScript safe-integer precision.
 - In-place TOML inline-table edits now splice only owned keys so unowned float, datetime, and 64-bit integer siblings keep their original spelling and types.
 - JSONC comment stripping now preserves UTF-16 character offsets so comments containing emoji or other surrogate pairs before trailing commas parse cleanly.
+- `apt` tool recipes with `versionPolicy` set to `at-least` now compare versions using Debian `deb-version(7)` precedence so installed versions below the Debian minimum (such as `1.2` against `1.2.0`) are upgraded instead of kept.
+- `apt` tool detection now recognizes held and other cleanly installed `dpkg-query` statuses (such as `hi `) while ignoring packages flagged as needing reinstallation (`R`).
+- `winget` installed-version detection now handles CRLF-terminated rows in `winget list` output instead of discarding the version after a trailing carriage return.
+
+### Skills
+
+- `canonfig skills update --apply` now succeeds when an upstream skill replaces a regular file with a directory (or a directory with a regular file) instead of failing with `ENOTDIR` during staging.
 
 ### Browser interface
 

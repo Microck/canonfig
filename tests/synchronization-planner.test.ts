@@ -1841,6 +1841,42 @@ describe("stable planning and bounded resolution", () => {
       }));
       expect(plan.actions[0]?.detail).toMatchObject({ kind: "install-tool", version: "5.13.2", replaces: "6.0.0rc1" });
     });
+
+    it("upgrades an apt tool when installed version is below the Debian minimum", () => {
+      const aptTool = (version: string): DesiredResource => ({
+        kind: "tool",
+        toolId: "demo-apt",
+        recipes: [{ platform: "linux", method: "apt", package: "demo-apt", version, versionPolicy: "at-least" }],
+        loginRequired: false,
+      });
+      const upgrade = runPlan(plannerInput([resource("demo-apt", "tool", "ensure")], {
+        desired: [aptTool("1.2.0")],
+        observed: [{ state: "tool", installedVersion: "1.2" }],
+      }));
+      expect(upgrade.actions[0]?.detail).toMatchObject({
+        kind: "install-tool",
+        method: "apt",
+        package: "demo-apt",
+        version: "1.2.0",
+        replaces: "1.2",
+      });
+      const keptNewer = runPlan(plannerInput([resource("demo-apt", "tool", "ensure")], {
+        desired: [aptTool("1.2.0")],
+        observed: [{ state: "tool", installedVersion: "1.2.0-1" }],
+      }));
+      expect(keptNewer.actions[0]?.detail).toMatchObject({
+        kind: "no-op",
+        versionNotice: expect.stringContaining("newer than the pinned 1.2.0"),
+      });
+      const keptEquivalent = runPlan(plannerInput([resource("demo-apt", "tool", "ensure")], {
+        desired: [aptTool("1.2")],
+        observed: [{ state: "tool", installedVersion: "1.2-0" }],
+      }));
+      expect(keptEquivalent.actions[0]?.detail).toMatchObject({
+        kind: "no-op",
+        versionNotice: expect.stringContaining("equivalent to the pinned 1.2"),
+      });
+    });
   });
 
   it("routes remote npm-family artifacts without integrity to Human Action Required", () => {
