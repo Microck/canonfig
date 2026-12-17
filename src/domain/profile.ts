@@ -802,6 +802,8 @@ const invalidTargetReason = (target: string): string | undefined => {
 interface ResourceTargetClaim {
   readonly resource: ResourcePathResource;
   readonly path: string;
+  readonly filePath: string;
+  readonly fragment?: string | undefined;
   readonly namespace: "filesystem" | "schedule";
   readonly rawPath: string;
   readonly isRoot: boolean;
@@ -933,6 +935,7 @@ const canonicalResourcePathClaims = (
 export const validateResourcePathConflicts = (
   resources: ReadonlyArray<ResourcePathResource>,
   platform: Platform = "windows",
+  syntheticConfigFragments = false,
 ): ReadonlyArray<ProfileValidationError> => {
   const errors: Array<ProfileValidationError> = [];
   const orderedResources = [...resources].sort((left, right) =>
@@ -952,6 +955,24 @@ export const validateResourcePathConflicts = (
     errors.push(...result.errors);
     claimsByResource.set(resource.id, result.claims);
   }
+  const splitTarget = (resource: ResourcePathResource) => {
+    // Published folder JSON items use synthetic `canonfig.jsonc#<key>` targets.
+    // Split only those at the profile boundary so literal `#` in real config
+    // filenames (such as `~/.app/settings.json#backup`) stays a distinct path.
+    if (syntheticConfigFragments && resource.kind === "config") {
+      const hash = resource.target.indexOf("#");
+      if (hash > 0 && hash < resource.target.length - 1) {
+        const rawFile = resource.target.slice(0, hash);
+        if (normalizedTargetPath(rawFile, "windows") === "canonfig.jsonc") {
+          const filePath = normalizedTargetPath(rawFile, platform);
+          const fragment = resource.target.slice(hash + 1);
+          return { filePath, fragment, path: `${filePath}#${fragment}` };
+        }
+      }
+    }
+    const filePath = normalizedTargetPath(resource.target, platform);
+    return { filePath, fragment: undefined, path: filePath };
+  };
   const claims = orderedResources
     .flatMap((resource) => {
       if (
@@ -960,9 +981,12 @@ export const validateResourcePathConflicts = (
         && resource.kind !== "config"
         && resource.kind !== "skill"
       ) return [];
+      const target = splitTarget(resource);
       const root: ResourceTargetClaim = {
         resource,
-        path: normalizedTargetPath(resource.target, platform),
+        path: target.path,
+        filePath: target.filePath,
+        fragment: target.fragment,
         rawPath: resource.target,
         namespace: "filesystem",
         isRoot: true,
@@ -973,6 +997,7 @@ export const validateResourcePathConflicts = (
         ...(claimsByResource.get(resource.id) ?? []).map((claim) => ({
           resource,
           path: claim.path,
+          filePath: claim.path,
           rawPath: claim.rawPath,
           namespace: "filesystem" as const,
           isRoot: false,
@@ -985,17 +1010,21 @@ export const validateResourcePathConflicts = (
       || compareText(left.path, right.path)
       || compareText(left.rawPath, right.rawPath)
     );
-  const overlaps = (left: string, right: string): boolean =>
+  const pathsOverlap = (left: string, right: string): boolean =>
     left === right
     || left.startsWith(`${right}/`)
     || right.startsWith(`${left}/`);
+  const overlaps = (left: ResourceTargetClaim, right: ResourceTargetClaim): boolean =>
+    left.fragment !== undefined && right.fragment !== undefined && left.filePath === right.filePath
+      ? left.fragment === right.fragment
+      : pathsOverlap(left.filePath, right.filePath);
   for (let index = 0; index < claims.length; index += 1) {
     const claim = claims[index]!;
     for (let otherIndex = index + 1; otherIndex < claims.length; otherIndex += 1) {
       const other = claims[otherIndex]!;
       if (
         claim.namespace !== other.namespace
-        || !overlaps(claim.path, other.path)
+        || !overlaps(claim, other)
       ) {
         continue;
       }
@@ -1058,6 +1087,7 @@ const validateResourceTargetConflicts = (
   validateResourcePathConflicts(
     resources.map(pathClaimsResource),
     platform,
+    true,
   );
 
 const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/u;

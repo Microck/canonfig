@@ -4,7 +4,7 @@ import { isAbsolute, join } from "node:path";
 import { Effect, Schema } from "effect";
 import { TaggedError } from "../domain/tagged-error.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import { decodeFolderConfig } from "../projection/folder.ts";
+import { decodeFolderConfig, isCrossPlatformAbsolutePath } from "../projection/folder.ts";
 import { BackupIoError, readBackupMetadata } from "./backup-io.ts";
 import { BackupName, BackupPolicies, BackupPolicy, BackupRuns, LocalBackups, capturesCredentials, requiresEncryption, sessionStores, type BackupOutcome } from "./backup.types.ts";
 
@@ -76,8 +76,16 @@ export const readBackupPolicies = (folder: string) => Effect.gen(function*() {
   Object.setPrototypeOf(policies, null);
   return { local, declared, policies };
 });
+export interface ValidateBackupPolicyOptions {
+  /** Accept POSIX or Windows absolute local paths when validating for publication across platforms. */
+  readonly crossPlatform?: boolean | undefined;
+}
+
 /** Destination passwords are aliases, not credentials embedded in a published policy. */
-export const validateBackupPolicy = (policy: BackupPolicy): string | undefined => {
+export const validateBackupPolicy = (
+  policy: BackupPolicy,
+  options: ValidateBackupPolicyOptions = {},
+): string | undefined => {
   if (!policy.folder && policy.harnesses.mode === "none" && !policy.sharedSecrets && !policy.sourceIdentity) return "Select the Canonical Folder, Target Harness files, Source identity or shared secrets";
   if (policy.harnesses.mode !== "none" && policy.harnesses.targets.length === 0) return "Select at least one Target Harness";
   if (new Set(policy.harnesses.targets).size !== policy.harnesses.targets.length) return "A Target Harness may be selected only once";
@@ -91,7 +99,8 @@ export const validateBackupPolicy = (policy: BackupPolicy): string | undefined =
   }
   if (policy.sourceIdentity && !policy.folder) return "Source identity recovery also needs the Canonical Folder";
   if (requiresEncryption(policy) && policy.passwordReference === undefined) return "Source identity, shared secrets, selected categories and full harness histories require password encryption";
-  if (policy.destination.kind === "local" && !isAbsolute(policy.destination.path)) return "Local backup destination must be an absolute path";
+  const isAbsoluteDestination = options.crossPlatform ? isCrossPlatformAbsolutePath : isAbsolute;
+  if (policy.destination.kind === "local" && !isAbsoluteDestination(policy.destination.path)) return "Local backup destination must be an absolute path";
   return undefined;
 };
 

@@ -18,6 +18,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Renaming a hook in exact JSON mode in the Source Profile editor now updates `id` in `canonfig.jsonc` and keeps the Name field and JSON editor synchronized.
 - Renaming a skill to a name that starts with its previous name, such as `review` to `review-pr`, now writes `SKILL.md` under the new directory instead of duplicating the suffix.
 
+### Publication
+
+- Publishing with `canonfig source publish` no longer treats case-distinct JSON item names in `canonfig.jsonc`, such as `mcp.Docs` and `mcp.docs`, as overlapping filesystem paths.
+- Publishing with `canonfig source publish` now accepts Windows absolute local paths (drive-qualified and UNC) in `backupPolicies`, so a Linux or macOS Source can publish backup policies grouped for Windows Followers while local backup runs still require a path valid for the current operating system.
+- Publishing and loading `canonfig.jsonc` hooks now recognize both POSIX and Windows absolute executable paths, so a Linux or macOS Source can publish Windows hooks without failing script validation under `hooks/`.
+
 ## v9.2.0 - 2026-12-16
 
 ### Backups
