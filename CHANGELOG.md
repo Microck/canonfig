@@ -6,6 +6,9 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ### Synchronization
 
+- In-place YAML config edits now preserve exact unowned 64-bit integer values instead of rounding them to JavaScript safe-integer precision.
+- In-place TOML inline-table edits now splice only owned keys so unowned float, datetime, and 64-bit integer siblings keep their original spelling and types.
+- JSONC comment stripping now preserves UTF-16 character offsets so comments containing emoji or other surrogate pairs before trailing commas parse cleanly.
 - `apt` tool recipes with `versionPolicy` set to `at-least` now compare versions using Debian `deb-version(7)` precedence so installed versions below the Debian minimum (such as `1.2` against `1.2.0`) are upgraded instead of kept.
 - `apt` tool detection now recognizes held and other cleanly installed `dpkg-query` statuses (such as `hi `) while ignoring packages flagged as needing reinstallation (`R`).
 - `winget` installed-version detection now handles CRLF-terminated rows in `winget list` output instead of discarding the version after a trailing carriage return.
@@ -13,6 +16,14 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 ### Skills
 
 - `canonfig skills update --apply` now succeeds when an upstream skill replaces a regular file with a directory (or a directory with a regular file) instead of failing with `ENOTDIR` during staging.
+
+### Browser interface
+
+- Selecting, editing, or removing a Markdown file under `files/` or `hooks/` in the Source Profile editor now keeps its `.md` extension instead of colliding with an extensionless sibling file.
+- Switching an MCP server's transport or a resource's type in the Source Profile editor now drops hidden fields from the previous mode, such as `command` and `args` after switching from `stdio` to `sse`.
+- Editing or removing a native plugin under `plugins/` in the Source Profile editor now writes the whole plugin directory as one item so saves and removals succeed.
+- Renaming a hook in exact JSON mode in the Source Profile editor now updates `id` in `canonfig.jsonc` and keeps the Name field and JSON editor synchronized.
+- Renaming a skill to a name that starts with its previous name, such as `review` to `review-pr`, now writes `SKILL.md` under the new directory instead of duplicating the suffix.
 
 ## v9.2.0 - 2026-12-16
 

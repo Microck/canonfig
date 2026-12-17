@@ -141,4 +141,168 @@ describe("shared profile authoring", () => {
   it("edits only changed JSONC leaves", () => {
     assert.deepEqual(configEdits(["mcp", "server"], { command: "old", args: ["a"] }, { command: "new", args: ["a"] }), [{ path: ["mcp", "server", "command"], value: "new" }]);
   });
+  it("keeps full paths for files and hooks with a .md suffix so sibling files do not collide", () => {
+    const state: GuiProfileSnapshot = {
+      config: { hooks: [{ id: "README", event: "session_start", run: ["hooks/README.sh"] }] },
+      reservedPaths: [], caseSensitive: true, supportedSurfaces: {},
+      items: [
+        { path: "canonfig.jsonc", digest: "config-digest", files: [{ path: "canonfig.jsonc", base64: encodeText("{}"), executable: false }] },
+        { path: "files/guide/README", digest: "plain-digest", files: [{ path: "files/guide/README", base64: encodeText("Plain readme\n"), executable: false }] },
+        { path: "files/guide/README.md", digest: "md-digest", files: [{ path: "files/guide/README.md", base64: encodeText("# Markdown readme\n"), executable: false }] },
+        { path: "hooks/README.md", digest: "hook-md-digest", files: [{ path: "hooks/README.md", base64: encodeText("# Hook notes\n"), executable: false }] },
+      ],
+    };
+    const entries = authoredItems(state);
+    assert.deepEqual(entries.map(({ resource }) => resource.id), [
+      "files/guide/README", "files/guide/README.md", "hooks/README.md", "hooks/README",
+    ]);
+    const markdown = entries.find(({ resource }) => resource.id === "files/guide/README.md")!;
+    const write = itemWrite(state, markdown.resource, markdown.resource, {
+      files: [{ path: "files/guide/README.md", content: "# Updated\n", encoding: "text", executable: false }],
+    });
+    assert.deepEqual(write.changes, [{
+      path: "files/guide/README.md",
+      expectedDigest: "md-digest",
+      files: [{ path: "files/guide/README.md", base64: encodeText("# Updated\n"), executable: false }],
+    }]);
+    const removal = itemWrite(state, markdown.resource, markdown.resource, markdown.exact, true);
+    assert.deepEqual(removal.changes, [{ path: "files/guide/README.md", expectedDigest: "md-digest", files: [] }]);
+  });
+  it("removes hidden transport and resource kind fields when switching modes", () => {
+    const stdioState: GuiProfileSnapshot = {
+      config: { mcp: { docs: { transport: "stdio", command: "npx", args: ["-y", "docs"], harnesses: ["codex"] } } },
+      reservedPaths: [], caseSensitive: true, supportedSurfaces: {}, items: [],
+    };
+    const stdioEntry = authoredItems(stdioState)[0]!;
+    const toSse = { ...stdioEntry.resource, detail: { ...stdioEntry.resource.detail, Transport: "sse", URL: "https://docs.example.com/sse" } };
+    assert.deepEqual(itemWrite(stdioState, stdioEntry.resource, toSse).edits, [
+      { path: ["mcp", "docs", "transport"], value: "sse" },
+      { path: ["mcp", "docs", "command"] },
+      { path: ["mcp", "docs", "args"] },
+      { path: ["mcp", "docs", "url"], value: "https://docs.example.com/sse" },
+    ]);
+
+    const sseState: GuiProfileSnapshot = {
+      config: { mcp: { docs: { transport: "sse", url: "https://docs.example.com/sse" } } },
+      reservedPaths: [], caseSensitive: true, supportedSurfaces: {}, items: [],
+    };
+    const sseEntry = authoredItems(sseState)[0]!;
+    const toStdio = { ...sseEntry.resource, detail: { ...sseEntry.resource.detail, Transport: "stdio", Command: "node", Args: "server.js" } };
+    assert.deepEqual(itemWrite(sseState, sseEntry.resource, toStdio).edits, [
+      { path: ["mcp", "docs", "transport"], value: "stdio" },
+      { path: ["mcp", "docs", "url"] },
+      { path: ["mcp", "docs", "command"], value: "node" },
+      { path: ["mcp", "docs", "args"], value: ["server.js"] },
+    ]);
+
+    const resourceState: GuiProfileSnapshot = {
+      config: { resources: { prefs: { kind: "config", target: "~/.prefs.json", format: "json", keys: { enabled: true } } } },
+      reservedPaths: [], caseSensitive: true, supportedSurfaces: {}, items: [],
+    };
+    const resourceEntry = authoredItems(resourceState)[0]!;
+    const toFile = { ...resourceEntry.resource, detail: { ...resourceEntry.resource.detail, Type: "file", Source: "files/prefs.json", Policy: "replace" } };
+    assert.deepEqual(itemWrite(resourceState, resourceEntry.resource, toFile).edits, [
+      { path: ["resources", "prefs", "kind"], value: "file" },
+      { path: ["resources", "prefs", "format"] },
+      { path: ["resources", "prefs", "keys"] },
+      { path: ["resources", "prefs", "source"], value: "files/prefs.json" },
+      { path: ["resources", "prefs", "policy"], value: "replace" },
+    ]);
+  });
+  it("writes and removes a native plugin as one aggregate directory item", () => {
+    const pluginFiles = [
+      { path: "plugins/review/plugin.jsonc", base64: encodeText('{"version":1,"variants":[]}\n'), executable: false },
+      { path: "plugins/review/package/index.mjs", base64: encodeText("export default {};\n"), executable: false },
+    ];
+    const state: GuiProfileSnapshot = {
+      config: { groups: { work: ["plugins/review"] } },
+      reservedPaths: [], caseSensitive: true, supportedSurfaces: {},
+      items: [
+        { path: "canonfig.jsonc", digest: "config-digest", files: [{ path: "canonfig.jsonc", base64: encodeText("{}"), executable: false }] },
+        { path: "plugins/review", digest: "plugin-digest", files: pluginFiles },
+      ],
+    };
+    const entry = authoredItems(state)[0]!;
+    assert.equal(entry.resource.id, "plugins/review");
+    assert.ok(entry.exact);
+    const updatedFiles = [
+      entry.exact.files[0]!,
+      { ...entry.exact.files[1]!, content: "export default { ready: true };\n" },
+    ];
+    const edit = itemWrite(state, entry.resource, entry.resource, { files: updatedFiles });
+    assert.deepEqual(edit.changes, [{
+      path: "plugins/review",
+      expectedDigest: "plugin-digest",
+      files: [
+        pluginFiles[0]!,
+        { path: "plugins/review/package/index.mjs", base64: encodeText("export default { ready: true };\n"), executable: false },
+      ],
+    }]);
+    const removal = itemWrite(state, entry.resource, entry.resource, entry.exact, true);
+    assert.deepEqual(removal.changes, [{ path: "plugins/review", expectedDigest: "plugin-digest", files: [] }]);
+    assert.deepEqual(removal.edits, [{ path: ["groups", "work"], value: [] }]);
+  });
+  it("renames an exact-JSON hook from either the name field or the JSON value and updates groups", () => {
+    const hook = { id: "check", event: "after_tool", run: ["hooks/check.sh"], timeoutMs: 5000 };
+    const state: GuiProfileSnapshot = {
+      config: { hooks: [hook], groups: { work: ["hooks/check"] } },
+      reservedPaths: [], caseSensitive: true, supportedSurfaces: {}, items: [],
+    };
+    const entry = authoredItems(state)[0]!;
+    assert.ok(entry.exact?.json);
+    const renamedByName = itemWrite(state, entry.resource, { ...entry.resource, id: "hooks/lint" }, entry.exact);
+    assert.deepEqual(renamedByName.edits, [
+      { path: ["hooks", 0, "id"], value: "lint" },
+      { path: ["groups", "work"], value: ["hooks/lint"] },
+    ]);
+    const renamedByJson = itemWrite(state, entry.resource, entry.resource, {
+      files: [],
+      json: JSON.stringify({ ...hook, id: "lint" }, null, 2),
+    });
+    assert.deepEqual(renamedByJson.edits, [
+      { path: ["hooks", 0, "id"], value: "lint" },
+      { path: ["groups", "work"], value: ["hooks/lint"] },
+    ]);
+  });
+  it("renames single-file and multi-file skills to a prefix-sharing name without duplicating the suffix", () => {
+    const state = snapshot("skills/review", "---\nname: review\ndescription: Review code\n---\nRead the diff.\n", {
+      groups: { work: ["skills/review"] },
+    });
+    const entry = authoredItems(state)[0]!;
+    assert.equal(entry.exact, undefined);
+    const singleRename = itemWrite(state, entry.resource, { ...entry.resource, id: "skills/review-pr", path: "skills/review-pr/" });
+    assert.deepEqual(singleRename.changes.map(({ path, expectedDigest, files }) => [path, expectedDigest, files.map((file) => file.path)]), [
+      ["skills/review", "item-digest", []],
+      ["skills/review-pr", null, ["skills/review-pr/SKILL.md"]],
+    ]);
+    assert.equal(parseDocument(decodeText(singleRename.changes[1]!.files[0]!.base64).split("---\n")[1]).get("name"), "review-pr");
+    assert.deepEqual(singleRename.edits, [{ path: ["groups", "work"], value: ["skills/review-pr"] }]);
+
+    const tree: GuiProfileSnapshot = {
+      ...state,
+      items: [
+        state.items[0]!,
+        {
+          path: "skills/review",
+          digest: "tree-digest",
+          files: [
+            state.items[1]!.files[0]!,
+            { path: "skills/review/references/checklist.md", base64: encodeText("Check\n"), executable: false },
+          ],
+        },
+      ],
+    };
+    const treeEntry = authoredItems(tree)[0]!;
+    assert.ok(treeEntry.exact);
+    const multiRename = itemWrite(tree, treeEntry.resource, { ...treeEntry.resource, id: "skills/review-pr", path: "skills/review-pr/" }, {
+      files: [
+        ...treeEntry.exact.files,
+        { path: "skills/review-pr/already.md", content: "Keep\n", encoding: "text", executable: false },
+      ],
+    });
+    assert.deepEqual(multiRename.changes.map(({ path, files }) => [path, files.map((file) => file.path)]), [
+      ["skills/review", []],
+      ["skills/review-pr", ["skills/review-pr/SKILL.md", "skills/review-pr/references/checklist.md", "skills/review-pr/already.md"]],
+    ]);
+  });
 });

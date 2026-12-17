@@ -142,7 +142,9 @@ const scanJsonc = (text: string): ScannedJsonc => {
   if (position < text.length) fail("unexpected text after the JSON document");
   let stripped = text;
   for (const [start, end] of blanks) {
-    stripped = stripped.slice(0, start) + stripped.slice(start, end).replace(/[^\n]/gu, " ") + stripped.slice(end);
+    // Preserve UTF-16 code-unit length so surrogate pairs in comments do not shift later blank offsets.
+    const blanked = stripped.slice(start, end).split("\n").map((line) => " ".repeat(line.length)).join("\n");
+    stripped = stripped.slice(0, start) + blanked + stripped.slice(end);
   }
   return { root, stripped };
 };
