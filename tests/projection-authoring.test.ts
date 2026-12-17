@@ -1,12 +1,15 @@
-import { mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { maximumAuthoringBytes, readAuthoringItem, readAuthoringItems, writeAuthoringItems, editAuthoringConfig, localPreservation, type AuthoringTarget } from "../src/projection/authoring.ts";
-import { loadCanonicalFiles } from "../src/projection/folder.ts";
+import { decodeFolderConfig, loadCanonicalFiles } from "../src/projection/folder.ts";
 import { commandFailure, failureBody } from "../src/gui/routing.ts";
+import { GuiProfileSnapshot, type GuiProfileConfigWrite } from "../src/gui/contract/profile.ts";
+import { asJson } from "../src/profile/profile-codec.ts";
+import { authoredItems, itemWrite } from "../ui/src/workspace/profile-authoring.ts";
 
 const homes: string[] = [];
 afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }); });
@@ -280,5 +283,146 @@ describe("shared folder authoring", () => {
       expect((yield* readAuthoringItem(target, "AGENTS.md").pipe(Effect.flip))._tag).toBe("AuthoringInvalid");
     }).pipe(Effect.provide(layer)));
     expect(readFileSync(outside, "utf8")).toBe("untouched");
+  });
+
+  it("applies GUI profile-authoring payloads end-to-end against real folder authoring for all five regressions", async () => {
+    const configText = [
+      "{",
+      "  // Keep this comment across edits.",
+      '  "version": 1,',
+      '  "harnesses": ["codex"],',
+      '  "mcp": {',
+      '    "docs": { "transport": "stdio", "command": "npx", "args": ["-y", "docs"], "harnesses": ["codex"] }',
+      "  },",
+      '  "hooks": [',
+      '    { "id": "check", "event": "after_tool", "run": ["hooks/check.sh"], "timeoutMs": 5000 }',
+      "  ],",
+      '  "groups": {',
+      '    "work": ["hooks/check", "plugins/review", "skills/review"]',
+      "  },",
+      '  "resources": {',
+      '    "guide": { "kind": "directory", "target": "~/guide", "source": "files/guide" }',
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    const { target, layer } = fixture(configText);
+    mkdirSync(join(target.folder, "files/guide"), { recursive: true });
+    writeFileSync(join(target.folder, "files/guide/README"), "Plain readme\n");
+    writeFileSync(join(target.folder, "files/guide/README.md"), "# Markdown readme\n");
+    mkdirSync(join(target.folder, "hooks"), { recursive: true });
+    writeFileSync(join(target.folder, "hooks/check.sh"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    mkdirSync(join(target.folder, "plugins/review/package"), { recursive: true });
+    writeFileSync(join(target.folder, "plugins/review/plugin.jsonc"), JSON.stringify({
+      version: 1,
+      variants: [{ id: "opencode-linux", harness: "opencode", platforms: ["linux"], directory: "package", entry: "index.mjs" }],
+    }, null, 2));
+    writeFileSync(join(target.folder, "plugins/review/package/package.json"), JSON.stringify({ name: "review-plugin", version: "1.0.0" }));
+    writeFileSync(join(target.folder, "plugins/review/package/index.mjs"), "export default {};\n");
+    mkdirSync(join(target.folder, "skills/review"), { recursive: true });
+    writeFileSync(join(target.folder, "skills/review/SKILL.md"), "---\nname: review\ndescription: Review code\n---\nCheck diff.\n");
+
+    const readSnapshot = Effect.gen(function*() {
+      const items = yield* readAuthoringItems(target);
+      const configItem = items.find((item) => item.path === "canonfig.jsonc");
+      const config = configItem?.files[0] === undefined ? {} : decodeFolderConfig("canonfig.jsonc", new TextDecoder("utf-8", { fatal: true }).decode(configItem.files[0].content));
+      return Schema.decodeUnknownSync(GuiProfileSnapshot)(asJson({
+        config,
+        supportedSurfaces: {},
+        reservedPaths: [],
+        caseSensitive: true,
+        items: items.map((item) => ({
+          path: item.path,
+          digest: item.digest,
+          files: item.files.map((entry) => ({ path: entry.path, base64: Buffer.from(entry.content).toString("base64"), executable: entry.executable })),
+        })),
+      }));
+    });
+    const applyWrite = (payload: typeof GuiProfileConfigWrite.Type) =>
+      editAuthoringConfig(
+        target,
+        payload.expectedDigest,
+        payload.edits.map((edit) => ({ path: edit.path, value: edit.value })),
+        payload.changes.map((change) => ({
+          path: change.path,
+          expectedDigest: change.expectedDigest,
+          files: change.files.map((entry) => ({ path: entry.path, content: Buffer.from(entry.base64, "base64"), executable: entry.executable })),
+        })),
+      );
+
+    await Effect.runPromise(Effect.gen(function*() {
+      // 1. #606: edit and remove files/guide/README.md without touching files/guide/README.
+      let snapshot = yield* readSnapshot;
+      const readmeMd = authoredItems(snapshot).find(({ resource }) => resource.id === "files/guide/README.md")!;
+      expect(readmeMd).toBeDefined();
+      yield* applyWrite(itemWrite(snapshot, readmeMd.resource, readmeMd.resource, {
+        files: [{ path: "files/guide/README.md", content: "# Updated markdown\n", encoding: "text", executable: false }],
+      }));
+      expect(readFileSync(join(target.folder, "files/guide/README"), "utf8")).toBe("Plain readme\n");
+      expect(readFileSync(join(target.folder, "files/guide/README.md"), "utf8")).toBe("# Updated markdown\n");
+
+      snapshot = yield* readSnapshot;
+      const readmeMdAfterEdit = authoredItems(snapshot).find(({ resource }) => resource.id === "files/guide/README.md")!;
+      yield* applyWrite(itemWrite(snapshot, readmeMdAfterEdit.resource, readmeMdAfterEdit.resource, readmeMdAfterEdit.exact, true));
+      expect(existsSync(join(target.folder, "files/guide/README"))).toBe(true);
+      expect(existsSync(join(target.folder, "files/guide/README.md"))).toBe(false);
+
+      // 2. #609: switch MCP server from stdio to sse and back without retaining invalid fields.
+      snapshot = yield* readSnapshot;
+      const mcpStdio = authoredItems(snapshot).find(({ resource }) => resource.id === "mcp/docs")!;
+      yield* applyWrite(itemWrite(snapshot, mcpStdio.resource, {
+        ...mcpStdio.resource,
+        detail: { ...mcpStdio.resource.detail, Transport: "sse", URL: "https://docs.example.com/sse" },
+      }));
+      const sseConfig = decodeFolderConfig("canonfig.jsonc", readFileSync(join(target.folder, "canonfig.jsonc"), "utf8"));
+      expect(sseConfig.mcp?.["docs"]).toEqual({ transport: "sse", url: "https://docs.example.com/sse", harnesses: ["codex"] });
+      expect(readFileSync(join(target.folder, "canonfig.jsonc"), "utf8")).not.toContain('"command"');
+
+      snapshot = yield* readSnapshot;
+      const mcpSse = authoredItems(snapshot).find(({ resource }) => resource.id === "mcp/docs")!;
+      yield* applyWrite(itemWrite(snapshot, mcpSse.resource, {
+        ...mcpSse.resource,
+        detail: { ...mcpSse.resource.detail, Transport: "stdio", Command: "node", Args: "docs.js" },
+      }));
+      const stdioConfig = decodeFolderConfig("canonfig.jsonc", readFileSync(join(target.folder, "canonfig.jsonc"), "utf8"));
+      expect(stdioConfig.mcp?.["docs"]).toEqual({ transport: "stdio", command: "node", args: ["docs.js"], harnesses: ["codex"] });
+      expect(readFileSync(join(target.folder, "canonfig.jsonc"), "utf8")).not.toContain('"url"');
+
+      // 3. #610: edit and remove a Native Plugin as one aggregate tree item.
+      snapshot = yield* readSnapshot;
+      const plugin = authoredItems(snapshot).find(({ resource }) => resource.id === "plugins/review")!;
+      expect(plugin.exact).toBeDefined();
+      yield* applyWrite(itemWrite(snapshot, plugin.resource, plugin.resource, {
+        files: plugin.exact!.files.map((entry) => entry.path === "plugins/review/package/index.mjs" ? { ...entry, content: "export default { ready: true };\n" } : entry),
+      }));
+      expect(readFileSync(join(target.folder, "plugins/review/package/index.mjs"), "utf8")).toBe("export default { ready: true };\n");
+
+      snapshot = yield* readSnapshot;
+      const pluginAfterEdit = authoredItems(snapshot).find(({ resource }) => resource.id === "plugins/review")!;
+      yield* applyWrite(itemWrite(snapshot, pluginAfterEdit.resource, pluginAfterEdit.resource, pluginAfterEdit.exact, true));
+      expect(existsSync(join(target.folder, "plugins/review"))).toBe(false);
+
+      // 4. #611: rename an exact-JSON hook via Name and preserve all remaining fields and groups.
+      snapshot = yield* readSnapshot;
+      const hook = authoredItems(snapshot).find(({ resource }) => resource.id === "hooks/check")!;
+      expect(hook.exact?.json).toBeDefined();
+      yield* applyWrite(itemWrite(snapshot, hook.resource, { ...hook.resource, id: "hooks/lint" }, hook.exact));
+      const hookConfig = decodeFolderConfig("canonfig.jsonc", readFileSync(join(target.folder, "canonfig.jsonc"), "utf8"));
+      expect(hookConfig.hooks).toEqual([{ id: "lint", event: "after_tool", run: ["hooks/check.sh"], timeoutMs: 5000 }]);
+      expect(hookConfig.groups?.["work"]).toEqual(["hooks/lint", "skills/review"]);
+
+      // 5. #612: rename a single-file skill to a prefix-sharing name without duplicating the suffix.
+      snapshot = yield* readSnapshot;
+      const skill = authoredItems(snapshot).find(({ resource }) => resource.id === "skills/review")!;
+      expect(skill.exact).toBeUndefined();
+      yield* applyWrite(itemWrite(snapshot, skill.resource, { ...skill.resource, id: "skills/review-pr", path: "skills/review-pr/" }));
+      expect(existsSync(join(target.folder, "skills/review"))).toBe(false);
+      expect(existsSync(join(target.folder, "skills/review-pr/SKILL.md"))).toBe(true);
+      expect(existsSync(join(target.folder, "skills/review-pr-pr"))).toBe(false);
+      expect(readFileSync(join(target.folder, "skills/review-pr/SKILL.md"), "utf8")).toContain("name: review-pr");
+      const finalConfig = decodeFolderConfig("canonfig.jsonc", readFileSync(join(target.folder, "canonfig.jsonc"), "utf8"));
+      expect(finalConfig.groups?.["work"]).toEqual(["hooks/lint", "skills/review-pr"]);
+      expect(readFileSync(join(target.folder, "canonfig.jsonc"), "utf8")).toContain("// Keep this comment across edits.");
+    }).pipe(Effect.provide(layer)));
   });
 });

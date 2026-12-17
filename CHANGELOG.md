@@ -2,6 +2,16 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Browser interface
+
+- Selecting, editing, or removing a Markdown file under `files/` or `hooks/` in the Source Profile editor now keeps its `.md` extension instead of colliding with an extensionless sibling file.
+- Switching an MCP server's transport or a resource's type in the Source Profile editor now drops hidden fields from the previous mode, such as `command` and `args` after switching from `stdio` to `sse`.
+- Editing or removing a native plugin under `plugins/` in the Source Profile editor now writes the whole plugin directory as one item so saves and removals succeed.
+- Renaming a hook in exact JSON mode in the Source Profile editor now updates `id` in `canonfig.jsonc` and keeps the Name field and JSON editor synchronized.
+- Renaming a skill to a name that starts with its previous name, such as `review` to `review-pr`, now writes `SKILL.md` under the new directory instead of duplicating the suffix.
+
 ## v9.2.0 - 2026-12-16
 
 ### Backups

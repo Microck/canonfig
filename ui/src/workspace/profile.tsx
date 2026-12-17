@@ -640,6 +640,42 @@ function exactContentOf(content: AuthoringContent): ExactDraft | undefined {
     : content.kind === "ExactFiles" ? { files: content.files }
     : content.supporting ? { files: content.supporting } : undefined;
 }
+function parseExactJsonObject(json: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? Object.fromEntries(Object.entries(parsed))
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+function draftWithName(draft: EditorDraft, name: string): EditorDraft {
+  if (draft.resource.category === "hooks" && draft.content.kind === "ExactConfig") {
+    const parsed = parseExactJsonObject(draft.content.json);
+    if (parsed) {
+      return { ...draft, name, content: { ...draft.content, json: JSON.stringify({ ...parsed, id: name.trim() }, null, 2) } };
+    }
+  }
+  return { ...draft, name };
+}
+function draftWithExact(draft: EditorDraft, exact: ExactDraft): EditorDraft {
+  let name = draft.name;
+  if (draft.resource.category === "hooks" && exact.json !== undefined) {
+    const nextParsed = parseExactJsonObject(exact.json);
+    const prevParsed = draft.content.kind === "ExactConfig" ? parseExactJsonObject(draft.content.json) : undefined;
+    if (typeof nextParsed?.id === "string" && nextParsed.id !== prevParsed?.id) name = nextParsed.id;
+  }
+  return {
+    ...draft,
+    name,
+    content: exact.json !== undefined
+      ? { kind: "ExactConfig", json: exact.json, files: exact.files }
+      : draft.resource.category === "hooks"
+        ? { kind: "Structured", rows: [], supporting: exact.files }
+        : { kind: "ExactFiles", files: exact.files },
+  };
+}
 function cleanEditor(baseline: EditorBaseline, revision = 0): EditorState {
   return { kind: "Clean", baseline, observed: baseline, revision, draft: { resource: baseline.resource, name: nameOf(baseline.resource), content: authoringContent(baseline.resource, baseline.exact) } };
 }
@@ -728,8 +764,8 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
   const rows = editor.draft.content.kind === "Structured" ? editor.draft.content.rows : [];
   const authored = useMemo(() => snapshot ? authoredItems(snapshot).find((entry) => entry.resource.id === resource.id) : undefined, [snapshot, resource.id]);
   const setDraft = (update: Resource | ((current: Resource) => Resource)) => send({ kind: "Change", update: (draft) => ({ ...draft, resource: typeof update === "function" ? update(draft.resource) : update }) });
-  const setName = (name: string) => send({ kind: "Change", update: (draft) => ({ ...draft, name }) });
-  const setExact = (exact: ExactDraft) => send({ kind: "Change", update: (draft) => ({ ...draft, content: exact.json !== undefined ? { kind: "ExactConfig", json: exact.json, files: exact.files } : draft.resource.category === "hooks" ? { kind: "Structured", rows: [], supporting: exact.files } : { kind: "ExactFiles", files: exact.files } }) });
+  const setName = (name: string) => send({ kind: "Change", update: (draft) => draftWithName(draft, name) });
+  const setExact = (exact: ExactDraft) => send({ kind: "Change", update: (draft) => draftWithExact(draft, exact) });
   const editItemJson = () => setExact({ json: JSON.stringify(fieldValue(draft), null, 2), files: [] });
   const [confirmRemove, setConfirmRemove] = useState(false);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -988,7 +1024,7 @@ function ItemEditor({ resource, isNew, onClose, onSaved }: { resource: Resource;
           )
         )}
 
-        {exactContent && exact ? <ExactItemFields value={exact} onChange={setExact} path={category === "skills" ? `${id}/SKILL.md` : authored?.itemPath ?? `${id}.md`} /> : fields.map((f) => {
+        {exactContent && exact ? <ExactItemFields value={exact} onChange={setExact} path={category === "skills" ? `${id}/SKILL.md` : category === "plugins" ? `${id}/` : authored?.itemPath ?? `${id}.md`} /> : fields.map((f) => {
           const fid = `item-${f.label.replace(/\W/g, "")}`;
           const error = tried ? fieldError(f) : null;
           return (
