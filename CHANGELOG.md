@@ -4,6 +4,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Backups
+
+- Takeover snapshots now store copied files under `<owner>/files/` instead of `<owner>/` and verify copied file digests before writing during `canonfig restore`, so managing `~/keys.json` alongside config keys no longer collides with `keys.json` metadata.
+- Takeover snapshots and `canonfig restore` now preserve native TOML date/time values and 64-bit TOML and YAML integers instead of converting dates to strings or rounding large integers.
+- Filtered backups now validate an unselected `canonfig.jsonc` without deducting its bytes from the backup's `maximumBytes` budget.
+
 ### Synchronization
 
 - In-place YAML config edits now preserve exact unowned 64-bit integer values instead of rounding them to JavaScript safe-integer precision.

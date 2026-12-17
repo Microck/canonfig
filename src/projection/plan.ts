@@ -30,8 +30,13 @@ import {
 } from "../profile/profile-codec.ts";
 import { loadNamedSecret } from "../secrets/secret-bindings.ts";
 import type { HarnessTakeover } from "../state/state-repository.types.ts";
-import { getConfigPath, managedConfig, parseConfigDocument, renderConfigDocument } from "../synchronization/config-codec.ts";
-import type { ConfigJson } from "../synchronization/config-value.ts";
+import {
+  getNativeConfigPath,
+  managedNativeConfig,
+  parseNativeConfigDocument,
+  renderNativeConfigDocument,
+} from "../synchronization/config-codec.ts";
+import type { NativeConfigValue } from "../synchronization/config-value.ts";
 import {
   observeFollowerResource,
   removedResourceState,
@@ -560,11 +565,11 @@ const configResource = (
   target: string,
   policy: ApplyPolicy,
   format: ConfigFormat,
-  keys: ReadonlyArray<{ readonly path: string; readonly value: ConfigJson }>,
+  keys: ReadonlyArray<{ readonly path: string; readonly value: NativeConfigValue }>,
   releases?: ReadonlyArray<string>,
   holdsSecrets = false,
 ): BuiltResource => {
-  const content = renderConfigDocument({ format, keys });
+  const content = renderNativeConfigDocument({ format, keys });
   const digest = sha256BytesHex(content);
   return {
     resource: { id, kind: "config", policy, target, dependsOn: [], blobs: [] },
@@ -1092,7 +1097,7 @@ export const planRestore = (
     const readConfig = (target: string, format: ConfigFormat) =>
       machine.normalizePath({ path: target }).pipe(
         Effect.flatMap((path) => machine.readFile({ path, maximumBytes: 8 * 1024 * 1024 })),
-        Effect.flatMap((bytes) => Effect.try(() => parseConfigDocument(format, new TextDecoder().decode(bytes)))),
+        Effect.flatMap((bytes) => Effect.try(() => parseNativeConfigDocument(format, new TextDecoder().decode(bytes)))),
         Effect.mapError((error) => new ProjectionHumanActionError({ message: `${target}: cannot read the keys Canonfig keeps: ${String(error)}` })),
       );
     const surfaceOf = (entry: SnapshotEntry) => entry.kind === "config" ? entry.surface.split("#")[0]! : entry.surface;
@@ -1151,10 +1156,20 @@ export const planRestore = (
     const built: Array<BuiltResource> = [];
     const retired: Array<AppliedResourceRecord> = [];
     const restored: Array<ResourceIdType> = [];
-    const read = (copy: string) => Effect.tryPromise({
-      try: () => readFile(snapshotCopy(snapshot, copy)),
-      catch: (error) => new ProjectionHumanActionError({ message: `snapshot ${snapshot.id} is missing ${copy}: ${String(error)}` }),
-    });
+    const read = (copy: string, expectedSha256: ContentDigest) =>
+      Effect.tryPromise({
+        try: () => readFile(snapshotCopy(snapshot, copy)),
+        catch: (error) => new ProjectionHumanActionError({ message: `snapshot ${snapshot.id} is missing ${copy}: ${String(error)}` }),
+      }).pipe(
+        Effect.flatMap((content) => {
+          const digest = sha256BytesHex(content);
+          return digest === expectedSha256
+            ? Effect.succeed({ content, digest })
+            : Effect.fail(new ProjectionHumanActionError({
+              message: `snapshot ${snapshot.id} file ${copy} has digest ${digest}, expected ${expectedSha256}; refusing to restore corrupted snapshot content`,
+            }));
+        }),
+      );
     for (const [id, entries] of groups) {
       // Present for every harness group: the check above refused any without.
       // Folder groups have none and never read it: they are never config,
@@ -1163,14 +1178,31 @@ export const planRestore = (
       const first = entries[0]!;
       if (first.kind === "config") {
         const captured = new Set(entries.flatMap((entry) => entry.kind === "config" ? [entry.key] : []));
-        const keys = entries.flatMap((entry) => {
-          if (entry.kind !== "config" || entry.state === "absent") return [];
-          const saved = snapshot.keys.get(entry.harness)?.get(entry.target)?.get(entry.key);
+        const keys: Array<{ readonly path: string; readonly value: NativeConfigValue }> = [];
+        for (const entry of entries) {
+          if (entry.kind !== "config" || entry.state === "absent") continue;
+          const nativeSnippet = snapshot.nativeKeys.get(entry.harness)?.get(entry.target)?.get(entry.key);
+          let saved: NativeConfigValue | undefined;
+          if (nativeSnippet !== undefined) {
+            saved = yield* Effect.try({
+              try: () => getNativeConfigPath(parseNativeConfigDocument(entry.format, nativeSnippet), entry.key),
+              catch: (error) => new ProjectionHumanActionError({
+                message: `snapshot ${snapshot.id} has an invalid native value for ${entry.target}#${entry.key}: ${String(error)}`,
+              }),
+            });
+            if (saved === undefined) {
+              return yield* new ProjectionHumanActionError({
+                message: `snapshot ${snapshot.id} native snippet for ${entry.target}#${entry.key} does not hold that key`,
+              });
+            }
+          } else {
+            saved = snapshot.keys.get(entry.harness)?.get(entry.target)?.get(entry.key);
+          }
           const value = entry.key === "mcp_servers" && saved !== undefined
-            ? managedConfig(id, { mcp_servers: saved }, applied).mcp_servers
+            ? managedNativeConfig(id, { mcp_servers: saved }, applied).mcp_servers
             : saved;
-          return value === undefined ? [] : [{ path: entry.key, value }];
-        });
+          if (value !== undefined) keys.push({ path: entry.key, value });
+        }
         // The preflight above requires ConfigKeys ownership for every captured key.
         if (applied.ownership !== "ConfigKeys") {
           return yield* new ProjectionHumanActionError({ message: `${first.target}: its applied state does not own config keys` });
@@ -1183,17 +1215,12 @@ export const planRestore = (
         }
         // The drift check above proved the kept keys still hold what Canonfig
         // applied, so their current values are written back unchanged.
-        const current = managedConfig(id, yield* readConfig(first.target, first.format), applied);
-        const keptValues = yield* Effect.forEach(kept, (key) => {
-          const value = getConfigPath(current, key);
-          return value === undefined
-            ? Effect.succeed([])
-            : Schema.decodeUnknownEffect(ConfigValue)(value).pipe(
-              Effect.map((decoded) => [{ path: key, value: decoded }]),
-              Effect.mapError(() => new ProjectionHumanActionError({ message: `${first.target}: ${key} holds a value Canonfig cannot write back (null)` })),
-            );
+        const current = managedNativeConfig(id, yield* readConfig(first.target, first.format), applied);
+        const keptValues = kept.flatMap((key) => {
+          const value = getNativeConfigPath(current, key);
+          return value === undefined ? [] : [{ path: key, value }];
         });
-        built.push(configResource(id, first.target, "merge", first.format, [...keys, ...keptValues.flat()], [...captured]));
+        built.push(configResource(id, first.target, "merge", first.format, [...keys, ...keptValues], [...captured]));
         continue;
       }
       restored.push(id);
@@ -1224,8 +1251,7 @@ export const planRestore = (
           });
           continue;
         }
-        const content = yield* read(first.copy);
-        const digest = sha256BytesHex(content);
+        const { content, digest } = yield* read(first.copy, first.sha256);
         built.push({
           resource: { id, kind: "file", policy: "replace", target: first.target, dependsOn: [], blobs: [] },
           entry: {
@@ -1246,8 +1272,7 @@ export const planRestore = (
         } else if (child.object === "symlink") {
           files.push({ path: child.path, digest: sha256Hex(child.symlinkTo), executable: false, mode: 0, symlinkTo: child.symlinkTo });
         } else {
-          const content = yield* read(child.copy);
-          const digest = sha256BytesHex(content);
+          const { content, digest } = yield* read(child.copy, child.sha256);
           files.push({ path: child.path, digest, executable: (child.mode & 0o100) !== 0, mode: child.mode & 0o7777 });
           artifacts.push({ digest, content });
         }

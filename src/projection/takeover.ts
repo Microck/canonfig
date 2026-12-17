@@ -9,8 +9,17 @@ import { TaggedError } from "../domain/tagged-error.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { FileContent, MachinePath } from "../machine/machine-state.types.ts";
 import { sha256Hex } from "../profile/profile-codec.ts";
-import { getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
-import type { ConfigJson } from "../synchronization/config-value.ts";
+import {
+  getNativeConfigPath,
+  parseNativeConfigDocument,
+  renderNativeConfigDocument,
+} from "../synchronization/config-codec.ts";
+import {
+  type ConfigJson,
+  isNativeLossyForJson,
+  type NativeConfigValue,
+  nativeToConfigJson,
+} from "../synchronization/config-value.ts";
 import type { ConfigFormat } from "./harness.ts";
 
 /**
@@ -21,7 +30,8 @@ import type { ConfigFormat } from "./harness.ts";
  * the owner `canonicalFolderOwner` instead of a harness.
  *
  * Each snapshot has `manifest.json` and one directory per owner holding the
- * copied files at their path relative to the home directory, plus `keys.json`
+ * copied files under `files/` at their path relative to the home directory,
+ * plus `keys.json` (and `native-keys.json` for TOML dates and 64-bit integers)
  * with the prior values of the config keys taken over (never the whole file,
  * so credentials sharing that file never enter a backup). Directories are
  * created 0700 and files 0600 through the protected machine writer.
@@ -123,6 +133,11 @@ export type SnapshotManifest = typeof Manifest.Type;
  * writes it back as it was.
  */
 const KeyValues = Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Json));
+/**
+ * Single-key native format snippets for prior values whose native types or
+ * precision JSON cannot preserve (TOML dates/times and 64-bit integers).
+ */
+const NativeKeyValues = Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.String));
 
 export interface Snapshot {
   readonly id: string;
@@ -130,6 +145,8 @@ export interface Snapshot {
   readonly manifest: SnapshotManifest;
   /** `harness`, then target path, then key path, to the prior value. */
   readonly keys: ReadonlyMap<string, ReadonlyMap<string, ReadonlyMap<string, ConfigJson>>>;
+  /** `harness`, then target path, then key path, to the prior native-format snippet when JSON would lose type or precision. */
+  readonly nativeKeys: ReadonlyMap<string, ReadonlyMap<string, ReadonlyMap<string, string>>>;
 }
 
 const snapshotName = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z(?:-\d+)?$/u;
@@ -246,6 +263,7 @@ export const readSnapshot = (
     const directory = join(backups, id);
     const manifest = yield* readManifest(directory, id);
     const keys = new Map<string, Map<string, Map<string, ConfigJson>>>();
+    const nativeKeys = new Map<string, Map<string, Map<string, string>>>();
     // keys.json exists only for harnesses with at least one key that had a value.
     const withValues = manifest.entries.filter((entry) => entry.kind === "config" && entry.state === "present");
     for (const harness of new Set(withValues.map((entry) => entry.harness))) {
@@ -261,8 +279,36 @@ export const readSnapshot = (
         ),
       );
       keys.set(harness, new Map(Object.entries(decoded).map(([target, values]) => [target, new Map(Object.entries(values))])));
+      const nativeRaw = yield* Effect.tryPromise({
+        try: async (): Promise<string | undefined> => {
+          try {
+            return await readFile(join(directory, harness, "native-keys.json"), "utf8");
+          } catch (error) {
+            if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+            throw error;
+          }
+        },
+        catch: (error) => new SnapshotNotFoundError({ snapshot: id, message: `${harness}/native-keys.json is unreadable: ${String(error)}` }),
+      });
+      if (nativeRaw !== undefined) {
+        const decodedNative = yield* Effect.try({
+          try: () => JSON.parse(nativeRaw),
+          catch: (error) => new SnapshotNotFoundError({ snapshot: id, message: `${harness}/native-keys.json is unreadable: ${String(error)}` }),
+        }).pipe(
+          Effect.flatMap((value) => Schema.decodeUnknownEffect(NativeKeyValues)(value)),
+          Effect.mapError((error) =>
+            error instanceof SnapshotNotFoundError
+              ? error
+              : new SnapshotNotFoundError({ snapshot: id, message: `${harness}/native-keys.json is invalid: ${String(error)}` })
+          ),
+        );
+        nativeKeys.set(
+          harness,
+          new Map(Object.entries(decodedNative).map(([target, values]) => [target, new Map(Object.entries(values))])),
+        );
+      }
     }
-    return { id, directory, manifest, keys };
+    return { id, directory, manifest, keys, nativeKeys };
   });
 
 /**
@@ -293,7 +339,10 @@ export const dropSnapshotEntries = (
       return true;
     }
     const pathOf = (relative: string) => join(snapshot.directory, ...relative.split("/"));
-    const write = (relative: string, value: SnapshotManifest | Record<string, Record<string, ConfigJson>>) =>
+    const write = (
+      relative: string,
+      value: SnapshotManifest | Record<string, Record<string, ConfigJson>> | Record<string, Record<string, string>>,
+    ) =>
       machine.normalizePath({ path: pathOf(relative) }).pipe(
         Effect.flatMap((path) => machine.atomicWrite({ path, content: new TextEncoder().encode(`${JSON.stringify(value, undefined, 2)}\n`), mode: 0o600 })),
         Effect.mapError(snapshotError(pathOf(relative))),
@@ -309,15 +358,20 @@ export const dropSnapshotEntries = (
         yield* remove(harness);
         continue;
       }
-      // keys.json holds the kept keys that had a value, or goes away.
+      // keys.json and native-keys.json hold the kept keys that had a value, or go away.
       const values: Record<string, Record<string, ConfigJson>> = {};
+      const nativeValues: Record<string, Record<string, string>> = {};
       for (const entry of kept) {
         if (entry.harness !== harness || entry.kind !== "config" || entry.state !== "present") continue;
         const value = snapshot.keys.get(harness)?.get(entry.target)?.get(entry.key);
         if (value !== undefined) values[entry.target] = { ...values[entry.target], [entry.key]: value };
+        const nativeValue = snapshot.nativeKeys.get(harness)?.get(entry.target)?.get(entry.key);
+        if (nativeValue !== undefined) nativeValues[entry.target] = { ...nativeValues[entry.target], [entry.key]: nativeValue };
       }
       if (Object.keys(values).length === 0) yield* remove(`${harness}/keys.json`);
       else yield* write(`${harness}/keys.json`, values);
+      if (Object.keys(nativeValues).length === 0) yield* remove(`${harness}/native-keys.json`);
+      else yield* write(`${harness}/native-keys.json`, nativeValues);
       for (const entry of dropped) {
         if (entry.harness !== harness || entry.state !== "present") continue;
         if (entry.kind === "file" && entry.object === "regular") yield* remove(entry.copy);
@@ -359,9 +413,13 @@ export const writeTakeoverSnapshot = (
     const at = (path: string) => machine.normalizePath({ path }).pipe(Effect.mapError(snapshotError(path)));
     const ensure = (path: string) =>
       at(path).pipe(Effect.flatMap((normalized) => machine.ensureDirectory({ path: normalized, mode: 0o700 })), Effect.mapError(snapshotError(path)));
-    /** The copy location of a target, relative to the snapshot, with forward slashes. */
+    /**
+     * The copy location of a target, relative to the snapshot, with forward slashes.
+     * Kept under `files/` so user files such as `~/keys.json` never collide with
+     * owner metadata files (`<owner>/keys.json`, `<owner>/native-keys.json`).
+     */
     const copyPath = (harness: string, target: string) =>
-      [harness, ...paths.relative(home, target).split(paths.sep)].join("/");
+      [harness, "files", ...paths.relative(home, target).split(paths.sep)].join("/");
     const write = (copy: string, content: FileContent) =>
       Effect.gen(function*() {
         const absolute = paths.join(directory, ...copy.split("/"));
@@ -399,6 +457,7 @@ export const writeTakeoverSnapshot = (
       yield* ensure(directory);
       const entries: Array<SnapshotEntry> = [];
       const keys = new Map<string, Record<string, Record<string, ConfigJson>>>();
+      const nativeKeys = new Map<string, Record<string, Record<string, string>>>();
       for (const unit of units) {
         const base = { harness: unit.harness, surface: unit.surface, root: unit.root, target: unit.target };
         const path = yield* at(unit.target);
@@ -406,22 +465,30 @@ export const writeTakeoverSnapshot = (
         if (unit.kind === "config") {
           const format = unit.format!;
           const key = unit.key!;
-          let value: ConfigJson | undefined;
+          let nativeValue: NativeConfigValue | undefined;
           if (object === "regular") {
             const bytes = yield* machine.readFile({ path, maximumBytes: 8 * 1024 * 1024 }).pipe(Effect.mapError(snapshotError(unit.target)));
             const document = yield* Effect.try({
-              try: () => parseConfigDocument(format, new TextDecoder().decode(bytes)),
+              try: () => parseNativeConfigDocument(format, new TextDecoder().decode(bytes)),
               catch: (error) => fail(unit.target, `cannot read the owned keys: ${String(error)}`),
             });
-            value = getConfigPath(document, key);
+            nativeValue = getNativeConfigPath(document, key);
           } else if (object !== "absent") {
             return yield* fail(unit.target, `is a ${object}, not a regular file`);
           }
-          entries.push({ ...base, kind: "config", state: value === undefined ? "absent" : "present", format, key });
-          if (value !== undefined) {
+          entries.push({ ...base, kind: "config", state: nativeValue === undefined ? "absent" : "present", format, key });
+          if (nativeValue !== undefined) {
             const byTarget = keys.get(unit.harness) ?? {};
-            byTarget[unit.target] = { ...byTarget[unit.target], [key]: value };
+            byTarget[unit.target] = { ...byTarget[unit.target], [key]: nativeToConfigJson(nativeValue) };
             keys.set(unit.harness, byTarget);
+            if (format !== "json" && isNativeLossyForJson(nativeValue)) {
+              const snippet = new TextDecoder().decode(
+                renderNativeConfigDocument({ format, keys: [{ path: key, value: nativeValue }] }),
+              );
+              const nativeByTarget = nativeKeys.get(unit.harness) ?? {};
+              nativeByTarget[unit.target] = { ...nativeByTarget[unit.target], [key]: snippet };
+              nativeKeys.set(unit.harness, nativeByTarget);
+            }
           }
           continue;
         }
@@ -466,6 +533,9 @@ export const writeTakeoverSnapshot = (
       }
       for (const [harness, values] of keys) {
         yield* write(`${harness}/keys.json`, new TextEncoder().encode(`${JSON.stringify(values, undefined, 2)}\n`));
+      }
+      for (const [harness, values] of nativeKeys) {
+        yield* write(`${harness}/native-keys.json`, new TextEncoder().encode(`${JSON.stringify(values, undefined, 2)}\n`));
       }
       const manifest: SnapshotManifest = { version: 1, snapshot: id, run, createdAt: createdAt.toISOString(), entries };
       yield* write("manifest.json", new TextEncoder().encode(`${JSON.stringify(manifest, undefined, 2)}\n`));

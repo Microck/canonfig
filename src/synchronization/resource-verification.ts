@@ -13,12 +13,12 @@ import { directoryVerificationDigest, sha256Hex } from "../profile/profile-codec
 import { binaryDestination } from "./binary-artifact.ts";
 import {
   configFailureDetail,
-  getConfigPath,
-  managedConfig,
-  parseConfigDocument,
+  getNativeConfigPath,
+  managedNativeConfig,
+  parseNativeConfigDocument,
   secretConfigMode,
 } from "./config-codec.ts";
-import { configValuesEqual } from "./config-value.ts";
+import { nativeValuesEqual } from "./config-value.ts";
 import { toolInstallMethods } from "./tool-installer.ts";
 import { selectToolRecipe } from "./resource-plans.ts";
 import {
@@ -589,7 +589,7 @@ const verifyConfig = (
     }
     const desired = yield* Effect.try({
       try: () =>
-        parseConfigDocument(
+        parseNativeConfigDocument(
           context.desired.kind === "config" ? context.desired.format : "json",
           decoder.decode(desiredBytes),
         ),
@@ -605,7 +605,7 @@ const verifyConfig = (
     });
     const observed = yield* Effect.try({
       try: () =>
-        parseConfigDocument(
+        parseNativeConfigDocument(
           context.desired.kind === "config" ? context.desired.format : "json",
           decoder.decode(observedBytes),
         ),
@@ -618,11 +618,11 @@ const verifyConfig = (
     });
     // Key order is not compared: digests use a canonical sorted form and the
     // follower file keeps the order its author wrote.
-    const managed = getConfigPath(desired, "mcp_servers.node_repl") === undefined
-      ? managedConfig(context.resource.id, observed, context.applied)
+    const managed = getNativeConfigPath(desired, "mcp_servers.node_repl") === undefined
+      ? managedNativeConfig(context.resource.id, observed, context.applied)
       : observed;
     const passed = keys.every((key) =>
-      configValuesEqual(getConfigPath(managed, key), getConfigPath(desired, key))
+      nativeValuesEqual(getNativeConfigPath(managed, key), getNativeConfigPath(desired, key))
     );
     if (!holdsSecrets) return { passed, method: "config-keys" };
     const permissions = yield* machine.permissions(path);

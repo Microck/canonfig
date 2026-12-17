@@ -321,7 +321,7 @@ describe("canonfig export and import", () => {
     // under the home-relative path of the folder.
     const backup = replaced.envelope.data.backup;
     expect(backup).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
-    const copies = join(folder, ".backups", backup, "canonfig", ".canonfig");
+    const copies = join(folder, ".backups", backup, "canonfig", "files", ".canonfig");
     expect(filesBelow(copies)).toEqual([...before.keys()]);
     for (const [path, bytes] of before) expect(readFileSync(join(copies, ...path.split("/"))).equals(bytes), path).toBe(true);
 
@@ -332,7 +332,7 @@ describe("canonfig export and import", () => {
     expect(restored.envelope.data).toMatchObject({ restored: backup, excludedHarnesses: [], outcome: { outcome: "Converged" } });
     expect(authoredFiles(folder)).toEqual([...before.keys()]);
     for (const [path, bytes] of before) expect(readFileSync(join(folder, ...path.split("/"))).equals(bytes), path).toBe(true);
-    const undo = join(folder, ".backups", restored.envelope.data.backup, "canonfig", ".canonfig");
+    const undo = join(folder, ".backups", restored.envelope.data.backup, "canonfig", "files", ".canonfig");
     expect(readFileSync(join(undo, "AGENTS.md"), "utf8")).toBe("# Global instructions\n");
   }, 180_000);
 

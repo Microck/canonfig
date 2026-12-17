@@ -20,7 +20,7 @@ import { containsLiteralCredential } from "../secrets/credential-policy.ts";
 import { packageVersion } from "../runtime/build-identity.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
 import type { ArchiveEvent } from "../state/state-repository.types.ts";
-import { configKeysDigest, getConfigPath, managedConfig, parseConfigDocument, renderConfigDocument } from "../synchronization/config-codec.ts";
+import { getNativeConfigPath, managedNativeConfig, nativeConfigKeysDigest, parseNativeConfigDocument, renderNativeConfigDocument } from "../synchronization/config-codec.ts";
 import { relativePathAncestors } from "../synchronization/resource-plans.ts";
 import {
   AUTHORING_ENTRIES,
@@ -543,12 +543,16 @@ const collectFolder = (folder: string, budget: ContentBudget, skip: (path: strin
           .map((file) => ({ path: `${entry}/${file.path}`, executable: file.executable }));
       for (const file of listed) {
         // canonfig.jsonc is always read: the credential check below validates the folder through it.
-        if (file.path !== "canonfig.jsonc" && skip(`${FOLDER_PREFIX}${file.path}`)) continue;
+        const omitted = skip(`${FOLDER_PREFIX}${file.path}`);
+        if (file.path !== "canonfig.jsonc" && omitted) continue;
         const absolute = join(realFolder, ...file.path.split("/"));
         if (credentialFileName(basename(absolute))) {
           return yield* new ArchiveRequestError({ path: absolute, message: "is a credential file; an export never holds one. Move it out of the Canonical Folder, then export again" });
         }
-        const content = yield* readBudgeted(realFolder, absolute, budget, MAXIMUM_FOLDER_FILE_BYTES);
+        // An excluded canonfig.jsonc is validated and inspected for hook scripts
+        // without charging the backup content budget or staging it.
+        const readBudget: ContentBudget = omitted ? { remaining: MAXIMUM_FOLDER_FILE_BYTES + 1 } : budget;
+        const content = yield* readBudgeted(realFolder, absolute, readBudget, MAXIMUM_FOLDER_FILE_BYTES);
         if (content === undefined) {
           if (entry === "canonfig.jsonc") return yield* new ArchiveRequestError({ path: absolute, message: "does not exist, so there is no Canonical Folder to export; create it with 'canonfig setup plan --role source'" });
           if (FOLDER_FILES.has(entry)) continue;
@@ -560,6 +564,7 @@ const collectFolder = (folder: string, budget: ContentBudget, skip: (path: strin
           const config = yield* checkedConfiguration(absolute, text, file.path === "canonfig.jsonc");
           if (config) enabledScripts = enabledHookScripts(config, absolute);
         }
+        if (omitted) continue;
         const item = { path: FOLDER_PREFIX + file.path, content,
           mode: intendedExecutable(file.path, file.executable, enabledScripts) ? 0o755 : 0o644 };
         if (stage) yield* archiveWork(absolute, () => stage(item));
@@ -713,18 +718,18 @@ const surfaceFiles = (record: AppliedResourceRecord, target: MachinePath, home: 
         if (bytes === undefined) return leftOut("is missing");
         let document;
         try {
-          document = managedConfig(record.resource, parseConfigDocument(format, new TextDecoder().decode(bytes)), record);
+          document = managedNativeConfig(record.resource, parseNativeConfigDocument(format, new TextDecoder().decode(bytes)), record);
         } catch {
           return leftOut(`cannot be parsed as ${format}`);
         }
-        if (configKeysDigest(format, document, keys) !== record.digest) return leftOut(changedSinceApply);
+        if (nativeConfigKeysDigest(format, document, keys) !== record.digest) return leftOut(changedSinceApply);
         const present = keys.flatMap((key) => {
-          const value = getConfigPath(document, key);
+          const value = getNativeConfigPath(document, key);
           return value === undefined ? [] : [{ path: key, value }];
         });
         // Only the owned keys leave the machine: every other key of a shared
         // file (logins, trust, history) is the harness's own state.
-        const content = renderConfigDocument({ format, keys: present });
+        const content = renderNativeConfigDocument({ format, keys: present });
         budget.remaining = before - content.length;
         return { files: [{ content, mode: 0o600, keys: present.map((entry) => entry.path) }] } satisfies SurfaceCapture;
       }
