@@ -1242,7 +1242,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(read(instructions)).toContain("Prefer small diffs.");
     expect(takeoverHarnesses()).toContain("claude-code");
     const [snapshot] = readdirSync(backups);
-    expect(read(join(backups, snapshot!, "claude-code", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
+    expect(read(join(backups, snapshot!, "claude-code", "files", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
   });
 
@@ -1312,8 +1312,8 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     const retrySnapshot = join(backups, allSnapshots[1]!);
     // claude-code started mutating in run 1 so its original pre-Canonfig copy stays in run 1's snapshot;
     // qwen never started so its takeover snapshot is captured cleanly on retry.
-    expect(read(join(firstSnapshot, "claude-code", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
-    expect(read(join(retrySnapshot, "qwen", ".qwen", "QWEN.md"))).toBe("old qwen\n");
+    expect(read(join(firstSnapshot, "claude-code", "files", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
+    expect(read(join(retrySnapshot, "qwen", "files", ".qwen", "QWEN.md"))).toBe("old qwen\n");
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
   });
 
