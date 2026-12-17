@@ -538,6 +538,31 @@ describe("local projection", () => {
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
   });
 
+  it.each([
+    { harness: "claude-code", root: ".claude" },
+    { harness: "oh-my-pi", root: ".omp/agent" },
+  ] as const)("imports both a command and matching command-<id> skill when only $harness is selected", async ({ harness, root }) => {
+    const value = fixture([harness]);
+    write(join(value.home, root, "commands", "review.md"), "---\ndescription: Review changes\n---\nReview the change.\n");
+    write(join(value.home, root, "skills", "command-review", "SKILL.md"), "---\nname: command-review\ndescription: Review style\n---\nFollow the checklist.\n");
+    const environment = environmentOf(value);
+
+    await Effect.runPromise(Effect.gen(function*() {
+      const plan = yield* planSourceFolder({
+        folder: value.folder, environment, harnesses: [harness], imports: { kind: "all" },
+      });
+      expect(plan.imports.collisions).toEqual([]);
+      for (const item of plan.items) {
+        if (item.kind === "folder-scaffold") yield* executeFolderScaffold(item);
+        if (item.kind === "harness-import") yield* executeHarnessImport(item, environment);
+      }
+    }).pipe(Effect.provide(layer(value))));
+
+    expect(existsSync(join(value.folder, "commands", "review.md"))).toBe(true);
+    expect(existsSync(join(value.folder, "skills", "command-review", "SKILL.md"))).toBe(true);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+  });
+
   it("reports a local command override conflict and skips its previously projected skill", async () => {
     const value = fixture(["codex"], {
       surfaces: { codex: ["instructions", "commands"] },

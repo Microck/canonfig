@@ -12,7 +12,7 @@ import {
   hookCommand,
 } from "../src/projection/adapters/index.ts";
 import { commandSkill } from "../src/projection/adapters/shared-documents.ts";
-import { parseMarkdownDocument } from "../src/projection/frontmatter.ts";
+import { markdownWithFrontmatter, parseMarkdownDocument } from "../src/projection/frontmatter.ts";
 import type {
   HarnessProjection,
   ProjectionRuntime,
@@ -118,6 +118,127 @@ function fileText(projection: HarnessProjection, surface: string): string {
 }
 
 const codes = (projection: HarnessProjection) => projection.diagnostics.map((diagnostic) => diagnostic.code);
+
+describe("markdown body indentation", () => {
+  it("preserves line-1 indentation while stripping leading and trailing blank lines", () => {
+    const indented = "---\ndescription: List build steps\n---\n    make lint\n    make test\n";
+    const parsed = parseMarkdownDocument(indented);
+    expect(parsed).toEqual({
+      data: { description: "List build steps" },
+      content: "    make lint\n    make test",
+    });
+    expect(markdownWithFrontmatter(parsed.data, parsed.content)).toBe(indented);
+
+    expect(parseMarkdownDocument("---\ndescription: Blank wrap\n---\n\n  \n\tmake lint\n\tmake test\n  \n\n").content)
+      .toBe("\tmake lint\n\tmake test");
+    expect(parseMarkdownDocument("    plain code\n    line two\n").content).toBe("    plain code\n    line two");
+    expect(parseMarkdownDocument("---\ndescription: Empty\n---\n   \n\t\n").content).toBe("");
+    expect(markdownWithFrontmatter({ description: "Empty" }, "   \n\t\n")).toBe("---\ndescription: Empty\n---\n\n");
+  });
+
+  it("preserves indented first lines across command, rule, agent, and instruction adapters", () => {
+    const body = "    make lint\n    make test";
+    const input = model({
+      instructions: body,
+      commands: [{ id: "check", description: "List build steps", content: body }],
+      rules: [{ id: "code-block", paths: [], activation: "always", content: body, source: `${FOLDER}/rules/code-block.md` }],
+      agents: [{ id: "runner", description: "Runs checks", model: "inherit", tools: ["read"], writable: false, content: body }],
+    });
+
+    const directoryFile = (projection: HarnessProjection, surface: string, filePath: string): string => {
+      const directory = content(projection, surface);
+      if (directory.kind !== "directory") throw new Error(`${surface} is not a directory`);
+      const file = directory.files.find((entry) => entry.path === filePath);
+      expect(file, filePath).toBeDefined();
+      return String(file!.content);
+    };
+
+    const claude = project("claude-code", input);
+    expect(directoryFile(claude, "commands", "check.md")).toBe("---\ndescription: List build steps\n---\n    make lint\n    make test\n");
+    expect(directoryFile(claude, "rules", "code-block.md")).toBe("    make lint\n    make test\n");
+    expect(fileText(claude, "instructions")).toBe("    make lint\n    make test\n");
+
+    const pi = project("pi", input);
+    expect(directoryFile(pi, "prompts", "check.md")).toBe("---\ndescription: List build steps\n---\n    make lint\n    make test\n");
+
+    const zcode = project("zcode", input);
+    expect(directoryFile(zcode, "commands", "check.md")).toBe("---\ndescription: List build steps\n---\n    make lint\n    make test\n");
+
+    const codex = project("codex", input);
+    expect(directoryFile(codex, "agents", "runner.toml")).toContain('developer_instructions = "    make lint\\n    make test"');
+
+    const amp = project("amp", input);
+    expect(fileText(amp, "plugin")).toContain(JSON.stringify(body));
+  });
+});
+
+describe("rule activation on Claude Code and Copilot CLI", () => {
+  it("honors explicit always even with paths and warns while skipping manual, model, and empty-path rules", () => {
+    const input = model({
+      rules: [
+        { id: "formatting", paths: ["src/**/*.ts"], activation: "always", content: "Use concise examples.", source: `${FOLDER}/rules/formatting.md` },
+        { id: "scoped", paths: ["src/**/*.ts"], activation: "path", content: "Check types.", source: `${FOLDER}/rules/scoped.md` },
+        { id: "release", description: "Release checklist", paths: [], activation: "manual", content: "Update release notes.", source: `${FOLDER}/rules/release.md` },
+        { id: "sql", description: "SQL style", paths: [], activation: "model", content: "Use parameters.", source: `${FOLDER}/rules/sql.md` },
+        { id: "empty-path", paths: [], activation: "path", content: "Needs globs.", source: `${FOLDER}/rules/empty-path.md` },
+      ],
+    });
+
+    const claude = project("claude-code", input);
+    const claudeRules = content(claude, "rules");
+    expect(claudeRules.kind).toBe("directory");
+    if (claudeRules.kind === "directory") {
+      expect(claudeRules.files).toEqual([
+        { path: "formatting.md", content: "Use concise examples.\n" },
+        { path: "scoped.md", content: "---\npaths:\n  - src/**/*.ts\n---\nCheck types.\n" },
+      ]);
+    }
+    expect(claude.diagnostics).toEqual([
+      {
+        level: "warning", code: "RULE_ACTIVATION_UNSUPPORTED", harness: "claude-code",
+        message: "Claude Code supports only always and path rule activation, so manual rule release was not projected.",
+      },
+      {
+        level: "warning", code: "RULE_ACTIVATION_UNSUPPORTED", harness: "claude-code",
+        message: "Claude Code supports only always and path rule activation, so model rule sql was not projected.",
+      },
+      {
+        level: "warning", code: "RULE_ACTIVATION_UNSUPPORTED", harness: "claude-code",
+        message: "Claude Code requires at least one path pattern for path-scoped rules, so rule empty-path was not projected.",
+      },
+    ]);
+
+    const copilot = project("copilot-cli", input);
+    const copilotRules = content(copilot, "rules");
+    expect(copilotRules.kind).toBe("directory");
+    if (copilotRules.kind === "directory") {
+      expect(copilotRules.files).toEqual([
+        { path: "formatting.instructions.md", content: '---\ndescription: "Canonfig rule: formatting"\napplyTo: "**"\n---\nUse concise examples.\n' },
+        { path: "scoped.instructions.md", content: '---\ndescription: "Canonfig rule: scoped"\napplyTo: src/**/*.ts\n---\nCheck types.\n' },
+      ]);
+    }
+    expect(copilot.diagnostics).toEqual([
+      {
+        level: "warning", code: "RULE_ACTIVATION_UNSUPPORTED", harness: "copilot-cli",
+        message: "GitHub Copilot CLI supports only always and path rule activation, so manual rule release was not projected.",
+      },
+      {
+        level: "warning", code: "RULE_ACTIVATION_UNSUPPORTED", harness: "copilot-cli",
+        message: "GitHub Copilot CLI supports only always and path rule activation, so model rule sql was not projected.",
+      },
+      {
+        level: "warning", code: "RULE_ACTIVATION_UNSUPPORTED", harness: "copilot-cli",
+        message: "GitHub Copilot CLI requires at least one path pattern for path-scoped rules, so rule empty-path was not projected.",
+      },
+    ]);
+
+    const onlyManual = model({
+      rules: [{ id: "release", paths: [], activation: "manual", content: "Update release notes.", source: `${FOLDER}/rules/release.md` }],
+    });
+    expect(project("claude-code", onlyManual).contents.filter((entry) => entry.surface === "rules")).toEqual([]);
+    expect(project("copilot-cli", onlyManual).contents.filter((entry) => entry.surface === "rules")).toEqual([]);
+  });
+});
 
 it("renders valid skill names and descriptions for long command IDs", () => {
   const sharedPrefix = "Release__".repeat(8);

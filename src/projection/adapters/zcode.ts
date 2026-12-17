@@ -2,6 +2,7 @@ import { Predicate } from "effect";
 
 import type { ConfigValue } from "../../domain/resource.ts";
 import { scheduleCommand } from "../../schedule/schedule-command.ts";
+import { trimMarkdownBody } from "../frontmatter.ts";
 import type { Diagnostic, HarnessAdapter, SurfaceContent } from "../harness.ts";
 import { mcpRunLauncher, usesEnvReference } from "../mcp-launcher.ts";
 import type { AgentDocument, CommandDocument, McpServer } from "../model.ts";
@@ -55,7 +56,7 @@ function zcodeFrontmatter(
       lines.push(`${key}:`, ...value.map((item) => `  - ${zcodeSingleLineScalar(item)}`));
     }
   }
-  return `---\n${lines.join("\n")}\n---\n${content.trim()}\n`;
+  return `---\n${lines.join("\n")}\n---\n${trimMarkdownBody(content)}\n`;
 }
 
 function isMcpRunLauncher(server: McpServer, name: string): boolean {

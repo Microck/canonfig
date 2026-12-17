@@ -20,7 +20,7 @@ import type { FolderSkillNames } from "./folder.ts";
 import { type MarkdownDocument, markdownWithFrontmatter, parseMarkdownDocument } from "./frontmatter.ts";
 import { maxImportContentBytes, SkillReader, type ImportReadLimit } from "./import-skills.ts";
 import type { HarnessLayout, OwnedSurface, RootContext, SkillReadSource } from "./harness.ts";
-import { TARGET_IDS, type TargetId } from "./model.ts";
+import { TARGET_IDS, type SurfaceCategory, type TargetId } from "./model.ts";
 
 /**
  * Source setup's one-time import: reads what the selected harnesses already
@@ -137,6 +137,12 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const WHOLE_REFERENCE = /^(?:\$\{(?:env:)?([A-Za-z_]\w*)\}|\{env:([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*))$/u;
 const CREDENTIAL_HEADER = /^(?:authorization|cookie|proxy-authorization)$|token|key|secret/iu;
 const ACTIVATIONS: ReadonlyArray<string> = ["always", "path", "manual", "model"];
+const TRIGGER_ACTIVATIONS: ReadonlyMap<string, string> = new Map([
+  ["always_on", "always"],
+  ["glob", "path"],
+  ["manual", "manual"],
+  ["model_decision", "model"],
+]);
 /** Folder-side digest for an item that exists but cannot be read: it never equals a candidate. */
 const UNREADABLE = "unreadable";
 
@@ -320,17 +326,24 @@ const convertRule = (document: MarkdownDocument): Converted => {
   let description: string | undefined;
   const paths = new Set<string>();
   let activation: string | undefined;
+  let triggerActivation: string | undefined;
   for (const [key, value] of Object.entries(document.data)) {
     const patterns = key === "paths" || key === "globs" || key === "applyTo" ? patternList(value) : undefined;
+    const mappedTrigger = key === "trigger" && Predicate.isString(value) ? TRIGGER_ACTIVATIONS.get(value) : undefined;
     if (key === "description" && nonEmptyText(value) !== undefined) description = nonEmptyText(value);
     else if (patterns !== undefined) for (const pattern of patterns) paths.add(pattern);
     else if (key === "activation" && Predicate.isString(value) && ACTIVATIONS.includes(value)) activation = value;
+    else if (mappedTrigger !== undefined) triggerActivation = mappedTrigger;
     else notes.push(dropped(key));
   }
+  if (activation !== undefined && triggerActivation !== undefined && triggerActivation !== activation) {
+    notes.push(dropped("trigger"));
+  }
+  const effectiveActivation = activation ?? triggerActivation;
   const kept: Array<[string, ConfigValue]> = [];
   if (description !== undefined) kept.push(["description", description]);
   if (paths.size > 0) kept.push(["paths", [...paths]]);
-  if (activation !== undefined) kept.push(["activation", activation]);
+  if (effectiveActivation !== undefined) kept.push(["activation", effectiveActivation]);
   const text = kept.length > 0 ? markdownWithFrontmatter(Object.fromEntries(kept), document.content) : `${document.content}\n`;
   return { kind: "converted", text, notes };
 };
@@ -1034,21 +1047,74 @@ const unknownRequests = (scan: ImportScan, selection: ImportSelection): Array<st
   ])].sort(compare);
 };
 
+export interface ProjectedSkillScope {
+  readonly harnesses: ReadonlyArray<TargetId>;
+  readonly surfaces?: Readonly<Partial<Record<string, ReadonlyArray<SurfaceCategory>>>> | undefined;
+}
+
+const SKILL_LAYOUT_CONTEXT: RootContext = {
+  platform: "linux",
+  home: "/",
+  appData: "/.config",
+  environment: () => undefined,
+  join: (...segments) => segments.join("/"),
+};
+const SKILL_LAYOUT_MODEL = emptyModel("/.canonfig");
+
+/**
+ * Match `projectSurfaces`: report whether any selected harness translates
+ * commands to skills, and whether translated commands share a skill directory
+ * (private or shared `~/.agents/skills/`) with authored skills.
+ */
+const translatedCommandSkillReach = (scope: ProjectedSkillScope) => {
+  let hasTranslatedCommands = false;
+  let sharesNamespaceWithSkills = false;
+  let sharedHasCommands = false;
+  let sharedHasSkills = false;
+  for (const harness of new Set(scope.harnesses)) {
+    const adapter = adapterFor(harness);
+    const selected = scope.surfaces?.[harness];
+    const skillsEnabled = selected === undefined || selected.includes("skills");
+    const commandsEnabled = selected === undefined || selected.includes("commands");
+    const translatesCommands = adapter.descriptor.capabilities.commands === "translated" && commandsEnabled;
+    if (adapter.layout(SKILL_LAYOUT_CONTEXT, SKILL_LAYOUT_MODEL).sharedSkills) {
+      if (skillsEnabled) sharedHasSkills = true;
+      if (translatesCommands) sharedHasCommands = true;
+    } else if (translatesCommands) {
+      hasTranslatedCommands = true;
+      if (skillsEnabled) sharesNamespaceWithSkills = true;
+    }
+  }
+  if (sharedHasCommands) {
+    hasTranslatedCommands = true;
+    if (sharedHasSkills) sharesNamespaceWithSkills = true;
+  }
+  return { hasTranslatedCommands, sharesNamespaceWithSkills };
+};
+
 type ImportSkillNameSource = SkillNameSource & (
   | { readonly path: string }
   | { readonly candidate: ImportCandidate }
 );
 
 /** Multiple copies of one destination are one item in the projected namespace. */
-export const projectedImportCollisions = (folder: FolderSkillNames, candidates: ReadonlyArray<ImportCandidate>): ImportCollision[] => {
-  const items: ImportSkillNameSource[] = [...folder.items];
+export const projectedImportCollisions = (
+  folder: FolderSkillNames,
+  candidates: ReadonlyArray<ImportCandidate>,
+  scope: ProjectedSkillScope,
+): ImportCollision[] => {
+  const { hasTranslatedCommands, sharesNamespaceWithSkills } = translatedCommandSkillReach(scope);
+  if (!hasTranslatedCommands) return [];
+  const include = (category: ImportCategory): category is "commands" | "skills" =>
+    category === "commands" || (sharesNamespaceWithSkills && category === "skills");
+  const items: ImportSkillNameSource[] = folder.items.filter((item) => include(item.category));
   for (const candidate of candidates) {
     const { category, name } = candidate;
-    if (category === "commands" || category === "skills") items.push({ category, name, candidate });
+    if (include(category)) items.push({ category, name, candidate });
   }
   const collisions: ImportCollision[] = [];
   for (const [name, group] of groupProjectedSkillNames(items, folder.excluded)) {
-    if (group.length < 2) continue;
+    if (group.length < 2 || !group.some((item) => item.category === "commands")) continue;
     const copies = group.flatMap((item) => "candidate" in item ? [item.candidate] : []);
     const [first] = copies;
     if (first === undefined) continue;
@@ -1077,6 +1143,7 @@ export const selectImports = (
   existing: ReadonlyMap<string, string>,
   selection: ImportSelection,
   folderSkills: FolderSkillNames,
+  scope: ProjectedSkillScope,
 ): ImportChoice => {
   const named = new Set(selection.kind === "some" ? selection.items : []);
   const selected = scan.candidates.filter((candidate) => isSelected(candidate, selection, named));
@@ -1086,7 +1153,7 @@ export const selectImports = (
   // An occupied canonical destination cannot add a projected name. Keep every
   // offered copy of each selected, free destination so the review can show the choices.
   const selectable = scan.candidates.filter(({ target }) => Object.hasOwn(groups, target) && !existing.has(target));
-  const collisions = projectedImportCollisions(folderSkills, selectable);
+  const collisions = projectedImportCollisions(folderSkills, selectable, scope);
   const blocked = new Set(collisions.flatMap((collision) => collision.candidates));
   for (const candidate of selectable) {
     if (blocked.has(candidate.id)) delete groups[candidate.target];

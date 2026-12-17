@@ -1,5 +1,5 @@
 import type { HarnessAdapter, SurfaceContent } from "../harness.ts";
-import { markdownWithFrontmatter } from "../frontmatter.ts";
+import { markdownWithFrontmatter, trimMarkdownBody } from "../frontmatter.ts";
 import {
   agentMarkdown,
   CLAUDE_EVENTS,
@@ -10,6 +10,7 @@ import {
   mcpGapDiagnostics,
   mcpTable,
   nativeHooks,
+  pathOrAlwaysRules,
   skillDirectoryFiles,
   standardMcpServer,
   under,
@@ -73,12 +74,17 @@ export const claudeAdapter: HarnessAdapter = {
 
     const instructions = instructionsText(model, false);
     if (instructions) contents.push({ kind: "file", surface: "instructions", content: instructions });
-    if (model.rules.length > 0) {
+    const rules = pathOrAlwaysRules("claude-code", "Claude Code", model.rules, diagnostics);
+    if (rules.length > 0) {
       // Claude rule frontmatter takes only `paths`; a rule without paths always loads.
       contents.push({
         kind: "directory", surface: "rules",
-        files: documentFiles(model.rules, ".md", (rule) =>
-          rule.paths.length > 0 ? markdownWithFrontmatter({ paths: rule.paths }, rule.content) : `${rule.content.trim()}\n`),
+        files: rules.map(({ rule, activation }) => ({
+          path: `${rule.id}.md`,
+          content: activation === "path"
+            ? markdownWithFrontmatter({ paths: rule.paths }, rule.content)
+            : `${trimMarkdownBody(rule.content)}\n`,
+        })),
       });
     }
     if (model.skills.length > 0) contents.push({ kind: "directory", surface: "skills", files: skillDirectoryFiles(model.skills) });

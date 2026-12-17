@@ -17,6 +17,8 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - `apt` tool recipes with `versionPolicy` set to `at-least` now compare versions using Debian `deb-version(7)` precedence so installed versions below the Debian minimum (such as `1.2` against `1.2.0`) are upgraded instead of kept.
 - `apt` tool detection now recognizes held and other cleanly installed `dpkg-query` statuses (such as `hi `) while ignoring packages flagged as needing reinstallation (`R`).
 - `winget` installed-version detection now handles CRLF-terminated rows in `winget list` output instead of discarding the version after a trailing carriage return.
+- Markdown document bodies in commands, rules, agents, and `AGENTS.md` now keep indentation on their first non-blank line instead of stripping leading spaces or tabs during `canonfig sync`.
+- Claude Code and GitHub Copilot CLI now honor explicit `activation: always` rules without adding path filters, and skip `manual`, `model`, or empty-path `path` rules with a `RULE_ACTIVATION_UNSUPPORTED` warning instead of projecting them globally.
 
 ### Skills
 
@@ -35,6 +37,11 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Publishing with `canonfig source publish` no longer treats case-distinct JSON item names in `canonfig.jsonc`, such as `mcp.Docs` and `mcp.docs`, as overlapping filesystem paths.
 - Publishing with `canonfig source publish` now accepts Windows absolute local paths (drive-qualified and UNC) in `backupPolicies`, so a Linux or macOS Source can publish backup policies grouped for Windows Followers while local backup runs still require a path valid for the current operating system.
 - Publishing and loading `canonfig.jsonc` hooks now recognize both POSIX and Windows absolute executable paths, so a Linux or macOS Source can publish Windows hooks without failing script validation under `hooks/`.
+
+### Setup
+
+- Source setup now reports projected skill name collisions between commands and skills only when at least one selected harness translates commands into a shared or private skill directory for that category.
+- Source setup now maps Devin and Antigravity rule `trigger` values (`always_on`, `glob`, `manual`, and `model_decision`) to canonical `activation` values during import so the next `canonfig sync` keeps the original trigger.
 
 ## v9.2.0 - 2026-12-16
 

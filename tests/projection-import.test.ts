@@ -6,7 +6,7 @@ import { dirname, posix } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { readFolderSkillNames } from "../src/projection/folder.ts";
-import { markdownWithFrontmatter, parseMarkdownDocument } from "../src/projection/frontmatter.ts";
+import { type FrontmatterData, markdownWithFrontmatter, parseMarkdownDocument } from "../src/projection/frontmatter.ts";
 import type { RootContext } from "../src/projection/harness.ts";
 import { SkillReader } from "../src/projection/import-skills.ts";
 import {
@@ -352,7 +352,9 @@ describe("scanImports", () => {
     expect(document.data).toMatchObject({ name: "flat", description: "Shared flat skill" });
     expect(document.content).toBe("Use flat.");
     const folderSkills = await readFolderSkillNames(`${home}/.canonfig`);
-    const choice = selectImports(scan, new Map(), { kind: "some", sources: ["qwen"], items: [] }, folderSkills);
+    const choice = selectImports(scan, new Map(), { kind: "some", sources: ["qwen"], items: [] }, folderSkills, {
+      harnesses: ["codex", "qwen", "opencode", "factory-droid", "copilot-cli", "oh-my-pi", "claude-code", "pi", "hermes"],
+    });
     expect(choice.chosen.map((entry) => entry.name)).toEqual(["lint"]);
   });
 
@@ -456,11 +458,12 @@ describe("scanImports", () => {
     expect(scan.skipped).toEqual([]);
     expect((await scanImports(input)).candidates).toEqual(scan.candidates);
     const folderSkills = await readFolderSkillNames(input.folder);
-    expect(selectImports(scan, new Map(), { kind: "all" }, folderSkills).collisions).toEqual([
+    const scope = { harnesses: input.harnesses };
+    expect(selectImports(scan, new Map(), { kind: "all" }, folderSkills, scope).collisions).toEqual([
       { target: "skills/deploy", candidates: competing.map((entry) => entry.id), folder: false },
     ]);
     const explicit = competing.find((entry) => entry.path.includes("/config/"))!;
-    const selected = selectImports(scan, new Map(), { kind: "some", sources: ["antigravity"], items: [explicit.id] }, folderSkills);
+    const selected = selectImports(scan, new Map(), { kind: "some", sources: ["antigravity"], items: [explicit.id] }, folderSkills, scope);
     expect(selected.collisions).toEqual([]);
     expect(selected.unknown).toEqual([]);
     expect(selected.chosen.find((entry) => entry.name === "deploy")?.id).toBe(explicit.id);
@@ -711,7 +714,8 @@ describe("selectImports", () => {
     expect([...existing.keys()].sort()).toEqual(["commands/ship.md", "rules/style.md"]);
 
     const folderSkills = await readFolderSkillNames(folder);
-    const all = selectImports(scan, existing, { kind: "all" }, folderSkills);
+    const scope = { harnesses: ["claude-code", "oh-my-pi"] as const };
+    const all = selectImports(scan, existing, { kind: "all" }, folderSkills, scope);
     expect(all.chosen.map((entry) => entry.id)).toEqual(["claude-code/instructions/AGENTS.md"]);
     expect(all.present).toEqual(["claude-code/rules/style"]);
     expect(all.collisions).toEqual([
@@ -724,12 +728,12 @@ describe("selectImports", () => {
       kind: "some",
       sources: ["claude-code", "cursor"],
       items: ["oh-my-pi/skills/deploy", "nope/skills/missing"],
-    }, folderSkills);
+    }, folderSkills, scope);
     expect(some.chosen.map((entry) => entry.id)).toEqual(["claude-code/instructions/AGENTS.md", "oh-my-pi/skills/deploy"]);
     expect(some.collisions).toEqual([{ target: "commands/ship.md", candidates: ["claude-code/commands/ship"], folder: true }]);
     expect(some.unknown).toEqual(["cursor", "nope/skills/missing"]);
 
-    expect(selectImports(scan, existing, { kind: "none" }, folderSkills)).toEqual({ chosen: [], present: [], collisions: [], unknown: [] });
+    expect(selectImports(scan, existing, { kind: "none" }, folderSkills, scope)).toEqual({ chosen: [], present: [], collisions: [], unknown: [] });
   });
 
   it("reads an imported skill and MCP server back as present", async () => {
@@ -745,7 +749,7 @@ describe("selectImports", () => {
     for (const file of deploy.files) put(`${folder}/skills/deploy/${file.path}`, new TextDecoder().decode(file.content));
     put(`${folder}/canonfig.jsonc`, `// imported\n{ "version": 1, "harnesses": [], "mcp": { "github": ${JSON.stringify(github.server)} } }\n`);
 
-    const choice = selectImports(scan, await existingFolderItems(folder), { kind: "all" }, await readFolderSkillNames(folder));
+    const choice = selectImports(scan, await existingFolderItems(folder), { kind: "all" }, await readFolderSkillNames(folder), { harnesses: ["claude-code"] });
     expect(choice.present).toEqual(["claude-code/mcp/github", "claude-code/skills/deploy"]);
     expect(choice.chosen).toEqual([]);
   });
@@ -766,8 +770,81 @@ describe("selectImports", () => {
     for (const file of flat.files) {
       put(`${folder}/skills/flat/${file.path}`, new TextDecoder().decode(file.content));
     }
-    const choice = selectImports(scan, await existingFolderItems(folder), { kind: "all" }, await readFolderSkillNames(folder));
+    const choice = selectImports(scan, await existingFolderItems(folder), { kind: "all" }, await readFolderSkillNames(folder), { harnesses: ["opencode"] });
     expect(choice).toEqual({ chosen: [], present: ["agents/skills/flat"], collisions: [], unknown: [] });
+  });
+
+  it("maps Windsurf-style Devin and Antigravity rule triggers to canonical activation", async () => {
+    const home = makeHome();
+    const folder = `${home}/.canonfig`;
+    put(`${home}/.devin/rules/release.md`, "---\ntrigger: manual\ndescription: Release checklist\n---\nUpdate release notes.\n");
+    put(`${home}/.devin/rules/always.md`, "---\ntrigger: always_on\n---\nAlways load this.\n");
+    put(`${home}/.devin/rules/scoped.md`, "---\ntrigger: glob\nglobs: src/**/*.ts, docs/**/*.md\n---\nCheck types.\n");
+    put(`${home}/.devin/rules/bare-glob.md`, "---\ntrigger: glob\n---\nMissing glob list.\n");
+    put(`${home}/.devin/rules/explicit.md`, "---\nactivation: manual\ntrigger: always_on\n---\nExplicit wins.\n");
+    put(`${home}/.devin/rules/unknown.md`, "---\ntrigger: custom_mode\n---\nUnknown trigger.\n");
+    put(`${home}/.gemini/config/rules/model.md`, "---\ntrigger: model_decision\ndescription: SQL style\n---\nUse parameters.\n");
+    const ctx = context(home);
+    const scan = await scanImports({ context: ctx, harnesses: ["devin", "antigravity"], folder });
+
+    const expectRule = async (id: string, expectedData: FrontmatterData, expectedNotes: ReadonlyArray<string>) => {
+      const entry = candidate(scan, id);
+      expect(entry.notes).toEqual(expectedNotes);
+      const content = await readImportContent(entry, ctx, folder);
+      expect(content.kind).toBe("text");
+      if (content.kind === "text") expect(parseMarkdownDocument(content.content).data).toEqual(expectedData);
+    };
+
+    await expectRule("devin/rules/release", { description: "Release checklist", activation: "manual" }, []);
+    await expectRule("devin/rules/always", { activation: "always" }, []);
+    await expectRule("devin/rules/scoped", { paths: ["src/**/*.ts", "docs/**/*.md"], activation: "path" }, []);
+    await expectRule("devin/rules/bare-glob", { activation: "path" }, []);
+    await expectRule("devin/rules/explicit", { activation: "manual" }, ["Canonfig does not copy the metadata field trigger"]);
+    await expectRule("devin/rules/unknown", {}, ["Canonfig does not copy the metadata field trigger"]);
+    await expectRule("antigravity/rules/model", { description: "SQL style", activation: "model" }, []);
+  });
+
+  it("checks projected command-to-skill collisions only for harnesses and surfaces that translate commands into that namespace", async () => {
+    const home = makeHome();
+    const folder = `${home}/.canonfig`;
+    put(`${home}/.claude/commands/review.md`, "---\ndescription: Review changes\n---\nReview the change.\n");
+    put(`${home}/.claude/commands/review_PR.md`, "---\ndescription: Review PR\n---\nReview the PR.\n");
+    put(`${home}/.claude/commands/review-pr.md`, "---\ndescription: Review PR dash\n---\nReview the PR.\n");
+    put(`${home}/.claude/skills/command-review/SKILL.md`, skill("command-review", "Review style"));
+    const scan = await scanImports({ context: context(home), harnesses: ["claude-code"], folder });
+    const folderSkills = await readFolderSkillNames(folder);
+
+    for (const nativeOnly of [["claude-code"], ["oh-my-pi"], ["claude-code", "oh-my-pi", "pi"]] as const) {
+      const choice = selectImports(scan, new Map(), { kind: "all" }, folderSkills, { harnesses: nativeOnly });
+      expect(choice.collisions).toEqual([]);
+      expect(choice.chosen).toHaveLength(4);
+    }
+
+    const withCodex = selectImports(scan, new Map(), { kind: "all" }, folderSkills, { harnesses: ["claude-code", "codex"] });
+    expect(withCodex.collisions.map((collision) => collision.target)).toEqual(["skills/command-review", "skills/command-review-pr"]);
+
+    // Commands-only Codex translates commands into ~/.agents/skills/ without authored skills.
+    const codexCommandsOnly = selectImports(scan, new Map(), { kind: "all" }, folderSkills, {
+      harnesses: ["claude-code", "codex"],
+      surfaces: { codex: ["commands"] },
+    });
+    expect(codexCommandsOnly.collisions.map((collision) => collision.target)).toEqual(["skills/command-review-pr"]);
+    expect(codexCommandsOnly.chosen.map((entry) => entry.target)).toEqual(["commands/review.md", "skills/command-review"]);
+
+    // A second shared-skills harness with skills enabled reintroduces the shared namespace clash.
+    const codexAndKilo = selectImports(scan, new Map(), { kind: "all" }, folderSkills, {
+      harnesses: ["claude-code", "codex", "kilo"],
+      surfaces: { codex: ["commands"], kilo: ["skills"] },
+    });
+    expect(codexAndKilo.collisions.map((collision) => collision.target)).toEqual(["skills/command-review", "skills/command-review-pr"]);
+
+    // Disabling commands on the only translating harness clears all projected-skill collisions.
+    const codexSkillsOnly = selectImports(scan, new Map(), { kind: "all" }, folderSkills, {
+      harnesses: ["claude-code", "codex"],
+      surfaces: { codex: ["instructions", "skills"] },
+    });
+    expect(codexSkillsOnly.collisions).toEqual([]);
+    expect(codexSkillsOnly.chosen).toHaveLength(4);
   });
 });
 
