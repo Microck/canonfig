@@ -7,7 +7,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 ### Hooks
 
 - A hook's `additionalContext` now reaches the model on every event where the harness supports it, including `after_tool` in Claude Code, Codex, Grok Build, Factory Droid, Devin, Qwen, ZCode, Cursor, GitHub Copilot CLI, Pi, Oh My Pi, OpenCode and Kilo, and is dropped with a warning on other events instead of being shown as output.
-- A `stop` or `subagent_stop` hook that blocks now keeps GitHub Copilot CLI, Devin, ZCode, Antigravity and Cursor working with the hook's `reason`, as it already did in the other harnesses.
+- A `stop` or `subagent_stop` hook that blocks now keeps GitHub Copilot CLI, Devin, ZCode, Antigravity and Cursor working with the hook's `reason`, as it already did in Claude Code, Codex, Qwen, Grok Build, Factory Droid, Kimi, Amp and Oh My Pi; Pi, OpenCode, Kilo and Hermes still cannot resume a stopped agent.
 
 ### Synchronization
 

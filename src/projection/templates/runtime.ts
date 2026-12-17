@@ -63,7 +63,8 @@ export const KILO_PLUGIN_EVENTS = OPENCODE_PLUGIN_EVENTS;
  * per harness, from each harness's own hook docs or source. The runner writes
  * the native shape for these and drops context, with a warning on stderr,
  * everywhere else. Stop events are left out on purpose: a hook keeps the agent
- * going by denying the stop with a `reason`, which every stop event takes.
+ * going by denying the stop with a `reason`, which every stop event that can
+ * resume the agent takes (Pi, OpenCode, Kilo and Hermes only observe a stop).
  *
  * Left out because the harness has no context channel there:
  * Kimi, Antigravity and Amp `after_tool` can only replace the whole tool
@@ -109,7 +110,8 @@ export function hookRegistryJson(hooks: ReadonlyArray<Hook>): string {
  * written as the stdout JSON they honor. A denied `stop` or `subagent_stop`
  * keeps the agent going with `reason`: exit code 2 does that for Claude-style
  * harnesses, and Copilot, Devin, ZCode, Antigravity and Cursor get their own
- * continuation JSON. A hook's `additionalContext` is written in the shape each
+ * continuation JSON. Hermes's stop event (`post_llm_call`) only observes, so
+ * a block there cannot resume the agent. A hook's `additionalContext` is written in the shape each
  * harness adds to the model's context on the events in `HOOK_CONTEXT_EVENTS`;
  * the generated plugins (`pluginTargets`) read plain JSON and translate it.
  *
