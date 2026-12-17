@@ -508,6 +508,109 @@ describe("publishing the Canonical Folder", () => {
     expect(resourceOf(revision, "resources:notes")).toBeDefined();
   });
 
+  it("publishes case-distinct MCP item names in separate groups", async () => {
+    const fixture = workspace({
+      mcp: {
+        Docs: { transport: "streamable-http", url: "https://staging.example.invalid/docs" },
+        docs: { transport: "streamable-http", url: "https://production.example.invalid/docs" },
+      },
+      groups: { design: ["mcp/Docs"], engineering: ["mcp/docs"] },
+    });
+    const revision = await publishAt(fixture, makeSigner().signer);
+    expect(resourceOf(revision, "mcp:Docs")).toMatchObject({ kind: "config", target: "canonfig.jsonc#mcp.Docs", groups: ["design"] });
+    expect(resourceOf(revision, "mcp:docs")).toMatchObject({ kind: "config", target: "canonfig.jsonc#mcp.docs", groups: ["engineering"] });
+  });
+
+  const backupPolicy = (path: string): ConfigValue => ({
+    destination: { kind: "local", path },
+    folder: true,
+    harnesses: { mode: "none", targets: [] },
+    compression: "balanced",
+    sourceIdentity: false,
+    sharedSecrets: false,
+    includeCredentials: false,
+    include: [],
+    exclude: [],
+    retention: { last: 2, daily: 0, weekly: 0 },
+    maximumBytes: 65_536,
+    maximumFiles: 20,
+  });
+
+  it.each([
+    "/var/backups/team",
+    "C:\\Team backups",
+    "C:/Team backups",
+    "\\\\server\\share\\backups",
+  ])("publishes a backup policy with cross-platform absolute local destination %s", async (path) => {
+    const fixture = workspace({
+      backupPolicies: { team: backupPolicy(path) },
+      groups: { windows: ["backupPolicies/team"] },
+    });
+    const revision = await publishAt(fixture, makeSigner().signer);
+    expect(resourceOf(revision, "backupPolicies:team")).toMatchObject({
+      kind: "config",
+      target: "canonfig.jsonc#backupPolicies.team",
+      groups: ["windows"],
+    });
+  });
+
+  it.each(["backups/team", "./backups", "C:relative", "\\backups", "\\\\server"])(
+    "refuses a backup policy with non-absolute local destination %s before signing",
+    async (path) => {
+      const fixture = workspace({
+        backupPolicies: { team: backupPolicy(path) },
+        groups: { windows: ["backupPolicies/team"] },
+      });
+      const signing = makeSigner();
+      const failure = await publishFailure(fixture, signing.signer);
+      expect(failure).toBeInstanceOf(InvalidPublicationInputError);
+      if (failure instanceof InvalidPublicationInputError) {
+        expect(failure.reason).toContain("backupPolicies.team: Local backup destination must be an absolute path");
+      }
+      expect(signing.calls.signed).toBe(0);
+      expect(persisted(fixture.database)).toEqual({ revisions: 0, blobs: 0, approvals: 0 });
+    },
+  );
+
+  it.each([
+    "/opt/team/format",
+    "C:\\Build\\format.exe",
+    "C:/Build/format.exe",
+    "\\\\server\\share\\format.exe",
+  ])("publishes a hook with cross-platform absolute executable path %s", async (command) => {
+    const fixture = workspace({
+      hooks: [{ id: "format", event: "after_tool", run: [command] }],
+      groups: { windows: ["hooks/format"] },
+    });
+    rmSync(join(fixture.folder, "hooks"), { recursive: true });
+    const revision = await publishAt(fixture, makeSigner().signer);
+    expect(resourceOf(revision, "hooks:format")).toMatchObject({
+      kind: "config",
+      target: "canonfig.jsonc#hooks.format",
+      groups: ["windows"],
+      dependsOn: [],
+    });
+  });
+
+  it.each(["./format.sh", "scripts/format.sh", "C:relative.exe", "\\relative.exe", "\\\\server"])(
+    "refuses a hook with invalid command path %s before signing",
+    async (command) => {
+      const fixture = workspace({
+        hooks: [{ id: "format", event: "after_tool", run: [command] }],
+        groups: { windows: ["hooks/format"] },
+      });
+      rmSync(join(fixture.folder, "hooks"), { recursive: true });
+      const signing = makeSigner();
+      const failure = await publishFailure(fixture, signing.signer);
+      expect(failure).toBeInstanceOf(InvalidPublicationInputError);
+      if (failure instanceof InvalidPublicationInputError) {
+        expect(failure.reason).toContain("must be a command name, an absolute path, or a script under hooks/");
+      }
+      expect(signing.calls.signed).toBe(0);
+      expect(persisted(fixture.database)).toEqual({ revisions: 0, blobs: 0, approvals: 0 });
+    },
+  );
+
   it("refuses a folder whose revision metadata exceeds the transport budget", async () => {
     const fixture = workspace();
     const notes = join(fixture.folder, "skills", "deploy", "notes");

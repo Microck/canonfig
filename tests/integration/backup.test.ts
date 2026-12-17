@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Effect, Layer, Redacted, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
+import { requireCapturePermission, validateBackupPolicy } from "../../src/backup/backup-config.ts";
 import { openBackupStorage } from "../../src/backup/backup-storage.ts";
 import { backupCommand } from "../../src/backup/backup.ts";
 import { defaultBackupPolicy, LocalBackups, retainedSnapshots, type BackupPolicy, type BackupRequest, BackupSnapshot } from "../../src/backup/backup.types.ts";
@@ -650,6 +651,27 @@ describe("backup preflight on save, enable and check", () => {
     } finally { chmodSync(destination, 0o755); }
     expect(await machine.run({ action: "check", name: "daily" })).toMatchObject({ checked: "daily", warnings: [] });
   }, 60_000);
+
+  it("accepts Windows absolute paths only in cross-platform backup policy validation and still rejects them locally on POSIX", async () => {
+    const policyFor = (path: string): BackupPolicy => defaultBackupPolicy({ kind: "local", path });
+    for (const valid of ["/var/backups/team", "C:\\Team backups", "C:/Team backups", "\\\\server\\share\\backups"]) {
+      expect(validateBackupPolicy(policyFor(valid), { crossPlatform: true })).toBeUndefined();
+    }
+    for (const invalid of ["backups/team", "./backups", "C:relative", "\\backups", "\\\\server"]) {
+      expect(validateBackupPolicy(policyFor(invalid), { crossPlatform: true })).toBe("Local backup destination must be an absolute path");
+    }
+    if (process.platform !== "win32") {
+      const windowsPolicy = policyFor("C:\\Team backups");
+      expect(validateBackupPolicy(windowsPolicy)).toBe("Local backup destination must be an absolute path");
+      const machine = fixture();
+      expect(await machine.fail({ action: "configure", name: "windows-team", policy: windowsPolicy, allowCredentials: false }))
+        .toMatchObject({ code: "BACKUP_INVALID", message: "Local backup destination must be an absolute path" });
+      const permissionError = await Effect.runPromise(Effect.flip(requireCapturePermission("windows-team", windowsPolicy, {
+        version: 1, policies: {}, passwords: {}, disabled: [], allowCredentials: [],
+      })));
+      expect(permissionError).toMatchObject({ code: "BACKUP_INVALID", message: "Local backup destination must be an absolute path" });
+    }
+  });
 
   it("does not charge an unselected canonfig.jsonc against a filtered backup maximumBytes budget", async () => {
     const machine = fixture();

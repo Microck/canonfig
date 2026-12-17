@@ -12,6 +12,7 @@ import {
   CanonicalFolderError,
   decodeFolderConfig,
   decodeLocalConfig,
+  hookScript,
   type FolderResourceInput,
   type FolderTool,
   loadCanonicalFolder,
@@ -139,6 +140,28 @@ describe("Canonical Folder loader", () => {
     ["a hook script outside hooks/", "{ \"version\": 1, \"harnesses\": [], \"hooks\": [{ \"id\": \"x\", \"event\": \"stop\", \"run\": [\"../x.sh\"] }] }"],
   ])("rejects %s in canonfig.jsonc", async (_, content) => {
     await expect(loadCanonicalFolder(folder({ "canonfig.jsonc": content }))).rejects.toBeInstanceOf(CanonicalFolderError);
+  });
+
+  it("classifies cross-platform absolute hook commands, bare commands, and hooks/ scripts while rejecting invalid relative paths", async () => {
+    const hook = (command: string) => ({ id: "format", event: "after_tool" as const, run: [command] });
+    for (const command of [
+      "prettier",
+      "/opt/team/format",
+      "C:\\Build\\format.exe",
+      "C:/Build/format.exe",
+      "\\\\server\\share\\format.exe",
+    ]) {
+      expect(hookScript(hook(command), "canonfig.jsonc")).toBeUndefined();
+      const loaded = await loadCanonicalFolder(folder({
+        "canonfig.jsonc": JSON.stringify({ version: 1, harnesses: [], hooks: [hook(command)] }),
+      }));
+      expect(loaded.model.hooks[0]?.run).toEqual([command]);
+    }
+    expect(hookScript(hook("hooks/format.sh"), "canonfig.jsonc")).toBe("hooks/format.sh");
+    expect(hookScript(hook("hooks\\lib\\format.sh"), "canonfig.jsonc")).toBe("hooks/lib/format.sh");
+    for (const invalid of ["./format.sh", "scripts/format.sh", "C:relative.exe", "\\relative.exe", "\\\\server"]) {
+      expect(() => hookScript(hook(invalid), "canonfig.jsonc")).toThrow(CanonicalFolderError);
+    }
   });
 
   it("refuses a link that leaves the folder", async () => {
