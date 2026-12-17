@@ -1005,3 +1005,165 @@ it("resumes a lost batch poll without resubmitting and applies its explicit revi
     assert.deepEqual(expected.map(({ name }) => name), trackedSkills.map(({ name }) => name));
   } finally { await app.close(); }
 });
+
+it("selects and edits files/guide/README.md without colliding with files/guide/README", async () => {
+  const readmeSnapshot = {
+    ...profile,
+    items: [
+      { path: "canonfig.jsonc", digest: "config-digest", files: [] },
+      { path: "files/guide/README", digest: "plain-digest", files: [{ path: "files/guide/README", base64: Buffer.from("Plain text\n").toString("base64"), executable: false }] },
+      { path: "files/guide/README.md", digest: "md-digest", files: [{ path: "files/guide/README.md", base64: Buffer.from("# Markdown\n").toString("base64"), executable: false }] },
+    ],
+  };
+  const app = await fixture("/source/profile", { ...sourceResponses(), "/api/profile/items": readmeSnapshot }, (path, method, _body, outgoing) => {
+    if (path === "/api/profile/config" && method === "PUT") { outgoing.end('{"saved":true}'); return true; }
+    return false;
+  });
+  try {
+    await until(() => app.container.textContent?.includes("files/guide/README.md") === true, "Profile files did not load");
+    const row = [...app.container.querySelectorAll<HTMLElement>("button")].find((button) => button.textContent?.includes("files/guide/README.md"));
+    assert.ok(row, "Missing files/guide/README.md row");
+    await act(async () => { row.click(); });
+    await until(() => document.querySelector<HTMLInputElement>("#exact-path-0")?.value === "files/guide/README.md", "Selected README.md did not open");
+    assert.equal(document.querySelector<HTMLTextAreaElement>("#exact-content-0")?.value, "# Markdown\n");
+    await fill("#exact-content-0", "# Updated markdown\n");
+    await click("Save to the folder");
+    await until(() => app.mutations.some(({ path }) => path === "/api/profile/config"), "Save request was not sent");
+    assert.deepEqual(app.mutations.at(-1)?.body, {
+      expectedDigest: "config-digest",
+      edits: [],
+      changes: [{
+        path: "files/guide/README.md",
+        expectedDigest: "md-digest",
+        files: [{ path: "files/guide/README.md", base64: Buffer.from("# Updated markdown\n").toString("base64"), executable: false }],
+      }],
+    });
+  } finally { await app.close(); }
+});
+
+it("edits, prefills new file paths for, and removes a native plugin as one aggregate item", async () => {
+  const baseFiles = [
+    { path: "plugins/review/plugin.jsonc", base64: Buffer.from('{"version":1,"variants":[]}\n').toString("base64"), executable: false },
+    { path: "plugins/review/package/index.mjs", base64: Buffer.from("export default {};\n").toString("base64"), executable: false },
+  ];
+  const pluginSnapshot = (digest: string, files: typeof baseFiles) => ({
+    ...profile,
+    items: [
+      { path: "canonfig.jsonc", digest: "config-digest", files: [] },
+      { path: "plugins/review", digest, files },
+    ],
+  });
+  const updatedFiles = [
+    ...baseFiles,
+    { path: "plugins/review/package/helper.mjs", base64: Buffer.from("export const ok = true;\n").toString("base64"), executable: false },
+  ];
+  const responses: Record<string, unknown> = { ...sourceResponses(), "/api/profile/items": pluginSnapshot("plugin-digest", baseFiles) };
+  let writes = 0;
+  const app = await fixture("/source/profile?focus=plugins/review", responses, (path, method, _body, outgoing) => {
+    if (path !== "/api/profile/config" || method !== "PUT") return false;
+    writes += 1;
+    responses["/api/profile/items"] = writes === 1 ? pluginSnapshot("plugin-digest-2", updatedFiles) : { ...profile, items: [{ path: "canonfig.jsonc", digest: "config-digest", files: [] }] };
+    outgoing.end('{"saved":true}');
+    return true;
+  });
+  try {
+    await until(() => document.querySelector<HTMLInputElement>("#exact-path-1")?.value === "plugins/review/package/index.mjs", "Plugin editor did not load");
+    await click("Add file");
+    assert.equal(document.querySelector<HTMLInputElement>("#exact-path-2")?.value, "plugins/review/");
+    await fill("#exact-path-2", "plugins/review/package/helper.mjs");
+    await fill("#exact-content-2", "export const ok = true;\n");
+    await click("Save to the folder");
+    await until(() => writes === 1 && app.requests.filter((request) => request === "GET /api/profile/items").length === 2 && !app.container.querySelector('[aria-busy="true"]'), "Plugin edit did not finish reloading");
+    assert.deepEqual(app.mutations.at(-1)?.body, {
+      expectedDigest: "config-digest",
+      edits: [],
+      changes: [{ path: "plugins/review", expectedDigest: "plugin-digest", files: updatedFiles }],
+    });
+    await until(() => [...document.querySelectorAll("button")].find((button) => button.textContent === "Remove…")?.disabled === false, "Remove button did not re-enable");
+    await click("Remove…");
+    await click("Remove item");
+    await until(() => writes === 2, "Plugin removal was not sent");
+    assert.deepEqual(app.mutations.at(-1)?.body, {
+      expectedDigest: "config-digest",
+      edits: [],
+      changes: [{ path: "plugins/review", expectedDigest: "plugin-digest-2", files: [] }],
+    });
+  } finally { await app.close(); }
+});
+
+it("keeps Name and exact JSON id synchronized when renaming an exact-JSON hook", async () => {
+  const hook = { id: "check", event: "after_tool", run: ["hooks/check.sh"], timeoutMs: 5000 };
+  const hookSnapshot = (currentHook: typeof hook) => ({
+    ...profile,
+    config: { ...profile.config, hooks: [currentHook], groups: { work: [`hooks/${currentHook.id}`] } },
+    items: [{ path: "canonfig.jsonc", digest: "config-digest", files: [] }],
+  });
+  const responses: Record<string, unknown> = { ...sourceResponses(), "/api/profile/items": hookSnapshot(hook) };
+  let writes = 0;
+  const app = await fixture("/source/profile?focus=hooks/check", responses, (path, method, _body, outgoing) => {
+    if (path !== "/api/profile/config" || method !== "PUT") return false;
+    writes += 1;
+    responses["/api/profile/items"] = hookSnapshot({ ...hook, id: writes === 1 ? "lint" : "verify" });
+    outgoing.end('{"saved":true}');
+    return true;
+  });
+  try {
+    await until(() => document.querySelector<HTMLInputElement>("#item-name")?.value === "check", "Hook editor did not load");
+    await fill("#item-name", "lint");
+    assert.equal(JSON.parse(document.querySelector<HTMLTextAreaElement>("#item-exact-json")!.value).id, "lint");
+    await click("Save to the folder");
+    await until(() => writes === 1, "Rename via Name was not sent");
+    assert.deepEqual(app.mutations.at(-1)?.body, {
+      expectedDigest: "config-digest",
+      edits: [
+        { path: ["hooks", 0, "id"], value: "lint" },
+        { path: ["groups", "work"], value: ["hooks/lint"] },
+      ],
+      changes: [],
+    });
+    await until(() => new URLSearchParams(window.location.search).get("focus") === "hooks/lint" && document.querySelector<HTMLInputElement>("#item-name")?.value === "lint", "Focus did not move to hooks/lint");
+    await fill("#item-exact-json", JSON.stringify({ ...hook, id: "verify" }, null, 2));
+    assert.equal(document.querySelector<HTMLInputElement>("#item-name")?.value, "verify");
+    await click("Save to the folder");
+    await until(() => writes === 2, "Rename via JSON was not sent");
+    assert.deepEqual(app.mutations.at(-1)?.body, {
+      expectedDigest: "config-digest",
+      edits: [
+        { path: ["hooks", 0, "id"], value: "verify" },
+        { path: ["groups", "work"], value: ["hooks/verify"] },
+      ],
+      changes: [],
+    });
+    await until(() => new URLSearchParams(window.location.search).get("focus") === "hooks/verify", "Focus did not move to hooks/verify");
+  } finally { await app.close(); }
+});
+
+it("renames a single-file skill to a prefix-sharing name without duplicating the suffix", async () => {
+  const skillSnapshot = {
+    ...profile,
+    items: [
+      { path: "canonfig.jsonc", digest: "config-digest", files: [] },
+      {
+        path: "skills/review",
+        digest: "skill-digest",
+        files: [{ path: "skills/review/SKILL.md", base64: Buffer.from("---\nname: review\ndescription: Review code\n---\nCheck diff.\n").toString("base64"), executable: false }],
+      },
+    ],
+  };
+  const app = await fixture("/source/profile?focus=skills/review", { ...sourceResponses(), "/api/profile/items": skillSnapshot }, (path, method, _body, outgoing) => {
+    if (path === "/api/profile/config" && method === "PUT") { outgoing.end('{"saved":true}'); return true; }
+    return false;
+  });
+  try {
+    await until(() => document.querySelector<HTMLInputElement>("#item-name")?.value === "review", "Skill editor did not load");
+    await fill("#item-name", "review-pr");
+    await click("Save to the folder");
+    await until(() => app.mutations.some(({ path }) => path === "/api/profile/config"), "Skill rename was not sent");
+    const body = app.mutations.at(-1)?.body;
+    assert.ok(body && typeof body === "object" && "changes" in body && Array.isArray(body.changes));
+    assert.deepEqual(body.changes.map((change: { path: string; expectedDigest: string | null; files: { path: string }[] }) => [change.path, change.expectedDigest, change.files.map((file) => file.path)]), [
+      ["skills/review", "skill-digest", []],
+      ["skills/review-pr", null, ["skills/review-pr/SKILL.md"]],
+    ]);
+  } finally { await app.close(); }
+});
