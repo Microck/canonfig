@@ -142,6 +142,24 @@ const normalizeYamlExact = (value: ExactConfigValue): ExactConfigValue => {
   return value;
 };
 
+/**
+ * Convert an owned JSON value to the exact value YAML produces when emitted
+ * and re-parsed with `intAsBigInt: true`. Unsafe integral numbers whose JS
+ * decimal text has no exponent (such as `1000000000000000100`) emit as those
+ * decimal digits and re-parse as `BigInt(String(value))`.
+ */
+const yamlOwnedExactValue = (value: ConfigJson): ExactConfigValue => {
+  if (isExactNumber(value) && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+    const decimal = String(value);
+    if (/^-?\d+$/u.test(decimal)) return BigInt(decimal);
+  }
+  if (Array.isArray(value)) return value.map(yamlOwnedExactValue);
+  if (isConfigObject(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, yamlOwnedExactValue(entry)]));
+  }
+  return value;
+};
+
 const exactToConfigJson = (value: ExactConfigValue): ConfigJson => {
   if (isExactBigInt(value)) return Number(value);
   if (isExactArray(value)) return value.map(exactToConfigJson);
@@ -190,7 +208,7 @@ const cloneExactValue = (value: ExactConfigValue): ExactConfigValue =>
 
 const setExactPath = (document: MutableExactDocument, path: string, value: ConfigJson): void => {
   const segments = configPathSegments(path);
-  const parsedValue = Schema.decodeUnknownSync(Schema.MutableJson)(value);
+  const parsedValue = yamlOwnedExactValue(Schema.decodeUnknownSync(Schema.MutableJson)(value));
   let parent = document;
   for (const segment of segments.slice(0, -1)) {
     const child = parent[segment];
@@ -478,7 +496,8 @@ const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: 
   const segments = nullParent ? requested.slice(0, depth) : requested;
   const value = nullParent ? nestConfigValue(requested.slice(depth), desired) : desired;
   const current = exactValueAt(yamlExactMapping(document), segments);
-  if (current !== undefined && exactValuesEqual(current, value)) return;
+  const exactDesired = yamlOwnedExactValue(value);
+  if (current !== undefined && exactValuesEqual(current, exactDesired)) return;
   if (isMap(existing) && isConfigObject(value) && isExactObject(current)) {
     // Edit a mapping key by key so its anchor, comments and untouched entries stay.
     for (const [key, entry] of Object.entries(value)) setYaml(document, [...segments, key], entry);
@@ -488,7 +507,7 @@ const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: 
     });
     return;
   }
-  const node = document.createNode(value);
+  const node = document.createNode(exactDesired);
   if (isNode(existing)) {
     node.comment = existing.comment;
     node.commentBefore = existing.commentBefore;
@@ -501,7 +520,7 @@ const setYaml = (document: Document, requested: ReadonlyArray<string>, desired: 
       && isScalar(node)
       && Schema.is(Schema.Number)(existing.value)
       && Schema.is(Schema.Number)(value)
-      && Number.isInteger(value)
+      && Number.isSafeInteger(value)
       && (!Number.isInteger(existing.value) || (existing.minFractionDigits ?? 0) > 0 || existing.format === "EXP")
     ) {
       if (existing.format === "EXP") node.format = "EXP";

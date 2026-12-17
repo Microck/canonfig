@@ -303,12 +303,26 @@ describe("in-place config edits", () => {
     expect(serializeConfigDocument("yaml", { off: "off" })).toBe("\"off\": \"off\"\n");
   });
 
-  it("keeps unowned 64-bit YAML integers exact and allows owned exact large integers", () => {
-    const text = "chat_id: 9007199254740993\n";
-    const edited = editConfigText("yaml", text, { sets: sets({ model: "small", limit: 9007199254740992 }) });
-    expect(edited).toBe("chat_id: 9007199254740993\nmodel: small\nlimit: 9007199254740992\n");
-    expect(editConfigText("yaml", edited, { sets: sets({ limit: 9007199254740992 }) })).toBe(edited);
-    const removed = editConfigText("yaml", edited, { removes: ["model", "limit"], sets: [] });
+  it("keeps unowned 64-bit YAML integers exact and allows owned large numbers", () => {
+    const text = "chat_id: 9007199254740993\nratio: 1.5\n";
+    const large = 1000000000000000100;
+    const edited = editConfigText("yaml", text, {
+      sets: sets({
+        model: "small",
+        limit: 9007199254740992,
+        big: large,
+        nested: { list: [large, 1e21] },
+        ratio: large,
+      }),
+    });
+    expect(edited).toContain("chat_id: 9007199254740993\n");
+    expect(edited).toContain("limit: 9007199254740992\n");
+    expect(edited).toContain("big: 1000000000000000100\n");
+    expect(edited).toContain("ratio: 1000000000000000100\n");
+    expect(editConfigText("yaml", edited, {
+      sets: sets({ limit: 9007199254740992, big: large, nested: { list: [large, 1e21] }, ratio: large }),
+    })).toBe(edited);
+    const removed = editConfigText("yaml", edited, { removes: ["model", "limit", "big", "nested", "ratio"], sets: [] });
     expect(removed).toBe("chat_id: 9007199254740993\n");
   });
 
