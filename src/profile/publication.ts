@@ -350,7 +350,7 @@ export const folderProfile = async (folder: string, observedFiles?: ReadonlyMap<
     });
   }
   for (const [name, policy] of Object.entries(config.backupPolicies ?? {})) {
-    const problem = validateBackupPolicy(policy);
+    const problem = validateBackupPolicy(policy, { crossPlatform: true });
     if (problem !== undefined) throw refuse(`backupPolicies.${name}: ${problem}`);
     resources.push(jsonItem(`backupPolicies:${name}`, `backupPolicies.${name}`, policy));
   }

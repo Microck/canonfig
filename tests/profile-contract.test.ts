@@ -426,4 +426,44 @@ describe("resource graph validation", () => {
         ["child", "parent"],
       ]);
   });
+
+  it("keeps JSON key fragments after # case-sensitive on config targets while folding file paths", () => {
+    const configResource = (id: string, target: string, key = "mcp.docs"): ProfileResourceInput => ({
+      id,
+      kind: "config",
+      target,
+      spec: { kind: "config", format: "json", keys: [{ path: key, value: true }] },
+      verify: { method: "digest", digest: digestA },
+    });
+
+    expect(validateProfileResources([
+      configResource("mcp:Docs", "canonfig.jsonc#mcp.Docs", "mcp.Docs"),
+      configResource("mcp:docs", "canonfig.jsonc#mcp.docs", "mcp.docs"),
+    ], undefined, "windows")).toEqual([]);
+
+    expect(validateProfileResources([
+      configResource("first", "canonfig.jsonc#mcp.Docs", "mcp.Docs"),
+      configResource("second", "CANONFIG.JSONC#mcp.Docs", "mcp.Docs"),
+    ], undefined, "windows").map((error) => error._tag)).toEqual(["ConflictingResourceTargetError"]);
+
+    expect(validateProfileResources([
+      fileResource("whole", { target: "canonfig.jsonc" }),
+      configResource("entry", "canonfig.jsonc#mcp.docs"),
+    ], undefined, "windows").map((error) => error._tag)).toEqual(["ConflictingResourceTargetError"]);
+
+    expect(validateProfileResources([
+      fileResource("upper", { target: "notes#Draft.md" }),
+      fileResource("lower", { target: "notes#draft.md" }),
+    ], undefined, "windows").map((error) => error._tag)).toEqual(["ConflictingResourceTargetError"]);
+
+    expect(validateProfileResources([
+      { ...skillResource([{ path: "SKILL.md" }]), id: "upper", target: "skills/notes#Draft" },
+      { ...skillResource([{ path: "SKILL.md" }]), id: "lower", target: "skills/notes#draft" },
+    ], undefined, "windows").map((error) => error._tag)).toEqual(["ConflictingResourceTargetError"]);
+
+    expect(validateProfileResources([
+      configResource("upper", "dir#A/settings.json"),
+      configResource("lower", "dir#a/Settings.json"),
+    ], undefined, "windows").map((error) => error._tag)).toEqual(["ConflictingResourceTargetError"]);
+  });
 });

@@ -1,5 +1,5 @@
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { basename, isAbsolute, join, posix, relative, sep } from "node:path";
 
 import { parse as parseJsonc, type ParseError, printParseErrorCode } from "jsonc-parser";
 import { Predicate, Schema } from "effect";
@@ -669,6 +669,17 @@ const mcpServer = (input: FolderMcpServer): McpServer => {
     };
 };
 
+const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/u;
+const WINDOWS_UNC_PATH = /^\\\\[^\\/]+[\\/][^\\/]+/u;
+
+/**
+ * Whether `path` is an absolute POSIX path (`/a/b`) or Windows path
+ * (`C:\a`, `C:/a`, `\\server\share...`). Drive-relative Windows paths
+ * (`C:a`, `\a`) and incomplete UNC roots (`\\server`) return false.
+ */
+export const isCrossPlatformAbsolutePath = (path: string): boolean =>
+  posix.isAbsolute(path) || WINDOWS_DRIVE_PATH.test(path) || WINDOWS_UNC_PATH.test(path);
+
 /**
  * The script a hook runs from the folder's `hooks/` directory, relative to
  * the folder (`hooks/format.sh`), or undefined for a command name or an
@@ -676,7 +687,8 @@ const mcpServer = (input: FolderMcpServer): McpServer => {
  */
 export const hookScript = (hook: FolderHook, path: string): string | undefined => {
   const command = hook.run[0]!;
-  if (isAbsolute(command) || !/[\\/]/u.test(command)) return undefined;
+  if (isCrossPlatformAbsolutePath(command)) return undefined;
+  if (!/[\\/]/u.test(command) && !/^[A-Za-z]:/u.test(command)) return undefined;
   const normalized = command.replaceAll("\\", "/");
   if (!normalized.startsWith("hooks/") || normalized.split("/").some((segment) => segment === ".." || segment === "." || segment === "")) {
     throw failure(path, `hook command ${command} must be a command name, an absolute path, or a script under hooks/`);
