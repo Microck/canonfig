@@ -305,4 +305,49 @@ describe("shared profile authoring", () => {
       ["skills/review-pr", ["skills/review-pr/SKILL.md", "skills/review-pr/references/checklist.md", "skills/review-pr/already.md"]],
     ]);
   });
+  it("handles empty frontmatter without swallowing body up to a later horizontal rule", () => {
+    const body = "Intro line\n\n---\n\nFooter line\n";
+    const state = snapshot("rules/hr.md", `---\n---\n${body}`);
+    const entry = authoredItems(state)[0]!;
+    assert.equal(entry.exact, undefined);
+    assert.equal(entry.resource.detail.Body, body);
+    const updated = itemWrite(state, entry.resource, {
+      ...entry.resource,
+      detail: { ...entry.resource.detail, Description: "Added" },
+    });
+    const saved = decodeText(updated.changes[0]!.files[0]!.base64);
+    assert.ok(saved.endsWith(`---\n${body}`));
+    const [, frontmatter] = saved.split("---\n");
+    assert.deepEqual(parseDocument(frontmatter ?? "").toJS(), { description: "Added" });
+  });
+  it("omits whitespace-only Args and Run fields instead of emitting ['']", () => {
+    const mcpState: GuiProfileSnapshot = {
+      config: { mcp: { server: { transport: "stdio", command: "node", args: ["a.js"] } } },
+      reservedPaths: [], caseSensitive: true, supportedSurfaces: {}, items: [],
+    };
+    const mcpEntry = authoredItems(mcpState)[0]!;
+    const clearedArgs = { ...mcpEntry.resource, detail: { ...mcpEntry.resource.detail, Args: "   \t\n  " } };
+    assert.equal("args" in fieldValue(clearedArgs), false);
+
+    const hookState: GuiProfileSnapshot = {
+      config: { hooks: [{ id: "check", event: "session_start", run: ["hooks/check.sh"] }] },
+      reservedPaths: [], caseSensitive: true, supportedSurfaces: {}, items: [],
+    };
+    const hookEntry = authoredItems(hookState)[0]!;
+    const clearedRun = { ...hookEntry.resource, detail: { ...hookEntry.resource.detail, Run: "   " } };
+    assert.equal("run" in fieldValue(clearedRun), false);
+  });
+  it("deduplicates group membership when renaming an item to an ID already in the group", () => {
+    const state = snapshot("rules/a.md", "A\n", {
+      groups: { work: ["rules/a", "rules/b"] },
+    });
+    const entry = authoredItems(state)[0]!;
+    const write = itemWrite(state, entry.resource, {
+      ...entry.resource,
+      id: "rules/b",
+      path: "rules/b.md",
+      groups: ["work"],
+    });
+    assert.deepEqual(write.edits, [{ path: ["groups", "work"], value: ["rules/b"] }]);
+  });
 });

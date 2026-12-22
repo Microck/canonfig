@@ -205,7 +205,8 @@ const result = spawnSync(command, commandArgs, {
 
 let output;
 try { output = result.stdout?.trim() ? JSON.parse(result.stdout) : undefined; } catch { output = undefined; }
-const reason = String(output?.reason ?? result.stderr?.trim() ?? result.error?.message ?? \`Canonfig hook \${hook.id} failed\`);
+const outputReason = output?.reason !== undefined && output?.reason !== null && String(output.reason).trim() ? String(output.reason) : "";
+const reason = outputReason || result.stderr?.trim() || result.error?.message || \`Canonfig hook \${hook.id} failed\`;
 const denied = result.status === 2 || output?.decision === "deny" || output?.permission === "deny" || output?.block === true;
 const failed = result.error || result.status === null || (result.status !== 0 && result.status !== 2);
 const pluginTargets = new Set(["amp", "pi", "oh-my-pi", "kilo", "opencode"]);
@@ -448,9 +449,10 @@ export function piPluginSource(target: "pi" | "oh-my-pi", runner: string, hooks:
       "    if (!queued) pendingAdvice = advice;",
       "  });",
       "  pi.on(\"before_agent_start\", async (event) => {",
+      "    if (event.messageType === \"custom\") return;",
       "    const advice = pendingAdvice;",
       "    pendingAdvice = [];",
-      `    if (advice.length > 0 && event.messageType !== "custom") return ${message};`,
+      `    if (advice.length > 0) return ${message};`,
       "  });",
     ].join("\n"));
   } else if (prompts.length > 0) {
@@ -631,7 +633,7 @@ export function openCodePluginSource(target: "opencode" | "kilo", runner: string
   // The model reads `output.output`, the tool's text result, so tool context is appended there.
   const handlers: Array<string> = [
     ...directHandler("tool.execute.before", grouped.beforeTool),
-    ...directHandler("tool.execute.after", grouped.afterTool, " const advice = adviceOf(result); if (advice) output.output = `${output.output}\\n\\n${advice}`;"),
+    ...directHandler("tool.execute.after", grouped.afterTool, " const advice = adviceOf(result); if (advice) output.output = output.output ? `${output.output}\\n\\n${advice}` : advice;"),
     ...directHandler("chat.params", grouped.beforeAgent),
     ...directHandler("experimental.session.compacting", grouped.beforeCompact),
   ];
