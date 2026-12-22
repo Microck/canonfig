@@ -12,7 +12,8 @@ import {
   hookCommand,
 } from "../src/projection/adapters/index.ts";
 import { commandSkill } from "../src/projection/adapters/shared-documents.ts";
-import { markdownWithFrontmatter, parseMarkdownDocument } from "../src/projection/frontmatter.ts";
+import YAML from "yaml";
+import { markdownWithoutFrontmatter, markdownWithFrontmatter, parseMarkdownDocument } from "../src/projection/frontmatter.ts";
 import type {
   HarnessProjection,
   ProjectionRuntime,
@@ -134,6 +135,113 @@ describe("markdown body indentation", () => {
     expect(parseMarkdownDocument("    plain code\n    line two\n").content).toBe("    plain code\n    line two");
     expect(parseMarkdownDocument("---\ndescription: Empty\n---\n   \n\t\n").content).toBe("");
     expect(markdownWithFrontmatter({ description: "Empty" }, "   \n\t\n")).toBe("---\ndescription: Empty\n---\n\n");
+  });
+
+  it("handles UTF-8 BOM, embedded CR/LS/PS delimiters, trailing YAML spaces, and trailing lone CR", () => {
+    const withBom = "\uFEFF---\ndescription: With BOM\n---\nBody text\n";
+    expect(parseMarkdownDocument(withBom)).toEqual({
+      data: { description: "With BOM" },
+      content: "Body text",
+    });
+
+    // \r---, \u2028---, and \u2029--- inside YAML scalars must not prematurely split frontmatter.
+    const tricky = [
+      "---",
+      'note: "foo\r---"',
+      "ls: before\u2028---",
+      "ps: before\u2029---",
+      "---",
+      "Real body",
+    ].join("\n");
+    const parsedTricky = parseMarkdownDocument(tricky);
+    expect(parsedTricky.data).toEqual({
+      note: "foo\r---",
+      ls: "before\u2028---",
+      ps: "before\u2029---",
+    });
+    expect(parsedTricky.content).toBe("Real body");
+
+    // Trailing newlines in YAML block scalars and embedded --- lines round-trip without trimEnd corruption.
+    const multilineData = { trailing: "hello\n\n", separator: "line1\n---\nline2", space: "keep space " };
+    expect(parseMarkdownDocument(markdownWithFrontmatter(multilineData, "Body"))).toEqual({
+      data: multilineData,
+      content: "Body",
+    });
+
+    // Empty frontmatter emits an explicit delimiter block so a body starting with --- round-trips.
+    const thematicBody = "---\nHeading\n";
+    const emptyDelimited = markdownWithFrontmatter({}, thematicBody);
+    expect(emptyDelimited.startsWith("---\n---\n")).toBe(true);
+    expect(parseMarkdownDocument(emptyDelimited)).toEqual({
+      data: {},
+      content: "---\nHeading",
+    });
+    expect(parseMarkdownDocument(markdownWithoutFrontmatter("---\nSection\n"))).toEqual({
+      data: {},
+      content: "---\nSection",
+    });
+
+    // A body ending with a lone \r is not mutated into \r\n on write and round-trips cleanly.
+    const loneCr = markdownWithFrontmatter({ description: "cr" }, "hello\r");
+    expect(loneCr.endsWith("hello\r")).toBe(true);
+    expect(parseMarkdownDocument(loneCr)).toEqual({ data: { description: "cr" }, content: "hello\r" });
+  });
+
+  it("round-trips Claude always-on rules whose body starts with a horizontal rule", () => {
+    const projected = project("claude-code", model({
+      rules: [{ id: "thematic", content: "---\nAlways follow this.\n", paths: [], activation: "always" }],
+    }));
+    const rulesSurface = content(projected, "rules");
+    if (rulesSurface.kind !== "directory") throw new Error("expected rules directory surface");
+    const thematic = rulesSurface.files.find((entry) => entry.path === "thematic.md");
+    expect(thematic).toBeDefined();
+    const raw = String(thematic!.content);
+    expect(raw.startsWith("---\n---\n")).toBe(true);
+    const reparsed = parseMarkdownDocument(raw);
+    expect(reparsed.data).toEqual({});
+    expect(reparsed.content).toBe("---\nAlways follow this.");
+  });
+
+  it("safely serializes YAML 1.2 typed scalars and control characters in ZCode frontmatter", () => {
+    const edgeCases = [
+      "0x10",
+      "0o77",
+      ".Inf",
+      "-.Inf",
+      ".NaN",
+      "true",
+      "null",
+      "~",
+      "line1\rline2",
+      "line1\nline2",
+      "nel\u0085break",
+      "ls\u2028break",
+      "ps\u2029break",
+      "plain safe description",
+    ];
+    const projected = project("zcode", model({
+      agents: edgeCases.map((value, index) => ({
+        id: `agent-${index}`,
+        description: value,
+        model: "inherit",
+        tools: ["read"],
+        writable: false,
+        content: "Follow instructions.\r",
+      })),
+    }));
+    const agentsSurface = content(projected, "agents");
+    if (agentsSurface.kind !== "directory") throw new Error("expected zcode agents directory surface");
+    for (const [index, value] of edgeCases.entries()) {
+      const agentFile = agentsSurface.files.find((entry) => entry.path === `agent-${index}.md`);
+      expect(agentFile).toBeDefined();
+      const text = String(agentFile!.content);
+      const parsed = parseMarkdownDocument(text);
+      expect(parsed.data.description).toBe(value);
+      expect(parsed.content).toBe("Follow instructions.\r");
+      const fmBlock = text.slice(4, text.indexOf("\n---\n", 4));
+      const direct: unknown = YAML.parse(fmBlock);
+      expect(direct).toMatchObject({ description: value });
+    }
   });
 
   it("preserves indented first lines across command, rule, agent, and instruction adapters", () => {

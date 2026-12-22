@@ -12,6 +12,8 @@ import { describeRuntimeError } from "../../src/cli/failure-taxonomy.ts";
 import { SourceIdentity } from "../../src/domain/identity.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
+import { verifyArchiveStream } from "../../src/projection/archive.ts";
+import { decodeTar } from "../../src/projection/archive-tar.ts";
 import { importLocal } from "../../src/projection/sync.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { localProjectionFollower } from "../../src/domain/synchronization.ts";
@@ -136,7 +138,12 @@ describe("import refuses archives a Canonfig export never produces", () => {
     ["a takeover snapshot", [config, { path: "folder/.backups/x/manifest.json", content: "{}" }]],
     ["a harness file of an unknown harness", [config, { path: "harnesses/unknown/.x/file", content: "x" }]],
     ["a credential file", [config, { path: "folder/skills/x/.env", content: "TOKEN=x" }]],
+    ["a case-variant credential file", [config, { path: "folder/files/.ENV", content: "GH_PAT=x" }]],
+    ["a case-variant .env.* credential file", [config, { path: "folder/files/.Env.local", content: "GH_PAT=x" }]],
     ["paths that differ only in case", [config, { path: "folder/rules/A.md", content: "a" }, { path: "folder/rules/a.md", content: "b" }]],
+    ["a file/directory prefix collision", [config, { path: "folder/files/sub", content: "a" }, { path: "folder/files/sub/nested.txt", content: "b" }]],
+    ["a reverse-ordered file/directory prefix collision", [config, { path: "folder/files/sub/nested.txt", content: "b" }, { path: "folder/files/sub", content: "a" }]],
+    ["a case-insensitive file/directory prefix collision", [config, { path: "folder/files/Sub", content: "a" }, { path: "folder/files/sub/nested.txt", content: "b" }]],
     ["a special mode", [config, { path: "folder/hooks/run.sh", content: "x", mode: 0o4755 }]],
     ["no canonfig.jsonc", [{ path: "folder/AGENTS.md", content: "x" }]],
     ["a malformed local/local.jsonc", [config, { path: "folder/local/local.jsonc", content: "{ \"backups\": " }]],
@@ -166,6 +173,51 @@ describe("import refuses archives a Canonfig export never produces", () => {
     expect(await Effect.runPromise(Effect.flip(plan(2)))).toMatchObject({ _tag: "ArchiveIntegrityError", message: "manifest exceeds the configured file count limit" });
     expect(await Effect.runPromise(plan(3))).toMatchObject({ folderFiles: 3 });
     expect(await Effect.runPromise(plan())).toMatchObject({ folderFiles: 3 });
+  });
+
+  it("rejects file/directory prefix collisions directly in verifyArchiveStream before consuming entries", async () => {
+    const consumed: Array<string> = [];
+    const tar = gunzipSync(archiveOf([
+      config,
+      { path: "folder/files/sub", content: "file" },
+      { path: "folder/files/sub/nested.txt", content: "nested" },
+    ]));
+    await expect(verifyArchiveStream({
+      path: "colliding.tar.gz",
+      bytes: [tar],
+      maximumBytes: 1024 * 1024,
+      maximumFiles: 100,
+      consume: async (file, content) => {
+        consumed.push(file.path);
+        for await (const _chunk of content) { /* drain */ }
+      },
+    })).rejects.toMatchObject({ _tag: "ArchiveIntegrityError", message: expect.stringContaining("colliding file and directory") });
+    expect(consumed).toEqual([]);
+  });
+
+  it("rejects non-POSIX signed or non-decimal PAX extended header lengths in decodeTar", async () => {
+    const tarWithPax = (paxText: string) => {
+      const pax = Buffer.from(paxText, "utf8");
+      const content = Buffer.from("ok");
+      return Buffer.concat([
+        header("PaxHeaders/0", pax.length, 0o644, "x"), pad(pax),
+        header("file-0", content.length, 0o644, "0"), pad(content),
+        Buffer.alloc(1024),
+      ]);
+    };
+    const limits = { bytes: 64 * 1024, files: 10 };
+    const drain = async (_file: { readonly path: string }, content: AsyncIterable<Uint8Array>) => {
+      for await (const _chunk of content) { /* drain */ }
+    };
+    for (const badRecord of ["+11 path=a\n", "-11 path=a\n", "011 path=a\n", "0xb path=a\n", "1e1 path=a\n", "0 \n"]) {
+      await expect(decodeTar([tarWithPax(badRecord)], drain, limits)).rejects.toThrow("malformed extended header");
+    }
+    const paths: Array<string> = [];
+    await decodeTar([tarWithPax("10 path=a\n")], async (file, content) => {
+      paths.push(file.path);
+      for await (const _chunk of content) { /* drain */ }
+    }, limits);
+    expect(paths).toEqual(["a"]);
   });
 
   it("refuses tar data after the end-of-archive marker", async () => {

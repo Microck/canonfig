@@ -82,7 +82,12 @@ const json = (response: ServerResponse, status: number, body: Schema.Json): void
 
 /** Browser navigations need recovery instructions, while API clients keep the diagnostic contract. */
 const authenticationFailure = (request: IncomingMessage, response: ServerResponse, status: 401 | 403, message: string): void => {
-  const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+  let pathname = "/";
+  try {
+    pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+  } catch {
+    pathname = request.url ?? "/";
+  }
   if (request.method !== "GET" || pathname === "/api" || pathname.startsWith("/api/")
     || !request.headers.accept?.toLowerCase().includes("text/html")) {
     json(response, status, failureBody("authentication-or-revocation", message));
@@ -135,6 +140,10 @@ const openBrowser = (url: string, io: CliIo): void => {
 };
 
 const serveAsset = async (root: string, pathname: string, request: IncomingMessage, response: ServerResponse): Promise<void> => {
+  if (pathname.includes("\0")) {
+    json(response, 400, failureBody("usage-or-configuration", "Invalid asset path."));
+    return;
+  }
   const requested = resolve(root, `.${pathname}`);
   const local = relative(root, requested);
   if (local.startsWith(`..${sep}`) || local === ".." || local.startsWith(sep)) {
@@ -147,7 +156,7 @@ const serveAsset = async (root: string, pathname: string, request: IncomingMessa
   try {
     actual = await realpath(asset);
   } catch (error) {
-    if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+    if (!(error instanceof Error) || !("code" in error) || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) throw error;
     json(response, 404, failureBody("usage-or-configuration", "Browser asset not found."));
     return;
   }
@@ -156,7 +165,14 @@ const serveAsset = async (root: string, pathname: string, request: IncomingMessa
     authenticationFailure(request, response, 403, "The requested path is outside the browser application.");
     return;
   }
-  const body = await readFile(actual);
+  let body: Buffer;
+  try {
+    body = await readFile(actual);
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || (error.code !== "ENOENT" && error.code !== "ENOTDIR" && error.code !== "EISDIR")) throw error;
+    json(response, 404, failureBody("usage-or-configuration", "Browser asset not found."));
+    return;
+  }
   response.writeHead(200, { "Content-Type": contentTypes[extname(actual)] ?? "application/octet-stream" });
   response.end(body);
 };
@@ -233,7 +249,13 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
       authenticationFailure(request, response, 403, "This request must come from a Canonfig browser origin.");
       return;
     }
-    const url = new URL(request.url ?? "/", origin);
+    let url: URL;
+    try {
+      url = new URL(request.url ?? "/", origin);
+    } catch {
+      json(response, 400, failureBody("usage-or-configuration", "Invalid request URL."));
+      return;
+    }
     if (url.origin !== origin) {
       authenticationFailure(request, response, 403, "This request must use a Canonfig browser origin.");
       return;

@@ -1,7 +1,7 @@
 import { installedBindingProblem, type InstalledSchedulerCommand } from "../machine/installed-scheduler-command.ts";
 import { userInfo } from "node:os";
 import { dirname } from "node:path";
-import { Clock, Effect, Schedule } from "effect";
+import { Clock, Effect, Schedule, Semaphore } from "effect";
 
 import { MachineState } from "../machine/machine-state.service.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
@@ -330,6 +330,9 @@ export const snapshotsEqual = (
       const stableBody = body.replace(/<(Date|Source)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gu, "")
         .replace(/<(?:Date|Source)\s*\/>/gu, "").replace(/>\s+</gu, "><").trim();
       const opening = registration.slice(0, registration.indexOf(">") + 1);
+      if (opening === "<RegistrationInfo>" && stableBody === "" && stableSource === "Canonfig") {
+        return "";
+      }
       return `${opening}${stableBody}<Source>${stableSource}</Source></RegistrationInfo>`;
     });
     return { ...snapshot, native };
@@ -340,6 +343,7 @@ export const snapshotsEqual = (
 export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, never, MachineState> =>
   Effect.gen(function*() {
       const machine = yield* MachineState;
+      const mutationLock = yield* Semaphore.make(1);
       const verifyCustomExecutable = (
         rawPath: string,
       ): Effect.Effect<void, ScheduleManagerError> =>
@@ -495,58 +499,68 @@ export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, nev
           input: SetScheduleInput | undefined,
           prior: ScheduleSnapshot,
         ): Effect.fn.Return<void, ScheduleManagerError> {
-          const desired = yield* definition(input ?? {});
-          if (
-            prior.platform !== desired.definition.platform
-            || prior.mechanism !== desired.definition.mechanism
-            || prior.serviceName !== desired.definition.serviceName
-          ) {
-            return yield* new ScheduleVerificationError({
-              operation: "restore",
-              state: "invalid-snapshot",
-              message: "native scheduler snapshot does not belong to this schedule",
-            });
-          }
-          yield* machine.restoreSchedulerJob(desired.definition, prior);
-          const after = yield* machine.snapshotSchedulerJob(desired.definition);
-          if (!snapshotsEqual(after, prior)) {
-            return yield* new ScheduleVerificationError({
-              operation: "restore",
-              state: after.state,
-              message: "native scheduler did not restore its exact prior state",
-            });
-          }
+          yield* Effect.gen(function*() {
+            const desired = yield* definition(input ?? {});
+            if (
+              prior.platform !== desired.definition.platform
+              || prior.mechanism !== desired.definition.mechanism
+              || prior.serviceName !== desired.definition.serviceName
+            ) {
+              return yield* new ScheduleVerificationError({
+                operation: "restore",
+                state: "invalid-snapshot",
+                message: "native scheduler snapshot does not belong to this schedule",
+              });
+            }
+            yield* machine.restoreSchedulerJob(desired.definition, prior);
+            const after = yield* machine.snapshotSchedulerJob(desired.definition);
+            if (!snapshotsEqual(after, prior)) {
+              return yield* new ScheduleVerificationError({
+                operation: "restore",
+                state: after.state,
+                message: "native scheduler did not restore its exact prior state",
+              });
+            }
+          }).pipe(mutationLock.withPermits(1));
         },
       );
 
-      const upsert = Effect.fn("ScheduleManager.upsert")(
-        function*(input: SetScheduleInput = {}): Effect.fn.Return<
-          ScheduleChange,
-          ScheduleManagerError
-        > {
-          if (input.executable !== undefined) {
-            yield* verifyCustomExecutable(input.executable);
-          }
+      const applySchedulerState = (
+        input: SetScheduleInput,
+        options: { readonly allowRestoreDisabled: boolean },
+      ): Effect.Effect<
+        | { readonly outcome: "unchanged" | "installed" | "updated" | "left-as-is"; readonly status: ScheduleStatus },
+        ScheduleManagerError
+      > =>
+        Effect.gen(function*() {
           const desired = yield* definition(input);
           const inspection = yield* machine.inspectSchedulerJob(desired.definition);
-          const before = yield* statusFrom(desired.schedule, desired.definition, inspection, input.executable === undefined ? undefined : desired.command);
-          if (inspection.timezoneChangedSinceBoot) {
-            return yield* new ScheduleHumanActionRequiredError({
-              action: "arm the macOS schedule after a timezone change",
-              recovery: macosTimezoneRecovery,
-            });
+          const before = yield* statusFrom(
+            desired.schedule,
+            desired.definition,
+            inspection,
+            input.executable === undefined ? undefined : desired.command,
+          );
+          if (!options.allowRestoreDisabled) {
+            if (before.state === "current") return { outcome: "unchanged" as const, status: before };
+            if (before.state !== "drifted") return { outcome: "left-as-is" as const, status: before };
+          } else {
+            if (inspection.timezoneChangedSinceBoot) {
+              return yield* new ScheduleHumanActionRequiredError({
+                action: "arm the macOS schedule after a timezone change",
+                recovery: macosTimezoneRecovery,
+              });
+            }
+            if (before.state === "current") return { outcome: "unchanged" as const, status: before };
+            // Rewriting the unit cannot undo a drop-in: the job would stay
+            // overridden while the command claimed success.
+            if (before.state === "overridden") {
+              return yield* new ScheduleHumanActionRequiredError({
+                action: "install the Canonfig scheduled synchronization",
+                recovery: before.detail,
+              });
+            }
           }
-          if (before.state === "current") return { change: "unchanged", status: before };
-          // Rewriting the unit cannot undo a drop-in: the job would stay
-          // overridden while the command claimed success.
-          if (before.state === "overridden") {
-            return yield* new ScheduleHumanActionRequiredError({
-              action: "install the Canonfig scheduled synchronization",
-              recovery: before.detail,
-            });
-          }
-          // A stopped, disabled, or deleted job is restored here: an explicit
-          // install is the user's decision, unlike the post-apply reconciler.
           yield* machine.installSchedulerJob(desired.definition);
           const after = yield* statusFrom(
             desired.schedule,
@@ -562,8 +576,25 @@ export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, nev
             });
           }
           return {
-            change: before.state === "not-installed" ? "installed" : "updated",
+            outcome: before.state === "not-installed" ? "installed" as const : "updated" as const,
             status: after,
+          };
+        }).pipe(mutationLock.withPermits(1));
+
+      const upsert = Effect.fn("ScheduleManager.upsert")(
+        function*(input: SetScheduleInput = {}): Effect.fn.Return<
+          ScheduleChange,
+          ScheduleManagerError
+        > {
+          if (input.executable !== undefined) {
+            yield* verifyCustomExecutable(input.executable);
+          }
+          // A stopped, disabled, or deleted job is restored here: an explicit
+          // install is the user's decision, unlike the post-apply reconciler.
+          const applied = yield* applySchedulerState(input, { allowRestoreDisabled: true });
+          return {
+            change: applied.outcome === "left-as-is" ? "unchanged" : applied.outcome,
+            status: applied.status,
           };
         },
       );
@@ -579,11 +610,20 @@ export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, nev
           ScheduleReconciliation,
           ScheduleManagerError
         > {
-          const before = yield* inspect(input);
-          if (before.state === "current") return { action: "unchanged", status: before };
-          if (before.state !== "drifted") return { action: "left-as-is", status: before };
-          const updated = yield* upsert(input);
-          return { action: "updated", status: updated.status };
+          if (input.executable !== undefined) {
+            const before = yield* inspect(input);
+            if (before.state === "current") return { action: "unchanged", status: before };
+            if (before.state !== "drifted") return { action: "left-as-is", status: before };
+            yield* verifyCustomExecutable(input.executable);
+          }
+          // Re-verify inside the serialized critical section right before
+          // installing so an out-of-band disable, stop, override, or removal
+          // cannot be silently undone by a TOCTOU race.
+          const applied = yield* applySchedulerState(input, { allowRestoreDisabled: false });
+          return {
+            action: applied.outcome === "installed" ? "updated" : applied.outcome,
+            status: applied.status,
+          };
         },
       );
 
@@ -592,19 +632,21 @@ export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, nev
           { readonly change: "removed" | "unchanged" },
           ScheduleManagerError
         > {
-          const desired = yield* definition(input);
-          const before = yield* machine.inspectSchedulerJob(desired.definition);
-          if (!before.installed) return { change: "unchanged" };
-          yield* machine.removeSchedulerJob(desired.definition);
-          const after = yield* machine.inspectSchedulerJob(desired.definition);
-          if (after.installed) {
-            return yield* new ScheduleVerificationError({
-              operation: "remove",
-              state: stateOf(after),
-              message: "native scheduler still reports the schedule as installed",
-            });
-          }
-          return { change: "removed" };
+          return yield* Effect.gen(function*() {
+            const desired = yield* definition(input);
+            const before = yield* machine.inspectSchedulerJob(desired.definition);
+            if (!before.installed) return { change: "unchanged" as const };
+            yield* machine.removeSchedulerJob(desired.definition);
+            const after = yield* machine.inspectSchedulerJob(desired.definition);
+            if (after.installed) {
+              return yield* new ScheduleVerificationError({
+                operation: "remove",
+                state: stateOf(after),
+                message: "native scheduler still reports the schedule as installed",
+              });
+            }
+            return { change: "removed" as const };
+          }).pipe(mutationLock.withPermits(1));
         },
       );
 

@@ -66,3 +66,29 @@ it("verifies Windows restoration while allowing only renewed registration identi
   expect(snapshotsEqual({ ...prior, enabled: false, native: native(restored) }, prior)).toBe(false);
   expect(snapshotsEqual({ ...prior, platform: "linux", native: native(restored) }, { ...prior, platform: "linux" })).toBe(false);
 });
+
+it("preserves literal dollar-replacement sequences when renewing Windows task registration XML", () => {
+  const xml = '<Task><RegistrationInfo><Date>2026-09-01T00:00:00Z</Date><Source>Team $&amp; $\' $` $$ Canonfig</Source><Description>cost $$100 $&amp; $\'</Description></RegistrationInfo><Actions><Exec><Command>keep.exe</Command></Exec></Actions></Task>';
+  const first = renewWindowsTaskRegistration(xml, "2026-09-02T00:00:00.000Z", "a".repeat(32));
+  const second = renewWindowsTaskRegistration(first, "2026-09-03T00:00:00.000Z", "b".repeat(32));
+  expect(first.match(/<RegistrationInfo>/gu)).toHaveLength(1);
+  expect(first.match(/<\/RegistrationInfo>/gu)).toHaveLength(1);
+  expect(second.match(/<RegistrationInfo>/gu)).toHaveLength(1);
+  expect(second).toContain("<Description>cost $$100 $&amp; $'</Description>");
+  expect(second).toContain("<Source>Team $&amp; $&apos; $` $$ Canonfig [canonfig-generation:" + "b".repeat(32) + "]</Source>");
+  const native = (text: string) => Buffer.from(text).toString("base64");
+  const base = { platform: "windows", mechanism: "task-scheduler", serviceName: "canonfig-sync", state: "present", enabled: true, active: true, servicePresent: false, schedulePresent: false } as const;
+  expect(snapshotsEqual({ ...base, native: native(second) }, { ...base, native: native(first) })).toBe(true);
+});
+
+it("accepts renewed Windows task snapshots when the original Task Scheduler XML omitted RegistrationInfo", () => {
+  const xmlWithoutRegistration = '<Task version="1.2"><Settings><Enabled>true</Enabled></Settings><Actions><Exec><Command>keep.exe</Command></Exec></Actions></Task>';
+  const native = (text: string) => Buffer.from(text).toString("base64");
+  const prior = { platform: "windows", mechanism: "task-scheduler", serviceName: "canonfig-sync", state: "present", enabled: true, active: true, servicePresent: false, schedulePresent: false, native: native(xmlWithoutRegistration) } as const;
+  const renewed = renewWindowsTaskRegistration(xmlWithoutRegistration, "2026-09-02T00:00:00Z", "c".repeat(32));
+  expect(snapshotsEqual({ ...prior, native: native(renewed) }, prior)).toBe(true);
+  expect(snapshotsEqual(prior, { ...prior, native: native(renewed) })).toBe(true);
+  expect(snapshotsEqual({ ...prior, native: native(renewed.replace("<Source>Canonfig", "<Source>Other")) }, prior)).toBe(false);
+  expect(snapshotsEqual({ ...prior, native: native(renewed.replace("</RegistrationInfo>", "<Description>extra</Description></RegistrationInfo>")) }, prior)).toBe(false);
+  expect(snapshotsEqual({ ...prior, native: native(renewed.replace("keep.exe", "evil.exe")) }, prior)).toBe(false);
+});

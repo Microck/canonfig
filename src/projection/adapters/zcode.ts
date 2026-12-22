@@ -1,8 +1,9 @@
-import { Predicate } from "effect";
+import { Predicate, Schema } from "effect";
+import YAML from "yaml";
 
 import type { ConfigValue } from "../../domain/resource.ts";
 import { scheduleCommand } from "../../schedule/schedule-command.ts";
-import { trimMarkdownBody } from "../frontmatter.ts";
+import { terminateMarkdownBody, trimMarkdownBody } from "../frontmatter.ts";
 import type { Diagnostic, HarnessAdapter, SurfaceContent } from "../harness.ts";
 import { mcpRunLauncher, usesEnvReference } from "../mcp-launcher.ts";
 import type { AgentDocument, CommandDocument, McpServer } from "../model.ts";
@@ -22,24 +23,55 @@ import {
 } from "./shared.ts";
 import { nativeTools } from "./tools.ts";
 
-const PLAIN_YAML_SCALAR_UNSAFE = /^(?:true|false|yes|no|on|off|null|~|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)$|^[#\-?[\]{}>|!&*%@,`'"]|:\s|:$|\s#|\n/iu;
+function hasScalarControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f || code === 0x85 || code === 0x2028 || code === 0x2029) return true;
+  }
+  return false;
+}
+
+const isScalarMapping = Schema.is(Schema.Struct({ v: Schema.String }));
+const isScalarSequence = Schema.is(Schema.Tuple([Schema.String]));
+
+function parsesAsExactYamlString(candidate: string, expected: string): boolean {
+  if (hasScalarControlChar(candidate)) return false;
+  try {
+    const mapping: unknown = YAML.parse(`v: ${candidate}\n`);
+    const sequence: unknown = YAML.parse(`- ${candidate}\n`);
+    return isScalarMapping(mapping) && mapping.v === expected
+      && isScalarSequence(sequence) && sequence[0] === expected;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * ZCode's agent and command frontmatter parsers read one line per key, skip
  * indented block-scalar lines, and strip only outer quotes without decoding
  * backslash-escaped quotes or backslashes (agents additionally decode `\n`).
- * Keep every scalar on one line and avoid backslash escapes whenever possible.
+ * Keep every scalar on one line, avoid backslash escapes when YAML round-trips
+ * the plain/quoted form verbatim as a string, and escape control chars safely.
  */
 function zcodeSingleLineScalar(value: string): string {
-  const normalized = value.replace(/\r\n?/gu, "\n");
-  if (normalized.length > 0 && normalized.trim() === normalized && !PLAIN_YAML_SCALAR_UNSAFE.test(normalized)) {
-    return normalized;
+  const control = hasScalarControlChar(value);
+  if (!control && value.length > 0 && value.trim() === value && !/^(?:yes|no|on|off)$/iu.test(value)) {
+    if (parsesAsExactYamlString(value, value)) return value;
   }
-  if (!normalized.includes("\n")) {
-    if (!normalized.includes('"') && !normalized.includes("\\")) return `"${normalized}"`;
-    if (!normalized.includes("'")) return `'${normalized}'`;
+  if (!control) {
+    if (!value.includes('"') && !value.includes("\\")) {
+      const doubleQuoted = `"${value}"`;
+      if (parsesAsExactYamlString(doubleQuoted, value)) return doubleQuoted;
+    }
+    if (!value.includes("'")) {
+      const singleQuoted = `'${value}'`;
+      if (parsesAsExactYamlString(singleQuoted, value)) return singleQuoted;
+    }
   }
-  return JSON.stringify(normalized);
+  return JSON.stringify(value)
+    .replaceAll("\u0085", "\\u0085")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
 }
 
 function zcodeFrontmatter(
@@ -56,7 +88,7 @@ function zcodeFrontmatter(
       lines.push(`${key}:`, ...value.map((item) => `  - ${zcodeSingleLineScalar(item)}`));
     }
   }
-  return `---\n${lines.join("\n")}\n---\n${trimMarkdownBody(content)}\n`;
+  return `---\n${lines.join("\n")}\n---\n${terminateMarkdownBody(trimMarkdownBody(content))}`;
 }
 
 function isMcpRunLauncher(server: McpServer, name: string): boolean {

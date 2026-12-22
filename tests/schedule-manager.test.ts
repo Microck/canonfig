@@ -546,3 +546,127 @@ describe("canonical named scheduler timezones", () => {
     expect(normalized.timezone).toBe(new Intl.DateTimeFormat("en-US", { timeZone: timezone }).resolvedOptions().timeZone);
   });
 });
+
+describe("ScheduleManager.reconcile TOCTOU protection", () => {
+  it("never resurrects a job removed or disabled between reconcile inspect and install", async () => {
+    for (const transition of ["removed", "disabled", "inactive", "overridden", "current"] as const) {
+      let state: "drifted" | "removed" | "disabled" | "inactive" | "overridden" | "current" = "drifted";
+      let inspections = 0;
+      let installs = 0;
+      const backend: SchedulerBackend = {
+        inspect: () =>
+          Effect.sync(() => {
+            inspections += 1;
+            const current = inspections === 1 ? "drifted" : state;
+            if (inspections === 1) state = transition;
+            return {
+              installed: current !== "removed",
+              enabled: current !== "removed" && current !== "disabled",
+              active: current !== "removed" && current !== "disabled" && current !== "inactive",
+              overrides: current === "overridden" ? ["override.conf"] : [],
+              matches: current === "current",
+              calendarMatches: current === "current",
+            };
+          }),
+        snapshot: (expected) =>
+          Effect.succeed({
+            state: "absent" as const,
+            platform: expected.platform,
+            mechanism: expected.mechanism,
+            serviceName: expected.serviceName,
+          }),
+        install: () =>
+          Effect.sync(() => {
+            installs += 1;
+            state = "current";
+          }),
+        remove: () =>
+          Effect.sync(() => {
+            state = "removed";
+          }),
+        restore: () => Effect.void,
+        start: () => Effect.void,
+      };
+      const layer = linuxMachineStateLayer({
+        credentialDirectory: "/tmp/credentials",
+        environment: linuxEnvironment,
+        schedulerBackend: backend,
+      });
+      const result = await Effect.runPromise(
+        Effect.flatMap(makeScheduleManager(), (manager) =>
+          manager.reconcile({
+            schedule: { kind: "daily", localTime: "09:00" },
+            executable: linuxFixture,
+          }),
+        ).pipe(Effect.provide(layer)),
+      );
+      expect(installs).toBe(0);
+      expect(result.action).toBe(transition === "current" ? "unchanged" : "left-as-is");
+      expect(result.status.state).toBe(transition === "removed" ? "not-installed" : transition);
+    }
+  });
+
+  it("serializes concurrent reconcile and remove so a removed job stays removed", async () => {
+    let installed = true;
+    let matches = false;
+    let installs = 0;
+    const backend: SchedulerBackend = {
+      inspect: () =>
+        Effect.promise(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return {
+            installed,
+            enabled: installed,
+            active: installed,
+            overrides: [],
+            matches,
+            calendarMatches: matches,
+          };
+        }),
+      snapshot: (expected) =>
+        Effect.succeed({
+          state: "absent" as const,
+          platform: expected.platform,
+          mechanism: expected.mechanism,
+          serviceName: expected.serviceName,
+        }),
+      install: () =>
+        Effect.promise(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          installed = true;
+          matches = true;
+          installs += 1;
+        }),
+      remove: () =>
+        Effect.promise(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          installed = false;
+          matches = false;
+        }),
+      restore: () => Effect.void,
+      start: () => Effect.void,
+    };
+    const layer = linuxMachineStateLayer({
+      credentialDirectory: "/tmp/credentials",
+      environment: linuxEnvironment,
+      schedulerBackend: backend,
+    });
+    const outcome = await Effect.runPromise(
+      Effect.flatMap(makeScheduleManager(), (manager) =>
+        Effect.gen(function*() {
+          const input = { schedule: { kind: "daily" as const, localTime: "09:00" } };
+          const [removed, reconciled] = yield* Effect.all(
+            [manager.remove(input), manager.reconcile(input)],
+            { concurrency: 2 },
+          );
+          const finalStatus = yield* manager.status(input);
+          return { removed, reconciled, finalStatus };
+        }),
+      ).pipe(Effect.provide(layer)),
+    );
+    expect(outcome.removed.change).toBe("removed");
+    expect(outcome.finalStatus.state).toBe("not-installed");
+    expect(installs).toBe(0);
+    expect(outcome.reconciled.action).toBe("left-as-is");
+  });
+});

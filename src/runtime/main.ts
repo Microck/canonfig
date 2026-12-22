@@ -15,6 +15,7 @@ import {
   skillsArguments,
   groupHelpRequested,
   noninteractiveArguments,
+  scanGlobalTokens,
   secretsArguments,
   isSecretsCommand,
 } from "./command-routing.ts";
@@ -51,9 +52,9 @@ if (process.platform === "win32") {
 const originalArguments = process.argv.slice(2);
 const { args: arguments_, noInput } = noninteractiveArguments(originalArguments);
 const toolCommand = arguments_[0] === "tool";
-const separator = arguments_.indexOf("--");
-const canonfigArguments = separator < 0 ? arguments_ : arguments_.slice(0, separator);
-const format = canonfigArguments.includes("--json") ? "json" : "human";
+const { ownTokens, separatorIndex } = scanGlobalTokens(arguments_);
+const canonfigArguments = separatorIndex < 0 ? arguments_ : arguments_.slice(0, separatorIndex);
+const format = ownTokens.includes("--json") ? "json" : "human";
 const updateCommand = arguments_.filter((arg) => arg !== "--json")[0] === "update";
 const installedRoot = fileURLToPath(new URL("../../", import.meta.url));
 // Capture only the original non-secret command line, before reading stdin.
@@ -122,7 +123,7 @@ const writeUsageFailure = async (message: string): Promise<void> => {
 // groups with their own dispatchers answer their own help, and a positional
 // invitation is refused below even when --help accompanies it.
 const explicitHelp = groupHelpRequested(canonfigArguments);
-const globalVersion = !explicitHelp && (canonfigArguments.includes("--version") || canonfigArguments.includes("-V"));
+const globalVersion = !explicitHelp && (ownTokens.includes("--version") || ownTokens.includes("-V"));
 const separateDispatcher = updateCommand || isSecretsCommand(arguments_)
   || isSkillsCommand(arguments_);
 const early = isPublicEnrollmentCommand(arguments_) || (separateDispatcher && !globalVersion && !(explicitHelp && format === "json"))
@@ -136,8 +137,8 @@ if (early !== undefined) {
   nodeCliIo.setExitCode(early.exitCode);
 } else if (
   !nodeRuntimeIsSupported(process.versions.node)
-  && !canonfigArguments.includes("--help")
-  && !canonfigArguments.includes("-h")
+  && !ownTokens.includes("--help")
+  && !ownTokens.includes("-h")
   && !(isSecretsCommand(arguments_) && arguments_.length === 1)
   && !isPublicEnrollmentCommand(arguments_)
 ) {

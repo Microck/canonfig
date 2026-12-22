@@ -1,5 +1,5 @@
 import type { HarnessAdapter, SurfaceContent } from "../harness.ts";
-import { markdownWithFrontmatter, trimMarkdownBody } from "../frontmatter.ts";
+import { markdownWithFrontmatter, markdownWithoutFrontmatter } from "../frontmatter.ts";
 import {
   agentMarkdown,
   CLAUDE_EVENTS,
@@ -83,7 +83,7 @@ export const claudeAdapter: HarnessAdapter = {
           path: `${rule.id}.md`,
           content: activation === "path"
             ? markdownWithFrontmatter({ paths: rule.paths }, rule.content)
-            : `${trimMarkdownBody(rule.content)}\n`,
+            : markdownWithoutFrontmatter(rule.content),
         })),
       });
     }

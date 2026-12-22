@@ -9,7 +9,9 @@ import { ToolRecipeRef } from "../../src/domain/resource.ts";
 import { ActionDetailSchema } from "../../src/domain/synchronization.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
+import { extractBinaryArchiveMember } from "../../src/synchronization/binary-archive.ts";
 import { binaryFormatProblem, binaryRecipeProblem, downloadBinaryArtifact, installBinaryArtifact } from "../../src/synchronization/binary-artifact.ts";
+import { tarChecksumValid, tarOctal } from "../../src/synchronization/tar-headers.ts";
 import type { NpmArtifactRequest } from "../../src/synchronization/npm-artifact.ts";
 import { observeFollowerResource } from "../../src/synchronization/observation.ts";
 import { ActionId, ResourceId, RunId } from "../../src/domain/brand.ts";
@@ -179,6 +181,40 @@ it("rejects a tar hardlink", async () => {
   const bytes = tarArchive([{ path: entrypoint, kind: "hardlink" }]);
   const error = await Effect.runPromise(Effect.flip(downloadBinaryArtifact(archiveRecipeFor("tar.gz", bytes, Buffer.alloc(0)), transport(bytes))));
   expect(error.message).toContain("link");
+});
+
+it("handles non-UTF-8 tar header bytes cleanly without throwing uncaught TypeError", async () => {
+  const badChecksum = Buffer.alloc(512);
+  badChecksum.write(entrypoint);
+  badChecksum[148] = 0xff;
+  badChecksum[149] = 0xfe;
+  expect(tarOctal(badChecksum, 148, 8)).toBeUndefined();
+  expect(tarChecksumValid(badChecksum)).toBe(false);
+  expect(tarChecksumValid(Buffer.alloc(16))).toBe(false);
+
+  const badChecksumArchive = gzipSync(Buffer.concat([badChecksum, Buffer.alloc(1024)]));
+  const checksumError = await extractBinaryArchiveMember(badChecksumArchive, "tar.gz", entrypoint, new AbortController().signal).catch((error: Error) => error);
+  expect(checksumError).toBeInstanceOf(Error);
+  expect(checksumError).not.toBeInstanceOf(TypeError);
+  expect(checksumError instanceof Error ? checksumError.message : "").toContain("invalid tar header");
+
+  // Valid checksum over invalid UTF-8 bytes in the name field must also throw a structured archive Error, not TypeError.
+  const badName = Buffer.alloc(512);
+  badName[0] = 0xff;
+  badName[1] = 0xfe;
+  badName.write("00000000000\0", 124);
+  badName.fill(0x20, 148, 156);
+  badName[156] = 48;
+  badName.write("ustar\0", 257);
+  const sum = badName.reduce((total, byte) => total + byte, 0);
+  badName.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+  expect(tarChecksumValid(badName)).toBe(true);
+
+  const badNameArchive = gzipSync(Buffer.concat([badName, Buffer.alloc(1024)]));
+  const nameError = await extractBinaryArchiveMember(badNameArchive, "tar.gz", entrypoint, new AbortController().signal).catch((error: Error) => error);
+  expect(nameError).toBeInstanceOf(Error);
+  expect(nameError).not.toBeInstanceOf(TypeError);
+  expect(nameError instanceof Error ? nameError.message : "").toContain("invalid tar header");
 });
 
 describe("native binary artifacts", () => {

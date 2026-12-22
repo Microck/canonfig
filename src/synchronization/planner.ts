@@ -194,6 +194,32 @@ const verificationCompatibleWithDesired = (
   }
 };
 
+const findDependencyCycle = (
+  ids: ReadonlyArray<string>,
+  dependenciesOf: (id: string) => ReadonlyArray<string>,
+): ReadonlyArray<string> | undefined => {
+  const active: Array<string> = [];
+  const complete = new Set<string>();
+  const visit = (id: string): ReadonlyArray<string> | undefined => {
+    if (complete.has(id)) return undefined;
+    const activeIndex = active.indexOf(id);
+    if (activeIndex >= 0) return [...active.slice(activeIndex), id];
+    active.push(id);
+    for (const dependency of dependenciesOf(id)) {
+      const cycle = visit(dependency);
+      if (cycle !== undefined) return cycle;
+    }
+    active.pop();
+    complete.add(id);
+    return undefined;
+  };
+  for (const id of ids) {
+    const cycle = visit(id);
+    if (cycle !== undefined) return cycle;
+  }
+  return undefined;
+};
+
 const orderResources = (
   resources: ReadonlyMap<string, PublishedResource>,
 ): ResourceOrderResult => {
@@ -211,35 +237,120 @@ const orderResources = (
     }
   }
 
-  const active: Array<string> = [];
-  const complete = new Set<string>();
-  const ordered: Array<PublishedResource> = [];
-  const visit = (id: string): PlannerDependencyCycleError | undefined => {
-    if (complete.has(id)) return undefined;
-    const activeIndex = active.indexOf(id);
-    if (activeIndex >= 0) {
-      return new PlannerDependencyCycleError({
-        cycle: [...active.slice(activeIndex), id],
-      });
-    }
-    active.push(id);
-    const resource = resources.get(id);
-    if (resource !== undefined) {
-      const dependencies = sortedUnique(resource.dependsOn);
-      for (const dependency of dependencies) {
-        const error = visit(dependency);
-        if (error !== undefined) return error;
-      }
-      ordered.push(resource);
-    }
-    active.pop();
-    complete.add(id);
-    return undefined;
+  const allIds = [...resources.keys()].sort(compareText);
+  const cycle = findDependencyCycle(
+    allIds,
+    (id) => sortedUnique(resources.get(id)?.dependsOn ?? []),
+  );
+  if (cycle !== undefined) {
+    return { ok: false, error: new PlannerDependencyCycleError({ cycle }) };
+  }
+  return {
+    ok: true,
+    resources: allIds.map((id) => resources.get(id)!),
   };
+};
 
-  for (const id of [...resources.keys()].sort(compareText)) {
-    const error = visit(id);
-    if (error !== undefined) return { ok: false, error };
+const isFilesystemResource = (resource: PublishedResource): boolean =>
+  resource.kind !== "tool" && resource.kind !== "credential";
+
+const targetPathsOverlap = (left: string, right: string): boolean =>
+  left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
+
+/**
+ * Topologically order every active and retired resource over one unified
+ * dependency graph combining declared `dependsOn` edges with implicit
+ * `retired -> activeSuccessor` edges whenever a retired and an active
+ * filesystem resource share or overlap a target path. Among currently ready
+ * nodes, retirements run first, then active prerequisites needed by a waiting
+ * retirement, then remaining active resources (tie-breaking by resource id).
+ */
+const orderExecutionResources = (
+  indexed: IndexedPlannerInput,
+  platform: SynchronizationPlannerInput["observedState"]["platform"],
+  removedResources: ReadonlySet<string>,
+): ResourceOrderResult => {
+  const allIds = [...indexed.resources.keys()].sort(compareText);
+  const predecessors = new Map<string, Set<string>>();
+  for (const id of allIds) {
+    predecessors.set(id, new Set(indexed.resources.get(id)!.dependsOn));
+  }
+  const normalizedTargets = new Map<string, string>();
+  for (const id of allIds) {
+    const resource = indexed.resources.get(id)!;
+    if (!isFilesystemResource(resource)) continue;
+    normalizedTargets.set(
+      id,
+      normalizedTargetPath(indexed.resolvedTargets.get(id) ?? resource.target, platform),
+    );
+  }
+  const retiredFilesystemIds = allIds.filter((id) =>
+    removedResources.has(id) && normalizedTargets.has(id)
+  );
+  const activeFilesystemIds = allIds.filter((id) =>
+    !removedResources.has(id) && normalizedTargets.has(id)
+  );
+  for (const retiredId of retiredFilesystemIds) {
+    const retiredTarget = normalizedTargets.get(retiredId)!;
+    for (const activeId of activeFilesystemIds) {
+      if (targetPathsOverlap(retiredTarget, normalizedTargets.get(activeId)!)) {
+        predecessors.get(activeId)!.add(retiredId);
+      }
+    }
+  }
+  const sortedPredecessors = new Map<string, ReadonlyArray<string>>(
+    allIds.map((id) => [id, sortedUnique([...predecessors.get(id)!])] as const),
+  );
+  const cycle = findDependencyCycle(allIds, (id) => sortedPredecessors.get(id) ?? []);
+  if (cycle !== undefined) {
+    return { ok: false, error: new PlannerDependencyCycleError({ cycle }) };
+  }
+
+  const neededByRetired = new Set<string>();
+  const visited = new Set<string>();
+  const stack: Array<string> = [];
+  for (const id of allIds) {
+    if (!removedResources.has(id)) continue;
+    visited.add(id);
+    stack.push(id);
+  }
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    for (const dependency of sortedPredecessors.get(current) ?? []) {
+      if (visited.has(dependency)) continue;
+      visited.add(dependency);
+      if (!removedResources.has(dependency)) neededByRetired.add(dependency);
+      stack.push(dependency);
+    }
+  }
+
+  const dependents = new Map<string, Array<string>>(allIds.map((id) => [id, []] as const));
+  const inDegree = new Map<string, number>();
+  for (const id of allIds) {
+    const deps = sortedPredecessors.get(id)!;
+    inDegree.set(id, deps.length);
+    for (const dependency of deps) dependents.get(dependency)!.push(id);
+  }
+  const priorityOf = (id: string): number =>
+    removedResources.has(id) ? 0 : neededByRetired.has(id) ? 1 : 2;
+  const compareReady = (left: string, right: string): number =>
+    priorityOf(left) - priorityOf(right) || compareText(left, right);
+
+  const ready = allIds.filter((id) => inDegree.get(id) === 0).sort(compareReady);
+  const ordered: Array<PublishedResource> = [];
+  while (ready.length > 0) {
+    const current = ready.shift()!;
+    ordered.push(indexed.resources.get(current)!);
+    let added = false;
+    for (const dependent of dependents.get(current) ?? []) {
+      const remaining = inDegree.get(dependent)! - 1;
+      inDegree.set(dependent, remaining);
+      if (remaining === 0) {
+        ready.push(dependent);
+        added = true;
+      }
+    }
+    if (added) ready.sort(compareReady);
   }
   return { ok: true, resources: ordered };
 };
@@ -495,30 +606,10 @@ const buildPlan = (
   const removedResources = new Set(input.revision.removedResources ?? []);
 
   const normalize = (path: string) => normalizedTargetPath(path, input.observedState.platform);
-  const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-  const filesystem = (resource: PublishedResource) => resource.kind !== "tool" && resource.kind !== "credential";
   const activeResources = orderedResources.filter((resource) => !removedResources.has(resource.id));
-  const retiredResources = orderedResources.filter((resource) => removedResources.has(resource.id));
-  // Retirements run before active resources, so a path handed from one owner
-  // to another is removed before it is written. A retirement that depends on
-  // active resources runs after them instead: those resources (with what they
-  // depend on) run between the other retirements and it, so drift or a stop
-  // there leaves it undone.
-  const early = new Set<string>();
-  const runEarly = (id: PublishedResource["dependsOn"][number]): void => {
-    if (early.has(id) || removedResources.has(id)) return;
-    early.add(id);
-    for (const dependency of indexed.resources.get(id)?.dependsOn ?? []) runEarly(dependency);
-  };
-  for (const resource of retiredResources) for (const dependency of resource.dependsOn) runEarly(dependency);
   const removedPaths = new Set<string>();
   const retirementActions: Array<ActionId> = [];
-  for (const resource of [
-    ...retiredResources.filter((retired) => retired.dependsOn.length === 0),
-    ...activeResources.filter((active) => early.has(active.id)),
-    ...retiredResources.filter((retired) => retired.dependsOn.length > 0),
-    ...activeResources.filter((active) => !early.has(active.id)),
-  ]) {
+  for (const resource of orderedResources) {
     const desired = indexed.desired.get(resource.id);
     const observed = indexed.observed.get(resource.id);
     if (desired === undefined || observed === undefined) continue;
@@ -534,7 +625,7 @@ const buildPlan = (
     };
     // Plan against the state produced by preceding owned removals. Otherwise a
     // same-content rename becomes a no-op after deleting its previous owner.
-    const projected: ObservedResourceState = retired || !filesystem(resource) ? observed
+    const projected: ObservedResourceState = retired || !isFilesystemResource(resource) ? observed
       : removed(target) ? { state: "absent" }
       : observed.state === "directory" ? { ...observed,
         files: observed.files.filter((file) => !removed(normalize(`${target}/${file.path}`))),
@@ -549,8 +640,8 @@ const buildPlan = (
       noReplace: input.noReplace,
     };
     let drafts = retired ? planRemoved(context) : planResource(context);
-    const successors = retired && filesystem(resource) ? activeResources.filter((next) =>
-      filesystem(next) && overlaps(target, normalize(indexed.resolvedTargets.get(next.id) ?? next.target))) : [];
+    const successors = retired && isFilesystemResource(resource) ? activeResources.filter((next) =>
+      isFilesystemResource(next) && targetPathsOverlap(target, normalize(indexed.resolvedTargets.get(next.id) ?? next.target))) : [];
     if (successors.length > 0) {
       const retainsContent = resource.policy === "append-local" || resource.kind === "config" && resource.policy !== "replace";
       const retainedDirectoryRoot = (resource.kind === "directory" || resource.kind === "skill")
@@ -625,15 +716,22 @@ export const planSynchronization = (
     if (!indexResult.ok) return Effect.fail(indexResult.error);
     const orderResult = orderResources(indexResult.indexed.resources);
     if (!orderResult.ok) return Effect.fail(orderResult.error);
+    const removedResources = new Set<string>(input.revision.removedResources ?? []);
     const validationError = validateResourceInputs(
       orderResult.resources,
       indexResult.indexed,
       input.observedState.platform,
-      new Set(input.revision.removedResources ?? []),
+      removedResources,
     );
     if (validationError !== undefined) return Effect.fail(validationError);
+    const executionOrderResult = orderExecutionResources(
+      indexResult.indexed,
+      input.observedState.platform,
+      removedResources,
+    );
+    if (!executionOrderResult.ok) return Effect.fail(executionOrderResult.error);
     const transferResult = planTransfers(
-      orderResult.resources,
+      executionOrderResult.resources,
       indexResult.indexed,
       new Set(input.observedState.availableBlobs),
     );
@@ -641,7 +739,7 @@ export const planSynchronization = (
     return Effect.succeed(buildPlan(
       input,
       indexResult.indexed,
-      orderResult.resources,
+      executionOrderResult.resources,
       transferResult.transfer,
     ));
   });

@@ -13,11 +13,10 @@ const commandFrom = (words: ReadonlyArray<string>): InstalledSchedulerCommand | 
   words[0] === undefined || words[0].length === 0 ? undefined
     : { executable: words[0], arguments: words.slice(1) };
 
-/** Decode the literal quoting emitted by our systemd renderer, never expand variables. */
-export const installedSystemdCommand = (service: string): InstalledSchedulerCommand | undefined => {
-  const lines = service.split(/\r?\n/u).filter((line) => line.startsWith("ExecStart="));
-  if (lines.length !== 1) return undefined;
-  const source = lines[0]!.slice("ExecStart=".length);
+const decodeSystemdWords = (
+  source: string,
+  expandsVariables: (wordIndex: number) => boolean,
+): ReadonlyArray<string> | undefined => {
   const words: string[] = [];
   let index = 0;
   while (index < source.length) {
@@ -30,9 +29,19 @@ export const installedSystemdCommand = (service: string): InstalledSchedulerComm
       if (character === '"') { closed = true; break; }
       if (character === "\\") {
         const escaped = source[index++];
-        if (escaped !== "\\" && escaped !== '"') return undefined;
-        word += escaped;
-      } else if (character === "%" || character === "$" && words.length > 0) {
+        if (escaped === "\\" || escaped === '"') {
+          word += escaped;
+        } else if (escaped === "x") {
+          const hex = source.slice(index, index + 2);
+          if (!/^[0-9a-fA-F]{2}$/u.test(hex)) return undefined;
+          const code = Number.parseInt(hex, 16);
+          if (code === 0) return undefined;
+          word += String.fromCharCode(code);
+          index += 2;
+        } else {
+          return undefined;
+        }
+      } else if (character === "%" || character === "$" && expandsVariables(words.length)) {
         if (source[index++] !== character) return undefined;
         word += character;
       } else word += character;
@@ -40,10 +49,33 @@ export const installedSystemdCommand = (service: string): InstalledSchedulerComm
     if (!closed || index < source.length && !/\s/u.test(source[index]!)) return undefined;
     words.push(word);
   }
+  return words;
+};
+
+/** Decode the literal quoting emitted by our systemd renderer, never expand variables. */
+export const installedSystemdCommand = (service: string): InstalledSchedulerCommand | undefined => {
+  const allLines = service.split(/\r?\n/u);
+  const execLines = allLines.filter((line) => line.startsWith("ExecStart="));
+  if (execLines.length !== 1) return undefined;
+  const words = decodeSystemdWords(execLines[0]!.slice("ExecStart=".length), (wordIndex) => wordIndex > 0);
+  if (words === undefined) return undefined;
   const command = commandFrom(words);
-  const path = /^Environment="PATH=([^"\r\n]*)"$/mu.exec(service)?.[1];
-  if (command === undefined || path === undefined || path.includes("\\") || path.replaceAll("%%", "").includes("%")) return command;
-  return { ...command, searchPath: path.replaceAll("%%", "%").split(":") };
+  if (command === undefined) return undefined;
+  let searchPath: ReadonlyArray<string> | undefined;
+  for (const line of allLines) {
+    if (!line.startsWith("Environment=")) continue;
+    const assignments = decodeSystemdWords(line.slice("Environment=".length), () => false);
+    if (assignments === undefined) {
+      if (line.includes("PATH=")) searchPath = undefined;
+      continue;
+    }
+    for (const assignment of assignments) {
+      if (assignment.startsWith("PATH=")) {
+        searchPath = assignment.slice("PATH=".length).split(":");
+      }
+    }
+  }
+  return searchPath === undefined ? command : { ...command, searchPath };
 };
 
 const decodeXmlText = (text: string): string | undefined => {

@@ -10,6 +10,14 @@ const expandGzip = promisify(gunzip);
 const maximumEntries = 4_096;
 const maximumExpandedBytes = 512 * 1024 * 1024;
 
+const decodeTarHeaderText = (header: Uint8Array, offset: number, length: number): string => {
+  try {
+    return tarString(header, offset, length);
+  } catch (cause) {
+    throw new Error("binary archive contains an invalid tar header", { cause });
+  }
+};
+
 const checkedMember = (raw: string, directory: boolean, paths: Set<string>): string => {
   const path = directory && raw.endsWith("/") ? raw.slice(0, -1) : raw;
   if (!(directory && path === ".") && !isBinaryArchiveMemberPath(path)) throw new Error("binary archive contains an unsafe member path");
@@ -38,9 +46,9 @@ const extractTarMember = async (bytes: Buffer, entrypoint: string, signal: Abort
     if (!directory && header[156] !== 0 && header[156] !== 48) {
       throw new Error("binary tar archive contains a link, special file, or extended tar entry");
     }
-    const name = tarString(header, 0, 100);
+    const name = decodeTarHeaderText(header, 0, 100);
     // Only POSIX ustar uses this field as a path prefix. GNU tar uses it for timestamps.
-    const prefix = header.toString("latin1", 257, 263) === "ustar\0" ? tarString(header, 345, 155) : "";
+    const prefix = header.toString("latin1", 257, 263) === "ustar\0" ? decodeTarHeaderText(header, 345, 155) : "";
     const raw = prefix === "" ? name : `${prefix}/${name}`;
     const size = tarOctal(header, 124, 12);
     const start = offset + tarBlockBytes;

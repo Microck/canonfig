@@ -137,8 +137,9 @@ const paxHeader = (body: Buffer): PaxHeader => {
   let offset = 0;
   while (offset < body.length) {
     const space = body.indexOf(0x20, offset);
-    const length = Number(body.subarray(offset, space).toString("ascii"));
-    if (space <= offset || !Number.isSafeInteger(length) || offset + length > body.length || body[offset + length - 1] !== 0x0a) {
+    const lengthText = space > offset ? body.subarray(offset, space).toString("ascii") : "";
+    const length = /^[1-9][0-9]*$/u.test(lengthText) ? Number(lengthText) : Number.NaN;
+    if (space <= offset || !Number.isSafeInteger(length) || length <= space - offset + 1 || offset + length > body.length || body[offset + length - 1] !== 0x0a) {
       throw new Error("Archive has a malformed extended header");
     }
     const record = new TextDecoder("utf-8", { fatal: true }).decode(body.subarray(space + 1, offset + length - 1));
