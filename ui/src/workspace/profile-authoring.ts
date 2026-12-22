@@ -41,6 +41,7 @@ const fields: Partial<Record<ItemCategory, Record<string, string>>> = {
   credentials: { reference: "Reference" },
   resources: { kind: "Type", target: "Target", source: "Source", policy: "Policy", format: "Format", keys: "Keys" },
 };
+const FRONTMATTER_PATTERN = /^---\r?\n(?:---(?:\r?\n|$)|([\s\S]*?)\r?\n---(?:\r?\n|$))([\s\S]*)$/;
 const listFields: Record<string, true> = { paths: true, tools: true, capabilities: true, harnesses: true };
 function representable(category: ItemCategory, value: Record<string, Schema.Json>) {
   const known = fields[category];
@@ -90,8 +91,8 @@ export function authoredItems(snapshot: GuiProfileSnapshot): AuthoredItem[] {
       const text = files[0]!.content;
       if (category === "instructions") { detail = { Body: text }; exact = false; }
       else {
-        const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/.exec(text);
-        const document = parseDocument(match?.[1] ?? "{}");
+        const match = FRONTMATTER_PATTERN.exec(text);
+        const document = parseDocument(match?.[1]?.trim() ? match[1] : "{}");
         const decoded = Schema.decodeUnknownResult(Schema.Record(Schema.String, Schema.Json))(document.toJS());
         if (!document.errors.length && decoded._tag === "Success" && representable(category, decoded.success)) {
           detail = { ...details(category, decoded.success), Body: match?.[2] ?? text }; exact = false;
@@ -138,7 +139,10 @@ function fieldSkippedForCategory(resource: Resource, key: string): boolean {
 function parseFieldText(key: string, text: string): Schema.Json {
   if (key === "matcher") return { capabilities: text.split(",").map((value) => value.trim()).filter(Boolean) };
   if (listFields[key]) return text.split(",").map((value) => value.trim()).filter(Boolean);
-  if (key === "args" || key === "run") return text.trim().split(/\s+/);
+  if (key === "args" || key === "run") {
+    const trimmed = text.trim();
+    return trimmed === "" ? [] : trimmed.split(/\s+/);
+  }
   if (key === "writable") return text === "true";
   return text;
 }
@@ -155,7 +159,7 @@ export function fieldValue(resource: Resource): Record<string, Schema.Json> {
   for (const [key, label] of Object.entries(fields[resource.category] ?? {})) {
     if (fieldSkippedForCategory(resource, key) || key === "keys") continue;
     const text = resource.detail[label];
-    if (text === undefined || text === "") continue;
+    if (text === undefined || text === "" || ((key === "args" || key === "run") && text.trim() === "")) continue;
     values[key] = parseFieldText(key, text);
   }
   if (resource.category === "skills") values.name = resource.id.slice(7);
@@ -283,8 +287,8 @@ function renderMarkdownItemFiles(
   path: string,
 ): DraftFile[] {
   const oldText = previous?.files[0] ? decodeText(previous.files[0].base64) : "";
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/.exec(oldText);
-  const document = parseDocument(match?.[1] ?? "{}");
+  const match = FRONTMATTER_PATTERN.exec(oldText);
+  const document = parseDocument(match?.[1]?.trim() ? match[1] : "{}");
   const values = fieldValue(next);
   for (const [key, label] of Object.entries(fields[next.category] ?? {})) {
     if (before && next.detail[label] === before.detail[label] && key !== "name") continue;
@@ -292,11 +296,13 @@ function renderMarkdownItemFiles(
     else document.set(key, values[key]);
   }
   const unchanged = before && before.id === next.id && JSON.stringify(before.detail) === JSON.stringify(next.detail);
+  const serializedFrontmatter = document.toString();
+  const frontmatterBody = serializedFrontmatter.trim() === "{}" ? "" : serializedFrontmatter;
   const content = unchanged
     ? oldText
     : next.category === "instructions"
     ? next.detail.Body ?? ""
-    : `${Object.keys(values).length || match ? `---\n${document.toString()}---\n` : ""}${next.detail.Body ?? ""}`;
+    : `${Object.keys(values).length || match ? `---\n${frontmatterBody}---\n` : ""}${next.detail.Body ?? ""}`;
   return [{
     path: next.category === "skills" ? `${path}/SKILL.md` : path,
     content,
@@ -341,9 +347,9 @@ function groupMembershipEdits(
   const edits: ConfigEdit[] = [];
   for (const [group, members] of Object.entries(object(snapshot.config.groups))) {
     const current = strings(members);
-    const nextMembers = current.flatMap((id) =>
+    const nextMembers = [...new Set(current.flatMap((id) =>
       id === before?.id || id === next.id ? (!remove && next.groups.includes(group) ? [next.id] : []) : [id]
-    );
+    ))];
     if (!remove && next.groups.includes(group) && !nextMembers.includes(next.id)) nextMembers.push(next.id);
     if (JSON.stringify(current) !== JSON.stringify(nextMembers)) edits.push({ path: ["groups", group], value: nextMembers });
   }

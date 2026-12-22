@@ -67,8 +67,13 @@ export const makeGuiOperations = () => Effect.gen(function*() {
       if (entry === undefined) return yield* Effect.fail(new CliCommandFailure({
         category: "usage-or-configuration", message: "Unknown operation. Tickets belong to the running GUI session.",
       }));
-      const journal = yield* entry.journal().pipe(Effect.result);
+      const before = entry.snapshot;
+      let journal = yield* entry.journal().pipe(Effect.result);
       const snapshot = entry.snapshot;
+      if (before.state === "running" && snapshot.state !== "running") {
+        // Re-read strictly after completion so terminal responses never pair with an in-progress journal.
+        journal = yield* entry.journal().pipe(Effect.result);
+      }
       if (journal._tag === "Success") return { ...snapshot, journal: journal.success };
       if (snapshot.state !== "failed") return yield* Effect.fail(journal.failure);
       // The saved operation failure is still valid when its journal is unreadable.

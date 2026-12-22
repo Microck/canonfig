@@ -6,6 +6,29 @@
  * this module must stay free of Effect and of every command module.
  */
 
+const literalOperandOptions = new Set(["--argument", "--ssh-argument"]);
+
+/**
+ * Collects Canonfig-owned argv tokens before an unescaped `--` separator,
+ * skipping literal operand tokens immediately following `--argument` or `--ssh-argument`.
+ */
+export const scanGlobalTokens = (args: ReadonlyArray<string>) => {
+  const ownTokens: Array<string> = [];
+  const ownIndices = new Set<number>();
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index]!;
+    if (argument === "--") {
+      return { ownTokens, ownIndices, separatorIndex: index };
+    }
+    ownTokens.push(argument);
+    ownIndices.add(index);
+    if (literalOperandOptions.has(argument) && index + 1 < args.length) {
+      index += 1;
+    }
+  }
+  return { ownTokens, ownIndices, separatorIndex: -1 };
+};
+
 export const noninteractiveArguments = (args: ReadonlyArray<string>) => {
   const remaining: string[] = [];
   let noInput = false;
@@ -20,7 +43,7 @@ export const noninteractiveArguments = (args: ReadonlyArray<string>) => {
       continue;
     }
     remaining.push(argument);
-    if (argument === "--argument" && index + 1 < args.length) {
+    if (literalOperandOptions.has(argument) && index + 1 < args.length) {
       remaining.push(args[++index]!);
     }
   }
@@ -38,8 +61,9 @@ export const secretsArguments = (arguments_: ReadonlyArray<string>): ReadonlyArr
 
 /** Help switches and supported positional group-help forms precede version. */
 export const groupHelpRequested = (arguments_: ReadonlyArray<string>): boolean => {
-  const positional = arguments_.filter((argument) => argument !== "--json");
-  return arguments_.includes("--help") || arguments_.includes("-h")
+  const { ownTokens } = scanGlobalTokens(arguments_);
+  const positional = ownTokens.filter((argument) => argument !== "--json");
+  return ownTokens.includes("--help") || ownTokens.includes("-h")
     || ((positional[0] === "secrets" || positional[0] === "skills" || positional[0] === "update") && positional[1] === "help");
 };
 
@@ -80,11 +104,22 @@ export function parseReportIssueArguments(args: ReadonlyArray<string>): ReportIs
     if (options.length === 2 && (setting === "status" || setting === "account" || setting === "disable")) {
       return { kind: setting };
     }
-    const [, , accountFlag, accountId, revisionFlag, revision] = options;
-    if (options.length === 6 && setting === "enable" && accountFlag === "--account"
-      && accountId && /^[1-9]\d*$/u.test(accountId) && revisionFlag === "--revision" && revision
-      && /^(?:absent|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/u.test(revision)) {
-      return { kind: "enable", accountId, revision };
+    if (setting === "enable" && options.length === 6) {
+      let accountId: string | undefined;
+      let revision: string | undefined;
+      for (let index = 2; index < options.length; index += 2) {
+        const flag = options[index];
+        const value = options[index + 1];
+        if (flag === "--account" && accountId === undefined && value !== undefined) accountId = value;
+        else if (flag === "--revision" && revision === undefined && value !== undefined) revision = value;
+        else return undefined;
+      }
+      if (
+        accountId !== undefined && /^[1-9]\d*$/u.test(accountId)
+        && revision !== undefined && /^(?:absent|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/u.test(revision)
+      ) {
+        return { kind: "enable", accountId, revision };
+      }
     }
     return undefined;
   }

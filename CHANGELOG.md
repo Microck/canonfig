@@ -18,6 +18,19 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - `canonfig update` now skips non-canonical registry version strings with leading zeros instead of throwing during release selection.
 - `canonfig doctor` and readiness checks now order unattended schedule fires chronologically across subsecond and timezone-offset timestamps, and classify clean mid-response EOF truncations immediately as transport failures instead of waiting for timeout.
 
+### Hooks and runtime
+
+- The generated hook runner now falls through to spawn errors, timeout messages, and the default failure message when stderr is empty instead of reporting a blank reason.
+- The generated Pi plugin now preserves queued prompt advice across `custom` `before_agent_start` events, and the generated OpenCode v1 and Kilo plugins no longer prepend `undefined\n\n` when a tool returns empty or undefined output.
+- `canonfig watch` now keeps a pending quiet debounce timer intact when a fresh file edit arrives during a `conflict-or-drift` pass instead of replacing it with the 10-second retry delay.
+
+### CLI and browser interface
+
+- Global CLI flags (`--help`, `-h`, `--version`, `-V`, `--json`, `--no-input`, and `--`) no longer intercept literal operand values passed after `--argument` or `--ssh-argument`.
+- `canonfig report-issue automatic enable` now accepts `--revision` and `--account` in either order.
+- The browser server now returns HTTP 400 or 404 instead of HTTP 500 for malformed request URLs, NUL-byte asset paths, and non-directory asset lookups, and re-reads operation journals after completion so terminal operation polls never pair with stale logs.
+- Profile authoring in `canonfig ui` now recognizes empty Markdown frontmatter without swallowing body text up to a later horizontal rule, omits whitespace-only `Args` and `Run` inputs instead of emitting `[""]`, and deduplicates group memberships when renaming onto an existing member ID.
+
 ## v9.3.0 - 2026-12-17
 
 ### Backups
