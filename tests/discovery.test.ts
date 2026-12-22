@@ -880,6 +880,7 @@ describe("profile discovery", () => {
           bin: { "ws-cli": "bin/ws.js" },
         },
         "packages/my-long-workspace-pkg": {
+          name: "@acme/long-pkg",
           version: "3.0.0",
           bin: { "long-cli": "bin/long.js" },
         },
@@ -900,14 +901,13 @@ describe("profile discovery", () => {
       name: "root-app",
       version: "1.0.0",
     });
-    expect(result.tools.find((tool) => tool.id === "ws-cli")?.evidence[0]?.package).toMatchObject({
+    const unnamed = result.tools.find((tool) => tool.id === "ws-cli");
+    expect(unnamed?.reviewStatus).toBe("needs-review");
+    expect(unnamed?.evidence[0]?.package).toBeUndefined();
+    expect(unnamed?.evidence[0]?.incomplete).toEqual(["name"]);
+    expect(result.tools.find((tool) => tool.evidence.some((e) => e.invocation[0] === "long-cli"))?.evidence[0]?.package).toMatchObject({
       ecosystem: "npm",
-      name: "ws-cli",
-      version: "2.0.0",
-    });
-    expect(result.tools.find((tool) => tool.id === "long-cli")?.evidence[0]?.package).toMatchObject({
-      ecosystem: "npm",
-      name: "long-cli",
+      name: "@acme/long-pkg",
       version: "3.0.0",
     });
     expect(result.evidence.some((entry) => entry.package?.name === "" || entry.package?.name?.startsWith("long-workspace"))).toBe(false);

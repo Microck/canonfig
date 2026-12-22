@@ -824,9 +824,26 @@ const scanPackageJson = (
     : Object.entries(bin === undefined ? {} : jsonObject(bin) ?? {})
       .filter((entry): entry is [string, string] => Schema.is(Schema.String)(entry[1]));
   for (const [executable] of binEntries) {
+    if (name === undefined) {
+      records.push({
+        sourcePath: context.sourcePath,
+        location: {
+          kind: "field",
+          field: `bin.${executable}`,
+          line: lineForField(text, executable),
+        },
+        kind: "package-metadata",
+        invocation: [executable],
+        incomplete: ["name"],
+        upstream,
+        confidence: "review",
+        reviewStatus: "needs-review",
+      });
+      continue;
+    }
     const packageMetadata: DiscoveredPackageMetadata = {
       ecosystem: "npm",
-      name: name ?? executable,
+      name,
       version,
       source: context.sourcePath,
       upstream,
@@ -937,9 +954,25 @@ const scanPackageLock = (
       : Object.entries(bin === undefined ? {} : jsonObject(bin) ?? {})
         .filter((entry): entry is [string, string] => Schema.is(Schema.String)(entry[1]));
     for (const [executable] of binEntries) {
+      if (name === undefined) {
+        records.push({
+          sourcePath: context.sourcePath,
+          location: {
+            kind: "field",
+            field: `packages.${packagePath}.bin.${executable}`,
+            line: lineForField(text, executable),
+          },
+          kind: "package-metadata",
+          invocation: [executable],
+          incomplete: ["name"],
+          confidence: "review",
+          reviewStatus: "needs-review",
+        });
+        continue;
+      }
       const metadata: DiscoveredPackageMetadata = {
         ecosystem: "npm",
-        name: name ?? executable,
+        name,
         version,
         source: jsonString(packageObject.resolved) ?? `${context.sourcePath}#packages.${packagePath}`,
         integrity: jsonString(packageObject.integrity),
@@ -1104,9 +1137,22 @@ const scanToml = async (
       const urls = project?.urls === undefined ? undefined : jsonObject(project.urls);
       const upstream = tomlString(urls?.Homepage) ?? tomlString(urls?.Repository);
       const version = tomlString(project?.version);
+      if (name === undefined) {
+        records.push({
+          sourcePath: context.sourcePath,
+          location: { kind: "field", field: `project.scripts.${executable}`, line: lineForField(text, executable) },
+          kind: "package-metadata",
+          invocation: [executable],
+          incomplete: ["name"],
+          upstream,
+          confidence: "review",
+          reviewStatus: "needs-review",
+        });
+        continue;
+      }
       const packageMetadata: DiscoveredPackageMetadata = {
         ecosystem: "uv",
-        name: name ?? executable,
+        name,
         version,
         source: context.sourcePath,
         upstream,

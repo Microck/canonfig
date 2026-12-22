@@ -286,7 +286,9 @@ const wingetRowVersion = (
       const fromId = line.slice(options.idColumnStart).trim().split(/\s+/u);
       if (fromId[0]?.toLowerCase() === wanted) return validWingetVersion(fromId[1]);
     }
-    return undefined;
+    // Wide-character display names can shift UTF-16 offsets and collapse Name/Id/Version
+    // into column 0 with only Source in column 1; fall through to the post-separator token scan.
+    if (!options.allowCompactRow || columns.length > 2) return undefined;
   }
   if (!options.allowCompactRow) return undefined;
   const tokens = trimmed.split(/\s+/u);

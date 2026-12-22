@@ -125,6 +125,14 @@ describe("installed tool version listings", () => {
       ].join("\n"),
       "VeryLongVendor.ToolIdName",
     )).toBe("1.0.0");
+    expect(parseWingetList(
+      [
+        "Name Id          Version Source",
+        "-------------------------------",
+        "工具 Vendor.Tool 1.0.0   winget",
+      ].join("\n"),
+      "Vendor.Tool",
+    )).toBe("1.0.0");
   });
 
   it("reads only installed dpkg packages", () => {
