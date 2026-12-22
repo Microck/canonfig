@@ -255,7 +255,11 @@ if (shellTool) {
             next = { ...state, bindings };
           } else if (name === "cd") {
             const target = expand(args.find(arg => !arg.startsWith("-")) ?? home);
-            next = { ...state, directory: physical(target, state.directory) };
+            const logical = path.resolve(state.directory, target);
+            const phys = physical(target, state.directory);
+            const physicalOnly = args.some(arg => /^-[^-]*P/.test(arg));
+            next = { ...state, directory: phys };
+            if (!physicalOnly && logical !== phys) success.add({ ...state, directory: logical });
           } else if (name) {
             commands.push({ name, args, directory: state.directory });
           }

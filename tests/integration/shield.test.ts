@@ -892,6 +892,8 @@ describe("Shield admission and projection", () => {
   it("blocks writes through dangling symlinks and <symlink>/.. traversals into protected paths", async () => {
     const f = fixture();
     mkdirSync(join(f.home, ".claude", "skills", "kept"), { recursive: true });
+    mkdirSync(join(f.home, "outside", "sub"), { recursive: true });
+    symlinkSync(join(f.home, "outside", "sub"), join(f.home, "outside-link"), "dir");
     symlinkSync(join(f.home, ".claude", "skills"), join(f.home, "skills-link"), "dir");
     symlinkSync(join(f.home, ".claude", "skills", "new-skill", "SKILL.md"), join(f.home, "dangling-skill"));
     symlinkSync(join(f.home, ".claude", "CLAUDE.md"), join(f.home, "dangling-instructions"));
@@ -920,6 +922,7 @@ describe("Shield admission and projection", () => {
     expect(execute("Bash", { command: "printf bad > skills-link/../CLAUDE.md" }).status).toBe(2);
     expect(execute("Bash", { command: "touch skills-link/../CLAUDE.md" }).status).toBe(2);
     expect(execute("Bash", { command: "cd skills-link/.. && printf bad > CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "cd outside-link/.. && printf bad > .claude/CLAUDE.md" }).status).toBe(2);
     expect(execute("Bash", { command: "cp /tmp/CLAUDE.md skills-link/.." }).status).toBe(2);
 
     // Combined dangling symlink + .. traversal and symlink inside exempt skill

@@ -438,6 +438,20 @@ describe("credential scanning, auth schemes, and structural JSON redaction regre
     const redacted = redactText(text);
     expect(redacted).not.toContain(querySecret);
     expect(redacted).not.toContain("user%ZZ");
+
+    // Apostrophes inside URL userinfo and backslash-prefixed/containing credential assignments remain redacted and rejected.
+    const apoUrl = "https://alice:pa'ss@example.test/?ok=1";
+    expect(containsLiteralCredential(apoUrl)).toBe(true);
+    expect(collectLiteralCredentialValues(apoUrl)).toContain("pa'ss");
+    expect(redactText(apoUrl)).toBe("https://[REDACTED]@example.test/?ok=1");
+    expect(redactText(`failed on '${apoUrl}'`)).toBe("failed on 'https://[REDACTED]@example.test/?ok=1'");
+
+    expect(containsLiteralCredential("password=\\literal-secret")).toBe(true);
+    expect(redactText("password=\\literal-secret")).toBe("password=[REDACTED]");
+    expect(containsLiteralCredential("password=mid\\tail-secret")).toBe(true);
+    expect(redactText("password=mid\\tail-secret")).toBe("password=[REDACTED]");
+    expect(containsLiteralCredential("run --token \\flag-secret")).toBe(true);
+    expect(redactText("run --token \\flag-secret")).toBe("run --token [REDACTED]");
   });
 
   it("redacts Authorization Token credentials without poisoning unrelated Token text", () => {

@@ -39,8 +39,8 @@ const wide = { around: "\\s*", after: "\\s*", flag: "\\s+" };
 const admitted = { around: "[ \\t]*", after: "[ \\t]*(?:\\r?\\n[ \\t]+)?", flag: "[ \\t]+" };
 
 const authHeaderName = /^(?:authorization|proxy-authorization)$/iu;
-const wideAuthSchemeFollow = /^(?:Bearer|Basic|Token)\s+[^\s"',;}\]\\]/iu;
-const admittedAuthSchemeFollow = /^(?:Bearer|Basic|Token)[ \t]+[^\s"',;}\]\\]/iu;
+const wideAuthSchemeFollow = /^(?:Bearer|Basic|Token)\s+(?:\\(?!")|[^\s"',;}\]\\])/iu;
+const admittedAuthSchemeFollow = /^(?:Bearer|Basic|Token)[ \t]+(?:\\(?!")|[^\s"',;}\]\\])/iu;
 
 /**
  * True when an `assignedCredential` match only captured the scheme word
@@ -65,15 +65,15 @@ export const isSupersededAuthSchemeMatch = (
 const assignmentPatterns = (gap: typeof wide) => {
   const assigned = new RegExp(
     `(?<![A-Za-z0-9_-])(--)?(${embeddedName})(${gap.around}[=:]${gap.after})`
-    + `(\\[REDACTED\\]|${quotedValue}|${embeddedEnvironmentReference}|(?:${environmentSymbol}|[^\\s&,;\\]}"\\\\])+)`,
+    + `(\\[REDACTED\\]|${quotedValue}|${embeddedEnvironmentReference}|(?:${environmentSymbol}|\\\\(?!")|[^\\s&,;\\]}"\\\\])+)`,
     "giu",
   );
   const spacedFlag = new RegExp(
-    `(--(?:${embeddedName}))(${gap.flag})(${quotedValue}|${embeddedEnvironmentReference}|(?:${environmentSymbol}|[^\\s&,;\\]}"'\\\\])+)`,
+    `(--(?:${embeddedName}))(${gap.flag})(${quotedValue}|${embeddedEnvironmentReference}|(?:${environmentSymbol}|\\\\(?!")|[^\\s&,;\\]}"'\\\\])+)`,
     "giu",
   );
   const authorization = new RegExp(
-    `(\\b(?:authorization|proxy-authorization)${gap.around}[:=]${gap.after})((?:Bearer|Basic|Token)${gap.flag}(?:${environmentSymbol}(?=$|[\\s"',;}\\]\\\\])|(?:${environmentSymbol}|[^\\s"',;}\\]\\\\])+))`,
+    `(\\b(?:authorization|proxy-authorization)${gap.around}[:=]${gap.after})((?:Bearer|Basic|Token)${gap.flag}(?:${environmentSymbol}(?=$|[\\s"',;}\\]])|(?:${environmentSymbol}|\\\\(?!")|[^\\s"',;}\\]\\\\])+))`,
     "giu",
   );
   return { assigned, spacedFlag, authorization };
@@ -89,7 +89,7 @@ export const quotedCredentialKey = new RegExp(
 export const commandFlag = /^--([A-Za-z][A-Za-z0-9_-]*)(?:=(.*))?$/su;
 export const spacedCredentialFlag = widePatterns.spacedFlag;
 export const privateKeyBlock = /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z ]+ )?PRIVATE KEY-----/gu;
-export const urlUserInformation = /\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/"']*@/giu;
+export const urlUserInformation = /\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/"]*@/giu;
 export const authorizationCredential = widePatterns.authorization;
 /** Patterns for masking output: match broadly, since an extra mask is harmless. */
 export const credentialAssignments = [
@@ -106,7 +106,7 @@ const admittedCredentialAssignments = [
   [admittedPatterns.spacedFlag, 3],
   [admittedPatterns.authorization, 2],
 ] as const;
-const embeddedUrl = /\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/gu;
+const embeddedUrl = /\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"<>]+/gu;
 
 const unquote = (value: string): string => {
   if (value.startsWith('"')) {
@@ -282,7 +282,7 @@ export const collectLiteralCredentialValues = (text: string): Array<string> => {
   }
   for (const match of text.matchAll(embeddedUrl)) {
     try {
-      const url = new URL(match[0]);
+      const url = new URL(match[0].replace(/'+$/u, ""));
       for (const encoded of [url.username, url.password]) {
         if (encoded.length === 0) continue;
         const decoded = decodeUriPart(encoded);
@@ -316,7 +316,7 @@ export const containsLiteralCredential = (text: string): boolean => {
   }
   for (const match of text.matchAll(embeddedUrl)) {
     try {
-      const url = new URL(match[0]);
+      const url = new URL(match[0].replace(/'+$/u, ""));
       if (url.username.length > 0 && !isEnvironmentReference(decodeUriPart(url.username))) return true;
       if (url.password.length > 0 && !isEnvironmentReference(decodeUriPart(url.password))) return true;
       for (const [name, value] of url.searchParams) {
