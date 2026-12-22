@@ -659,11 +659,31 @@ const makeRepository = Effect.gen(function*() {
   )(function*(
     codeDigest: typeof ContentDigest.Type,
   ): Effect.fn.Return<void, StateRepositoryError> {
-    yield* sql`
-      DELETE FROM enrollment_invitations
-      WHERE code_digest = ${codeDigest}
-        AND used_at IS NULL
-    `.pipe(Effect.mapError(sqlError("remove enrollment invitation")));
+    yield* sql.withTransaction(Effect.gen(function*() {
+      yield* sql`
+        INSERT OR IGNORE INTO enrollment_credential_retirements (reference, state)
+        SELECT pending.credential_reference, 'Retiring'
+        FROM pending_enrollments AS pending
+        WHERE pending.code_digest = ${codeDigest}
+          AND NOT EXISTS (
+            SELECT 1 FROM enrollment_invitations
+            WHERE code_digest = ${codeDigest} AND used_at IS NOT NULL
+          )
+      `;
+      yield* sql`
+        DELETE FROM pending_enrollments
+        WHERE code_digest = ${codeDigest}
+          AND NOT EXISTS (
+            SELECT 1 FROM enrollment_invitations
+            WHERE code_digest = ${codeDigest} AND used_at IS NOT NULL
+          )
+      `;
+      yield* sql`
+        DELETE FROM enrollment_invitations
+        WHERE code_digest = ${codeDigest}
+          AND used_at IS NULL
+      `;
+    })).pipe(Effect.mapError(sqlError("remove enrollment invitation")));
   });
 
   const findEnrollmentInvitation = Effect.fn(
@@ -758,7 +778,12 @@ const makeRepository = Effect.gen(function*() {
           : row.retiring !== 0 ? { _tag: "Retiring" as const } : { _tag: "Retired" as const },
       }))));
       const pendingRows = yield* sql`
-        SELECT follower_json FROM pending_enrollments ORDER BY created_at, follower_id
+        SELECT pending.follower_json
+        FROM pending_enrollments AS pending
+        INNER JOIN enrollment_invitations AS invitations
+          ON invitations.code_digest = pending.code_digest
+        WHERE invitations.used_at IS NULL
+        ORDER BY pending.created_at, pending.follower_id
       `.pipe(Effect.mapError(sqlError("list pending follower summaries")));
       const pending = yield* decodeRows(Schema.Struct({ follower_json: Schema.String }),
         pendingRows, "pending follower summaries", "all");
@@ -843,6 +868,45 @@ const makeRepository = Effect.gen(function*() {
           WHERE credential_digest = ${input.replacingCredentialDigest}
         `;
         yield* sql`DELETE FROM pending_enrollments WHERE credential_digest = ${input.replacingCredentialDigest}`;
+      }
+      const stalePendingRows = yield* sql`
+        SELECT
+          pending.code_digest,
+          pending.credential_reference,
+          invitations.used_at,
+          invitations.expires_at
+        FROM pending_enrollments AS pending
+        LEFT JOIN enrollment_invitations AS invitations
+          ON invitations.code_digest = pending.code_digest
+        WHERE pending.follower_id = ${input.follower.id}
+      `;
+      const stalePending = yield* decodeRows(
+        Schema.Struct({
+          code_digest: ContentDigest,
+          credential_reference: CredentialReference,
+          used_at: Schema.NullOr(Schema.String),
+          expires_at: Schema.NullOr(Schema.String),
+        }),
+        stalePendingRows,
+        "pending follower identity",
+        input.follower.id,
+      );
+      const consumedAtMs = Date.parse(input.consumedAt);
+      for (const entry of stalePending) {
+        if (
+          entry.expires_at !== null
+          && entry.used_at === null
+          && Date.parse(entry.expires_at) > consumedAtMs
+        ) continue;
+        yield* sql`
+          INSERT OR IGNORE INTO enrollment_credential_retirements (reference, state)
+          VALUES (${entry.credential_reference}, 'Retiring')
+        `;
+        yield* sql`
+          DELETE FROM pending_enrollments
+          WHERE follower_id = ${input.follower.id}
+            AND code_digest = ${entry.code_digest}
+        `;
       }
       const activeIdentityCount = yield* statusCount(sql, sql`
         SELECT count(*) AS count FROM followers
@@ -1635,7 +1699,7 @@ const makeRepository = Effect.gen(function*() {
             ON CONFLICT(harness, surface) DO UPDATE SET
               snapshot = excluded.snapshot,
               backup_mode = excluded.backup_mode,
-              phase = excluded.phase
+              phase = CASE WHEN harness_takeovers.phase = 'Owned' THEN 'Owned' ELSE excluded.phase END
               WHERE harness_takeovers.run_id = excluded.run_id
                 AND harness_takeovers.root = excluded.root
                 AND (harness_takeovers.backup_mode = 'Pending'
@@ -1706,6 +1770,23 @@ const makeRepository = Effect.gen(function*() {
     },
   );
 
+  const promoteReservedTakeovers = (resource: typeof ResourceId.Type) => {
+    const projection = parseSurfaceResourceId(resource);
+    if (projection === undefined) return Effect.void;
+    // Promote any finalized Reserved takeover for this surface (including one
+    // captured by an earlier interrupted run) while preserving its original
+    // pre-Canonfig Takeover Snapshot reference. Rows still awaiting snapshot
+    // capture (backup_mode = 'Pending') cannot become Owned under the table
+    // CHECK constraint and remain Reserved until backup capture completes.
+    return sql`
+      UPDATE harness_takeovers SET phase = 'Owned'
+      WHERE phase = 'Reserved'
+        AND backup_mode != 'Pending'
+        AND harness = ${projection.harness}
+        AND CASE WHEN instr(surface, '#') > 0 THEN substr(surface, 1, instr(surface, '#') - 1) ELSE surface END = ${projection.surface}
+    `;
+  };
+
   const recordAppliedResourceChange = Effect.fn("StateRepository.recordAppliedResourceChange")(
     function*(
       follower: FollowerIdType,
@@ -1735,17 +1816,7 @@ const makeRepository = Effect.gen(function*() {
             revision_id = excluded.revision_id, digest = excluded.digest,
             applied_at = excluded.applied_at, record_json = excluded.record_json
         `;
-        const projection = parseSurfaceResourceId(record.resource);
-        if (projection !== undefined) {
-          // Promote any Reserved takeover for this surface (including one
-          // captured by an earlier interrupted run) while preserving its
-          // original pre-Canonfig Takeover Snapshot reference.
-          yield* sql`
-            UPDATE harness_takeovers SET phase = 'Owned'
-            WHERE phase = 'Reserved' AND harness = ${projection.harness} AND
-              CASE WHEN instr(surface, '#') > 0 THEN substr(surface, 1, instr(surface, '#') - 1) ELSE surface END = ${projection.surface}
-          `;
-        }
+        yield* promoteReservedTakeovers(record.resource);
       });
       yield* sql.withTransaction(transaction).pipe(
         Effect.mapError(sqlError("record applied resource change")),
@@ -1819,14 +1890,7 @@ const makeRepository = Effect.gen(function*() {
               revision_id = excluded.revision_id, digest = excluded.digest,
               applied_at = excluded.applied_at, record_json = excluded.record_json
           `;
-          const projection = parseSurfaceResourceId(record.resource);
-          if (projection !== undefined) {
-            yield* sql`
-              UPDATE harness_takeovers SET phase = 'Owned'
-              WHERE phase = 'Reserved' AND harness = ${projection.harness} AND
-                CASE WHEN instr(surface, '#') > 0 THEN substr(surface, 1, instr(surface, '#') - 1) ELSE surface END = ${projection.surface}
-            `;
-          }
+          yield* promoteReservedTakeovers(record.resource);
         }
         if (input.outcome.outcome === "Converged") {
           yield* sql`DELETE FROM incomplete_runs WHERE follower_id = ${input.follower}`;
@@ -1935,7 +1999,7 @@ const makeRepository = Effect.gen(function*() {
         FROM deployment_receipts AS receipts
         JOIN synchronization_runs AS runs ON runs.id = receipts.run_id
         WHERE receipts.follower_id = ${follower}
-        ORDER BY receipts.recorded_at DESC
+        ORDER BY receipts.recorded_at DESC, receipts.rowid DESC
         LIMIT 1
       `.pipe(Effect.mapError(sqlError("load latest deployment receipt")));
       const decoded = yield* decodeRows(DeploymentReceiptRow, rows, "deployment receipt", follower);

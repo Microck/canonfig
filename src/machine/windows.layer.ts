@@ -483,7 +483,7 @@ export const renewWindowsTaskRegistration = (xml: string, at: string, nonce: str
     + `<Date>${escapeXml(at)}</Date><Source>${escapeXml(`${source} [canonfig-generation:${nonce}]`)}</Source>`;
   const replacement = `<RegistrationInfo>${metadata}</RegistrationInfo>`;
   return registration === null ? xml.replace(/<Task\b[^>]*>/u, (root) => `${root}${replacement}`)
-    : xml.replace(registration[0], replacement);
+    : xml.replace(registration[0], () => replacement);
 };
 
 export const windowsRecurrenceIntervalMatches = (

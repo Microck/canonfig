@@ -120,7 +120,7 @@ export const stateMigrations = SqliteMigrator.fromRecord({
     yield* sql`
       CREATE TABLE pending_enrollments (
         follower_id TEXT PRIMARY KEY,
-        code_digest TEXT NOT NULL UNIQUE,
+        code_digest TEXT NOT NULL UNIQUE REFERENCES enrollment_invitations(code_digest) ON DELETE CASCADE,
         credential_digest TEXT NOT NULL UNIQUE,
         credential_reference TEXT NOT NULL UNIQUE,
         follower_json TEXT NOT NULL,

@@ -2,6 +2,32 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Security
+
+- Private credential loading now inspects entries with `lstat`, opens them without following symlinks on POSIX, and verifies the resolved path stays inside the private credential directory instead of following symlinks to external files.
+- Linux systemd user unit rendering now escapes backslashes, double quotes, `%` specifiers, and ASCII control characters in `Environment="PATH=..."` so special characters in the runtime path cannot inject unit directives or expand systemd specifiers.
+
+### Synchronization
+
+- Run-lock acquisition now inspects lock paths with `lstat`, rejects symlinks and non-regular files with a clear filesystem error, and bounds retry loops instead of spinning indefinitely when a dangling symlink exists at the lock file.
+- Synchronization planning now topologically orders active and retired resources in one dependency graph with implicit retirement-before-successor edges on overlapping target paths, preserving declared `dependsOn` ordering and preventing a retired resource from deleting a newly written successor file.
+- Config resource observation under `policy: "replace"` now detects extra unmanaged keys on disk so `canonfig sync --apply` replaces files containing extra keys and retirement refuses to silently delete locally added keys.
+- Harness takeover persistence now keeps `Owned` takeovers from being downgraded back to `Reserved` on conflict upserts and leaves `Pending` reservations awaiting snapshot capture unpromoted instead of failing with a SQLite `CHECK` constraint error.
+- Latest deployment receipt lookup now breaks same-timestamp ties with `rowid DESC` to agree with `latestCompletedRun` when multiple synchronization runs finish within the same millisecond.
+
+### Enrollment
+
+- Removing an unused enrollment invitation now cleans up and schedules credential retirement for any unfinalized pending enrollment tied to it, and enrolling with a fresh invitation prunes expired or orphaned pending rows so a follower name is never permanently locked out.
+
+### Scheduling
+
+- Post-apply schedule reconciliation now serializes scheduler mutations and re-verifies that the native job is still drifted before installing so an out-of-band disable, stop, override, or `canonfig schedule remove` is never silently undone.
+- Linux systemd unit command inspection now parses escaped quotes, backslashes, `%` specifiers, and control-character escapes inside `Environment="PATH=..."` values emitted by systemd services and timers.
+- Windows Task Scheduler registration renewal now passes a replacer callback when updating `<RegistrationInfo>` XML so literal `$&`, `$'`, and `$$` sequences in task metadata no longer corrupt nested XML.
+- Windows Task Scheduler snapshot comparison now treats a Canonfig-only `<RegistrationInfo>` block injected during renewal as equivalent to an original Task Scheduler XML snapshot that omitted `<RegistrationInfo>`.
+
 ## v9.3.0 - 2026-12-17
 
 ### Backups

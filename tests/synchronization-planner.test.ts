@@ -269,6 +269,83 @@ describe("retirement order", () => {
     expect(plan.actions[2]!.before).toEqual([writeMirror]);
     expect(plan.actions[3]!.before).toEqual(expect.arrayContaining([removeOldMirror, removeOutput, writeMirror]));
   });
+
+  it("respects declared dependsOn across alternating active and retired chains", () => {
+    const res0 = resource("res-0", "file", "replace");
+    const res1 = resource("res-1", "file", "replace", ["res-0"]);
+    const res2 = resource("res-2", "file", "replace", ["res-1"]);
+    const res3 = resource("res-3", "file", "replace", ["res-2"]);
+    const present = { state: "present", digest: digestA, executable: false, mode: 0o600, objectKind: "regular" } as const;
+    const record = (subject: PublishedResource): AppliedResourceRecord => ({
+      resource: subject.id, revision: "previous", digest: digestA, appliedAt: "2026-08-15T00:00:00Z",
+      ownership: "WholeFile",
+      kind: "file", policy: "replace", target: subject.target, executable: false, mode: 0o600,
+    });
+    const input = plannerInput([res0, res1, res2, res3], {
+      observed: [{ state: "absent" }, present, { state: "absent" }, present],
+      applied: [record(res1), record(res3)],
+    });
+    const plan = runPlan({ ...input, revision: { ...input.revision, removedResources: [res1.id, res3.id] } });
+    expect(plan.actions.map((action) => [action.resource, action.kind])).toEqual([
+      ["res-0", "write-file"],
+      ["res-1", "remove-resource"],
+      ["res-2", "write-file"],
+      ["res-3", "remove-resource"],
+    ]);
+    const [a0, a1, a2, a3] = plan.actions;
+    expect(a1!.before).toEqual([a0!.id]);
+    expect(a2!.before).toEqual([a1!.id]);
+    expect(a3!.before).toEqual([a2!.id]);
+  });
+
+  it("runs a retired resource before an active successor sharing the same path even when another retired resource depends on the successor", () => {
+    const sharedTarget = "~/.canonfig/shared-handover";
+    const res0 = resource("res-0", "file", "replace");
+    const res1 = { ...resource("res-1", "file", "replace", ["res-0"]), target: sharedTarget };
+    const res2 = { ...resource("res-2", "file", "replace"), target: sharedTarget };
+    const res3 = resource("res-3", "file", "replace", ["res-2"]);
+    const present = { state: "present", digest: digestA, executable: false, mode: 0o600, objectKind: "regular" } as const;
+    const record = (subject: PublishedResource): AppliedResourceRecord => ({
+      resource: subject.id, revision: "previous", digest: digestA, appliedAt: "2026-08-15T00:00:00Z",
+      ownership: "WholeFile",
+      kind: "file", policy: "replace", target: subject.target, executable: false, mode: 0o600,
+    });
+    const input = plannerInput([res0, res1, res2, res3], {
+      observed: [{ state: "absent" }, present, present, present],
+      applied: [record(res1), record(res3)],
+    });
+    const plan = runPlan({ ...input, revision: { ...input.revision, removedResources: [res1.id, res3.id] } });
+    expect(plan.actions.map((action) => [action.resource, action.kind])).toEqual([
+      ["res-0", "write-file"],
+      ["res-1", "remove-resource"],
+      ["res-2", "write-file"],
+      ["res-3", "remove-resource"],
+    ]);
+    const [a0, a1, a2, a3] = plan.actions;
+    expect(a1!.before).toEqual([a0!.id]);
+    expect(a2!.before).toEqual([a1!.id]);
+    expect(a3!.before).toEqual([a2!.id]);
+  });
+
+  it("rejects a cycle between a retired resource depending on its own active path successor", () => {
+    const sharedTarget = "~/.canonfig/cycle-handover";
+    const retired = { ...resource("retired", "file", "replace", ["successor"]), target: sharedTarget };
+    const successor = { ...resource("successor", "file", "replace"), target: sharedTarget };
+    const present = { state: "present", digest: digestA, executable: false, mode: 0o600, objectKind: "regular" } as const;
+    const input = plannerInput([retired, successor], {
+      observed: [present, present],
+      applied: [{
+        resource: retired.id, revision: "previous", digest: digestA, appliedAt: "2026-08-15T00:00:00Z",
+        ownership: "WholeFile",
+        kind: "file", policy: "replace", target: sharedTarget, executable: false, mode: 0o600,
+      }],
+    });
+    const error = Effect.runSync(Effect.flip(planSynchronization({
+      ...input,
+      revision: { ...input.revision, removedResources: [retired.id] },
+    })));
+    expect(error._tag).toBe("PlannerDependencyCycleError");
+  });
 });
 
 describe("resource and Apply Policy coverage", () => {

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Effect, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { ActionId, ProfileId, ResourceId, RunId } from "../../src/domain/brand.ts";
+import { ActionId, ProfileId, ProfileRevisionId, ResourceId, RunId } from "../../src/domain/brand.ts";
 import { configPathsOverlap } from "../../src/domain/config-path.ts";
 import {
   normalizeMachineProfile,
@@ -23,8 +23,8 @@ import {
   setConfigPath, type ConfigDocument,
 } from "../../src/synchronization/config-codec.ts";
 import { defaultSynchronizationExecutionLimits } from "../../src/synchronization/executor.ts";
-import { planResource } from "../../src/synchronization/resource-plans.ts";
-import { observeFollowerResource } from "../../src/synchronization/observation.ts";
+import { planRemoved, planResource } from "../../src/synchronization/resource-plans.ts";
+import { observeFollowerResource, removedResourceState, removedResourceVerification } from "../../src/synchronization/observation.ts";
 import { prepareResourceAction, verifyResource, type ResourceExecutionContext } from "../../src/synchronization/resource-executors.ts";
 import type { ResourcePlanningContext } from "../../src/synchronization/synchronization.types.ts";
 
@@ -465,6 +465,115 @@ describe("config files that hold resolved secrets", () => {
       const merge = yield* Effect.flip(prepareResourceAction({ ...context, run: decode(RunId)("config-secret-broken") }));
       expect(merge.message).toContain("withheld because the file holds shared secrets");
       expect(merge.message).not.toContain(secret);
+    }).pipe(Effect.provide(layer)));
+  });
+
+  it.runIf(process.platform !== "win32").each([
+    {
+      format: "json" as const,
+      extension: "json",
+      desiredDoc: { a: { x: 1 }, b: "two" },
+      matchingOnDisk: '{\n  "b": "two",\n  "a": { "x": 1 }\n}\n',
+      extraTopLevelOnDisk: '{\n  "a": { "x": 1 },\n  "b": "two",\n  "unmanaged": true\n}\n',
+      extraNestedOnDisk: '{\n  "a": { "x": 1, "extra": 9 },\n  "b": "two"\n}\n',
+    },
+    {
+      format: "toml" as const,
+      extension: "toml",
+      desiredDoc: { a: { x: 1 }, b: "two" },
+      matchingOnDisk: 'b = "two"\n\n[a]\nx = 1\n',
+      extraTopLevelOnDisk: 'b = "two"\nunmanaged = true\n\n[a]\nx = 1\n',
+      extraNestedOnDisk: 'b = "two"\n\n[a]\nx = 1\nextra = 9\n',
+    },
+    {
+      format: "yaml" as const,
+      extension: "yaml",
+      desiredDoc: { a: { x: 1 }, b: "two" },
+      matchingOnDisk: 'b: two\na:\n  x: 1\n',
+      extraTopLevelOnDisk: 'a:\n  x: 1\nb: two\nunmanaged: true\n',
+      extraNestedOnDisk: 'a:\n  x: 1\n  extra: 9\nb: two\n',
+    },
+  ])("detects extra unmanaged $format keys under policy replace on apply and retirement while preserving merge semantics", async (fixtureCase) => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-config-replace-"));
+    roots.push(root);
+    const home = join(root, "home");
+    mkdirSync(home);
+    const target = join(home, "settings." + fixtureCase.extension);
+    const desiredBytes = new TextEncoder().encode(serializeConfigDocument(fixtureCase.format, fixtureCase.desiredDoc));
+    const desiredDigest = sha256BytesHex(desiredBytes);
+    const desired = {
+      kind: "config" as const,
+      format: fixtureCase.format,
+      digest: desiredDigest,
+      keys: ["a.x", "b"],
+    };
+    const verification = { method: "digest" as const, digest: desiredDigest };
+    const replaceResource = {
+      id: resourceId,
+      kind: "config" as const,
+      policy: "replace" as const,
+      target,
+      dependsOn: [],
+      blobs: [],
+    };
+    const mergeResource = { ...replaceResource, policy: "merge" as const };
+    const appliedReplace = {
+      resource: resourceId,
+      revision: decode(ProfileRevisionId)("rev-1"),
+      digest: desiredDigest,
+      appliedAt: "2026-08-15T12:00:00Z",
+      ownership: "ConfigKeys" as const,
+      kind: "config" as const,
+      policy: "replace" as const,
+      target,
+      configFormat: fixtureCase.format,
+      ownedKeys: ["a.x", "b"],
+    };
+    const layer = linuxMachineStateLayer({
+      environment: [{ name: "HOME", value: home }],
+      credentialDirectory: join(root, "credentials"),
+    });
+
+    await Effect.runPromise(Effect.gen(function*() {
+      writeFileSync(target, fixtureCase.matchingOnDisk);
+      const exactObserved = yield* observeFollowerResource({ resource: replaceResource }, desired, verification, appliedReplace);
+      expect(exactObserved).toMatchObject({ state: "present", digest: desiredDigest });
+      expect(planResource({ resource: replaceResource, desired, observed: exactObserved, applied: appliedReplace, platform: "linux" }))
+        .toMatchObject([{ kind: "no-op" }]);
+      const removed = removedResourceState(appliedReplace)!;
+      const exactRetiredObserved = yield* observeFollowerResource(
+        { resource: removed.resource },
+        removed.desired,
+        removedResourceVerification(appliedReplace, removed.desired),
+        appliedReplace,
+      );
+      expect(planRemoved({ resource: removed.resource, desired: removed.desired, observed: exactRetiredObserved, applied: appliedReplace, platform: "linux" }))
+        .toMatchObject([{ kind: "remove-resource", detail: { target, keys: [] } }]);
+
+      for (const extraContent of [fixtureCase.extraTopLevelOnDisk, fixtureCase.extraNestedOnDisk]) {
+        writeFileSync(target, extraContent);
+        const replaceObserved = yield* observeFollowerResource({ resource: replaceResource }, desired, verification, appliedReplace);
+        expect(replaceObserved.state).toBe("present");
+        if (replaceObserved.state === "present") {
+          expect(replaceObserved.digest).not.toBe(desiredDigest);
+        }
+        expect(planResource({ resource: replaceResource, desired, observed: replaceObserved, applied: appliedReplace, platform: "linux" }))
+          .toMatchObject([{ kind: "write-file", detail: { target, digest: desiredDigest } }]);
+
+        const retiredObserved = yield* observeFollowerResource(
+          { resource: removed.resource },
+          removed.desired,
+          removedResourceVerification(appliedReplace, removed.desired),
+          appliedReplace,
+        );
+        expect(planRemoved({ resource: removed.resource, desired: removed.desired, observed: retiredObserved, applied: appliedReplace, platform: "linux" }))
+          .toEqual([]);
+
+        const mergeObserved = yield* observeFollowerResource({ resource: mergeResource }, desired, verification);
+        expect(mergeObserved).toMatchObject({ state: "present", digest: desiredDigest });
+        expect(planResource({ resource: mergeResource, desired, observed: mergeObserved, platform: "linux" }))
+          .toMatchObject([{ kind: "no-op" }]);
+      }
     }).pipe(Effect.provide(layer)));
   });
 });
