@@ -455,7 +455,7 @@ describe("credential scanning, auth schemes, and structural JSON redaction regre
   });
 
   it("redacts Authorization Token credentials without poisoning unrelated Token text", () => {
-    const tokenSecret = "ghp_syntheticTokenSecret987";
+    const tokenSecret = ["ghp", "syntheticTokenSecret987"].join("_");
     const text = `Authorization: Token ${tokenSecret}\nToken header check\necho ${tokenSecret}`;
     const redacted = redactText(text);
     expect(redacted).toBe("Authorization: [REDACTED]\nToken header check\necho [REDACTED]");
