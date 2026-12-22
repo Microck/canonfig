@@ -12,7 +12,7 @@ import { runGui } from "../gui/server.ts";
 import type { MachineState } from "../machine/machine-state.service.ts";
 import type { LocalPreservationChange } from "../projection/authoring.ts";
 import type { TargetId } from "../projection/model.ts";
-import { noninteractiveArguments } from "../runtime/command-routing.ts";
+import { noninteractiveArguments, scanGlobalTokens } from "../runtime/command-routing.ts";
 import {
   finishFleetSync,
   prepareFleetSync,
@@ -212,10 +212,9 @@ export interface CliIo {
 export const evaluateCli = (arguments_: ReadonlyArray<string>): CliOutcome => {
   const early = helpOrVersion(arguments_);
   if (early !== undefined) return early;
-  // `--json` right after `--argument` is a custom harness's own flag, not Canonfig's output format.
-  const separator = arguments_.indexOf("--");
+  const { ownIndices } = scanGlobalTokens(arguments_);
   const isOutputFlag = (argument: string, index: number) =>
-    argument === "--json" && arguments_[index - 1] !== "--argument" && (separator < 0 || index < separator);
+    argument === "--json" && ownIndices.has(index);
   const format: CliOutputFormat = arguments_.some(isOutputFlag) ? "json" : "human";
   const { args, noInput } = noninteractiveArguments(arguments_.filter((argument, index) => !isOutputFlag(argument, index)));
   const outcome = args.length === 0

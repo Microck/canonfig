@@ -4,29 +4,50 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
-### Security
+### State, locks, and planning
 
 - Private credential loading now inspects entries with `lstat`, opens them without following symlinks on POSIX, and verifies the resolved path stays inside the private credential directory instead of following symlinks to external files.
-- Linux systemd user unit rendering now escapes backslashes, double quotes, `%` specifiers, and ASCII control characters in `Environment="PATH=..."` so special characters in the runtime path cannot inject unit directives or expand systemd specifiers.
-
-### Synchronization
-
 - Run-lock acquisition now inspects lock paths with `lstat`, rejects symlinks and non-regular files with a clear filesystem error, and bounds retry loops instead of spinning indefinitely when a dangling symlink exists at the lock file.
 - Synchronization planning now topologically orders active and retired resources in one dependency graph with implicit retirement-before-successor edges on overlapping target paths, preserving declared `dependsOn` ordering and preventing a retired resource from deleting a newly written successor file.
 - Config resource observation under `policy: "replace"` now detects extra unmanaged keys on disk so `canonfig sync --apply` replaces files containing extra keys and retirement refuses to silently delete locally added keys.
 - Harness takeover persistence now keeps `Owned` takeovers from being downgraded back to `Reserved` on conflict upserts and leaves `Pending` reservations awaiting snapshot capture unpromoted instead of failing with a SQLite `CHECK` constraint error.
 - Latest deployment receipt lookup now breaks same-timestamp ties with `rowid DESC` to agree with `latestCompletedRun` when multiple synchronization runs finish within the same millisecond.
-
-### Enrollment
-
 - Removing an unused enrollment invitation now cleans up and schedules credential retirement for any unfinalized pending enrollment tied to it, and enrolling with a fresh invitation prunes expired or orphaned pending rows so a follower name is never permanently locked out.
 
 ### Scheduling
 
 - Post-apply schedule reconciliation now serializes scheduler mutations and re-verifies that the native job is still drifted before installing so an out-of-band disable, stop, override, or `canonfig schedule remove` is never silently undone.
+- Linux systemd user unit rendering now escapes backslashes, double quotes, `%` specifiers, and ASCII control characters in `Environment="PATH=..."` so special characters in the runtime path cannot inject unit directives or expand systemd specifiers.
 - Linux systemd unit command inspection now parses escaped quotes, backslashes, `%` specifiers, and control-character escapes inside `Environment="PATH=..."` values emitted by systemd services and timers.
 - Windows Task Scheduler registration renewal now passes a replacer callback when updating `<RegistrationInfo>` XML so literal `$&`, `$'`, and `$$` sequences in task metadata no longer corrupt nested XML.
 - Windows Task Scheduler snapshot comparison now treats a Canonfig-only `<RegistrationInfo>` block injected during renewal as equivalent to an original Task Scheduler XML snapshot that omitted `<RegistrationInfo>`.
+
+### Enrollment and transport
+
+- SSH tunnel configuration now rejects space-separated `-o` options (such as `StrictHostKeyChecking no` or `UserKnownHostsFile /dev/null`), attached forwarding or config flags (`-L`, `-R`, `-D`, `-W`, `-F`, `-f`), and SSH command-execution directives.
+- Follower revision fetches now verify that the signed bundle's `metadata.id` matches the requested revision ID, preventing silent revision substitution or rollback.
+- Invitation envelopes now accept Windows CRLF line endings while rejecting corrupted base64url payloads containing whitespace or non-base64url characters.
+- Source endpoints now reject malformed DNS hostnames (such as `..` or leading hyphens), accept all `127.0.0.0/8` loopback addresses consistently with `canonfig source serve`, normalize `localhost` in tunnel matching, and ignore Tailscale's zero `KeyExpiry` sentinel (`0001-01-01T00:00:00Z`).
+- The Source HTTPS server now returns HTTP 400 for malformed request URLs and invalid follower names, enforces anchored semver release-line checks on `x-canonfig-version`, and retries or returns HTTP 503 instead of HTTP 500 when concurrent CLI and HTTP fleet-update requests contend on the fleet state lock.
+
+### Fleet updates and diagnostics
+
+- Follower fleet sync preparation now triggers a restart whenever the running binary is older than the target release, even when the target release is already installed on disk.
+- `canonfig update` now skips non-canonical registry version strings with leading zeros instead of throwing during release selection.
+- `canonfig doctor` and readiness checks now order unattended schedule fires chronologically across subsecond and timezone-offset timestamps, and classify clean mid-response EOF truncations immediately as transport failures instead of waiting for timeout.
+
+### Hooks and runtime
+
+- The generated hook runner now falls through to spawn errors, timeout messages, and the default failure message when stderr is empty instead of reporting a blank reason.
+- The generated Pi plugin now preserves queued prompt advice across `custom` `before_agent_start` events, and the generated OpenCode v1 and Kilo plugins no longer prepend `undefined\n\n` when a tool returns empty or undefined output.
+- `canonfig watch` now keeps a pending quiet debounce timer intact when a fresh file edit arrives during a `conflict-or-drift` pass instead of replacing it with the 10-second retry delay.
+
+### CLI and browser interface
+
+- Global CLI flags (`--help`, `-h`, `--version`, `-V`, `--json`, `--no-input`, and `--`) no longer intercept literal operand values passed after `--argument` or `--ssh-argument`.
+- `canonfig report-issue automatic enable` now accepts `--revision` and `--account` in either order.
+- The browser server now returns HTTP 400 or 404 instead of HTTP 500 for malformed request URLs, NUL-byte asset paths, and non-directory asset lookups, and re-reads operation journals after completion so terminal operation polls never pair with stale logs.
+- Profile authoring in `canonfig ui` now recognizes empty Markdown frontmatter without swallowing body text up to a later horizontal rule, omits whitespace-only `Args` and `Run` inputs instead of emitting `[""]`, and deduplicates group memberships when renaming onto an existing member ID.
 
 ## v9.3.0 - 2026-12-17
 

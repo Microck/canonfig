@@ -322,7 +322,12 @@ const startSourceServerScoped = (
           }
         };
         const route = async (): Promise<void> => {
-          const requestUrl = new URL(request.url ?? "/", "https://loopback.invalid");
+          let requestUrl: URL;
+          try {
+            requestUrl = new URL(request.url ?? "/", "https://loopback.invalid");
+          } catch {
+            throw new MalformedEnrollmentRequestError({ message: "the enrollment request URL is malformed" });
+          }
           if (request.method === "GET" && request.url === "/v1/enrollment/source") {
             sendJson(response, 200, {
               source: source.source,
@@ -555,6 +560,10 @@ const startSourceServerScoped = (
               message: "the enrollment request failed",
             });
           const enrollmentError = asEnrollmentError(error);
+          if (enrollmentError instanceof EnrollmentConfigurationError && enrollmentError.operation === "fleet update lock") {
+            sendJson(response, 503, { error: "SourceBusy", message: "The Source is busy. Retry the request." });
+            return;
+          }
           const status = errorStatus(enrollmentError);
           sendJson(response, status, {
             error: enrollmentError._tag ?? "EnrollmentConfigurationError",
