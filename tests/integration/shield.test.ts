@@ -14,7 +14,7 @@ import { ingestShield } from "../../src/projection/shield-ingest.ts";
 import { buildProjection } from "../../src/projection/plan.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
 import { shieldModel } from "../../src/projection/shield.ts";
-import { nativeInstallChange } from "../../src/projection/shield-plugins.ts";
+import { isPluginSessionMarker, nativeInstallChange } from "../../src/projection/shield-plugins.ts";
 import { nativePluginIssue, nativePackage, nativePluginDigest, projectNativePlugins } from "../../src/projection/native-plugin.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
 import { emptyModel } from "../../src/projection/detect.ts";
@@ -58,6 +58,33 @@ function fixture() {
 }
 
 describe("Shield admission and projection", () => {
+  it("lists managed skills without reading them, and still finds new and copied ones", async () => {
+    const f = fixture();
+    const projected = join(f.home, ".config", "opencode", "skills");
+    const claude = join(f.home, ".claude", "skills");
+    const named = (name: string) => skill.replace("name: sample", `name: ${name}`);
+    // Reading this one would report its missing frontmatter.
+    write(join(projected, "unread", "SKILL.md"), "no frontmatter\n");
+    write(join(projected, "copied", "SKILL.md"), named("copied"));
+    write(join(claude, "copied", "SKILL.md"), named("copied"));
+    write(join(claude, "fresh", "SKILL.md"), named("fresh"));
+    const scan = await scanImports({
+      context: f.context, harnesses: ["opencode"], folder: f.folder,
+      isManaged: (path) => path.startsWith(projected),
+    });
+    expect(scan.skipped).toEqual([]);
+    expect(scan.managedSkills.map((item) => item.path)).toEqual([join(projected, "copied"), join(projected, "unread")]);
+    // The identical copy OpenCode reads from Claude's folder still resolves to the managed skill.
+    expect(scan.candidates.map((item) => item.path)).toEqual([join(projected, "copied"), join(claude, "fresh")]);
+  });
+
+  it("recognizes only session markers inside a plugin cache", () => {
+    const plugin = join("/home/user/.claude/plugins/cache", "market", "plugin", "1.0.0");
+    expect(isPluginSessionMarker(join(plugin, ".in_use", "5726"))).toBe(true);
+    expect(isPluginSessionMarker(join(plugin, "SKILL.md"))).toBe(false);
+    expect(isPluginSessionMarker("/home/user/.claude/skills/.in_use/SKILL.md")).toBe(false);
+  });
+
   it("hands a shared skill to an installed writer on append-local sync", async () => {
     const f = fixture();
     write(join(f.folder, "canonfig.jsonc"), JSON.stringify({

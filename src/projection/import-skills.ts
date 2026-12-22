@@ -64,6 +64,8 @@ const exclusionAlias = async (path: string): Promise<string> => {
  * No skill body, script or resource is executed.
  */
 export class SkillReader {
+  private readonly foldedExclusions: ReadonlySet<string>;
+
   private constructor(
     private readonly home: string,
     private readonly physicalHome: string,
@@ -74,7 +76,9 @@ export class SkillReader {
       readonly foldedPrefix: string;
       readonly reason: string;
     }>,
-  ) {}
+  ) {
+    this.foldedExclusions = new Set(exclusions.map((entry) => entry.foldedPath));
+  }
 
   static async create(
     context: RootContext,
@@ -128,9 +132,20 @@ export class SkillReader {
     return undefined;
   }
 
+  /** Whether any exclusion is the path or one of its ancestors, ignoring case. Almost every scanned path has none. */
+  private nearExclusion(folded: string): boolean {
+    if (this.foldedExclusions.has(folded)) return true;
+    for (let end = folded.indexOf(sep); end !== -1; end = folded.indexOf(sep, end + 1)) {
+      // A filesystem root keeps its separator, so look up both spellings.
+      if (this.foldedExclusions.has(folded.slice(0, end)) || this.foldedExclusions.has(folded.slice(0, end + 1))) return true;
+    }
+    return false;
+  }
+
   private async blocked(path: string): Promise<Refused | undefined> {
     if (await this.homeRoot(path) === undefined) return refused("resolves outside the home directory");
     const folded = path.toLowerCase();
+    if (!this.nearExclusion(folded)) return undefined;
     let canonical: string | undefined;
     for (const entry of this.exclusions) {
       if (path === entry.path || path.startsWith(entry.prefix)) return refused(entry.reason);

@@ -65,6 +65,38 @@ describe.skipIf(process.platform === "win32")("watchFolder", () => {
     }
   });
 
+  it("tells each pass which install paths changed, and reports nothing for a pass that needed no check", async () => {
+    const folder = await temporary();
+    const config = join(folder, "config.json");
+    const skills = join(folder, "skills");
+    await mkdir(skills);
+    const abort = new AbortController();
+    const passes = countingPass();
+    const seen: Array<ReadonlyArray<string> | undefined> = [];
+    const reported: Array<WatchPass> = [];
+    const startup = passes.next();
+    const running = watchFolder(folder, async (_arm, changes) => {
+      seen.push(changes && [...changes]);
+      const result = await passes.pass();
+      return changes?.has(config) ? undefined : result;
+    }, (pass) => reported.push(pass), abort.signal, 50, [config, skills]);
+    try {
+      await startup;
+      const ignored = passes.next();
+      await writeFile(config, "{}");
+      await ignored;
+      const installed = passes.next();
+      await writeFile(join(skills, "SKILL.md"), "new skill");
+      await installed;
+      await settle();
+      expect(seen).toEqual([undefined, [config], [join(skills, "SKILL.md")]]);
+      expect(reported).toHaveLength(2);
+    } finally {
+      abort.abort();
+      await running;
+    }
+  });
+
   it("follows new native install paths when the profile adds a harness", async () => {
     const folder = await temporary();
     const config = join(folder, "canonfig.jsonc");

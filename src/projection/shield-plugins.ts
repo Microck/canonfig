@@ -117,6 +117,16 @@ const entries = (directory: string) => readdir(directory, { withFileTypes: true 
   throw error;
 });
 
+/**
+ * Claude Code writes `.in_use/<pid>` into each cached plugin when a session starts and deletes it when the session
+ * ends. These markers are not plugin content, so they never mean an install.
+ */
+export const isPluginSessionMarker = (path: string): boolean => {
+  const segments = path.split(sep);
+  const cache = segments.findIndex((segment, index) => segment === "plugins" && segments[index + 1] === "cache");
+  return cache !== -1 && segments.indexOf(".in_use", cache) !== -1;
+};
+
 /** Discover whole packages before skill discovery, including disabled packages awaiting review. */
 export const scanNativeInstalls = async (context: RootContext, model: CanonicalModel, applied: ReadonlyArray<AppliedResourceRecord>) => {
   const installs: NativeInstall[] = [];

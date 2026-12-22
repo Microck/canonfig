@@ -1283,7 +1283,10 @@ export const makeFollowerCommands = (
           const initial = yield* watchMode;
           const previous = initial ? yield* readWatchPass(stateDirectory) : undefined;
           let retry = initial !== undefined && previous?.outcome === "failed" && previous.retryFollower === initial.follower;
-          const pass = async (arm?: (paths: readonly string[]) => void): Promise<WatchPass> => {
+          // What the last clean check saw. A failed pass clears it, so any change retries.
+          let checked: typeof initial;
+          const pass = async (arm?: (paths: readonly string[]) => void, changes?: ReadonlySet<string>): Promise<WatchPass | undefined> => {
+            if (checked && changes && !await checked.mayInstall(changes)) return undefined;
             const current = await Effect.runPromise(Effect.result(watchMode));
             if (Result.isSuccess(current) && initial?.follower !== current.success?.follower) {
               throw new CliCommandFailure({ category: "usage-or-configuration", message: "Machine role changed. Restart the watcher." });
@@ -1308,6 +1311,7 @@ export const makeFollowerCommands = (
                 retryFollower: retry ? initial?.follower : undefined,
               }),
             })));
+            checked = result.outcome === "applied" && Result.isSuccess(current) ? current.success : undefined;
             await Effect.runPromise(recordWatchPass(stateDirectory, result).pipe(Effect.ignore));
             return result;
           };

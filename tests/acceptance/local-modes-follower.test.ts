@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { existsSync, rmSync, statSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join } from "node:path";
 
 import { Schema } from "effect";
@@ -63,6 +64,8 @@ describe("what a follower keeps of its own", () => {
     succeed(follower.run(["shield", "enable"]), "enable Shield");
     const native = join(follower.home, ".codex", "skills", "notes", "SKILL.md");
     const content = skill("notes", "Private notes.");
+    const config = join(follower.home, ".codex", "config.toml");
+    write(config, "# a new session\n");
     const watcher = watch(follower);
     const output = createInterface({ input: watcher.stdout });
     const lines = output[Symbol.asyncIterator]();
@@ -71,6 +74,9 @@ describe("what a follower keeps of its own", () => {
     const closed = once(watcher, "close");
     try {
       expect((await lines.next()).value).toContain("no pending Shield imports");
+      // A harness rewriting its config without adding a server starts no check, so the next line is the sync's.
+      write(config, "# session state\n");
+      await delay(2_000);
       const policy = join(follower.folder, "local", "local.jsonc");
       const original = read(policy);
       write(policy, "{");

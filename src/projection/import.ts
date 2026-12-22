@@ -65,6 +65,8 @@ export interface ImportSkip {
 }
 
 export interface ImportScan {
+  /** Skills `isManaged` claimed. The scan lists them by path without reading their files. */
+  readonly managedSkills: ReadonlyArray<{ readonly source: ImportSource; readonly path: string }>;
   readonly candidates: ReadonlyArray<ImportCandidate>;
   readonly skipped: ReadonlyArray<ImportSkip>;
 }
@@ -695,6 +697,31 @@ const readMcpSurface = async (scope: ReadScope, surface: ConfigSurface): Promise
   return MISSING;
 };
 
+/**
+ * The MCP servers each harness config holds now, digested by every path that config may live at. `scanImports` reads
+ * nothing else from these files, so an equal digest means a rewrite (session history, trust, UI state) added no server.
+ */
+export const mcpConfigDigests = async (input: {
+  readonly context: RootContext;
+  readonly harnesses: ReadonlyArray<TargetId>;
+  readonly folder: string;
+}): Promise<ReadonlyMap<string, string>> => {
+  const scope = harnessScope(input.context, input.folder);
+  const digests = new Map<string, string>();
+  for (const [harness, layout] of scope.layouts) {
+    if (!input.harnesses.includes(harness)) continue;
+    for (const surface of layout.surfaces) {
+      if (surface.kind !== "config") continue;
+      const read = await readMcpSurface(scope, surface);
+      // A config without servers offers the scan as little as a missing one.
+      const empty = read.kind === "missing" || (read.kind === "servers" && read.servers.length === 0);
+      const digest = sha256Hex(JSON.stringify(empty ? MISSING : read));
+      for (const path of [surface.target, ...surface.alternatives ?? []]) digests.set(path, digest);
+    }
+  }
+  return digests;
+};
+
 // Scan --------------------------------------------------------------------
 
 const harnessScope = (context: RootContext, folder: string): HarnessReadScope => {
@@ -730,10 +757,31 @@ const targetOf = (category: ImportCategory, name: string): string => {
 
 class ScanCollector {
   readonly skipped: Array<ImportSkip> = [];
+  readonly managedSkills: Array<ImportScan["managedSkills"][number]> = [];
   private readonly candidates = new Map<string, Array<ImportCandidate>>();
+  /** Unread managed skills by source and name, for `managedCopies`. */
+  private readonly unread = new Map<string, Array<() => Promise<void>>>();
 
   skip(source: ImportSource, path: string, reason: string): void {
     this.skipped.push({ source, path, reason });
+  }
+
+  /** List a managed skill by path; `read` records it as an ordinary candidate if a copy needs comparing. */
+  managed(source: ImportSource, name: string, path: string, read: () => Promise<void>): void {
+    this.managedSkills.push({ source, path });
+    const key = `${source}/${name}`;
+    this.unread.set(key, [...this.unread.get(key) ?? [], read]);
+  }
+
+  /**
+   * Read the managed skills found earlier under this source and name. `record` keeps the first of two identical
+   * copies, so an unmanaged copy of a managed skill still counts as the managed one rather than a new install.
+   */
+  async managedCopies(source: ImportSource, name: string): Promise<void> {
+    const key = `${source}/${name}`;
+    const reads = this.unread.get(key) ?? [];
+    this.unread.delete(key);
+    for (const read of reads) await read();
   }
 
   record(
@@ -769,7 +817,7 @@ class ScanCollector {
     const candidates = [...this.candidates.values()].flatMap((group) => group.length === 1 ? group : group.map((candidate) => ({
       ...candidate, id: `${candidate.id}/${sha256Hex(JSON.stringify([candidate.path, candidate.digest]))}`,
     }))).sort((left, right) => compare(left.id, right.id));
-    return { candidates, skipped: this.skipped };
+    return { candidates, managedSkills: this.managedSkills, skipped: this.skipped };
   }
 }
 
@@ -833,6 +881,7 @@ const scanSkills = async (
   collector: ScanCollector,
   source: ImportSource,
   readers: ReadonlyArray<readonly [TargetId, SkillReadSource]>,
+  isManaged: ((path: string) => boolean) | undefined,
 ): Promise<void> => {
   const first = readers[0]![1];
   const discovery: SkillReadSource = {
@@ -843,7 +892,14 @@ const scanSkills = async (
   await reader.discover(discovery, async (path, depth, flat) => {
     const harnesses = readers.filter(([, entry]) => depth <= entry.depth && (!flat || entry.flat)).map(([harness]) => harness);
     if (harnesses.length === 0) return;
-    const outcome = flat ? await readFlatSkill(scope, reader, path) : await readSkill(scope, path, reader);
+    const read = () => flat ? readFlatSkill(scope, reader, path) : readSkill(scope, path, reader);
+    if (isManaged?.(path)) {
+      const segment = lastSegment(scope, path);
+      return collector.managed(source, flat ? segment.slice(0, -3) : segment, path, async () =>
+        collector.record(source, harnesses, "skills", path, await read()));
+    }
+    const outcome = await read();
+    if (outcome.kind === "ready") await collector.managedCopies(source, outcome.name);
     collector.record(source, harnesses, "skills", path, outcome);
   }, (path, reason) => collector.skip(source, path, reason));
 };
@@ -875,6 +931,8 @@ export const scanImports = async (input: {
   readonly harnesses: ReadonlyArray<TargetId>;
   readonly folder: string;
   readonly appliedResources?: ReadonlyArray<AppliedResourceRecord>;
+  /** Whether Canonfig already owns the skill at a path. Such skills are listed in `managedSkills`, not read. */
+  readonly isManaged?: ((path: string) => boolean) | undefined;
 }): Promise<ImportScan> => {
   const { context, folder } = input;
   const scope = harnessScope(context, folder);
@@ -892,11 +950,11 @@ export const scanImports = async (input: {
         readers.push([harness, entry]);
         shared.set(entry.path, readers);
       } else {
-        await scanSkills(scope, reader, collector, harness, [[harness, entry]]);
+        await scanSkills(scope, reader, collector, harness, [[harness, entry]], input.isManaged);
       }
     }
   }
-  for (const readers of shared.values()) await scanSkills(scope, reader, collector, "agents", readers);
+  for (const readers of shared.values()) await scanSkills(scope, reader, collector, "agents", readers, input.isManaged);
   return collector.result();
 };
 

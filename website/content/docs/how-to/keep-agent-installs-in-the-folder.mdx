@@ -26,7 +26,9 @@ Sync** takes you to the page that applies it.
 
 On a Follower, enabling Shield also starts a login service that watches native
 install paths. After half a second without writes, it checks for new items.
-If it finds any, it runs an unattended sync. This can apply a new Source
+It ignores a harness rewriting its own state, such as session history in
+`~/.claude.json`, unless an MCP server entry changed or its last check failed.
+If it finds any new items, it runs an unattended sync. This can apply a new Source
 revision before the next scheduled sync. The Source must be reachable.
 If the Source policy changes, a sync can apply the new policy first and
 leave imports for the next pass. After a failed sync the watcher retries
