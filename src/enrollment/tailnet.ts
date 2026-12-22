@@ -44,7 +44,9 @@ export const describeTailnet = (statusJson: string, prefsJson: string, now = Dat
   const dnsName = status.Self?.DNSName?.replace(/\.$/u, "").toLowerCase();
   const ips = (status.TailscaleIPs ?? []).filter(isTailnetAddress);
   const expiry = status.Self?.KeyExpiry ?? undefined;
-  const expired = status.Self?.Expired === true || (expiry !== undefined && Date.parse(expiry) <= now);
+  const isGoZeroExpiry = expiry !== undefined && /^0001-01-01T00:00:00(?:\.0+)?(?:Z|[+-]00:00)$/u.test(expiry);
+  const expiryMs = expiry === undefined ? Number.NaN : Date.parse(expiry);
+  const expired = status.Self?.Expired === true || (!isGoZeroExpiry && Number.isFinite(expiryMs) && expiryMs <= now);
   const problem = status.BackendState !== "Running"
     ? `Tailscale is ${status.BackendState}. Start the client and complete login or machine approval.`
     : expired ? "The Tailscale node key has expired. Renew it before starting tailnet mode."
@@ -120,13 +122,22 @@ export const tailnetBinding = (report: TailnetReport) => {
   return { address, dnsName: report.dnsName };
 };
 
+const isValidDnsHostname = (host: string): boolean => {
+  if (isIP(host) !== 0 || host.length === 0 || host.length > 253) return false;
+  const trimmed = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (trimmed.length === 0 || !trimmed.includes(".")) return false;
+  return trimmed.split(".").every((label) =>
+    label.length >= 1 && label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/iu.test(label)
+  );
+};
+
 /** Syntactic boundary. DNS names are permitted here, but must be resolved before any connection. */
 export const sourceEndpointUrl = (endpoint: string): URL => {
   const url = new URL(endpoint);
   if (url.hostname === "localhost") url.hostname = "127.0.0.1";
   const host = url.hostname.replace(/^\[|\]$/gu, "");
-  const loopback = host === "127.0.0.1" || host === "::1";
-  const dnsName = isIP(host) === 0 && host.includes(".") && /^[a-z0-9.-]+$/iu.test(host);
+  const loopback = (isIP(host) === 4 && host.startsWith("127.")) || host === "::1";
+  const dnsName = isValidDnsHostname(host);
   if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash
     || (!loopback && !isTailnetAddress(host) && !dnsName)) {
     throw new Error("Source endpoint must be a loopback or tailnet HTTPS origin. MagicDNS names must resolve only to tailnet addresses.");

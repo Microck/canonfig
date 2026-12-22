@@ -47,8 +47,13 @@ export function selectManualRelease(current: string, versions: readonly string[]
   let candidate = current;
   let newMajor: string | null = null;
   for (const version of versions) {
-    if (!/^\d+\.\d+\.\d+$/u.test(version)) continue;
-    const release = parseVersion(version);
+    if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(version)) continue;
+    let release: StableVersion;
+    try {
+      release = parseVersion(version);
+    } catch {
+      continue;
+    }
     if (release[0] === installed[0] && newer(release, best)) {
       best = release;
       candidate = version;

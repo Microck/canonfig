@@ -64,44 +64,96 @@ const sourceSilenceMilliseconds = 5_000;
 const hostKeyFailurePattern =
   /host key verification failed|remote host identification has changed|offending (?:ecdsa|ed25519|rsa) key/iu;
 
-const bypassArguments: ReadonlyArray<{ readonly pattern: RegExp; readonly flag: string }> = [
+const bypassOptionPatterns: ReadonlyArray<{ readonly pattern: RegExp; readonly flag: string }> = [
   {
-    pattern: /StrictHostKeyChecking\s*=\s*(?:no|off|false|accept-new)/iu,
+    pattern: /^StrictHostKeyChecking(?:\s*=\s*|\s+)(?:["'])?(?:no|off|false|accept-new)(?:["'])?$/iu,
     flag: "StrictHostKeyChecking",
   },
   {
-    pattern: /UserKnownHostsFile\s*=\s*(?:\/dev\/null|none)/iu,
+    pattern: /^(?:UserKnownHostsFile|GlobalKnownHostsFile)(?:\s*=\s*|\s+)(?:["'])?(?:\/dev\/null|none)(?:["'])?$/iu,
     flag: "UserKnownHostsFile",
   },
   {
-    pattern: /NoHostAuthenticationForLocalhost\s*=\s*yes/iu,
+    pattern: /^NoHostAuthenticationForLocalhost(?:\s*=\s*|\s+)(?:["'])?(?:yes|true|on)(?:["'])?$/iu,
     flag: "NoHostAuthenticationForLocalhost",
   },
   {
-    pattern: /(?:^|\s)-(?:[A-Za-z]*[fF])\b/u,
-    flag: "fork to background (-f)",
+    pattern: /^CheckHostIP(?:\s*=\s*|\s+)(?:["'])?(?:no|off|false)(?:["'])?$/iu,
+    flag: "CheckHostIP",
   },
   {
-    pattern: /(?:^|\s)-(?:[A-Za-z]*[LRD])\b/u,
-    flag: "extra forwarding (-L/-R/-D)",
-  },
-  {
-    pattern: /(?:LocalForward|RemoteForward|DynamicForward)\s/iu,
+    pattern: /^(?:LocalForward|RemoteForward|DynamicForward)(?:\s*=\s*|\s+)/iu,
     flag: "extra forwarding (Forward directive)",
   },
+  {
+    pattern: /^ForkAfterAuthentication(?:\s*=\s*|\s+)(?:["'])?(?:yes|true|on)(?:["'])?$/iu,
+    flag: "fork to background (ForkAfterAuthentication)",
+  },
+  {
+    pattern: /^LocalCommand(?:\s*=\s*|\s+)/iu,
+    flag: "command execution option",
+  },
+  {
+    pattern: /^ProxyCommand(?:\s*=\s*|\s+)(?!(?:["'])?none(?:["'])?$)/iu,
+    flag: "command execution option",
+  },
+  {
+    pattern: /^PermitLocalCommand(?:\s*=\s*|\s+)(?!(?:["'])?no(?:["'])?$)/iu,
+    flag: "command execution option",
+  },
 ];
+
+// Single-character OpenSSH options that consume the rest of the token (or the next token) as their operand.
+const sshOptionsWithOperand = new Set(["B", "b", "c", "D", "E", "e", "F", "I", "i", "J", "L", "l", "m", "O", "o", "P", "p", "Q", "R", "S", "W", "w"]);
+
+const forbiddenOptionFlag = (optionText: string): string | undefined => {
+  const normalized = optionText.trim().replace(/\s+#.*$/u, "");
+  for (const { pattern, flag } of bypassOptionPatterns) {
+    if (pattern.test(normalized)) return flag;
+  }
+  return undefined;
+};
 
 const rejectBypassArguments = (
   extra: ReadonlyArray<string>,
 ): Effect.Effect<void, TunnelHostKeyBypassError> =>
   Effect.gen(function*() {
-    const combined = extra.join(" ");
-    for (const { pattern, flag } of bypassArguments) {
-      if (pattern.test(combined)) {
-        return yield* new TunnelHostKeyBypassError({
-          flag,
-          message: `SSH argument ${flag} bypasses host-key verification or the approved forwarding and is rejected`,
-        });
+    const fail = (flag: string) =>
+      new TunnelHostKeyBypassError({
+        flag,
+        message: `SSH argument ${flag} bypasses host-key verification or the approved forwarding and is rejected`,
+      });
+
+    for (let index = 0; index < extra.length; index += 1) {
+      const token = extra[index]!;
+      if (token === "--") break;
+      if (!token.startsWith("-") || token === "-") continue;
+      if (token.startsWith("--")) {
+        const flag = forbiddenOptionFlag(token.slice(2));
+        if (flag !== undefined) return yield* fail(flag);
+        continue;
+      }
+
+      // Walk bundled short flags until an option that takes an operand is reached.
+      for (let pos = 1; pos < token.length; pos += 1) {
+        const ch = token[pos]!;
+        if (ch === "f") return yield* fail("fork to background (-f)");
+        if (ch === "F") return yield* fail("custom config file (-F)");
+        if (ch === "L" || ch === "R" || ch === "D" || ch === "W") {
+          return yield* fail("extra forwarding (-L/-R/-D/-W)");
+        }
+        if (ch === "o") {
+          const attached = token.slice(pos + 1);
+          const optionValue = attached.length > 0 ? attached : (extra[index + 1] ?? "");
+          if (attached.length === 0) index += 1;
+          const flag = forbiddenOptionFlag(optionValue);
+          if (flag !== undefined) return yield* fail(flag);
+          break;
+        }
+        if (sshOptionsWithOperand.has(ch)) {
+          if (pos + 1 >= token.length) index += 1;
+          break;
+        }
       }
     }
   });
