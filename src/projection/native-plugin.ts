@@ -106,18 +106,39 @@ export const projectNativePlugins = (
   const surfaces = [...layout.surfaces];
   const contents = [...projection.contents];
   const diagnostics = [...projection.diagnostics];
+  const normalizeTarget = (value: string) => value.replaceAll("\\", "/").normalize("NFC").toLowerCase();
   const add = (surface: HarnessLayout["surfaces"][number], content: SurfaceContent) => {
     const existing = contents.findIndex((entry) => entry.surface === content.surface);
     if (existing >= 0) {
       const previous = contents[existing]!;
       if (previous.kind === "directory" && content.kind === "directory") {
-        const paths = new Set(previous.files.map((file) => file.path.split("/")[0]));
-        if (content.files.some((file) => paths.has(file.path.split("/")[0]))) throw new Error(`Native Plugin collides with ${harness} ${surface.id}`);
+        const paths = new Set(previous.files.map((file) => file.path.split("/")[0]!.normalize("NFC").toLowerCase()));
+        if (content.files.some((file) => paths.has(file.path.split("/")[0]!.normalize("NFC").toLowerCase()))) {
+          throw new Error(`Native Plugin collides with ${harness} ${surface.id}`);
+        }
         contents[existing] = { ...previous, files: [...previous.files, ...content.files] };
       } else if (previous.kind === "config" && content.kind === "config") {
+        const keys = new Set(previous.keys.map((entry) => entry.path));
+        const colliding = content.keys.find((entry) => keys.has(entry.path));
+        if (colliding !== undefined) {
+          throw new Error(`Native Plugin config key ${colliding.path} collides on ${harness} ${surface.id}`);
+        }
         contents[existing] = { ...previous, keys: [...previous.keys, ...content.keys] };
       } else throw new Error(`Native Plugin cannot share ${harness} ${surface.id}`);
-    } else contents.push(content);
+    } else {
+      const normalizedTarget = normalizeTarget(surface.target);
+      const conflict = surfaces.find((entry) => {
+        if (entry.id === surface.id) return false;
+        const other = normalizeTarget(entry.target);
+        return normalizedTarget === other
+          || normalizedTarget.startsWith(`${other}/`)
+          || other.startsWith(`${normalizedTarget}/`);
+      });
+      if (conflict !== undefined) {
+        throw new Error(`Native Plugin ${surface.id} target ${surface.target} collides with ${harness} ${conflict.id}`);
+      }
+      contents.push(content);
+    }
     if (!surfaces.some((entry) => entry.id === surface.id)) surfaces.push(surface);
   };
   const requires = new Set<string>();

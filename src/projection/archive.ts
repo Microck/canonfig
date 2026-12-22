@@ -232,8 +232,13 @@ export const archivePathProblem = (value: string): string | undefined => {
 };
 
 /** File names that hold credentials by convention; neither export nor import accepts one. */
-const credentialFileName = (name: string): boolean =>
-  name === ".env" || name.startsWith(".env.") || /^(?:auth|credentials)\.json$/iu.test(name);
+const credentialFileName = (name: string): boolean => {
+  const lower = name.toLowerCase();
+  return lower === ".env" || lower.startsWith(".env.") || lower === "auth.json" || lower === "credentials.json";
+};
+
+/** Standalone token formats that carry credentials even under non-secret variable names. */
+const KNOWN_TOKEN_LITERAL = /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-(?:ant-|proj-|live-|test-)[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{20,}|sk_(?:live|test)_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|apify_api_[A-Za-z0-9]{10,}|npm_[A-Za-z0-9]{16,}|pypi-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?![A-Za-z0-9_-])/u;
 
 /** The folder entry (`skills`, `AGENTS.md`) a path below `folder/` belongs to, if the allowlist admits it. */
 const folderEntryOf = (folderPath: string): string | undefined => {
@@ -255,6 +260,27 @@ export const caseCollision = (paths: ReadonlyArray<string>): string | undefined 
     const earlier = seen.get(folded);
     if (earlier !== undefined) return `${earlier} and ${path}`;
     seen.set(folded, path);
+  }
+  return undefined;
+};
+
+/** Two paths collide when one is a directory prefix of the other, ignoring case and Unicode form. */
+export const pathPrefixCollision = (paths: ReadonlyArray<string>): string | undefined => {
+  const files = new Map<string, string>();
+  const directories = new Map<string, string>();
+  for (const path of paths) {
+    const folded = path.normalize("NFC").toLowerCase();
+    const existingDir = directories.get(folded);
+    if (existingDir !== undefined) return `${path} and ${existingDir}`;
+    files.set(folded, path);
+    let slash = folded.indexOf("/");
+    while (slash !== -1) {
+      const prefix = folded.slice(0, slash);
+      const existingFile = files.get(prefix);
+      if (existingFile !== undefined) return `${existingFile} and ${path}`;
+      if (!directories.has(prefix)) directories.set(prefix, path);
+      slash = folded.indexOf("/", slash + 1);
+    }
   }
   return undefined;
 };
@@ -363,6 +389,7 @@ export const verifyArchiveStream = async (input: {
         listed.set(file.path, file);
       }
       if (caseCollision([...listed.keys()]) !== undefined) throw fail("manifest paths collide on a case-insensitive filesystem");
+      if (pathPrefixCollision([...listed.keys()]) !== undefined) throw fail("manifest holds colliding file and directory paths");
       return;
     }
     if (entry.path === SIGNATURE_PATH && index === 1 && manifestSha256 !== undefined) {
@@ -559,7 +586,9 @@ const collectFolder = (folder: string, budget: ContentBudget, skip: (path: strin
           return yield* new ArchiveRequestError({ path: absolute, message: "disappeared while the export read the folder; run the export again" });
         }
         const text = new TextDecoder().decode(content);
-        if (!allowLiteralCredentials && containsLiteralCredential(text)) return yield* literalCredentialError(absolute, "");
+        if (!allowLiteralCredentials && (containsLiteralCredential(text) || KNOWN_TOKEN_LITERAL.test(text))) {
+          return yield* literalCredentialError(absolute, "");
+        }
         if (file.path === "canonfig.jsonc" || file.path === "local/local.jsonc") {
           const config = yield* checkedConfiguration(absolute, text, file.path === "canonfig.jsonc");
           if (config) enabledScripts = enabledHookScripts(config, absolute);
@@ -925,8 +954,11 @@ export const exportFolder = Effect.fn("Archive.export")(function*(input: ExportI
     const problem = archivePathProblem(file.path);
     if (problem !== undefined) return yield* refuse(`${file.path} cannot go into an archive: it ${problem}; rename it, then export again`);
   }
-  const collision = caseCollision(files.map((file) => file.path));
+  const filePaths = files.map((file) => file.path);
+  const collision = caseCollision(filePaths);
   if (collision !== undefined) return yield* refuse(`holds ${collision}, which differ only in case and would overwrite each other on macOS and Windows; rename one, then export again`);
+  const prefixOverlap = pathPrefixCollision(filePaths);
+  if (prefixOverlap !== undefined) return yield* refuse(`holds ${prefixOverlap}, which collide as a file and directory on a case-insensitive filesystem; rename one, then export again`);
 
   const createdAt = Schema.decodeUnknownSync(Timestamp)(input.now.toISOString());
   const manifest: ExportManifest = {

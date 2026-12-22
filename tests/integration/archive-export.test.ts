@@ -90,6 +90,32 @@ describe("export refuses what must not leave the machine", () => {
     expect(existsSync(target.output)).toBe(false);
   });
 
+  it.each([".ENV", ".Env", ".ENV.local", "AUTH.JSON", "Credentials.json"])("refuses case-variant credential file %s", async (fileName) => {
+    const target = home();
+    const ghPat = ["gh", "p_", "a1B2".repeat(9)].join("");
+    const stripeLive = ["sk", "_live_", "9f8e7d6c5b4a3210"].join("");
+    write(join(target.folder, "files", fileName), `GH_PAT=${ghPat}\nSTRIPE_LIVE=${stripeLive}\n`);
+    const error = await target.exporting();
+    expect(error._tag).toBe("ArchiveRequestError");
+    expect(error.message).toContain("credential file");
+    expect(error.message).not.toContain(ghPat);
+    expect(error.message).not.toContain(stripeLive);
+    expect(existsSync(target.output)).toBe(false);
+  });
+
+  it("refuses known secret token formats under non-secret variable names in exported folder files", async () => {
+    const target = home();
+    const ghPat = ["gh", "p_", "c3D4".repeat(9)].join("");
+    const stripeLive = ["sk", "_live_", "1a2b3c4d5e6f7890"].join("");
+    write(join(target.folder, "files", "settings.env-example"), `GH_PAT=${ghPat}\nSTRIPE_LIVE=${stripeLive}\n`);
+    const error = await target.exporting();
+    expect(error._tag).toBe("ArchiveRequestError");
+    expect(error.message).toContain("literal credential");
+    expect(error.message).not.toContain(ghPat);
+    expect(error.message).not.toContain(stripeLive);
+    expect(existsSync(target.output)).toBe(false);
+  });
+
   it("refuses a file past the content limit from its size, before reading it", async () => {
     const target = home();
     const big = join(target.folder, "skills", "big", "blob.bin");

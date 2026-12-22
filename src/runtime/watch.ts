@@ -153,6 +153,7 @@ export const watchFolder = (
       stopped = true;
       signal.removeEventListener("abort", onAbort);
       clearTimeout(timer);
+      timer = undefined;
       native?.close();
       top?.close();
       for (const watcher of directories.values()) watcher.close();
@@ -170,7 +171,10 @@ export const watchFolder = (
     const schedule = (delay: number) => {
       if (stopped) return;
       clearTimeout(timer);
-      timer = setTimeout(() => void fire(), delay);
+      timer = setTimeout(() => {
+        timer = undefined;
+        void fire();
+      }, delay);
     };
     const changed = () => {
       retried = false;
@@ -196,6 +200,7 @@ export const watchFolder = (
       }
       if (stopped) return;
       report(result);
+      if (timer !== undefined) return;
       if (pending) schedule(quietMilliseconds);
       else if (result.outcome === "failed" && result.category === "conflict-or-drift" && !retried) {
         retried = true;

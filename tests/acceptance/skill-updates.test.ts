@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { checkSkills, listSkills, parseConfig, trackSkill, updateSkills, type SkillLocation, skillUpdateOperations } from "../../src/skills/manager.ts";
 import { atomicWrite } from "../../src/skills/filesystem.ts";
+import { assertSafeRelativePath } from "../../src/skills/path.ts";
 import { fetchSkill, normalizeSource, safePath } from "../../src/skills/upstream.ts";
 import { runSkillsCli } from "../../src/skills/cli.ts";
 import { isSkillsCommand, skillsArguments } from "../../src/runtime/command-routing.ts";
@@ -142,8 +143,26 @@ describe("tracked upstream skill updates", () => {
   it("rejects ambiguous names, overlaps and traversal", () => {
     const base = { name: "demo", path: "skills/demo", source: "https://example.invalid/repo.git", ref: "main", subdir: ".", commit: "a".repeat(40), digest: "b".repeat(64) };
     expect(() => parseConfig({ version: 1, skills: [base, { ...base, name: "other", path: "skills/demo/nested" }] })).toThrow("overlap");
-    for (const name of ["../bad", "/tmp/bad", "C:/bad", "a\\b", "a/CON", "a/../b"]) expect(() => safePath(name)).toThrow();
-    for (const source of ["https://user:token@example.invalid/repo", "https://example.invalid/repo?token=x", "ext::danger", "ssh://example.invalid/repo"]) expect(() => normalizeSource(source, "/tmp")).toThrow();
+    for (const name of ["../bad", "/tmp/bad", "C:/bad", "a\\b", "a/CON", "a/../b", ".git", ".GIT", ".Git", "sub/.GiT/hooks", "bad\x7fname", "bad\x00name"]) expect(() => safePath(name)).toThrow();
+    for (const rel of ["", "a\x00b", "a\nb", "a\x7fb", "C:relative/SKILL.md", "c:foo", "D:/bar", "E:\\baz"]) {
+      expect(() => assertSafeRelativePath(rel)).toThrow();
+    }
+    for (const source of [
+      "https://user:token@example.invalid/repo",
+      "https://example.invalid/repo?token=x",
+      "ext::danger",
+      "ssh://example.invalid/repo",
+      "",
+      "   ",
+      "https://[bad",
+      "https://",
+      "https://example.invalid/repo\x7f",
+      "https://example.invalid/repo\n",
+    ]) {
+      let caught: unknown;
+      try { normalizeSource(source, "/tmp"); } catch (error) { caught = error; }
+      expect(caught).toMatchObject({ code: "SKILL_SOURCE_INVALID" });
+    }
   });
   it("classifies a deleted installed directory as drift with a relative path", async () => {
     const { location, input } = await fixture(); await trackSkill(location, input);
@@ -356,6 +375,74 @@ describe("tracked upstream skill updates", () => {
     expect(JSON.parse(stderr).data.code).toBe("SKILL_FETCH_FAILED");
     expect(stderr).not.toContain("fatal:");
   });
+  it("does not clobber untouched installed skills when journal persistence fails before rename", async () => {
+    const { location, input, upstream } = await fixture();
+    await trackSkill(location, input);
+    await advance(upstream);
+    await expect(updateSkills(location, [], {
+      ...skillUpdateOperations,
+      writeAtomic: async (file, content, mode, root) => {
+        if (file.endsWith(".pending")) {
+          const parsed = JSON.parse(String(content));
+          if (parsed.swaps?.[0]?._tag === "MovingOld") {
+            throw new Error("fixture journal write failed before MovingOld rename");
+          }
+        }
+        return atomicWrite(file, content, mode, root);
+      },
+    })).rejects.toThrow("fixture journal write failed before MovingOld rename");
+    expect(await readFile(path.join(location.root, input.path, "SKILL.md"), "utf8")).toContain("Version one");
+    expect(await readdir(path.dirname(path.join(location.root, input.path)))).toEqual(["demo"]);
+  });
+
+  it("restores backup even when rollback journal writes fail after swap", async () => {
+    const { location, input, upstream } = await fixture();
+    await trackSkill(location, input);
+    await advance(upstream);
+    const configuration = path.join(location.root, location.config);
+    await expect(updateSkills(location, [], {
+      ...skillUpdateOperations,
+      writeAtomic: async (file, content, mode, root) => {
+        if (file === configuration) throw new Error("fixture config write failed");
+        if (file.endsWith(".pending") && JSON.parse(String(content))._tag === "RollingBack") {
+          throw new Error("fixture rollback journal write failed");
+        }
+        return atomicWrite(file, content, mode, root);
+      },
+    })).rejects.toThrow();
+    expect(await readFile(path.join(location.root, input.path, "SKILL.md"), "utf8")).toContain("Version one");
+  });
+
+  it("rolls back and cleans up read-only 0o500 skill directories without EACCES", async () => {
+    const { location, input, upstream } = await fixture();
+    const installedDir = path.join(location.root, input.path);
+    const nestedDir = path.join(installedDir, "assets");
+    await trackSkill(location, input);
+    await advance(upstream);
+    const configuration = path.join(location.root, location.config);
+
+    await chmod(nestedDir, 0o500);
+    await chmod(installedDir, 0o500);
+    try {
+      await expect(updateSkills(location, [], {
+        ...skillUpdateOperations,
+        writeAtomic: async (file, content, mode, root) => {
+          if (file === configuration) throw new Error("fixture config write failed on 0o500");
+          return atomicWrite(file, content, mode, root);
+        },
+      })).rejects.toThrow("fixture config write failed on 0o500");
+      expect(await readFile(path.join(installedDir, "SKILL.md"), "utf8")).toContain("Version one");
+      expect(await readdir(path.dirname(installedDir))).toEqual(["demo"]);
+
+      await updateSkills(location, []);
+      expect(await readFile(path.join(installedDir, "SKILL.md"), "utf8")).toContain("Version two");
+      expect(await readdir(path.dirname(installedDir))).toEqual(["demo"]);
+    } finally {
+      await chmod(installedDir, 0o700).catch(() => {});
+      await chmod(nestedDir, 0o700).catch(() => {});
+    }
+  });
+
   it("CLI is preview-first, rejects force and routes global JSON correctly", async () => {
     const { location, input, upstream } = await fixture(); await trackSkill(location, input); await advance(upstream);
     let stdout = ""; let stderr = ""; let code = -1;

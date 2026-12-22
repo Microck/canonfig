@@ -18,6 +18,38 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - `canonfig update` now skips non-canonical registry version strings with leading zeros instead of throwing during release selection.
 - `canonfig doctor` and readiness checks now order unattended schedule fires chronologically across subsecond and timezone-offset timestamps, and classify clean mid-response EOF truncations immediately as transport failures instead of waiting for timeout.
 
+### Hooks and runtime
+
+- The generated hook runner now falls through to spawn errors, timeout messages, and the default failure message when stderr is empty instead of reporting a blank reason.
+- The generated Pi plugin now preserves queued prompt advice across `custom` `before_agent_start` events, and the generated OpenCode v1 and Kilo plugins no longer prepend `undefined\n\n` when a tool returns empty or undefined output.
+- `canonfig watch` now keeps a pending quiet debounce timer intact when a fresh file edit arrives during a `conflict-or-drift` pass instead of replacing it with the 10-second retry delay.
+
+### CLI and browser interface
+
+- Global CLI flags (`--help`, `-h`, `--version`, `-V`, `--json`, `--no-input`, and `--`) no longer intercept literal operand values passed after `--argument` or `--ssh-argument`.
+- `canonfig report-issue automatic enable` now accepts `--revision` and `--account` in either order.
+- The browser server now returns HTTP 400 or 404 instead of HTTP 500 for malformed request URLs, NUL-byte asset paths, and non-directory asset lookups, and re-reads operation journals after completion so terminal operation polls never pair with stale logs.
+- Profile authoring in `canonfig ui` now recognizes empty Markdown frontmatter without swallowing body text up to a later horizontal rule, omits whitespace-only `Args` and `Run` inputs instead of emitting `[""]`, and deduplicates group memberships when renaming onto an existing member ID.
+
+### Archives and import
+
+- `canonfig export` and `canonfig import` now match credential file names such as `.env`, `.env.*`, `auth.json`, and `credentials.json` case-insensitively and reject standalone known secret token formats under non-secret variable names unless literal credentials are explicitly allowed.
+- Archive verification and export now reject manifests and folders with colliding file and directory path prefixes on case-insensitive filesystems, and reject non-POSIX signed or non-decimal PAX extended header lengths in tar archives.
+- Binary archive extraction now parses tar octal header fields from raw ASCII bytes and reports invalid non-UTF-8 tar headers as structured archive errors instead of uncaught `TypeError` exceptions.
+- MCP server discovery during import now detects known secret token formats and `Bearer`/`Basic`/`Token` authorization literals even under non-secret environment variable or header names and replaces them with `fromEnv` references.
+
+### Projection and authoring
+
+- Markdown frontmatter parsing and serialization now strip a leading UTF-8 BOM, preserve trailing newlines in YAML block scalars and lone trailing carriage returns in bodies, scan closing `---` delimiters strictly on line feeds, and wrap body-only rules starting with `---` in empty frontmatter so always-on rules round-trip without corruption.
+- ZCode agent and command frontmatter serialization now validates single-line scalars against YAML parsing so typed literals such as `0x10`, `.Inf`, and `.NaN` and control or line-separator characters round-trip as strings.
+- Native plugin projection now detects and rejects colliding target directories, case-insensitive directory entries, and duplicate config keys across projected plugins on Codex, Qwen, Claude Code, and other harnesses.
+- Authoring reads and writes now skip transient `.cf-*.tmp` staging files and OS metadata artifacts such as `.DS_Store` and `Thumbs.db`, preflight cross-file path prefix collisions before mutating disk, roll back partial multi-file edits on write failure, and serialize concurrent local harness exclusion and preservation edits under the run lock.
+
+### Skills
+
+- Skill path and source validation now reject case-variant `.git` path segments, DEL (`0x7f`) and C0 control characters, Windows drive-relative prefixes such as `C:relative/SKILL.md`, and empty or malformed HTTPS Git source URLs with structured `CanonfigError` diagnostics.
+- `canonfig skills update --apply` now tracks committed config and per-swap disk states independently of journal write failures so failed journal writes never clobber untouched installed skills or skip backup restoration, and temporarily restores owner write bits before removing read-only `0o500` skill directories during rollback and cleanup.
+
 ### Security
 
 - Agent path authorization now resolves symlinks segment by segment before collapsing `..` segments, expands `~` against the user home directory while rejecting `~user` paths, checks attached short-option path arguments (such as `-o/etc/passwd` and `-C..`), and requires Windows UNC paths to match an explicitly allowed `\\host\share` root.
