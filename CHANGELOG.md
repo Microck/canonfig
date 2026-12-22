@@ -4,6 +4,20 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Enrollment and transport
+
+- SSH tunnel configuration now rejects space-separated `-o` options (such as `StrictHostKeyChecking no` or `UserKnownHostsFile /dev/null`), attached forwarding or config flags (`-L`, `-R`, `-D`, `-W`, `-F`, `-f`), and SSH command-execution directives.
+- Follower revision fetches now verify that the signed bundle's `metadata.id` matches the requested revision ID, preventing silent revision substitution or rollback.
+- Invitation envelopes now accept Windows CRLF line endings while rejecting corrupted base64url payloads containing whitespace or non-base64url characters.
+- Source endpoints now reject malformed DNS hostnames (such as `..` or leading hyphens), accept all `127.0.0.0/8` loopback addresses consistently with `canonfig source serve`, normalize `localhost` in tunnel matching, and ignore Tailscale's zero `KeyExpiry` sentinel (`0001-01-01T00:00:00Z`).
+- The Source HTTPS server now returns HTTP 400 for malformed request URLs and invalid follower names, enforces anchored semver release-line checks on `x-canonfig-version`, and retries or returns HTTP 503 instead of HTTP 500 when concurrent CLI and HTTP fleet-update requests contend on the fleet state lock.
+
+### Fleet updates and diagnostics
+
+- Follower fleet sync preparation now triggers a restart whenever the running binary is older than the target release, even when the target release is already installed on disk.
+- `canonfig update` now skips non-canonical registry version strings with leading zeros instead of throwing during release selection.
+- `canonfig doctor` and readiness checks now order unattended schedule fires chronologically across subsecond and timezone-offset timestamps, and classify clean mid-response EOF truncations immediately as transport failures instead of waiting for timeout.
+
 ### Security
 
 - RFC 3339 `Timestamp` validation now enforces real Gregorian calendar dates, clock bounds, and timezone offsets instead of accepting impossible or rolled-over dates such as `2026-99-99T99:99:99Z` or `2026-02-31T12:00:00Z`.

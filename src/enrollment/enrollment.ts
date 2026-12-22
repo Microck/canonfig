@@ -56,6 +56,7 @@ import {
   InvitationNotFoundError,
   InvitationReplayError,
   InvalidFollowerCredentialError,
+  MalformedEnrollmentRequestError,
   RevokedFollowerCredentialError,
   SourceNotInitializedError,
   TransportSizeLimitError,
@@ -774,8 +775,7 @@ export const makeEnrollment = (): Effect.Effect<EnrollmentService, never, Machin
       || normalizedName.length > 128
       || /\p{Cc}/u.test(normalizedName)
     ) {
-      return yield* new EnrollmentConfigurationError({
-        operation: "enroll follower",
+      return yield* new MalformedEnrollmentRequestError({
         message: "follower name is invalid",
       });
     }

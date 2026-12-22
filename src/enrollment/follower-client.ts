@@ -1215,6 +1215,12 @@ export const getRevisionBundle = (
       });
     }
     const metadata = yield* verifyMetadata(bundle.metadata, input.sourceFingerprint);
+    if (metadata.id !== input.revisionId) {
+      return yield* new TransportIntegrityError({
+        artifact: "revision-metadata",
+        message: `the source returned revision ${metadata.id} instead of the requested revision ${input.revisionId}`,
+      });
+    }
     return { metadata, blobs: bundle.blobs };
   });
 

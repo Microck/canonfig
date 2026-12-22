@@ -116,7 +116,7 @@ export const readEnrollmentInput = (
       const value = Buffer.concat(chunks, bytes);
       let invitation: string;
       try {
-        const text = new TextDecoder("utf-8", { fatal: true }).decode(value);
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(value).replace(/\r\n/gu, "\n");
         const lines = text.split("\n");
         if (
           lines.length !== 3

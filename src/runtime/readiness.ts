@@ -103,6 +103,20 @@ export interface ScheduleFireEvidence {
   readonly deferredFleetCheck?: string | undefined;
 }
 
+const compareFireChronologically = (
+  left: ScheduleFireEvidence,
+  right: ScheduleFireEvidence,
+): number => {
+  const leftKey = left.startedAt ?? left.at;
+  const rightKey = right.startedAt ?? right.at;
+  const leftMs = Date.parse(leftKey);
+  const rightMs = Date.parse(rightKey);
+  if (Number.isFinite(leftMs) && Number.isFinite(rightMs) && leftMs !== rightMs) {
+    return leftMs - rightMs;
+  }
+  return leftKey.localeCompare(rightKey);
+};
+
 /** Historical or unbound receipts cannot prove that this installation fired. */
 export const currentScheduleFires = (
   status: Pick<ScheduleStatus, "generation" | "installedAt">,
@@ -112,8 +126,7 @@ export const currentScheduleFires = (
   const installedAt = Date.parse(status.installedAt);
   if (!Number.isFinite(installedAt)) return [];
   return fires.filter((fire) => fire.generation === status.generation && fire.startedAt !== undefined
-    && Date.parse(fire.startedAt) > installedAt).sort((left, right) =>
-      (left.startedAt ?? left.at).localeCompare(right.startedAt ?? right.at));
+    && Date.parse(fire.startedAt) > installedAt).sort(compareFireChronologically);
 };
 
 /** The last unattended run in words, and whether it completed. */
@@ -130,8 +143,7 @@ export interface UnattendedRunSummary {
 export const describeUnattendedRuns = (
   fires: ReadonlyArray<ScheduleFireEvidence>,
 ): UnattendedRunSummary => {
-  const ordered = [...fires].sort((left, right) =>
-    (left.startedAt ?? left.at).localeCompare(right.startedAt ?? right.at));
+  const ordered = [...fires].sort(compareFireChronologically);
   const latest = ordered.at(-1);
   if (latest === undefined) {
     return { completed: false, text: "the native scheduler has not been observed starting a run yet" };
