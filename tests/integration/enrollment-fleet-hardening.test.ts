@@ -85,9 +85,11 @@ describe("enrollment, tunnel, fleet-update, and doctor hardening", () => {
         ["-o", "UserKnownHostsFile /dev/null"],
         ["-o", "GlobalKnownHostsFile none"],
         ["-o", "NoHostAuthenticationForLocalhost yes"],
+        ["-o", "NoHostAuthenticationForLocalhost=yes # trailing comment"],
         ["-o", "CheckHostIP no"],
         ["-o", "ProxyCommand sh -c id"],
         ["-o", "LocalCommand id"],
+        ["-o", "PermitLocalCommand=yes"],
         ["-o", "ForkAfterAuthentication yes"],
         ["-L8080:127.0.0.1:80"],
         ["-R9090:127.0.0.1:80"],
@@ -101,6 +103,13 @@ describe("enrollment, tunnel, fleet-update, and doctor hardening", () => {
           Effect.flip(configureTunnel({ ...base, sshArguments })),
         );
         expect(error._tag).toBe("TunnelHostKeyBypassError");
+      }
+      // Disabling values must not be rejected as command execution bypasses.
+      for (const sshArguments of [["-o", "PermitLocalCommand=no"], ["-o", "ProxyCommand=none"]]) {
+        const error = await Effect.runPromise(
+          Effect.flip(configureTunnel({ ...base, sshArguments, timeoutMilliseconds: 500 })),
+        );
+        expect(error._tag).not.toBe("TunnelHostKeyBypassError");
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -454,7 +463,10 @@ describe("enrollment, tunnel, fleet-update, and doctor hardening", () => {
                 tarball: "fixture-only",
               }),
             });
-            const server = yield* startSourceServer({ hostname: "127.0.0.1" }, { ...enrollment, ...controller });
+            const server = yield* Effect.acquireRelease(
+              startSourceServer({ hostname: "127.0.0.1" }, { ...enrollment, ...controller }),
+              (started) => Effect.promise(() => started.close()),
+            );
 
             const inv = yield* enrollment.createInvitation({
               endpoint: server.endpoint,

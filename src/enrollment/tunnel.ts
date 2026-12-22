@@ -90,7 +90,15 @@ const bypassOptionPatterns: ReadonlyArray<{ readonly pattern: RegExp; readonly f
     flag: "fork to background (ForkAfterAuthentication)",
   },
   {
-    pattern: /^(?:ProxyCommand|LocalCommand|PermitLocalCommand)(?:\s*=\s*|\s+)/iu,
+    pattern: /^LocalCommand(?:\s*=\s*|\s+)/iu,
+    flag: "command execution option",
+  },
+  {
+    pattern: /^ProxyCommand(?:\s*=\s*|\s+)(?!(?:["'])?none(?:["'])?$)/iu,
+    flag: "command execution option",
+  },
+  {
+    pattern: /^PermitLocalCommand(?:\s*=\s*|\s+)(?!(?:["'])?no(?:["'])?$)/iu,
     flag: "command execution option",
   },
 ];
@@ -99,7 +107,7 @@ const bypassOptionPatterns: ReadonlyArray<{ readonly pattern: RegExp; readonly f
 const sshOptionsWithOperand = new Set(["B", "b", "c", "D", "E", "e", "F", "I", "i", "J", "L", "l", "m", "O", "o", "P", "p", "Q", "R", "S", "W", "w"]);
 
 const forbiddenOptionFlag = (optionText: string): string | undefined => {
-  const normalized = optionText.trim();
+  const normalized = optionText.trim().replace(/\s+#.*$/u, "");
   for (const { pattern, flag } of bypassOptionPatterns) {
     if (pattern.test(normalized)) return flag;
   }
