@@ -410,10 +410,34 @@ describe("shared folder authoring", () => {
       version: 1,
       variants: [{ id: "opencode-linux", harness: "opencode", platforms: ["linux"], directory: "pkg", entry: "index.mjs" }],
     }, null, 2));
+    writeFileSync(join(target.folder, "plugins/packaged/pkg/package.json"), JSON.stringify({ name: "packaged-plugin", version: "1.0.0" }));
     writeFileSync(join(target.folder, "plugins/packaged/pkg/index.mjs"), "export default {};\n");
     writeFileSync(join(target.folder, "plugins/packaged/pkg/.DS_Store"), "packaged-meta");
+    writeFileSync(join(target.folder, "plugins/packaged/pkg/.cf-a.tmp"), "packaged-tmp");
     const pluginItem = await Effect.runPromise(readAuthoringItem(target, "plugins/packaged").pipe(Effect.provide(layer)));
     expect(pluginItem.files.map((entry) => entry.path)).toContain("plugins/packaged/pkg/.DS_Store");
+    expect(pluginItem.files.map((entry) => entry.path)).toContain("plugins/packaged/pkg/.cf-a.tmp");
+
+    // Competing file created concurrently before noReplace atomicWrite fails with EEXIST and survives rollback intact.
+    await Effect.runPromise(Effect.gen(function*() {
+      const eexistLayer = Layer.effect(MachineState, Effect.gen(function*() {
+        const real = yield* MachineState;
+        return MachineState.of({
+          ...real,
+          atomicWrite: (input) => Effect.gen(function*() {
+            if (input.path.absolute.endsWith("competing.md")) {
+              writeFileSync(input.path.absolute, "Competing editor content.\n");
+            }
+            return yield* real.atomicWrite(input);
+          }),
+        });
+      })).pipe(Layer.provide(layer));
+      const raceErr = yield* writeAuthoringItems(target, [
+        { path: "rules/competing.md", expectedDigest: null, files: [file("rules/competing.md", "Authoring content.\n")] },
+      ]).pipe(Effect.flip, Effect.provide(eexistLayer));
+      expect(raceErr._tag).toBe("MachineFilesystemError");
+    }).pipe(Effect.provide(layer)));
+    expect(readFileSync(join(target.folder, "rules/competing.md"), "utf8")).toBe("Competing editor content.\n");
   });
 
   it("avoids ENOENT races when harnessesLocal and localPreservation run concurrently", async () => {

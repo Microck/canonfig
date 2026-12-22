@@ -116,7 +116,7 @@ const scanAuthoringDirectory = async (
   if (rootStat.isSymbolicLink()) throw invalid(directory, "is a link; links are not authoring input");
   if (!rootStat.isDirectory()) throw invalid(directory, "is not a directory");
   await assertInsideRoot(realRoot, directory);
-  // Inside plugins/<id>/... review covers every packaged byte (matching loadPlugins), so only transient staging files are skipped.
+  // Inside plugins/<id>/... review covers every packaged byte (matching loadPlugins exactly with no artifact filtering).
   const insidePlugin = relativeDirectory.startsWith("plugins/") || relativeDirectory.startsWith("local/plugins/");
   const listed = (await readdir(directory, { withFileTypes: true }))
     .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
@@ -126,7 +126,7 @@ const scanAuthoringDirectory = async (
     if (entry.isSymbolicLink()) throw invalid(childPath, "is a link; links are not authoring input");
     const kind = entry.isDirectory() ? "directory" : entry.isFile() ? "regular" : "special";
     if (kind === "special") throw invalid(childPath, "is not a regular file; links and special files are not authoring input");
-    if (insidePlugin ? isTransientStagingName(entry.name) : isIgnoredArtifact(entry.name, kind)) continue;
+    if (!insidePlugin && isIgnoredArtifact(entry.name, kind)) continue;
     const relativePath = `${relativeDirectory}/${entry.name}`;
     if (kind === "directory") {
       entries.push(...await scanAuthoringDirectory(realRoot, relativePath));
@@ -202,7 +202,8 @@ const readFiles = Effect.fn("Authoring.readFiles")(function*(folder: string) {
   }
   let remaining = maximumAuthoringBytes;
   for (const entry of names) {
-    if (isTransientStagingName(basename(entry.path))) continue;
+    const insidePlugin = entry.path.startsWith("plugins/") || entry.path.startsWith("local/plugins/");
+    if (!insidePlugin && isTransientStagingName(basename(entry.path))) continue;
     const path = yield* machine.normalizePath({ path: join(root, entry.path) });
     const content = yield* machine.readFile({ path, maximumBytes: remaining }).pipe(
       Effect.map((bytes): Uint8Array | undefined => bytes),
@@ -350,7 +351,7 @@ export const writeAuthoringItemsLocked = Effect.fn("Authoring.writeItemsLocked")
     }
   }
   const removedFiles: Array<{ readonly name: string; readonly file: FolderFile }> = [];
-  const writtenFiles: Array<{ readonly name: string; readonly prior: FolderFile | undefined }> = [];
+  const writtenFiles: Array<{ readonly name: string; readonly prior: FolderFile | undefined; readonly writtenDigest: string }> = [];
   const createdDirectories: Array<string> = [];
   /** Collect files and nested directories inside a deleted directory only when every remaining entry is an ignored artifact. */
   const collectIgnoredArtifactTree = async (
@@ -418,7 +419,11 @@ export const writeAuthoringItemsLocked = Effect.fn("Authoring.writeItemsLocked")
       const path = yield* machine.normalizePath({ path: join(root, ...written.name.split("/")) }).pipe(Effect.option);
       if (path._tag === "None") continue;
       if (written.prior === undefined) {
-        yield* machine.mutateWithinRoot({ root: anchor, path: path.value, mutation: { kind: "remove" } }).pipe(Effect.ignore);
+        // Only delete a newly created file when the bytes on disk match what this batch wrote, never a competing writer's file.
+        const currentBytes = yield* machine.readFile({ path: path.value, maximumBytes: maximumAuthoringBytes }).pipe(Effect.option);
+        if (currentBytes._tag === "Some" && digest(currentBytes.value) === written.writtenDigest) {
+          yield* machine.mutateWithinRoot({ root: anchor, path: path.value, mutation: { kind: "remove" } }).pipe(Effect.ignore);
+        }
       } else {
         yield* machine.atomicWrite({
           path: path.value, content: written.prior.content, mode: written.prior.executable ? 0o700 : 0o600, noReplace: false,
@@ -482,9 +487,11 @@ export const writeAuthoringItemsLocked = Effect.fn("Authoring.writeItemsLocked")
           }));
         }
       }
-      // Record before writing so a file published before a parent-directory flush error is still rolled back.
+      // Record before writing so a file published before a parent-directory flush error is still rolled back;
+      // new-file rollback verifies the written digest before removing so an EEXIST competing file is never deleted.
+      const writtenDigest = digest(file.content);
       yield* Effect.uninterruptibleMask((restore) => Effect.gen(function*() {
-        writtenFiles.push({ name, prior });
+        writtenFiles.push({ name, prior, writtenDigest });
         yield* restore(machine.atomicWrite({ path, content: file.content, mode: file.executable ? 0o700 : 0o600, noReplace: prior === undefined }));
       }));
     }
