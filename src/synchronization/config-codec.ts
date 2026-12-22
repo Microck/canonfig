@@ -11,7 +11,7 @@ import {
   type YAMLMap,
   type ToStringOptions,
 } from "yaml";
-import { Schema } from "effect";
+import { Predicate, Schema } from "effect";
 
 import type { ResourceSpecInput } from "../domain/profile.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
@@ -37,6 +37,8 @@ import {
   nativeValueAt,
   nativeValuesEqual,
   nestNativeValue,
+  segmentsEqual,
+  segmentsStartWith,
 } from "./config-value.ts";
 
 export { ConfigRepresentationError } from "./config-value.ts";
@@ -149,6 +151,7 @@ const normalizeYamlExact = (value: NativeConfigValue): NativeConfigValue => {
  * digits and re-parse as `BigInt(String(value))`.
  */
 const yamlOwnedExactValue = (value: NativeConfigValue): NativeConfigValue => {
+  if (Object.is(value, -0)) return 0;
   if (isNativeNumber(value) && Number.isInteger(value) && !Number.isSafeInteger(value)) {
     const decimal = String(value);
     if (/^-?\d+$/u.test(decimal)) return BigInt(decimal);
@@ -168,15 +171,27 @@ const parseYaml = (text: string): Document.Parsed => {
   return document;
 };
 
+// Marker-only YAML documents (such as `---\n` or `---\n...\n`) parse as an
+// untagged, unanchored empty null scalar rather than `contents === null`.
+const isEmptyYamlDocument = (document: Document): boolean =>
+  document.contents === null
+  || (
+    isScalar(document.contents)
+    && document.contents.value === null
+    && document.contents.source === ""
+    && document.contents.tag === undefined
+    && document.contents.anchor === undefined
+  );
+
 /**
  * The document's root mapping with out-of-range 64-bit integers preserved as
  * BigInt; an empty document is an empty mapping. A root that is not an object
  * is a SyntaxError, checked before its values are decoded.
  */
 const yamlExactMapping = (document: Document): NativeConfigObject => {
-  if (document.contents === null) return {};
+  if (isEmptyYamlDocument(document)) return {};
   const value: unknown = document.toJS();
-  if (!(value instanceof Object) || Array.isArray(value)) {
+  if (!Predicate.isObject(value)) {
     throw new SyntaxError(`the ${formatName.yaml} document root is not a mapping`);
   }
   const decoded = Schema.decodeUnknownSync(YamlExactDocumentSchema)(value);
@@ -230,7 +245,7 @@ export const serializeNativeConfigDocument = (
       rejectNull(document, []);
       return stringifyToml(document);
     case "yaml": {
-      const yaml = new Document(document);
+      const yaml = new Document(cloneNativeObject(document));
       quoteCreatedYamlStrings(yaml);
       return yaml.toString({ lineWidth: 0 });
     }
@@ -264,7 +279,7 @@ export const setNativeConfigPath = (
   const cloned = cloneNativeValue(value);
   let parent = document;
   for (const segment of segments.slice(0, -1)) {
-    const child = parent[segment];
+    const child = Object.hasOwn(parent, segment) ? parent[segment] : undefined;
     if (child === undefined || child === null) {
       const created: NativeConfigObject = {};
       parent[segment] = created;
@@ -286,9 +301,19 @@ export const removeNativeConfigPath = (
   path: string,
 ): void => {
   const segments = configPathSegments(path);
+  const prefix = segments.slice(0, -1);
+  const leaf = segments.at(-1)!;
+  let probe: NativeConfigObject = document;
+  for (const segment of prefix) {
+    if (!Object.hasOwn(probe, segment)) return;
+    const nested = probe[segment];
+    if (!isNativeObject(nested)) return;
+    probe = nested;
+  }
+  if (!Object.hasOwn(probe, leaf) && (prefix.length === 0 || Object.keys(probe).length > 0)) return;
   const parents: Array<{ readonly document: NativeConfigObject; readonly segment: string }> = [];
   let current = document;
-  for (const segment of segments.slice(0, -1)) {
+  for (const segment of prefix) {
     const nested = current[segment];
     if (!isNativeObject(nested)) return;
     parents.push({ document: current, segment });
@@ -296,9 +321,9 @@ export const removeNativeConfigPath = (
     current[segment] = mutableNested;
     current = mutableNested;
   }
-  delete current[segments.at(-1)!];
+  if (Object.hasOwn(current, leaf)) delete current[leaf];
   for (const parent of parents.reverse()) {
-    const child = parent.document[parent.segment];
+    const child = Object.hasOwn(parent.document, parent.segment) ? parent.document[parent.segment] : undefined;
     if (isNativeObject(child) && Object.keys(child).length === 0) {
       delete parent.document[parent.segment];
     }
@@ -367,7 +392,7 @@ export const setConfigPath = (
   const parsedValue = Schema.decodeUnknownSync(Schema.MutableJson)(value);
   let parent = document;
   for (const segment of segments.slice(0, -1)) {
-    const child = parent[segment];
+    const child = Object.hasOwn(parent, segment) ? parent[segment] : undefined;
     if (child === undefined || child === null) {
       const created: ConfigDocument = {};
       parent[segment] = created;
@@ -394,12 +419,22 @@ export const removeConfigPath = (
   path: string,
 ): void => {
   const segments = configPathSegments(path);
+  const prefix = segments.slice(0, -1);
+  const leaf = segments.at(-1)!;
+  let probe: ConfigDocument = document;
+  for (const segment of prefix) {
+    if (!Object.hasOwn(probe, segment)) return;
+    const nested = probe[segment];
+    if (!isConfigObject(nested)) return;
+    probe = nested;
+  }
+  if (!Object.hasOwn(probe, leaf) && (prefix.length === 0 || Object.keys(probe).length > 0)) return;
   const parents: Array<{
     readonly document: ConfigDocument;
     readonly segment: string;
   }> = [];
   let current = document;
-  for (const segment of segments.slice(0, -1)) {
+  for (const segment of prefix) {
     const nested = current[segment];
     if (!isConfigObject(nested)) return;
     parents.push({ document: current, segment });
@@ -407,9 +442,9 @@ export const removeConfigPath = (
     current[segment] = mutableNested;
     current = mutableNested;
   }
-  delete current[segments.at(-1)!];
+  if (Object.hasOwn(current, leaf)) delete current[leaf];
   for (const parent of parents.reverse()) {
-    const child = parent.document[parent.segment];
+    const child = Object.hasOwn(parent.document, parent.segment) ? parent.document[parent.segment] : undefined;
     if (isConfigObject(child) && Object.keys(child).length === 0) {
       delete parent.document[parent.segment];
     }
@@ -443,8 +478,8 @@ export const managedNativeConfig = (
   document: NativeConfigObject,
   applied?: AppliedResourceRecord,
 ): NativeConfigObject => {
-  if (!keepsNativeServer(resource, applied) || !isNativeObject(document.mcp_servers)
-    || !Object.hasOwn(document.mcp_servers, "node_repl")) return document;
+  if (!keepsNativeServer(resource, applied) || !Object.hasOwn(document, "mcp_servers")
+    || !isNativeObject(document.mcp_servers) || !Object.hasOwn(document.mcp_servers, "node_repl")) return document;
   const { node_repl: _native, ...servers } = document.mcp_servers;
   const managed = { ...document };
   if (Object.keys(servers).length) managed.mcp_servers = servers;
@@ -453,8 +488,8 @@ export const managedNativeConfig = (
 };
 
 export const managedConfig = (resource: string | undefined, document: ConfigObject, applied?: AppliedResourceRecord): ConfigObject => {
-  if (!keepsNativeServer(resource, applied) || !isConfigObject(document.mcp_servers)
-    || !Object.hasOwn(document.mcp_servers, "node_repl")) return document;
+  if (!keepsNativeServer(resource, applied) || !Object.hasOwn(document, "mcp_servers")
+    || !isConfigObject(document.mcp_servers) || !Object.hasOwn(document.mcp_servers, "node_repl")) return document;
   const { node_repl: _native, ...servers } = document.mcp_servers;
   const managed = { ...document };
   if (Object.keys(servers).length) managed.mcp_servers = servers;
@@ -464,10 +499,26 @@ export const managedConfig = (resource: string | undefined, document: ConfigObje
 
 const keepNativeServer = (native: NativeConfigValue, edit: NativeConfigTextEdit): NativeConfigTextEdit => {
   const key = "mcp_servers";
-  const sets = edit.sets.map(entry => entry.path === key && isNativeObject(entry.value)
-    ? { path: key, value: { node_repl: native, ...entry.value } } : entry);
-  if (!edit.removes?.includes(key)) return { ...edit, sets };
-  return { removes: edit.removes.filter(path => path !== key), sets: [...sets, { path: key, value: { node_repl: native } }] };
+  const removesMcpServers = edit.removes?.some((path) => segmentsEqual(configPathSegments(path), [key])) ?? false;
+  const removes = edit.removes?.filter((path) => {
+    const segments = configPathSegments(path);
+    return !segmentsEqual(segments, [key]) && !segmentsStartWith(segments, [key, "node_repl"]);
+  });
+  let setsMcpServersObject = false;
+  const sets = edit.sets.map((entry) => {
+    if (segmentsEqual(configPathSegments(entry.path), [key]) && isNativeObject(entry.value)) {
+      setsMcpServersObject = true;
+      return { path: entry.path, value: { node_repl: native, ...entry.value } };
+    }
+    return entry;
+  });
+  if (!removesMcpServers) return { ...edit, removes, sets };
+  // Removing mcp_servers must clear previously managed siblings before any
+  // desired sets run, without overwriting a desired mcp_servers table or child.
+  return {
+    removes,
+    sets: setsMcpServersObject ? sets : [{ path: key, value: { node_repl: native } }, ...sets],
+  };
 };
 
 const yamlOutputOptions = (text: string): ToStringOptions => ({
@@ -558,7 +609,14 @@ const editYaml = (
   sets: ReadonlyArray<{ readonly segments: ReadonlyArray<string>; readonly value: NativeConfigValue }>,
 ): string => {
   const document: Document = parseYaml(text);
-  if (document.contents === null) document.contents = document.createNode({});
+  if (isEmptyYamlDocument(document)) {
+    const empty = document.createNode({});
+    if (document.contents !== null) {
+      empty.commentBefore = document.contents.commentBefore;
+      empty.comment = document.contents.comment;
+    }
+    document.contents = empty;
+  }
   for (const segments of removes) removeYaml(document, segments);
   for (const { segments, value } of sets) setYaml(document, segments, value);
   quoteCreatedYamlStrings(document);

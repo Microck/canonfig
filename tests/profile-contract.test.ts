@@ -18,12 +18,129 @@ import {
   type ProfileResourceInput,
 } from "../src/domain/profile.ts";
 
+import { Timestamp } from "../src/domain/brand.ts";
 import { parseNpmPackageSpecification } from "../src/domain/npm-package-spec.ts";
+import { recipeValidationIssue } from "../src/domain/recipe-versions.ts";
 
 it.each(["@../evil", "@./pkg", "@scope/..", "@scope/.", "@_scope/pkg", "@scope/.hidden", "@scope/_name"])(
   "rejects invalid scoped registry package %s",
   (name) => expect(parseNpmPackageSpecification(name).kind).toBe("ambiguous"),
 );
+
+describe("npm package specification classification", () => {
+  it.each([
+    ["alias@./local", "./local"],
+    ["alias@../private", "../private"],
+    ["alias@~/secret", "~/secret"],
+    ["alias@/etc/passwd", "/etc/passwd"],
+    ["alias@C:\\local\\pkg", "C:\\local\\pkg"],
+    ["alias@C:/local/pkg", "C:/local/pkg"],
+    ["@scope/alias@./local", "./local"],
+    ["@scope/alias@../private", "../private"],
+    ["@scope/alias@~/secret", "~/secret"],
+    ["npm:alias@./local", "./local"],
+  ])("classifies aliased local path %s as local rather than GitHub shorthand", (spec, expectedPath) => {
+    expect(parseNpmPackageSpecification(spec)).toEqual({ kind: "local", path: expectedPath });
+  });
+
+  it("keeps real GitHub shorthand and tilde semver ranges distinct from local paths", () => {
+    expect(parseNpmPackageSpecification("alias@owner/repo")).toEqual({ kind: "remote", origin: "https://github.com" });
+    expect(parseNpmPackageSpecification("owner/repo")).toEqual({ kind: "remote", origin: "https://github.com" });
+    expect(parseNpmPackageSpecification("alias@~1.2.3")).toEqual({ kind: "registry" });
+  });
+
+  it.each([
+    ["http://github.com/owner/repo.git", "http://github.com"],
+    ["git+http://github.com/owner/repo.git", "http://github.com"],
+    ["http://gitlab.com/owner/repo.git", "http://gitlab.com"],
+    ["git+http://gitlab.com/owner/repo.git", "http://gitlab.com"],
+    ["http://bitbucket.org/owner/repo.git", "http://bitbucket.org"],
+    ["git+http://bitbucket.org/owner/repo.git", "http://bitbucket.org"],
+    ["alias@http://github.com/owner/repo.git", "http://github.com"],
+    ["alias@git+http://github.com/owner/repo.git", "http://github.com"],
+  ])("preserves cleartext http scheme for hosted URL %s instead of upgrading to https", (spec, expectedOrigin) => {
+    expect(parseNpmPackageSpecification(spec)).toEqual({ kind: "remote", origin: expectedOrigin });
+  });
+
+  it("rejects cleartext hosted URLs with credentials and keeps https hosted URLs", () => {
+    expect(parseNpmPackageSpecification("http://git@github.com/owner/repo.git")).toEqual({ kind: "ambiguous" });
+    expect(parseNpmPackageSpecification("https://github.com/owner/repo.git")).toEqual({
+      kind: "remote",
+      origin: "https://github.com",
+    });
+    expect(parseNpmPackageSpecification("git+https://github.com/owner/repo.git")).toEqual({
+      kind: "remote",
+      origin: "https://github.com",
+    });
+  });
+});
+
+describe("recipe source whitespace validation", () => {
+  it.each([
+    " file:///etc/passwd",
+    "\tfile:///etc/passwd",
+    "\u0001file:///etc/passwd",
+    "fi\tle:///etc/passwd",
+    " git+https://github.com/example/tool.git",
+    " github:example/tool",
+    " ssh://git@github.com/example/tool.git",
+    " npm:tool@1.0.0",
+    " https://github.com/example/tool",
+    "https://github.com/example/tool ",
+  ])("rejects leading or control-smuggled whitespace on source %j", (source) => {
+    expect(recipeValidationIssue({
+      method: "source",
+      package: "example/tool",
+      version: "v1.0.0",
+      source,
+    })).toBeDefined();
+  });
+
+  it("accepts clean lockfile locators and exact HTTPS source URLs", () => {
+    expect(recipeValidationIssue({
+      method: "uv",
+      package: "ruff",
+      version: "0.6.9",
+      source: "lock:uv.lock",
+    })).toBeUndefined();
+    expect(recipeValidationIssue({
+      method: "source",
+      package: "example/tool",
+      version: "v1.0.0",
+      source: "https://github.com/example/tool",
+    })).toBeUndefined();
+  });
+});
+
+describe("Timestamp RFC 3339 validation", () => {
+  it.each([
+    "2026-09-12T15:00:00.000Z",
+    "2026-01-01T00:00:00Z",
+    "2024-02-29T23:59:59+02:30",
+    "2000-02-29T00:00:00-05:00",
+    "2026-12-31T23:59:59.123456-00:00",
+  ])("accepts valid RFC 3339 timestamp %s", (value) => {
+    expect(Schema.is(Timestamp)(value)).toBe(true);
+  });
+
+  it.each([
+    "2026-99-99T99:99:99Z",
+    "2026-02-29T12:00:00Z",
+    "2026-02-31T12:00:00Z",
+    "2026-04-31T12:00:00Z",
+    "2100-02-29T00:00:00Z",
+    "2026-13-01T00:00:00Z",
+    "2026-00-01T00:00:00Z",
+    "2026-01-00T00:00:00Z",
+    "2026-01-01T24:00:00Z",
+    "2026-01-01T00:60:00Z",
+    "2026-01-01T00:00:60Z",
+    "2026-01-01T00:00:00+24:00",
+    "2026-01-01T00:00:00+00:60",
+  ])("rejects impossible or rolled-over timestamp %s", (value) => {
+    expect(Schema.is(Timestamp)(value)).toBe(false);
+  });
+});
 
 const digestA = "a".repeat(64);
 
@@ -85,13 +202,20 @@ describe("JSONC parsing", () => {
     expect(stripJsonc(`{"a": "keep /* this */"}`)).toBe(`{"a": "keep /* this */"}`);
   });
 
-  it("removes trailing commas", () => {
+  it("removes trailing commas and leading UTF-8 BOM", () => {
     expect(parseJsonc(`{"a": 1,}`)).toEqual({ a: 1 });
     expect(parseJsonc(`[1, 2,]`)).toEqual([1, 2]);
+    expect(parseJsonc(`{"a": "", "b": {}, "c": [1,],}`)).toEqual({ a: "", b: {}, c: [1] });
+    expect(parseJsonc(`"{,}"`)).toBe("{,}");
+    expect(parseJsonc("\uFEFF// comment\n{\"a\": 1,}\n")).toEqual({ a: 1 });
+    expect(parseJsonc("\uFEFF[1, 2,]")).toEqual([1, 2]);
   });
 
-  it("rejects invalid JSONC", () => {
+  it("rejects invalid JSONC including lone commas", () => {
     expect(() => parseJsonc(`{"a": `)).toThrow();
+    for (const invalid of ["[,]", "{,}", "[ , ]", "{ /* comment */ , }", '{"a": [,]}', '{"a": ,}', "[1,,]"]) {
+      expect(() => parseJsonc(invalid), invalid).toThrow();
+    }
   });
 
 

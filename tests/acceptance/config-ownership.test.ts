@@ -19,9 +19,11 @@ import { ConfigValue } from "../../src/domain/resource.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { sha256BytesHex, sha256Hex } from "../../src/profile/profile-codec.ts";
 import {
-  configFailureDetail, ConfigOwnershipError, editConfigText, getConfigPath, parseConfigDocument, removeConfigPath, serializeConfigDocument,
-  setConfigPath, type ConfigDocument,
+  configFailureDetail, ConfigOwnershipError, editConfigText, editNativeConfigText, getConfigPath, parseConfigDocument,
+  parseNativeConfigDocument, removeConfigPath, removeNativeConfigPath, serializeConfigDocument, setConfigPath,
+  setNativeConfigPath, type ConfigDocument,
 } from "../../src/synchronization/config-codec.ts";
+import { configValuesEqual, isConfigObject, isNativeObject, nativeValuesEqual, type NativeConfigObject } from "../../src/synchronization/config-value.ts";
 import { defaultSynchronizationExecutionLimits } from "../../src/synchronization/executor.ts";
 import { planResource } from "../../src/synchronization/resource-plans.ts";
 import { observeFollowerResource } from "../../src/synchronization/observation.ts";
@@ -364,6 +366,159 @@ describe("in-place config edits", () => {
     expect(() => profileWithKeys([{ path: "amp\\mcpServers", value: true }])).toThrow();
     expect(parseConfigDocument("toml", editConfigText("toml", "", { sets: sets({ "amp\\.mcpServers.docs": "x" }) })))
       .toEqual({ "amp.mcpServers": { docs: "x" } });
+  });
+
+  it("ignores absent inherited Object.prototype keys without mutating documents", () => {
+    const jsonDoc: ConfigDocument = { keep: 1 };
+    const nativeDoc: NativeConfigObject = { keep: 1 };
+    expect(isConfigObject(jsonDoc["toString"])).toBe(false);
+    expect(isNativeObject(nativeDoc["toString"])).toBe(false);
+    removeConfigPath(jsonDoc, "toString.a.c");
+    removeConfigPath(jsonDoc, "valueOf.x.y");
+    expect(jsonDoc).toEqual({ keep: 1 });
+    expect(Object.hasOwn(jsonDoc, "toString")).toBe(false);
+
+    removeNativeConfigPath(nativeDoc, "toString.a.c");
+    removeNativeConfigPath(nativeDoc, "hasOwnProperty.a.b");
+    expect(nativeDoc).toEqual({ keep: 1 });
+    expect(Object.hasOwn(nativeDoc, "toString")).toBe(false);
+
+    // Real own keys named toString still set and remove normally.
+    setConfigPath(jsonDoc, "toString.a.c", 42);
+    expect(jsonDoc).toEqual({ keep: 1, toString: { a: { c: 42 } } });
+    removeConfigPath(jsonDoc, "toString.a.c");
+    expect(jsonDoc).toEqual({ keep: 1 });
+
+    setNativeConfigPath(nativeDoc, "toString.a.c", 42);
+    expect(nativeDoc).toEqual({ keep: 1, toString: { a: { c: 42 } } });
+    removeNativeConfigPath(nativeDoc, "toString.a.c");
+    expect(nativeDoc).toEqual({ keep: 1 });
+
+    const inputs = [
+      ["json", '{"keep": 1}\n'],
+      ["toml", "keep = 1\n"],
+      ["yaml", "keep: 1\n"],
+    ] as const;
+    for (const [format, text] of inputs) {
+      expect(editConfigText(format, text, { removes: ["toString.a.c"], sets: [] })).toBe(text);
+      const edited = editConfigText(format, text, { removes: ["toString.a.c"], sets: sets({ added: true }) });
+      expect(parseConfigDocument(format, edited)).toEqual({ keep: 1, added: true });
+    }
+  });
+
+  it("preserves Codex native node_repl without wiping desired mcp_servers when removes and sets overlap", () => {
+    const ownership = { resource: "harness:codex:config" } as const;
+    const cases = [
+      ["toml", '[mcp_servers.node_repl]\ncommand = "codex-app"\n\n[mcp_servers.old]\ncommand = "old"\n'],
+      ["yaml", "mcp_servers:\n  node_repl:\n    command: codex-app\n  old:\n    command: old\n"],
+      ["json", '{\n  "mcp_servers": {\n    "node_repl": { "command": "codex-app" },\n    "old": { "command": "old" }\n  }\n}\n'],
+    ] as const;
+    for (const [format, text] of cases) {
+      const replaced = editConfigText(format, text, {
+        removes: ["mcp_servers"],
+        sets: sets({ mcp_servers: { docs: { command: "npx" } } }),
+      }, ownership);
+      expect(parseConfigDocument(format, replaced)).toEqual({
+        mcp_servers: { node_repl: { command: "codex-app" }, docs: { command: "npx" } },
+      });
+
+      const narrowed = editConfigText(format, text, {
+        removes: ["mcp_servers"],
+        sets: sets({ "mcp_servers.docs": { command: "npx" } }),
+      }, ownership);
+      expect(parseConfigDocument(format, narrowed)).toEqual({
+        mcp_servers: { node_repl: { command: "codex-app" }, docs: { command: "npx" } },
+      });
+
+      const retired = editConfigText(format, text, { removes: ["mcp_servers"], sets: [] }, ownership);
+      expect(parseConfigDocument(format, retired)).toEqual({
+        mcp_servers: { node_repl: { command: "codex-app" } },
+      });
+
+      const protectedChild = editConfigText(format, text, { removes: ["mcp_servers.node_repl"], sets: [] }, ownership);
+      expect(parseConfigDocument(format, protectedChild)).toEqual({
+        mcp_servers: { node_repl: { command: "codex-app" }, old: { command: "old" } },
+      });
+    }
+  });
+
+  it("parses and edits UTF-8 BOM-prefixed JSONC cleanly while rejecting mid-file BOM", () => {
+    const text = '\uFEFF{\n  // keep comment\n  "a": 1,\n}\n';
+    expect(parseConfigDocument("json", text)).toEqual({ a: 1 });
+    const edited = editConfigText("json", text, { sets: sets({ b: 2 }) });
+    expect(edited.startsWith("\uFEFF")).toBe(true);
+    expect(edited).toContain("// keep comment");
+    expect(parseConfigDocument("json", edited)).toEqual({ a: 1, b: 2 });
+
+    const removed = editConfigText("json", edited, { removes: ["b"], sets: [] });
+    expect(removed.startsWith("\uFEFF")).toBe(true);
+    expect(parseConfigDocument("json", removed)).toEqual({ a: 1 });
+
+    const fromEmpty = editConfigText("json", "\uFEFF{}", { sets: sets({ a: 1 }) });
+    expect(fromEmpty.startsWith("\uFEFF")).toBe(true);
+    expect(parseConfigDocument("json", fromEmpty)).toEqual({ a: 1 });
+
+    expect(() => parseConfigDocument("json", '{"a": \uFEFF 1}')).toThrow(SyntaxError);
+  });
+
+  it("inserts root keys after a leading UTF-8 BOM in section-only TOML files", () => {
+    const sectionOnly = "\uFEFF[s]\na = 1\n";
+    const edited = editConfigText("toml", sectionOnly, { sets: sets({ root: "ok" }) });
+    expect(edited.startsWith("\uFEFFroot = \"ok\"")).toBe(true);
+    expect(edited.indexOf("\uFEFF", 1)).toBe(-1);
+    expect(parseConfigDocument("toml", edited)).toEqual({ root: "ok", s: { a: 1 } });
+
+    const commented = "\uFEFF# section comment\n[s]\na = 1\n";
+    const editedCommented = editConfigText("toml", commented, { sets: sets({ root: 2 }) });
+    expect(editedCommented.startsWith("\uFEFFroot = 2")).toBe(true);
+    expect(editedCommented).toContain("# section comment");
+    expect(parseConfigDocument("toml", editedCommented)).toEqual({ root: 2, s: { a: 1 } });
+
+    const replacedAll = editConfigText("toml", sectionOnly, { removes: ["s.a"], sets: sets({ root: 3 }) });
+    expect(replacedAll.startsWith("\uFEFF")).toBe(true);
+    expect(parseConfigDocument("toml", replacedAll)).toEqual({ root: 3 });
+  });
+
+  it("treats marker-only empty YAML documents as empty mappings while still rejecting explicit null", () => {
+    for (const empty of ["---\n", "---\n...\n", "---\n# comment\n", "...\n", "%YAML 1.2\n---\n"]) {
+      expect(parseNativeConfigDocument("yaml", empty)).toEqual({});
+      expect(parseConfigDocument("yaml", empty)).toEqual({});
+      expect(editConfigText("yaml", empty, { removes: ["missing"], sets: [] })).toBe(empty);
+      const edited = editConfigText("yaml", empty, { sets: sets({ a: 1 }) });
+      expect(parseConfigDocument("yaml", edited)).toEqual({ a: 1 });
+    }
+    const commented = editConfigText("yaml", "---\n# keep\n", { sets: sets({ a: 1 }) });
+    expect(commented).toContain("# keep");
+    expect(parseConfigDocument("yaml", commented)).toEqual({ a: 1 });
+
+    for (const invalid of ["null\n", "---\nnull\n", "~\n", "[]\n"]) {
+      expect(() => parseNativeConfigDocument("yaml", invalid)).toThrow(SyntaxError);
+    }
+  });
+
+  it("treats -0, 0, and 0n as transitively equal and round-trips -0 through editConfigText", () => {
+    expect(nativeValuesEqual(-0, 0)).toBe(true);
+    expect(nativeValuesEqual(0, -0)).toBe(true);
+    expect(nativeValuesEqual(-0, 0n)).toBe(true);
+    expect(nativeValuesEqual(0n, -0)).toBe(true);
+    expect(nativeValuesEqual(0n, 0)).toBe(true);
+    expect(configValuesEqual(-0, 0)).toBe(true);
+    expect(configValuesEqual(0, -0)).toBe(true);
+
+    for (const [format, text] of [
+      ["json", '{"a": 1}\n'],
+      ["toml", "a = 1\n"],
+      ["yaml", "a: 1\n"],
+    ] as const) {
+      const edited = editConfigText(format, text, { sets: [{ path: "a", value: -0 }] });
+      expect(parseConfigDocument(format, edited)).toEqual({ a: 0 });
+      expect(editNativeConfigText(format, edited, { sets: [{ path: "a", value: -0 }] })).toBe(edited);
+    }
+
+    const unownedToml = editConfigText("toml", "keep = -0.0\na = 1\n", { sets: sets({ a: 2 }) });
+    expect(unownedToml).toContain("keep = -0.0");
+    const unownedYaml = editConfigText("yaml", "keep: -0.0\na: 1\n", { sets: sets({ a: 2 }) });
+    expect(unownedYaml).toContain("keep: -0.0");
   });
 });
 
