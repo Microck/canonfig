@@ -16,7 +16,7 @@ export const canonfigVersionHeader = "x-canonfig-version";
 const unannounced = "before 3.2.1";
 
 const releaseLine = (version: string | undefined): string | undefined => {
-  const match = /^(\d+)\.(\d+)\.\d+/u.exec(version ?? "");
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.exec(version ?? "");
   return match === null ? undefined : `${match[1]}.${match[2]}`;
 };
 
