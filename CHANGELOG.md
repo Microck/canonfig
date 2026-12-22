@@ -4,6 +4,24 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Config codecs and parsers
+
+- Config key path editing and removal now check own plain-object properties so absent inherited `Object.prototype` names like `toString.a.c` do not mutate documents or break in-place config edits.
+- Preserving Codex's native `mcp_servers.node_repl` entry during in-place edits now keeps desired `mcp_servers` updates instead of wiping them in TOML or failing ownership verification in YAML when removes and sets both target `mcp_servers`.
+- UTF-8 BOM-prefixed JSONC files now parse and edit cleanly in `canonfig.jsonc` and target config files, and inserting root keys into UTF-8 BOM-prefixed section-only TOML files now places new keys after the leading BOM.
+- Marker-only empty YAML documents such as `---` now parse and edit as empty mappings while explicit `null` root scalars remain rejected.
+- JSONC authoring parsing now rejects syntactically invalid lone commas such as `[,]` and `{,}`.
+- Config value equality and in-place edits now treat `-0`, `0`, and `0n` consistently so numeric equivalence is transitive and `-0` round-trips cleanly across JSON, TOML, and YAML.
+- `winget` installed-version detection now parses rows after the `---` table separator and matches the `Id` column instead of display names or preamble prose lines.
+
+### Discovery and specs
+
+- RFC 3339 `Timestamp` validation now enforces real Gregorian calendar dates, clock bounds, and timezone offsets instead of accepting impossible or rolled-over dates such as `2026-99-99T99:99:99Z` or `2026-02-31T12:00:00Z`.
+- npm package specification parsing now classifies aliased local paths such as `alias@./local`, `alias@../private`, and `alias@~/secret` as local paths rather than remote GitHub shorthands, and preserves `http:` on cleartext `http://` and `git+http://` GitHub, GitLab, and Bitbucket URLs instead of upgrading them to `https://`.
+- Recipe source validation now rejects mutable or local schemes and HTTP(S) URLs prefixed or suffixed with whitespace or control characters.
+- `package-lock.json` scanning now handles root and workspace package entries without a `node_modules/` path segment instead of slicing package paths at index 12.
+- `winget` YAML manifest discovery now parses manifests with the YAML parser so quoted fields and trailing `#` comments no longer leak into discovered package IDs, versions, or URLs.
+
 ### State, locks, and planning
 
 - Private credential loading now inspects entries with `lstat`, opens them without following symlinks on POSIX, and verifies the resolved path stays inside the private credential directory instead of following symlinks to external files.

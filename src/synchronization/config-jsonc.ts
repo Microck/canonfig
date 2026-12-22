@@ -31,6 +31,9 @@ interface ScannedJsonc {
   readonly stripped: string;
 }
 
+const splitBom = (text: string): readonly [bom: string, body: string] =>
+  text.startsWith("\uFEFF") ? ["\uFEFF", text.slice(1)] : ["", text];
+
 const lineAndColumn = (text: string, position: number): string => {
   const before = text.slice(0, position);
   const line = before.split("\n").length;
@@ -46,7 +49,7 @@ const scanJsonc = (text: string): ScannedJsonc => {
   const skipTrivia = (): void => {
     while (position < text.length) {
       const character = text[position]!;
-      if (character === " " || character === "\t" || character === "\n" || character === "\r" || character === "\uFEFF") {
+      if (character === " " || character === "\t" || character === "\n" || character === "\r") {
         position += 1;
         continue;
       }
@@ -151,7 +154,8 @@ const scanJsonc = (text: string): ScannedJsonc => {
 
 /** Parse JSONC text whose root is an object. Throws a SyntaxError naming the line and column. */
 export const parseJsoncObject = (text: string): ConfigObject => {
-  const scanned = scanJsonc(text);
+  const [, body] = splitBom(text);
+  const scanned = scanJsonc(body);
   const value: unknown = JSON.parse(scanned.stripped);
   if (!Schema.is(Schema.JsonObject)(value)) throw new SyntaxError("the JSON document root is not an object");
   return value;
@@ -245,23 +249,24 @@ const deleteMember = (text: string, member: JsonMember): string => {
 
 /** Set the value at literal key segments, creating missing parent objects. */
 export const setJsoncValue = (text: string, segments: ReadonlyArray<string>, value: ConfigJson): string => {
-  let node = scanJsonc(text).root;
+  const [bom, body] = splitBom(text);
+  let node = scanJsonc(body).root;
   for (let index = 0; index < segments.length; index += 1) {
     if (node.kind !== "object") {
       throw new TypeError(`config key path crosses a non-object value: ${segments.slice(0, index).join(".")}`);
     }
     const found = lastMember(node, segments[index]!);
     if (found === undefined) {
-      return insertMember(text, node, segments[index]!, nestConfigValue(segments.slice(index + 1), value));
+      return bom + insertMember(body, node, segments[index]!, nestConfigValue(segments.slice(index + 1), value));
     }
     const target = found.value;
-    if (index === segments.length - 1 || (target.kind === "scalar" && text.slice(target.start, target.end) === "null")) {
+    if (index === segments.length - 1 || (target.kind === "scalar" && body.slice(target.start, target.end) === "null")) {
       const replacement = nestConfigValue(segments.slice(index + 1), value);
-      const keyLine = lineStart(text, found.keyStart);
-      const rendered = text.slice(keyLine, found.keyStart).trim().length === 0
-        ? render(replacement, indentationAt(text, found.keyStart), indentUnit(text), eolOf(text))
+      const keyLine = lineStart(body, found.keyStart);
+      const rendered = body.slice(keyLine, found.keyStart).trim().length === 0
+        ? render(replacement, indentationAt(body, found.keyStart), indentUnit(body), eolOf(body))
         : JSON.stringify(replacement);
-      return text.slice(0, target.start) + rendered + text.slice(target.end);
+      return bom + body.slice(0, target.start) + rendered + body.slice(target.end);
     }
     node = found.value;
   }
@@ -273,8 +278,9 @@ export const setJsoncValue = (text: string, segments: ReadonlyArray<string>, val
  * is left empty, matching removeConfigPath on the parsed document.
  */
 export const removeJsoncValue = (text: string, segments: ReadonlyArray<string>): string => {
+  const [bom, body] = splitBom(text);
   const chain: Array<Extract<JsonNode, { kind: "object" }>> = [];
-  let node = scanJsonc(text).root;
+  let node = scanJsonc(body).root;
   for (const segment of segments) {
     if (node.kind !== "object") return text;
     const found = lastMember(node, segment);
@@ -298,7 +304,7 @@ export const removeJsoncValue = (text: string, segments: ReadonlyArray<string>):
   while (level > 0 && chain[level]!.members.every((member) => member.key === segments[level])) level -= 1;
   const { members } = chain[level]!;
   const key = segments[level];
-  let next = text;
+  let next = body;
   let trimSeparator = members.at(-1)?.comma === undefined;
   for (let index = members.length - 1; index >= 0; index -= 1) {
     const member = members[index]!;
@@ -311,5 +317,5 @@ export const removeJsoncValue = (text: string, segments: ReadonlyArray<string>):
       trimSeparator = false;
     }
   }
-  return next;
+  return bom + next;
 };

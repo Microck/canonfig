@@ -6,6 +6,7 @@ import { basename, delimiter, dirname, extname, join, resolve, sep } from "node:
 
 import { Effect, Schema } from "effect";
 import { parse as parseToml } from "smol-toml";
+import { isMap, isScalar, parseAllDocuments, Scalar, type YAMLMap } from "yaml";
 
 import {
   BuildPolicy as BuildPolicySchema,
@@ -823,9 +824,26 @@ const scanPackageJson = (
     : Object.entries(bin === undefined ? {} : jsonObject(bin) ?? {})
       .filter((entry): entry is [string, string] => Schema.is(Schema.String)(entry[1]));
   for (const [executable] of binEntries) {
+    if (name === undefined) {
+      records.push({
+        sourcePath: context.sourcePath,
+        location: {
+          kind: "field",
+          field: `bin.${executable}`,
+          line: lineForField(text, executable),
+        },
+        kind: "package-metadata",
+        invocation: [executable],
+        incomplete: ["name"],
+        upstream,
+        confidence: "review",
+        reviewStatus: "needs-review",
+      });
+      continue;
+    }
     const packageMetadata: DiscoveredPackageMetadata = {
       ecosystem: "npm",
-      name: name ?? executable,
+      name,
       version,
       source: context.sourcePath,
       upstream,
@@ -913,22 +931,45 @@ const scanPackageLock = (
   const object = jsonObject(value);
   const packages = object?.packages === undefined ? undefined : jsonObject(object.packages);
   if (packages === undefined) return [];
+  const rootName = jsonString(object?.name);
+  const nodeModulesPrefix = "node_modules/";
   const records: Array<ToolDiscoveryEvidence> = [];
   for (const [packagePath, packageValue] of Object.entries(packages).sort(([left], [right]) =>
     compareText(left, right)
   )) {
     const packageObject = jsonObject(packageValue);
     if (packageObject === undefined) continue;
-    const name = jsonString(packageObject.name)
-      ?? packagePath.slice(packagePath.lastIndexOf("node_modules/") + "node_modules/".length);
+    const nodeModulesIndex = packagePath.lastIndexOf(nodeModulesPrefix);
+    const derivedName = nodeModulesIndex >= 0
+      ? packagePath.slice(nodeModulesIndex + nodeModulesPrefix.length) || undefined
+      : packagePath === ""
+        ? rootName
+        : undefined;
+    const name = jsonString(packageObject.name) || derivedName;
     const version = jsonString(packageObject.version);
     const bin = packageObject.bin;
     const binString = jsonString(bin);
-    const binEntries = binString === undefined
-      ? Object.entries(bin === undefined ? {} : jsonObject(bin) ?? {})
-        .filter((entry): entry is [string, string] => Schema.is(Schema.String)(entry[1]))
-      : [[name, binString] as const];
+    const binEntries = binString !== undefined && name !== undefined
+      ? [[name, binString] as const]
+      : Object.entries(bin === undefined ? {} : jsonObject(bin) ?? {})
+        .filter((entry): entry is [string, string] => Schema.is(Schema.String)(entry[1]));
     for (const [executable] of binEntries) {
+      if (name === undefined) {
+        records.push({
+          sourcePath: context.sourcePath,
+          location: {
+            kind: "field",
+            field: `packages.${packagePath}.bin.${executable}`,
+            line: lineForField(text, executable),
+          },
+          kind: "package-metadata",
+          invocation: [executable],
+          incomplete: ["name"],
+          confidence: "review",
+          reviewStatus: "needs-review",
+        });
+        continue;
+      }
       const metadata: DiscoveredPackageMetadata = {
         ecosystem: "npm",
         name,
@@ -1096,9 +1137,22 @@ const scanToml = async (
       const urls = project?.urls === undefined ? undefined : jsonObject(project.urls);
       const upstream = tomlString(urls?.Homepage) ?? tomlString(urls?.Repository);
       const version = tomlString(project?.version);
+      if (name === undefined) {
+        records.push({
+          sourcePath: context.sourcePath,
+          location: { kind: "field", field: `project.scripts.${executable}`, line: lineForField(text, executable) },
+          kind: "package-metadata",
+          invocation: [executable],
+          incomplete: ["name"],
+          upstream,
+          confidence: "review",
+          reviewStatus: "needs-review",
+        });
+        continue;
+      }
       const packageMetadata: DiscoveredPackageMetadata = {
         ecosystem: "uv",
-        name: name ?? executable,
+        name,
         version,
         source: context.sourcePath,
         upstream,
@@ -1124,16 +1178,32 @@ const scanToml = async (
   return [...records, ...commandRecords.filter((record) => record !== undefined)];
 };
 
+const yamlScalarField = (
+  mapping: YAMLMap,
+  name: string,
+): { readonly value: string; readonly offset: number | undefined } | undefined => {
+  for (let index = mapping.items.length - 1; index >= 0; index -= 1) {
+    const pair = mapping.items[index]!;
+    if (!isScalar(pair.key) || pair.key.value !== name) continue;
+    if (!isScalar(pair.value) || !Schema.is(Schema.String)(pair.value.value)) return undefined;
+    const value = pair.value.value.trim();
+    if (value.length === 0) return undefined;
+    if (pair.value.type === Scalar.PLAIN && (value === "null" || value === "~")) return undefined;
+    return { value, offset: pair.key.range?.[0] };
+  }
+  return undefined;
+};
+
 const scanLineMetadata = (
   context: EvidenceContext,
   text: string,
 ): ReadonlyArray<ToolDiscoveryEvidence> => {
   const records: Array<ToolDiscoveryEvidence> = [];
   const file = basename(context.sourcePath).toLowerCase();
-  const lines = text.split(/\r?\n/u);
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    if (file === "brewfile") {
+  if (file === "brewfile") {
+    const lines = text.split(/\r?\n/u);
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index] ?? "";
       const match = /^\s*brew\s+["']([^"']+)["'](?:\s*,\s*version:\s*["']([^"']+)["'])?/u.exec(line);
       if (match !== null) {
         const packageMetadata: DiscoveredPackageMetadata = {
@@ -1153,20 +1223,20 @@ const scanLineMetadata = (
         });
       }
     }
-    const field = /^\s*(PackageIdentifier|PackageVersion|PackageUrl):\s*(.+?)\s*$/u.exec(line);
-    if (field !== null) {
-      // Winget fields are assembled after all lines have been read.
-      continue;
-    }
   }
-  if (file.includes("winget") || extname(context.sourcePath).toLowerCase() === ".yaml" || extname(context.sourcePath).toLowerCase() === ".yml") {
-    const identifier = /^\s*PackageIdentifier:\s*(.+?)\s*$/mu.exec(text)?.[1];
-    const version = /^\s*PackageVersion:\s*(.+?)\s*$/mu.exec(text)?.[1];
-    const upstream = /^\s*PackageUrl:\s*(.+?)\s*$/mu.exec(text)?.[1];
-    if (identifier !== undefined) {
+  const extension = extname(context.sourcePath).toLowerCase();
+  if (file.includes("winget") || extension === ".yaml" || extension === ".yml") {
+    // Use YAML failsafe schema so numeric versions like 2.0 keep exact string
+    // form while quotes, escapes, and trailing comments are parsed properly.
+    for (const document of parseAllDocuments(text, { schema: "failsafe" })) {
+      if (document.errors.length > 0 || !isMap(document.contents)) continue;
+      const identifier = yamlScalarField(document.contents, "PackageIdentifier");
+      if (identifier === undefined) continue;
+      const version = yamlScalarField(document.contents, "PackageVersion")?.value;
+      const upstream = yamlScalarField(document.contents, "PackageUrl")?.value;
       const packageMetadata: DiscoveredPackageMetadata = {
         ecosystem: "winget",
-        name: identifier,
+        name: identifier.value,
         version,
         source: context.sourcePath,
         upstream,
@@ -1176,10 +1246,10 @@ const scanLineMetadata = (
         location: {
           kind: "field",
           field: "PackageIdentifier",
-          line: text.slice(0, text.indexOf("PackageIdentifier")).split(/\r?\n/u).length,
+          line: identifier.offset === undefined ? 1 : text.slice(0, identifier.offset).split(/\r?\n/u).length,
         },
         kind: "package-metadata",
-        invocation: [identifier],
+        invocation: [identifier.value],
         package: packageMetadata,
         upstream,
         confidence: version === undefined ? "strong" : "deterministic",

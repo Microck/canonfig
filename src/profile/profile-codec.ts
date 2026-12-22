@@ -99,13 +99,14 @@ const requireNodeCrypto = (): typeof import("node:crypto") => {
  * JSONC is parsed only at the authoring boundary; canonical forms never contain it.
  */
 export const stripJsonc = (text: string): string => {
+  const input = text.startsWith("\uFEFF") ? text.slice(1) : text;
   let out = "";
   let i = 0;
   let inString = false;
   let stringEscape = false;
-  while (i < text.length) {
-    const ch = text[i];
-    const next = i + 1 < text.length ? text[i + 1] : "";
+  while (i < input.length) {
+    const ch = input[i];
+    const next = i + 1 < input.length ? input[i + 1] : "";
     if (inString) {
       out += ch;
       if (stringEscape) {
@@ -126,15 +127,15 @@ export const stripJsonc = (text: string): string => {
     }
     if (ch === "/" && next === "/") {
       out += " ";
-      while (i < text.length && text[i] !== "\n") i += 1;
+      while (i < input.length && input[i] !== "\n") i += 1;
       continue;
     }
     if (ch === "/" && next === "*") {
       out += " ";
       i += 2;
       let terminated = false;
-      while (i + 1 < text.length) {
-        if (text[i] === "*" && text[i + 1] === "/") {
+      while (i + 1 < input.length) {
+        if (input[i] === "*" && input[i + 1] === "/") {
           terminated = true;
           break;
         }
@@ -154,8 +155,9 @@ const removeTrailingCommas = (text: string): string => {
   let out = "";
   let inString = false;
   let stringEscape = false;
+  let lastToken = "";
   for (let index = 0; index < text.length; index += 1) {
-    const ch = text[index];
+    const ch = text[index]!;
     if (inString) {
       out += ch;
       if (stringEscape) {
@@ -164,6 +166,7 @@ const removeTrailingCommas = (text: string): string => {
         stringEscape = true;
       } else if (ch === '"') {
         inString = false;
+        lastToken = '"';
       }
       continue;
     }
@@ -176,8 +179,19 @@ const removeTrailingCommas = (text: string): string => {
       let lookahead = index + 1;
       while (lookahead < text.length && /\s/u.test(text[lookahead] ?? "")) lookahead += 1;
       const next = text[lookahead];
-      if (next === "}" || next === "]") continue;
+      // Only strip a trailing comma that follows a real value token, never lone commas like [,] or {,}.
+      if (
+        (next === "}" || next === "]")
+        && lastToken !== ""
+        && lastToken !== "["
+        && lastToken !== "{"
+        && lastToken !== ","
+        && lastToken !== ":"
+      ) {
+        continue;
+      }
     }
+    if (!/\s/u.test(ch)) lastToken = ch;
     out += ch;
   }
   return out;

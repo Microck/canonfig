@@ -227,6 +227,9 @@ const createTomlScanner = (text: string) => {
   };
 };
 
+const splitBom = (text: string): readonly [bom: string, body: string] =>
+  text.startsWith("\uFEFF") ? ["\uFEFF", text.slice(1)] : ["", text];
+
 const scanToml = (text: string): ScannedToml => {
   const headers: Array<TomlHeader> = [];
   const pairs: Array<TomlPair> = [];
@@ -236,7 +239,7 @@ const scanToml = (text: string): ScannedToml => {
   let tableInArray = false;
   while (scanner.position < text.length) {
     const character = text[scanner.position]!;
-    if (character === " " || character === "\t" || character === "\r" || character === "\n" || character === "\uFEFF") {
+    if (character === " " || character === "\t" || character === "\r" || character === "\n") {
       scanner.position += 1;
       continue;
     }
@@ -651,12 +654,7 @@ const insertValue = (text: string, path: ReadonlyArray<string>, value: NativeCon
   );
 };
 
-/**
- * Set the value at literal key segments. `target` is the whole document the
- * edit sequence is converging on; it supplies the new text of an inline table
- * or array that contains the key.
- */
-export const setTomlValue = (
+const setTomlBody = (
   text: string,
   path: ReadonlyArray<string>,
   value: NativeConfigValue,
@@ -693,7 +691,7 @@ export const setTomlValue = (
     // A table defined by a header or dotted keys is edited key by key, so
     // comments and untouched values inside it survive.
     let next = text;
-    for (const [key, entry] of Object.entries(value)) next = setTomlValue(next, [...path, key], entry, target);
+    for (const [key, entry] of Object.entries(value)) next = setTomlBody(next, [...path, key], entry, target);
     for (const key of Object.keys(current)) {
       if (!Object.hasOwn(value, key)) next = deleteSubtree(next, [...path, key], target);
     }
@@ -703,15 +701,31 @@ export const setTomlValue = (
 };
 
 /**
+ * Set the value at literal key segments. `target` is the whole document the
+ * edit sequence is converging on; it supplies the new text of an inline table
+ * or array that contains the key.
+ */
+export const setTomlValue = (
+  text: string,
+  path: ReadonlyArray<string>,
+  value: NativeConfigValue,
+  target: NativeConfigObject,
+): string => {
+  const [bom, body] = splitBom(text);
+  return bom + setTomlBody(body, path, value, target);
+};
+
+/**
  * Remove the value at literal key segments, then every ancestor table left
  * empty, matching removeConfigPath on the parsed document.
  */
 export const removeTomlValue = (text: string, path: ReadonlyArray<string>, target: NativeConfigObject): string => {
-  const document = readTomlNativeDocument(text);
+  const [bom, body] = splitBom(text);
+  const document = readTomlNativeDocument(body);
   for (let depth = 1; depth < path.length; depth += 1) {
     if (!isNativeObject(nativeValueAt(document, path.slice(0, depth)))) return text;
   }
-  let next = deleteSubtree(text, path, target);
+  let next = deleteSubtree(body, path, target);
   let remaining: NativeConfigObject | undefined;
   for (let depth = path.length - 1; depth > 0; depth -= 1) {
     remaining ??= readTomlNativeDocument(next);
@@ -721,5 +735,5 @@ export const removeTomlValue = (text: string, path: ReadonlyArray<string>, targe
     next = deleteSubtree(next, path.slice(0, depth), target);
     remaining = undefined;
   }
-  return next;
+  return bom + next;
 };

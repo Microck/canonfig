@@ -251,6 +251,101 @@ export const parseCargoInstalls = (text: string, packageName: string): string | 
   return undefined;
 };
 
+const validWingetVersion = (value: string | undefined): string | undefined =>
+  value !== undefined && /^[0-9A-Za-z][0-9A-Za-z.+_~-]*$/u.test(value) && value !== "Unknown"
+    ? value
+    : undefined;
+
+/** Terminal cell width for a single Unicode code point (wide CJK/fullwidth = 2, combining = 0, else 1). */
+const codePointDisplayWidth = (codePoint: number): number => {
+  if (
+    (codePoint >= 0x0300 && codePoint <= 0x036f)
+    || (codePoint >= 0x1ab0 && codePoint <= 0x1aff)
+    || (codePoint >= 0x1dc0 && codePoint <= 0x1dff)
+    || (codePoint >= 0x20d0 && codePoint <= 0x20ff)
+    || (codePoint >= 0xfe20 && codePoint <= 0xfe2f)
+  ) return 0;
+  if (
+    codePoint >= 0x1100 && (
+      codePoint <= 0x115f
+      || codePoint === 0x2329 || codePoint === 0x232a
+      || (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint !== 0x303f)
+      || (codePoint >= 0xac00 && codePoint <= 0xd7a3)
+      || (codePoint >= 0xf900 && codePoint <= 0xfaff)
+      || (codePoint >= 0xfe10 && codePoint <= 0xfe19)
+      || (codePoint >= 0xfe30 && codePoint <= 0xfe6f)
+      || (codePoint >= 0xff00 && codePoint <= 0xff60)
+      || (codePoint >= 0xffe0 && codePoint <= 0xffe6)
+      || (codePoint >= 0x1f300 && codePoint <= 0x1f64f)
+      || (codePoint >= 0x1f900 && codePoint <= 0x1f9ff)
+      || (codePoint >= 0x20000 && codePoint <= 0x3fffd)
+    )
+  ) return 2;
+  return 1;
+};
+
+/** Find the UTF-16 string offset in `line` at display column `targetColumn`, requiring a preceding whitespace boundary. */
+const utf16OffsetAtDisplayColumn = (line: string, targetColumn: number): number | undefined => {
+  let column = 0;
+  let index = 0;
+  while (index < line.length && column < targetColumn) {
+    const codePoint = line.codePointAt(index)!;
+    column += codePointDisplayWidth(codePoint);
+    index += codePoint > 0xffff ? 2 : 1;
+  }
+  if (index <= 0 || index >= line.length || !/\s/u.test(line[index - 1]!)) return undefined;
+  return index;
+};
+
+const wingetRowVersion = (
+  line: string,
+  wanted: string,
+  options: {
+    readonly allowCompactRow: boolean;
+    readonly idColumnStart?: number | undefined;
+    readonly headerColumnCount?: number | undefined;
+  },
+): string | undefined => {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) return undefined;
+  const columns = trimmed.split(/\s{2,}/u);
+  if (columns.length >= 2) {
+    const idParts = columns[1]!.split(/\s+/u);
+    if (idParts[0]!.toLowerCase() === wanted) {
+      return validWingetVersion(idParts.length >= 2 ? idParts[1] : columns[2]);
+    }
+    if (options.idColumnStart !== undefined && options.idColumnStart > 0) {
+      const displayOffset = utf16OffsetAtDisplayColumn(line, options.idColumnStart);
+      if (displayOffset !== undefined) {
+        const fromId = line.slice(displayOffset).trim().split(/\s+/u);
+        if (fromId[0]?.toLowerCase() === wanted) return validWingetVersion(fromId[1]);
+      }
+    }
+    if (options.allowCompactRow) {
+      const firstTokens = columns[0]!.split(/\s+/u);
+      if (firstTokens.length >= 2 && firstTokens.at(-1)!.toLowerCase() === wanted) {
+        return validWingetVersion(columns[1]);
+      }
+      if (
+        firstTokens.length >= 3
+        && (options.headerColumnCount === undefined || columns.length < options.headerColumnCount)
+        && firstTokens.at(-2)!.toLowerCase() === wanted
+      ) {
+        return validWingetVersion(firstTokens.at(-1));
+      }
+    }
+    return undefined;
+  }
+  if (!options.allowCompactRow) return undefined;
+  const tokens = trimmed.split(/\s+/u);
+  // Name occupies column 0, so match Id only at token index >= 1 (rightmost first
+  // so rows where Name === Id match the Id column instead of Name).
+  for (let index = tokens.length - 2; index >= 1; index -= 1) {
+    if (tokens[index]!.toLowerCase() === wanted) return validWingetVersion(tokens[index + 1]);
+  }
+  return undefined;
+};
+
 /**
  * `winget list --id <id> --exact`: a table whose row holds the package ID
  * followed by its installed version. A version winget cannot determine is
@@ -258,15 +353,23 @@ export const parseCargoInstalls = (text: string, packageName: string): string | 
  */
 export const parseWingetList = (output: string, packageId: string): string | undefined => {
   const wanted = packageId.toLowerCase();
-  for (const rawLine of output.split(/\r?\n/u)) {
+  const lines = output
+    .split(/\r?\n/u)
     // Progress spinners are overwritten in place with carriage returns.
-    const line = rawLine.replace(/\r+$/u, "").split("\r").at(-1) ?? "";
-    const tokens = line.trim().split(/\s+/u);
-    const index = tokens.findIndex((token) => token.toLowerCase() === wanted);
-    const version = index < 0 ? undefined : tokens[index + 1];
-    if (version !== undefined && /^[0-9A-Za-z][0-9A-Za-z.+_~-]*$/u.test(version) && version !== "Unknown") {
-      return version;
-    }
+    .map((rawLine) => rawLine.replace(/\r+$/u, "").split("\r").at(-1) ?? "");
+  const separatorIndex = lines.findIndex((line) => /^-{3,}(?:\s+-{3,})*$/u.test(line.trim()));
+  const headerLine = separatorIndex > 0 ? lines[separatorIndex - 1] : undefined;
+  const headerStarts = headerLine === undefined ? [] : [...headerLine.matchAll(/\S+/gu)].map((match) => match.index);
+  const idColumnStart = headerStarts.length >= 3 ? headerStarts[1] : undefined;
+  const headerColumnCount = headerStarts.length >= 3 ? headerStarts.length : undefined;
+  const rows = separatorIndex >= 0 ? lines.slice(separatorIndex + 1) : lines;
+  for (const line of rows) {
+    const version = wingetRowVersion(line, wanted, {
+      allowCompactRow: separatorIndex >= 0,
+      idColumnStart,
+      headerColumnCount,
+    });
+    if (version !== undefined) return version;
   }
   return undefined;
 };

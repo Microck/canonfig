@@ -29,7 +29,19 @@ const hostedOrigins = {
 
 const hostedProtocol = /^(github|gitlab|bitbucket):/iu;
 const localProtocol = /^(?:file|link|workspace):/iu;
-const githubShorthand = /^[^/@\s:]+\/[^/@\s:]+(?:#.*)?$/u;
+const githubShorthand = /^(?!\.{1,2}\/|~\/)[^/@\s:]+\/[^/@\s:]+(?:#.*)?$/u;
+
+const isLocalPath = (value: string): boolean =>
+  value === "."
+  || value === ".."
+  || value.startsWith("/")
+  || value.startsWith("./")
+  || value.startsWith("../")
+  || value.startsWith("~/")
+  || value.startsWith(".\\")
+  || value.startsWith("..\\")
+  || value.startsWith("~\\")
+  || /^[A-Za-z]:[\\/]/u.test(value);
 
 const originForHttpUrl = (value: string): string | undefined => {
   try {
@@ -45,7 +57,9 @@ const originForHttpUrl = (value: string): string | undefined => {
 const hostedOriginForUrl = (value: string): string | undefined => {
   try {
     const url = new URL(value);
-    if (!["git:", "http:", "https:", "ssh:"].includes(url.protocol)) return undefined;
+    // Never upgrade cleartext http:// or git+http:// URLs to https://; let
+    // originForHttpUrl preserve their http: scheme so HTTPS enforcement rejects them.
+    if (!["git:", "https:", "ssh:"].includes(url.protocol)) return undefined;
     const host = url.hostname.toLowerCase();
     const hosted = Object.entries(hostedOrigins).find(([, origin]) =>
       new URL(origin).hostname === host
@@ -53,8 +67,7 @@ const hostedOriginForUrl = (value: string): string | undefined => {
     if (hosted === undefined) return undefined;
     if (url.username.length > 0 && url.username.toLowerCase() !== "git") return undefined;
     if (url.password.length > 0) return undefined;
-    const defaultPort = (url.protocol === "http:" && url.port === "80")
-      || (url.protocol === "https:" && url.port === "443");
+    const defaultPort = url.protocol === "https:" && url.port === "443";
     const port = url.port.length === 0 || defaultPort ? "" : `:${url.port}`;
     return `${hosted[1]}${port}`;
   } catch {
@@ -142,9 +155,10 @@ const classifyRemoteTarget = (
 const classifyRegistryOrAlias = (
   value: string,
 ): NpmPackageSpecification => {
+  if (localProtocol.test(value)) return localSpecification(value);
+  if (isLocalPath(value)) return { kind: "local", path: value };
   const remote = classifyRemoteTarget(value);
   if (remote !== undefined) return remote;
-  if (localProtocol.test(value)) return localSpecification(value);
   if (value.startsWith("npm:")) {
     const target = value.slice("npm:".length);
     if (!isNpmRegistryPackageName(target) && !packageNameAndTarget(target)) {
@@ -158,9 +172,10 @@ const classifyRegistryOrAlias = (
     if (alias.target.startsWith("npm:")) {
       return classifyRegistryOrAlias(alias.target.slice("npm:".length));
     }
+    if (localProtocol.test(alias.target)) return localSpecification(alias.target);
+    if (isLocalPath(alias.target)) return { kind: "local", path: alias.target };
     const remote = classifyRemoteTarget(alias.target);
     if (remote !== undefined) return remote;
-    if (localProtocol.test(alias.target)) return localSpecification(alias.target);
     return isRegistryVersion(alias.target)
       ? { kind: "registry" }
       : { kind: "ambiguous" };
@@ -195,13 +210,7 @@ export const parseNpmPackageSpecification = (
 ): NpmPackageSpecification => {
   if (value.length === 0 || /\s/u.test(value)) return { kind: "ambiguous" };
   if (localProtocol.test(value)) return localSpecification(value);
-  if (
-    value.startsWith("/")
-    || value.startsWith("./")
-    || value.startsWith("../")
-    || value.startsWith("~/")
-    || /^[A-Za-z]:[\\/]/u.test(value)
-  ) {
+  if (isLocalPath(value)) {
     return { kind: "local", path: value };
   }
   const remote = classifyRemoteTarget(value);

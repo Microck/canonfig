@@ -865,4 +865,95 @@ describe("profile discovery", () => {
       executable: "rg",
     });
   });
+
+  it("handles root and workspace entries without node_modules/ in package-lock.json", async () => {
+    const lockfile = await fixture("package-lock.json", JSON.stringify({
+      name: "root-app",
+      lockfileVersion: 3,
+      packages: {
+        "": {
+          version: "1.0.0",
+          bin: { "root-cli": "bin/root.js" },
+        },
+        "packages/cli": {
+          version: "2.0.0",
+          bin: { "ws-cli": "bin/ws.js" },
+        },
+        "packages/my-long-workspace-pkg": {
+          name: "@acme/long-pkg",
+          version: "3.0.0",
+          bin: { "long-cli": "bin/long.js" },
+        },
+        "packages/unnamed-string-bin": {
+          version: "4.0.0",
+          bin: "bin/unnamed.js",
+        },
+      },
+    }, null, 2));
+
+    const result = await Effect.runPromise(scanDiscovery({
+      files: [{ path: lockfile, kind: "package-metadata" }],
+      path: fixtureBin,
+    }));
+
+    expect(result.tools.find((tool) => tool.id === "root-app")?.evidence[0]?.package).toMatchObject({
+      ecosystem: "npm",
+      name: "root-app",
+      version: "1.0.0",
+    });
+    const unnamed = result.tools.find((tool) => tool.id === "ws-cli");
+    expect(unnamed?.reviewStatus).toBe("needs-review");
+    expect(unnamed?.evidence[0]?.package).toBeUndefined();
+    expect(unnamed?.evidence[0]?.incomplete).toEqual(["name"]);
+    expect(result.tools.find((tool) => tool.evidence.some((e) => e.invocation[0] === "long-cli"))?.evidence[0]?.package).toMatchObject({
+      ecosystem: "npm",
+      name: "@acme/long-pkg",
+      version: "3.0.0",
+    });
+    expect(result.evidence.some((entry) => entry.package?.name === "" || entry.package?.name?.startsWith("long-workspace"))).toBe(false);
+  });
+
+  it("parses winget YAML manifests without keeping quotes or trailing comments", async () => {
+    const quoted = await fixture("quoted.winget.yaml", [
+      "# PackageIdentifier: Commented.Fake",
+      'PackageIdentifier: "Vendor.Tool" # package id',
+      "PackageVersion: '1.2.3' # latest",
+      'PackageUrl: "https://example.com/vendor-tool" # homepage',
+    ].join("\n"));
+    const numericVersion = await fixture("numeric.winget.yaml", [
+      "PackageIdentifier: Vendor.Numeric",
+      "PackageVersion: 2.0 # exact numeric string",
+    ].join("\n"));
+
+    const result = await Effect.runPromise(scanDiscovery({
+      files: [
+        { path: quoted, kind: "package-metadata" },
+        { path: numericVersion, kind: "package-metadata" },
+      ],
+      path: fixtureBin,
+    }));
+
+    const vendorTool = result.tools.find((tool) => tool.id === "vendor.tool");
+    expect(vendorTool?.upstream).toBe("https://example.com/vendor-tool");
+    expect(vendorTool?.evidence[0]).toMatchObject({
+      location: { kind: "field", field: "PackageIdentifier", line: 2 },
+      package: {
+        ecosystem: "winget",
+        name: "Vendor.Tool",
+        version: "1.2.3",
+        upstream: "https://example.com/vendor-tool",
+      },
+    });
+    expect(vendorTool?.recipes[0]).toMatchObject({
+      method: "winget",
+      id: "Vendor.Tool",
+      version: "1.2.3",
+    });
+
+    expect(result.tools.find((tool) => tool.id === "vendor.numeric")?.recipes[0]).toMatchObject({
+      method: "winget",
+      id: "Vendor.Numeric",
+      version: "2.0",
+    });
+  });
 });

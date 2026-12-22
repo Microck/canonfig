@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Predicate, Schema } from "effect";
 import { TomlDate } from "smol-toml";
 
 /** JSON-shaped config values shared by the format codecs and text editors. */
@@ -36,11 +36,17 @@ export const isTomlDate = (value: NativeConfigValue | undefined): value is TomlD
 export const isNativeArray = (value: NativeConfigValue | undefined): value is ReadonlyArray<NativeConfigValue> =>
   Array.isArray(value);
 
+const hasPlainObjectPrototype = (value: NativeConfigValue | undefined): boolean => {
+  if (!Predicate.isObject(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+
 export const isConfigObject = (value: ConfigJson | undefined): value is ConfigObject =>
-  value !== undefined && value !== null && !Array.isArray(value) && !isConfigScalar(value);
+  hasPlainObjectPrototype(value);
 
 export const isNativeObject = (value: NativeConfigValue | undefined): value is NativeConfigObject =>
-  value !== undefined && value !== null && !Array.isArray(value) && !(value instanceof TomlDate) && !isNativeScalar(value);
+  hasPlainObjectPrototype(value);
 
 /** Whether converting `value` to JSON would lose native type, non-finite float, or integer precision. */
 export const isNativeLossyForJson = (value: NativeConfigValue): boolean => {
@@ -62,9 +68,16 @@ export const nativeToConfigJson = (value: NativeConfigValue): ConfigJson => {
   return value;
 };
 
+// Treat -0 and +0 as equal (while keeping NaN reflexive) so numeric equivalence
+// is transitive across -0, 0, and 0n and round-trips through JSON/TOML/YAML.
+const samePrimitive = (
+  left: NativeConfigValue | undefined,
+  right: NativeConfigValue | undefined,
+): boolean => Object.is(left, right) || (left === 0 && right === 0);
+
 /** Structural equality: object key order is irrelevant, array order is not. */
 export const configValuesEqual = (left: ConfigJson | undefined, right: ConfigJson | undefined): boolean => {
-  if (Object.is(left, right)) return true;
+  if (samePrimitive(left, right)) return true;
   if (Array.isArray(left)) {
     return Array.isArray(right)
       && left.length === right.length
@@ -83,7 +96,7 @@ export const nativeValuesEqual = (
   left: NativeConfigValue | undefined,
   right: NativeConfigValue | undefined,
 ): boolean => {
-  if (Object.is(left, right)) return true;
+  if (samePrimitive(left, right)) return true;
   if (left !== undefined && right !== undefined) {
     if (isTomlDate(left) && isTomlDate(right)) {
       return left.isDate() === right.isDate()
@@ -143,6 +156,8 @@ export const cloneNativeValue = (value: NativeConfigValue): NativeConfigValue =>
     ? value.map(cloneNativeValue)
     : isNativeObject(value)
     ? cloneNativeObject(value)
+    : Object.is(value, -0)
+    ? 0
     : value;
 
 export const segmentsStartWith = (

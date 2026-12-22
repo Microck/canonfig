@@ -111,11 +111,55 @@ export const SecretNameSchema = Schema.String.check(
 export const ToolId = IdentifierText.pipe(Schema.brand("ToolId"));
 export type ToolId = Schema.Schema.Type<typeof ToolId>;
 
+const rfc3339TimestampPattern =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/u;
+
+const daysInMonth = (year: number, month: number): number => {
+  switch (month) {
+    case 2:
+      return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 29 : 28;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    default:
+      return 31;
+  }
+};
+
+const isValidRfc3339Timestamp = (value: string): boolean => {
+  const match = rfc3339TimestampPattern.exec(value);
+  if (match === null) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (
+    month < 1 || month > 12
+    || day < 1 || day > daysInMonth(year, month)
+    || hour > 23 || minute > 59 || second > 59
+  ) {
+    return false;
+  }
+  if (match[7] !== undefined) {
+    const offsetHour = Number(match[8]);
+    const offsetMinute = Number(match[9]);
+    if (offsetHour > 23 || offsetMinute > 59) return false;
+  }
+  return Number.isFinite(Date.parse(value));
+};
+
 /** RFC 3339 timestamp kept as a string at persistence and wire boundaries. */
 export const Timestamp = Schema.String.check(
   Schema.isPattern(
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u,
     { expected: "an RFC 3339 timestamp" },
+  ),
+  Schema.makeFilter(
+    (value) => isValidRfc3339Timestamp(value) ? undefined : "Expected a valid RFC 3339 timestamp",
   ),
 );
 export type Timestamp = Schema.Schema.Type<typeof Timestamp>;

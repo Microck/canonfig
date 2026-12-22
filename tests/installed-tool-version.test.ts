@@ -72,6 +72,77 @@ describe("installed tool version listings", () => {
     expect(parseWingetList("No installed package found matching input criteria.\n", "Vendor.Tool")).toBeUndefined();
   });
 
+  it("matches the winget Id column after --- and ignores display Name matches and preamble prose", () => {
+    expect(parseWingetList(
+      [
+        "Name         Id           Version  Available  Source",
+        "----------------------------------------------------",
+        "Vendor.Tool  Vendor.Tool  1.0.0    1.1.0      winget",
+      ].join("\r\n"),
+      "Vendor.Tool",
+    )).toBe("1.0.0");
+    expect(parseWingetList("Vendor.Tool  Vendor.Tool  1.0.0\n", "Vendor.Tool")).toBe("1.0.0");
+    expect(parseWingetList("Name Id Version\n---\nVendor.Tool Vendor.Tool 1.0.0\n", "Vendor.Tool")).toBe("1.0.0");
+    expect(parseWingetList(
+      "Name         Id          Version\n--------------------------------\nVendor.Tool  Other.Tool  1.0.0\n",
+      "Vendor.Tool",
+    )).toBeUndefined();
+    expect(parseWingetList(
+      [
+        "Notice: Vendor.Tool 9.9.9 has a pending update.",
+        "Name         Id           Version",
+        "---------------------------------",
+        "My Tool      Vendor.Tool  1.0.0",
+      ].join("\n"),
+      "Vendor.Tool",
+    )).toBe("1.0.0");
+    expect(parseWingetList(
+      [
+        "Checking Vendor.Tool 9.9.9 in local cache",
+        "Name         Id           Version",
+        "---------------------------------",
+        "My Tool      Vendor.Tool  Unknown",
+      ].join("\n"),
+      "Vendor.Tool",
+    )).toBeUndefined();
+    expect(parseWingetList(
+      "No installed package found matching Vendor.Tool 1.0.0.\n",
+      "Vendor.Tool",
+    )).toBeUndefined();
+    expect(parseWingetList(
+      [
+        "Name                 Id                       Version Available Source",
+        "-----------------------------------------------------------------------",
+        "TwentyCharNameHere!! Vendor.Tool              1.0.0   1.0.1     winget",
+      ].join("\n"),
+      "Vendor.Tool",
+    )).toBe("1.0.0");
+    expect(parseWingetList(
+      [
+        "Name       Id                        Version Source",
+        "---------------------------------------------------",
+        "My Tool    VeryLongVendor.ToolIdName 1.0.0   winget",
+      ].join("\n"),
+      "VeryLongVendor.ToolIdName",
+    )).toBe("1.0.0");
+    expect(parseWingetList(
+      [
+        "Name Id          Version Source",
+        "-------------------------------",
+        "工具 Vendor.Tool 1.0.0   winget",
+      ].join("\n"),
+      "Vendor.Tool",
+    )).toBe("1.0.0");
+    expect(parseWingetList(
+      [
+        "Name Id          Version Available Source",
+        "-----------------------------------------",
+        "工具 Vendor.Tool 1.0.0   1.1.0     winget",
+      ].join("\n"),
+      "Vendor.Tool",
+    )).toBe("1.0.0");
+  });
+
   it("reads only installed dpkg packages", () => {
     expect(parseDpkgQuery("ii |14.1.0-1")).toBe("14.1.0-1");
     expect(parseDpkgQuery("rc |14.1.0-1")).toBeUndefined();

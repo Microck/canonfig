@@ -396,6 +396,11 @@ const recipeSourceValidationIssue = (
     return recipeIssue(["integrity"], "recipe source integrity must be a valid sha256 or sha512 SRI value");
   }
   if (metadata === undefined) return undefined;
+  const mutableSourceScheme = /^(?:git\+|git:|ssh:|github:|gitlab:|bitbucket:|file:|link:|workspace:|npm:)/iu;
+  const trimmedSource = metadata.source.trim();
+  if (mutableSourceScheme.test(trimmedSource)) {
+    return recipeIssue(["source"], "mutable Git or source dependency metadata is not an approved package artifact");
+  }
   let url: URL;
   try {
     url = new URL(metadata.source);
@@ -411,14 +416,19 @@ const recipeSourceValidationIssue = (
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     // Schemes such as lock:, package:, and file paths are evidence locators,
-    // not network sources.
-    if (/^(?:git\+|git:|ssh:|github:|gitlab:|bitbucket:|file:|link:|workspace:|npm:)/iu.test(metadata.source)) {
+    // not network sources. Check parsed url.protocol too because WHATWG URL
+    // strips C0 controls and ASCII whitespace before and inside schemes.
+    if (mutableSourceScheme.test(url.protocol)) {
       return recipeIssue(["source"], "mutable Git or source dependency metadata is not an approved package artifact");
     }
     return undefined;
   }
+  const hasEdgeWhitespaceOrControl = metadata.source !== trimmedSource
+    || (metadata.source.codePointAt(0) ?? 0x21) <= 0x20
+    || (metadata.source.codePointAt(metadata.source.length - 1) ?? 0x21) <= 0x20;
   if (
-    url.protocol !== "https:"
+    hasEdgeWhitespaceOrControl
+    || url.protocol !== "https:"
     || url.username.length > 0
     || url.password.length > 0
     || url.search.length > 0
