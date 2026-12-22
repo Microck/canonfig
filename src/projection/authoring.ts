@@ -116,6 +116,8 @@ const scanAuthoringDirectory = async (
   if (rootStat.isSymbolicLink()) throw invalid(directory, "is a link; links are not authoring input");
   if (!rootStat.isDirectory()) throw invalid(directory, "is not a directory");
   await assertInsideRoot(realRoot, directory);
+  // Inside plugins/<id>/... review covers every packaged byte (matching loadPlugins), so only transient staging files are skipped.
+  const insidePlugin = relativeDirectory.startsWith("plugins/") || relativeDirectory.startsWith("local/plugins/");
   const listed = (await readdir(directory, { withFileTypes: true }))
     .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
   const entries: Array<{ readonly path: string; readonly executable: boolean }> = [];
@@ -124,7 +126,7 @@ const scanAuthoringDirectory = async (
     if (entry.isSymbolicLink()) throw invalid(childPath, "is a link; links are not authoring input");
     const kind = entry.isDirectory() ? "directory" : entry.isFile() ? "regular" : "special";
     if (kind === "special") throw invalid(childPath, "is not a regular file; links and special files are not authoring input");
-    if (isIgnoredArtifact(entry.name, kind)) continue;
+    if (insidePlugin ? isTransientStagingName(entry.name) : isIgnoredArtifact(entry.name, kind)) continue;
     const relativePath = `${relativeDirectory}/${entry.name}`;
     if (kind === "directory") {
       entries.push(...await scanAuthoringDirectory(realRoot, relativePath));
@@ -350,20 +352,58 @@ export const writeAuthoringItemsLocked = Effect.fn("Authoring.writeItemsLocked")
   const removedFiles: Array<{ readonly name: string; readonly file: FolderFile }> = [];
   const writtenFiles: Array<{ readonly name: string; readonly prior: FolderFile | undefined }> = [];
   const createdDirectories: Array<string> = [];
-  const pruneDirectory = (relativeDirectory: string, removeArtifactsOnly: boolean) => Effect.gen(function*() {
+  /** Collect files and nested directories inside a deleted directory only when every remaining entry is an ignored artifact. */
+  const collectIgnoredArtifactTree = async (
+    directoryAbsolute: string,
+    insideIgnoredDir: boolean,
+  ): Promise<{ readonly files: Array<string>; readonly directories: Array<string> } | undefined> => {
+    let listed;
+    try {
+      listed = await readdir(directoryAbsolute, { withFileTypes: true });
+    } catch (error) {
+      if (error instanceof Error && isMissingError(error)) return { files: [], directories: [] };
+      throw error;
+    }
+    const filesToRemove: Array<string> = [];
+    const dirsToRemove: Array<string> = [];
+    for (const entry of listed) {
+      if (entry.isSymbolicLink()) return undefined;
+      const entryPath = join(directoryAbsolute, entry.name);
+      if (entry.isFile()) {
+        if (!insideIgnoredDir && !isIgnoredArtifact(entry.name, "regular")) return undefined;
+        filesToRemove.push(entryPath);
+      } else if (entry.isDirectory()) {
+        const childIgnored = insideIgnoredDir || isIgnoredArtifact(entry.name, "directory");
+        const nested = await collectIgnoredArtifactTree(entryPath, childIgnored);
+        if (nested === undefined) return undefined;
+        filesToRemove.push(...nested.files);
+        dirsToRemove.push(...nested.directories, entryPath);
+      } else {
+        return undefined;
+      }
+    }
+    return { files: filesToRemove, directories: dirsToRemove };
+  };
+  const pruneDirectory = (relativeDirectory: string, removeArtifacts: boolean) => Effect.gen(function*() {
     const directoryAbsolute = join(root, ...relativeDirectory.split("/"));
-    const listed = yield* Effect.tryPromise({
-      try: () => readdir(directoryAbsolute, { withFileTypes: true }).catch((error) => {
-        if (error instanceof Error && isMissingError(error)) return undefined;
-        throw error;
-      }),
-      catch: (error) => invalid(directoryAbsolute, String(error)),
-    });
-    if (listed === undefined) return;
-    if (removeArtifactsOnly && listed.length > 0 && listed.every((entry) => !entry.isSymbolicLink() && entry.isFile() && isIgnoredArtifact(entry.name, "regular"))) {
-      for (const entry of listed) {
-        const artifactPath = yield* machine.normalizePath({ path: join(directoryAbsolute, entry.name) });
-        yield* machine.mutateWithinRoot({ root: anchor, path: artifactPath, mutation: { kind: "remove" } });
+    if (removeArtifacts) {
+      const cleanup = yield* Effect.tryPromise({
+        try: () => collectIgnoredArtifactTree(directoryAbsolute, false),
+        catch: (error) => invalid(directoryAbsolute, String(error)),
+      });
+      if (cleanup !== undefined) {
+        for (const filePath of cleanup.files) {
+          const artifactPath = yield* machine.normalizePath({ path: filePath });
+          yield* machine.mutateWithinRoot({ root: anchor, path: artifactPath, mutation: { kind: "remove" } });
+        }
+        for (const dirPath of cleanup.directories) {
+          const nestedDir = yield* machine.normalizePath({ path: dirPath });
+          yield* machine.removeEmptyDirectory({ path: nestedDir }).pipe(
+            Effect.catchTag("MachineFilesystemError", (error) =>
+              /\b(?:ENOENT|ENOTEMPTY|EEXIST)\b/u.test(error.message) ? Effect.void : Effect.fail(error)
+            ),
+          );
+        }
       }
     }
     const path = yield* machine.normalizePath({ path: directoryAbsolute });
@@ -408,14 +448,20 @@ export const writeAuthoringItemsLocked = Effect.fn("Authoring.writeItemsLocked")
     for (const name of toDelete) {
       const prior = files.get(name)!;
       const path = yield* machine.normalizePath({ path: join(root, ...name.split("/")) });
-      yield* machine.mutateWithinRoot({ root: anchor, path, mutation: { kind: "remove" } });
-      removedFiles.push({ name, file: prior });
+      // Record before removing so a post-unlink directory flush failure still restores the file on rollback.
+      yield* Effect.uninterruptibleMask((restore) => Effect.gen(function*() {
+        removedFiles.push({ name, file: prior });
+        yield* restore(machine.mutateWithinRoot({ root: anchor, path, mutation: { kind: "remove" } }));
+      }));
       let parent = dirname(name);
       while (parent !== "." && parent !== "local") { directories.add(parent); parent = dirname(parent); }
     }
     for (const name of [...directories].sort((a, b) => b.length - a.length)) {
       if ([...candidate.keys()].some((path) => path.startsWith(`${name}/`))) continue;
-      yield* pruneDirectory(name, candidate.has(name));
+      // Remove ignored metadata artifacts when pruning a deleted item subtree or a directory replaced by a file.
+      const isItemSubdirectory = name.includes("/") && !name.startsWith("local/");
+      const isLocalItemSubdirectory = name.startsWith("local/") && name.split("/").length >= 3;
+      yield* pruneDirectory(name, candidate.has(name) || isItemSubdirectory || isLocalItemSubdirectory);
     }
     for (const [name, file] of toWrite) {
       const prior = files.get(name);
@@ -430,12 +476,17 @@ export const writeAuthoringItemsLocked = Effect.fn("Authoring.writeItemsLocked")
         });
         if (exists !== undefined && !exists.isDirectory()) return yield* Effect.fail(invalid(parent.absolute, "An authoring parent must be a real directory."));
         if (exists === undefined) {
-          yield* machine.ensureDirectory({ path: parent, mode: 0o700 });
-          createdDirectories.push(parentRelative);
+          yield* Effect.uninterruptibleMask((restore) => Effect.gen(function*() {
+            createdDirectories.push(parentRelative);
+            yield* restore(machine.ensureDirectory({ path: parent, mode: 0o700 }));
+          }));
         }
       }
-      yield* machine.atomicWrite({ path, content: file.content, mode: file.executable ? 0o700 : 0o600, noReplace: prior === undefined });
-      writtenFiles.push({ name, prior });
+      // Record before writing so a file published before a parent-directory flush error is still rolled back.
+      yield* Effect.uninterruptibleMask((restore) => Effect.gen(function*() {
+        writtenFiles.push({ name, prior });
+        yield* restore(machine.atomicWrite({ path, content: file.content, mode: file.executable ? 0o700 : 0o600, noReplace: prior === undefined }));
+      }));
     }
   });
   yield* applyMutations.pipe(Effect.onError(() => rollback));

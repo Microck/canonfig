@@ -7,7 +7,7 @@ import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { MachineFilesystemError } from "../src/machine/machine-state.errors.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
 import { maximumAuthoringBytes, readAuthoringItem, readAuthoringItems, writeAuthoringItems, editAuthoringConfig, localPreservation, type AuthoringTarget } from "../src/projection/authoring.ts";
-import { decodeFolderConfig, loadCanonicalFiles } from "../src/projection/folder.ts";
+import { decodeFolderConfig, loadAuthoredFolder, loadCanonicalFiles } from "../src/projection/folder.ts";
 import { harnessesLocal } from "../src/projection/sync.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
 import { commandFailure, failureBody } from "../src/gui/routing.ts";
@@ -359,6 +359,61 @@ describe("shared folder authoring", () => {
     expect(readFileSync(join(target.folder, "rules/keep.md"), "utf8")).toBe("Keep me.\n");
     expect(readFileSync(join(target.folder, "skills/deploy/SKILL.md"), "utf8")).toContain("Original.");
     expect(existsSync(join(target.folder, "skills/deploy/extra.txt"))).toBe(false);
+
+    // Post-publication failure (write commits to disk then throws on directory flush) still rolls back the written file.
+    await Effect.runPromise(Effect.gen(function*() {
+      const deployAgain = yield* readAuthoringItem(target, "skills/deploy");
+      let commits = 0;
+      const postCommitFailLayer = Layer.effect(MachineState, Effect.gen(function*() {
+        const real = yield* MachineState;
+        return MachineState.of({
+          ...real,
+          atomicWrite: (input) => Effect.gen(function*() {
+            commits += 1;
+            yield* real.atomicWrite(input);
+            if (commits === 2) {
+              return yield* Effect.fail(new MachineFilesystemError({
+                operation: "atomicWrite",
+                path: input.path.absolute,
+                message: "simulated post-publish flush error",
+              }));
+            }
+          }),
+        });
+      })).pipe(Layer.provide(layer));
+      const flushFailure = yield* writeAuthoringItems(target, [
+        { path: "skills/deploy", expectedDigest: deployAgain.digest, files: [
+          file("skills/deploy/SKILL.md", "---\nname: deploy\ndescription: Updated\n---\nPublished.\n"),
+          file("skills/deploy/post-publish.txt", "leaked"),
+        ] },
+      ]).pipe(Effect.flip, Effect.provide(postCommitFailLayer));
+      expect(flushFailure._tag).toBe("MachineFilesystemError");
+    }).pipe(Effect.provide(layer)));
+    expect(readFileSync(join(target.folder, "skills/deploy/SKILL.md"), "utf8")).toContain("Original.");
+    expect(existsSync(join(target.folder, "skills/deploy/post-publish.txt"))).toBe(false);
+
+    // Deleting a skill containing ignored OS/runtime metadata removes the directory cleanly so reload succeeds.
+    writeFileSync(join(target.folder, "skills/deploy/.DS_Store"), "finder-meta");
+    mkdirSync(join(target.folder, "skills/deploy/__pycache__"), { recursive: true });
+    writeFileSync(join(target.folder, "skills/deploy/__pycache__/helper.pyc"), "bytecode");
+    await Effect.runPromise(Effect.gen(function*() {
+      const deployBeforeDelete = yield* readAuthoringItem(target, "skills/deploy");
+      yield* writeAuthoringItems(target, [{ path: "skills/deploy", expectedDigest: deployBeforeDelete.digest, files: [] }]);
+    }).pipe(Effect.provide(layer)));
+    expect(existsSync(join(target.folder, "skills/deploy"))).toBe(false);
+    const loadedAfterDelete = await loadAuthoredFolder(target.folder);
+    expect(loadedAfterDelete.skills).toEqual([]);
+
+    // Plugin authoring keeps packaged payload bytes (including metadata ignored in skill trees) matching loadPlugins.
+    mkdirSync(join(target.folder, "plugins/packaged/pkg"), { recursive: true });
+    writeFileSync(join(target.folder, "plugins/packaged/plugin.jsonc"), JSON.stringify({
+      version: 1,
+      variants: [{ id: "opencode-linux", harness: "opencode", platforms: ["linux"], directory: "pkg", entry: "index.mjs" }],
+    }, null, 2));
+    writeFileSync(join(target.folder, "plugins/packaged/pkg/index.mjs"), "export default {};\n");
+    writeFileSync(join(target.folder, "plugins/packaged/pkg/.DS_Store"), "packaged-meta");
+    const pluginItem = await Effect.runPromise(readAuthoringItem(target, "plugins/packaged").pipe(Effect.provide(layer)));
+    expect(pluginItem.files.map((entry) => entry.path)).toContain("plugins/packaged/pkg/.DS_Store");
   });
 
   it("avoids ENOENT races when harnessesLocal and localPreservation run concurrently", async () => {
