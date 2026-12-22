@@ -17,7 +17,7 @@ import { adapterFor } from "./adapters/index.ts";
 import { groupProjectedSkillNames, type SkillNameSource } from "./adapters/shared-documents.ts";
 import { emptyModel } from "./detect.ts";
 import type { FolderSkillNames } from "./folder.ts";
-import { type MarkdownDocument, markdownWithFrontmatter, parseMarkdownDocument } from "./frontmatter.ts";
+import { type MarkdownDocument, markdownWithFrontmatter, markdownWithoutFrontmatter, parseMarkdownDocument } from "./frontmatter.ts";
 import { maxImportContentBytes, SkillReader, type ImportReadLimit } from "./import-skills.ts";
 import type { HarnessLayout, OwnedSurface, RootContext, SkillReadSource } from "./harness.ts";
 import { TARGET_IDS, type SurfaceCategory, type TargetId } from "./model.ts";
@@ -136,6 +136,8 @@ const SKILL_NAME = /^[a-z0-9][a-z0-9-]*$/u;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const WHOLE_REFERENCE = /^(?:\$\{(?:env:)?([A-Za-z_]\w*)\}|\{env:([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*))$/u;
 const CREDENTIAL_HEADER = /^(?:authorization|cookie|proxy-authorization)$|token|key|secret/iu;
+const AUTH_SCHEME_LITERAL = /^(?:Bearer|Basic|Token)\s+\S+/iu;
+const KNOWN_TOKEN_LITERAL = /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-(?:ant-|proj-|live-|test-)[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{20,}|sk_(?:live|test)_[A-Za-z0-9]{10,}|pk_(?:live|test)_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|apify_api_[A-Za-z0-9]{10,}|npm_[A-Za-z0-9]{16,}|pypi-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?![A-Za-z0-9_-])/u;
 const ACTIVATIONS: ReadonlyArray<string> = ["always", "path", "manual", "model"];
 const TRIGGER_ACTIVATIONS: ReadonlyMap<string, string> = new Map([
   ["always_on", "always"],
@@ -344,7 +346,7 @@ const convertRule = (document: MarkdownDocument): Converted => {
   if (description !== undefined) kept.push(["description", description]);
   if (paths.size > 0) kept.push(["paths", [...paths]]);
   if (effectiveActivation !== undefined) kept.push(["activation", effectiveActivation]);
-  const text = kept.length > 0 ? markdownWithFrontmatter(Object.fromEntries(kept), document.content) : `${document.content}\n`;
+  const text = kept.length > 0 ? markdownWithFrontmatter(Object.fromEntries(kept), document.content) : markdownWithoutFrontmatter(document.content);
   return { kind: "converted", text, notes };
 };
 
@@ -578,7 +580,10 @@ class ServerDecoder {
       return `MCP server ${this.name} has a command or arguments that are not text`;
     }
     const allArgs = [...parts.slice(1), ...argList];
-    if (containsLiteralCredential(parts[0]) || containsLiteralCredential(allArgs.join(" "))) return this.refused();
+    const joinedArgs = allArgs.join(" ");
+    if (containsLiteralCredential(parts[0]) || KNOWN_TOKEN_LITERAL.test(parts[0]) || containsLiteralCredential(joinedArgs) || KNOWN_TOKEN_LITERAL.test(joinedArgs)) {
+      return this.refused();
+    }
     const fields: Array<[string, ConfigValue]> = [["transport", "stdio"], ["command", parts[0]]];
     if (allArgs.length > 0) fields.push(["args", allArgs]);
     const env = this.secretTable("env", [this.take("env"), this.take("environment")]);
@@ -596,7 +601,7 @@ class ServerDecoder {
   }
 
   private remote(url: string): Array<[string, ConfigValue]> | string {
-    if (containsLiteralCredential(url)) return this.refused();
+    if (containsLiteralCredential(url) || KNOWN_TOKEN_LITERAL.test(url)) return this.refused();
     const sse = this.entry.type === "sse" || this.entry.transport === "sse";
     const fields: Array<[string, ConfigValue]> = [["transport", sse ? "sse" : "streamable-http"], ["url", url]];
     const headers = this.secretTable("headers", [this.take("headers"), this.take("http_headers")]);
@@ -635,7 +640,10 @@ class ServerDecoder {
     if (reference !== null) return { fromEnv: (reference[1] ?? reference[2] ?? reference[3])! };
     // A reference inside a longer string (`Bearer ${TOKEN}`) carries no secret.
     if (isEnvironmentReference(value)) return value;
+    const trimmed = value.trim();
     const credential = isSecretField(key)
+      || AUTH_SCHEME_LITERAL.test(trimmed)
+      || KNOWN_TOKEN_LITERAL.test(trimmed)
       || containsLiteralCredential(`${key}=${value}`)
       || containsLiteralCredential(value)
       || (field === "headers" && CREDENTIAL_HEADER.test(key));

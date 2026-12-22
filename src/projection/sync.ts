@@ -643,23 +643,26 @@ export const harnessesLocal = Effect.fn("LocalProjection.harnesses")(function*(
 ) {
   const repository = yield* StateRepository;
   const folder = folderOf(statePath);
-  if (change !== undefined) {
-    yield* withRunLock(statePath, `harnesses ${change.action}`, editLocalList(folder, "exclusions.harnesses", (current) =>
-      change.action === "exclude" ? [...current, change.harness] : current.filter((harness) => harness !== change.harness)));
-  }
-  const report = yield* harnessReport({
-    folder,
-    context: yield* rootContext(environment),
-    takeovers: yield* repository.loadHarnessTakeovers(),
+  const run = Effect.gen(function*() {
+    if (change !== undefined) {
+      yield* editLocalList(folder, "exclusions.harnesses", (current) =>
+        change.action === "exclude" ? [...current, change.harness] : current.filter((harness) => harness !== change.harness));
+    }
+    const report = yield* harnessReport({
+      folder,
+      context: yield* rootContext(environment),
+      takeovers: yield* repository.loadHarnessTakeovers(),
+    });
+    const unlisted = change?.action === "include" && !report.listed.includes(change.harness);
+    return {
+      ...report,
+      change,
+      warnings: unlisted
+        ? [`${change.harness} is not listed in ${join(folder, "canonfig.jsonc")}; add it to "harnesses" there to project it`]
+        : undefined,
+    };
   });
-  const unlisted = change?.action === "include" && !report.listed.includes(change.harness);
-  return {
-    ...report,
-    change,
-    warnings: unlisted
-      ? [`${change.harness} is not listed in ${join(folder, "canonfig.jsonc")}; add it to "harnesses" there to project it`]
-      : undefined,
-  };
+  return change === undefined ? yield* run : yield* withRunLock(statePath, `harnesses ${change.action}`, run);
 });
 
 
