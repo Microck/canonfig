@@ -216,13 +216,25 @@ export function fleetSource(dependencies: {
   ): Effect.Effect<A, EnrollmentError> =>
     databaseFile().pipe(
       Effect.flatMap((path) =>
-        withRunLock(fleetPath(path), "fleet update", run(path)).pipe(
-          Effect.mapError((error) =>
-            error._tag === "RunLockHeldError" || error._tag === "MachineFilesystemError"
-              ? new EnrollmentConfigurationError({ operation: "fleet update", message: error.message })
-              : error
-          ),
-        )
+        Effect.gen(function*() {
+          const deadline = Date.now() + 1_500;
+          for (;;) {
+            const attempt = yield* withRunLock(fleetPath(path), "fleet update", run(path)).pipe(Effect.result);
+            if (attempt._tag === "Success") return attempt.success;
+            const error = attempt.failure;
+            if (error._tag === "RunLockHeldError") {
+              if (Date.now() < deadline) {
+                yield* Effect.sleep("25 millis");
+                continue;
+              }
+              return yield* new EnrollmentConfigurationError({ operation: "fleet update lock", message: error.message });
+            }
+            if (error._tag === "MachineFilesystemError") {
+              return yield* new EnrollmentConfigurationError({ operation: "fleet update", message: error.message });
+            }
+            return yield* error;
+          }
+        })
       ),
     );
 

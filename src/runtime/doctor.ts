@@ -423,12 +423,22 @@ const sourceProbe = (
               // IncomingMessage that has a listener, so without this the probe
               // stalls until its outer timeout and reports a timeout instead
               // of the transport failure that actually happened.
-              response.once("error", () => {
+              let responseSettled = false;
+              const failTransport = (): void => {
+                if (responseSettled) return;
+                responseSettled = true;
                 signal.removeEventListener("abort", abortRequest);
                 request.destroy();
                 rejectProbe(new DoctorSourceProbeError("transport"));
+              };
+              response.once("error", failTransport);
+              response.once("aborted", failTransport);
+              response.once("close", () => {
+                if (!response.complete) failTransport();
               });
               response.once("end", () => {
+                if (responseSettled) return;
+                responseSettled = true;
                 signal.removeEventListener("abort", abortRequest);
                 if (response.statusCode === 200) resolveProbe();
                 else rejectProbe(new DoctorSourceProbeError("authentication"));

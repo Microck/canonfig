@@ -255,7 +255,10 @@ export const prepareFleetSync = Effect.fn("Fleet.prepareSync")(function*(
         try: () => writeFleetRecord(followerFleetPath(state), record),
         catch: fleetFailure,
       });
-      return { restart: activated.success.status === "updated", startedAt };
+      return {
+        restart: activated.success.status === "updated" || directive.version !== buildIdentity.packageVersion,
+        startedAt,
+      };
     }),
   ).pipe(Effect.mapError(fleetFailure));
 });

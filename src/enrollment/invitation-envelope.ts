@@ -109,7 +109,7 @@ export const readInvitationEnvelope = (
         },
       );
       if (size > maximumEnvelopeBytes) throw new Error("invitation envelope is too large");
-      const text = await readFile(input.path, "utf8");
+      const text = (await readFile(input.path, "utf8")).replace(/\r\n/gu, "\n");
       const lines = text.split("\n");
       if (
         lines.length !== 3
@@ -118,7 +118,15 @@ export const readInvitationEnvelope = (
       ) {
         throw new Error("invitation envelope is incomplete");
       }
-      const payload = Buffer.from(lines[0] ?? "", "base64url").toString("utf8");
+      const encoded = lines[0] ?? "";
+      if (!/^[A-Za-z0-9_-]+$/u.test(encoded) || encoded.length % 4 === 1) {
+        throw new Error("invitation envelope payload is malformed");
+      }
+      const decoded = Buffer.from(encoded, "base64url");
+      if (decoded.toString("base64url") !== encoded) {
+        throw new Error("invitation envelope payload is malformed");
+      }
+      const payload = decoded.toString("utf8");
       return Schema.decodeUnknownSync(InvitationEnvelopeSchema)(JSON.parse(payload));
     },
     catch: (cause) =>

@@ -1,4 +1,4 @@
-import { groupHelpRequested } from "../runtime/command-routing.ts";
+import { groupHelpRequested, scanGlobalTokens } from "../runtime/command-routing.ts";
 import { buildIdentity } from "../runtime/build-identity.ts";
 import { CliExitCode, cliFailureCategories, exitCodeForFailure } from "./exit-codes.ts";
 
@@ -560,17 +560,16 @@ export type HelpOrVersionOutcome =
 export const helpOrVersion = (
   arguments_: ReadonlyArray<string>,
 ): HelpOrVersionOutcome | undefined => {
-  const separator = arguments_.indexOf("--");
-  const ownArguments = separator < 0 ? arguments_ : arguments_.slice(0, separator);
-  if (ownArguments.length === 0 || ownArguments.includes("--help") || ownArguments.includes("-h")
-    || (ownArguments.includes("--json") && groupHelpRequested(ownArguments))) {
-    return { _tag: "Help", text: helpFor(arguments_), exitCode: CliExitCode.success };
+  const { ownTokens } = scanGlobalTokens(arguments_);
+  if (ownTokens.length === 0 || ownTokens.includes("--help") || ownTokens.includes("-h")
+    || (ownTokens.includes("--json") && groupHelpRequested(ownTokens))) {
+    return { _tag: "Help", text: helpFor(ownTokens), exitCode: CliExitCode.success };
   }
-  if (ownArguments.includes("--version") || ownArguments.includes("-V")) {
+  if (ownTokens.includes("--version") || ownTokens.includes("-V")) {
     // The plain form stays the user-facing release version; --json adds the
     // immutable build identity so two installs of the same release can be
     // told apart by the sources that produced them.
-    const text = arguments_.includes("--json")
+    const text = ownTokens.includes("--json")
       ? JSON.stringify(buildIdentity)
       : programVersion;
     return { _tag: "Version", text, exitCode: CliExitCode.success };

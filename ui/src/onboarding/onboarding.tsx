@@ -1087,7 +1087,13 @@ function FollowerWizard({ job, onRun, onBack, onDone, data, live, embedded }: Wi
   // A malformed endpoint in an otherwise readable invitation must not crash the wizard; enrollment reports it.
   const invitationUrl = live?.inspection && URL.canParse(live.inspection.endpoint) ? new URL(live.inspection.endpoint) : undefined;
   const invitationHost = invitationUrl?.hostname;
-  const directTailnet = invitationHost !== undefined && !["127.0.0.1", "[::1]", "localhost"].includes(invitationHost);
+  const isLoopbackHost = invitationHost !== undefined && (
+    invitationHost === "localhost"
+    || invitationHost === "[::1]"
+    || invitationHost === "::1"
+    || /^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/u.test(invitationHost)
+  );
+  const directTailnet = invitationHost !== undefined && !isLoopbackHost;
   const tunnel = !directTailnet && useTunnel;
   const [sshHost, setSshHost] = useState(live ? "" : "atlas.local");
   const [sshUser, setSshUser] = useState(live ? "" : "maria");

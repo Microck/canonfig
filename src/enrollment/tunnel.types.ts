@@ -136,8 +136,18 @@ export const tunnelMatchesEndpoint = (
   if (sourceFingerprint !== undefined && config.sourceFingerprint !== sourceFingerprint) return false;
   try {
     const url = new URL(sourceEndpoint);
-    if (url.protocol !== "https:") return false;
-    const host = url.hostname.replace(/^\[|\]$/gu, "");
+    if (
+      url.protocol !== "https:"
+      || url.username
+      || url.password
+      || url.pathname !== "/"
+      || url.search
+      || url.hash
+    ) {
+      return false;
+    }
+    const rawHost = url.hostname.replace(/^\[|\]$/gu, "");
+    const host = rawHost.toLowerCase() === "localhost" ? "127.0.0.1" : rawHost;
     const port = Number(url.port || "443");
     return host === config.remoteHost && port === config.remotePort;
   } catch {
