@@ -907,7 +907,7 @@ describe("CLI rendering and exit semantics", () => {
     expect(evaluateCli(["--help"])._tag).toBe("Help");
     expect(evaluateCli(["--version"])).toEqual({
       _tag: "Version",
-      text: "9.3.1",
+      text: "9.3.2",
       exitCode: 0,
     });
   });
