@@ -716,7 +716,8 @@ export const mcpConfigDigests = async (input: {
       // A config without servers offers the scan as little as a missing one.
       const empty = read.kind === "missing" || (read.kind === "servers" && read.servers.length === 0);
       const digest = sha256Hex(JSON.stringify(empty ? MISSING : read));
-      for (const path of [surface.target, ...surface.alternatives ?? []]) digests.set(path, digest);
+      // Environment overrides can point two harnesses at one file, and each reads its own servers from it.
+      for (const path of [surface.target, ...surface.alternatives ?? []]) digests.set(path, (digests.get(path) ?? "") + digest);
     }
   }
   return digests;

@@ -191,7 +191,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       if (owner) {
         if (!admitted.has(candidate.path)) return yield* failure(candidate.path, "Replace this machine-kept skill link with an independent copy before syncing");
         owner.aliases.set(candidate.path, path);
-      } else if (!loaded.model.appendLocal.includes("skills") && inProjection(candidate.path)) {
+      } else if (input.projection !== undefined && !loaded.model.appendLocal.includes("skills") && inProjection(candidate.path)) {
         return yield* failure(candidate.path, "Move this skill link outside the managed directory before syncing. It points into a skipped plugin and would be removed.");
       }
     }

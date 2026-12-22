@@ -8,6 +8,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 - `canonfig watch` on a Follower no longer checks for installs when a harness only rewrites its own state, such as session history in `~/.claude.json` or Claude Code's plugin session markers, and it still checks as soon as a skill, plugin or MCP server is added.
 - Shield no longer reads the files of skills Canonfig already manages when it looks for new installs, so `sync` and `watch` use much less CPU on machines with many skills and stop warning about the contents of those skills.
+- `canonfig shield ingest` no longer refuses every item because one skill in a managed directory links into a skipped plugin; it leaves that link in place, and a sync that would remove it still refuses.
 
 ## v9.3.1 - 2026-12-22
 

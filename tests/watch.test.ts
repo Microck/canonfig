@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -94,6 +94,29 @@ describe.skipIf(process.platform === "win32")("watchFolder", () => {
     } finally {
       abort.abort();
       await running;
+    }
+  });
+
+  // Root ignores directory permissions, and only Linux reports a write through a descriptor opened before the change.
+  it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("stops cleanly when a changed install path can no longer be inspected", async () => {
+    const folder = await temporary();
+    const parent = join(folder, "harness");
+    const config = join(parent, "config.json");
+    await mkdir(parent);
+    await writeFile(config, "{}");
+    const file = await open(config, "w");
+    const passes = countingPass();
+    const startup = passes.next();
+    const running = watchFolder(folder, passes.pass, () => undefined, new AbortController().signal, 50, [config]);
+    const stopped = expect(running).rejects.toThrow("EACCES");
+    try {
+      await startup;
+      await chmod(parent, 0o600);
+      await file.write("{ }");
+      await stopped;
+    } finally {
+      await chmod(parent, 0o700);
+      await file.close();
     }
   });
 

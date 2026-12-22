@@ -86,9 +86,11 @@ const watchInstallPaths = (changed: (path: string) => void, fail: (error: Error)
         changed(entry);
         // Catch writes below a newly created or replaced root during the quiet window. A config file has no watcher of
         // its own, and rearming for one would miss installs while the other watchers are closed.
-        if (names && handles.get(path) === handle
-          && (handles.has(entry) || lstatSync(entry, { throwIfNoEntry: false })?.isDirectory())) {
-          try { arm(paths); } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+        if (!names || handles.get(path) !== handle) return;
+        try {
+          if (handles.has(entry) || lstatSync(entry, { throwIfNoEntry: false })?.isDirectory()) arm(paths);
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
         }
       });
       handle.on("error", (error) => {
