@@ -1,11 +1,15 @@
 import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Schema } from "effect";
+import { Effect, Layer, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
+import { MachineFilesystemError } from "../src/machine/machine-state.errors.ts";
+import { MachineState } from "../src/machine/machine-state.service.ts";
 import { maximumAuthoringBytes, readAuthoringItem, readAuthoringItems, writeAuthoringItems, editAuthoringConfig, localPreservation, type AuthoringTarget } from "../src/projection/authoring.ts";
 import { decodeFolderConfig, loadCanonicalFiles } from "../src/projection/folder.ts";
+import { harnessesLocal } from "../src/projection/sync.ts";
+import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
 import { commandFailure, failureBody } from "../src/gui/routing.ts";
 import { GuiProfileSnapshot, type GuiProfileConfigWrite } from "../src/gui/contract/profile.ts";
 import { asJson } from "../src/profile/profile-codec.ts";
@@ -272,6 +276,120 @@ describe("shared folder authoring", () => {
     }).pipe(Effect.provide(fixtureValue.layer)));
   });
 
+
+  it("filters runtime staging files and OS metadata artifacts across canonical and local scans", async () => {
+    const { target, layer } = fixture();
+    mkdirSync(join(target.folder, "local"), { recursive: true });
+    mkdirSync(join(target.folder, "rules"), { recursive: true });
+    mkdirSync(join(target.folder, "skills", "deploy"), { recursive: true });
+    writeFileSync(join(target.folder, "local", ".cf-0123456789ab.tmp"), "transient");
+    writeFileSync(join(target.folder, "local", "local.jsonc"), "{}\n");
+    writeFileSync(join(target.folder, "rules", ".DS_Store"), "finder metadata");
+    writeFileSync(join(target.folder, "rules", "Thumbs.db"), "windows metadata");
+    writeFileSync(join(target.folder, "rules", "keep.md"), "Keep rule.\n");
+    writeFileSync(join(target.folder, "skills", "deploy", ".DS_Store"), "finder metadata");
+    writeFileSync(join(target.folder, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy\n---\nBody.\n");
+
+    const local: AuthoringTarget = { ...target, scope: "local" };
+    await Effect.runPromise(Effect.gen(function*() {
+      const localItems = yield* readAuthoringItems(local);
+      expect(localItems.map((item) => item.path)).toEqual(["local.jsonc"]);
+      const canonicalItems = yield* readAuthoringItems(target);
+      expect(canonicalItems.map((item) => item.path)).toEqual(["canonfig.jsonc", "rules/keep.md", "skills/deploy"]);
+      // Canonical writes succeed even while .DS_Store and Thumbs.db sit in rules/.
+      yield* writeAuthoringItems(target, [{ path: "rules/added.md", expectedDigest: null, files: [file("rules/added.md", "Added rule.\n")] }]);
+      const keep = yield* readAuthoringItem(target, "rules/keep.md");
+      yield* writeAuthoringItems(target, [{ path: "rules/keep.md", expectedDigest: keep.digest, files: [] }]);
+    }).pipe(Effect.provide(layer)));
+    expect(readFileSync(join(target.folder, "rules", "added.md"), "utf8")).toBe("Added rule.\n");
+    expect(existsSync(join(target.folder, "rules", "keep.md"))).toBe(false);
+  });
+
+  it("preflights cross-file prefix collisions before mutating disk and rolls back atomically on mid-batch write errors", async () => {
+    const { target, layer } = fixture();
+    const skill = file("skills/deploy/SKILL.md", "---\nname: deploy\ndescription: Deploy\n---\nOriginal.\n");
+    await Effect.runPromise(Effect.gen(function*() {
+      yield* writeAuthoringItems(target, [
+        { path: "rules/keep.md", expectedDigest: null, files: [file("rules/keep.md", "Keep me.\n")] },
+        { path: "skills/deploy", expectedDigest: null, files: [skill] },
+      ]);
+      const keep = yield* readAuthoringItem(target, "rules/keep.md");
+      const deploy = yield* readAuthoringItem(target, "skills/deploy");
+      const updatedSkill = file("skills/deploy/SKILL.md", "---\nname: deploy\ndescription: Deploy\n---\nOverwritten.\n");
+
+      // Exact and case-variant file/directory prefix collisions fail preflight without touching disk.
+      for (const colliding of [
+        [file("skills/deploy/sub", "a"), file("skills/deploy/sub/nested.txt", "b")],
+        [file("skills/deploy/Sub", "a"), file("skills/deploy/sub/nested.txt", "b")],
+      ]) {
+        const err = yield* writeAuthoringItems(target, [
+          { path: "rules/keep.md", expectedDigest: keep.digest, files: [] },
+          { path: "skills/deploy", expectedDigest: deploy.digest, files: [updatedSkill, ...colliding] },
+        ]).pipe(Effect.flip);
+        expect(err._tag).toBe("AuthoringInvalid");
+        expect(readFileSync(join(target.folder, "rules/keep.md"), "utf8")).toBe("Keep me.\n");
+        expect(readFileSync(join(target.folder, "skills/deploy/SKILL.md"), "utf8")).toContain("Original.");
+      }
+
+      // Mid-batch write failure after deletes and earlier writes rolls back the entire batch.
+      let writeCount = 0;
+      const failingLayer = Layer.effect(MachineState, Effect.gen(function*() {
+        const real = yield* MachineState;
+        return MachineState.of({
+          ...real,
+          atomicWrite: (input) => {
+            writeCount += 1;
+            if (writeCount === 2) {
+              return Effect.fail(new MachineFilesystemError({
+                operation: "atomicWrite",
+                path: input.path.absolute,
+                message: "simulated disk write failure",
+              }));
+            }
+            return real.atomicWrite(input);
+          },
+        });
+      })).pipe(Layer.provide(layer));
+      const writeFailure = yield* writeAuthoringItems(target, [
+        { path: "rules/keep.md", expectedDigest: keep.digest, files: [] },
+        { path: "skills/deploy", expectedDigest: deploy.digest, files: [updatedSkill, file("skills/deploy/extra.txt", "extra")] },
+      ]).pipe(Effect.flip, Effect.provide(failingLayer));
+      expect(writeFailure._tag).toBe("MachineFilesystemError");
+    }).pipe(Effect.provide(layer)));
+    expect(readFileSync(join(target.folder, "rules/keep.md"), "utf8")).toBe("Keep me.\n");
+    expect(readFileSync(join(target.folder, "skills/deploy/SKILL.md"), "utf8")).toContain("Original.");
+    expect(existsSync(join(target.folder, "skills/deploy/extra.txt"))).toBe(false);
+  });
+
+  it("avoids ENOENT races when harnessesLocal and localPreservation run concurrently", async () => {
+    const { home, target, layer } = fixture();
+    const local: AuthoringTarget = { ...target, scope: "local" };
+    const fullLayer = Layer.merge(stateRepositoryLayer(target.statePath), layer);
+    const environment = (name: string) => name === "HOME" ? home : process.env[name];
+
+    for (let round = 0; round < 10; round++) {
+      const action = round % 2 === 0 ? "exclude" : "include";
+      const results = await Promise.allSettled([
+        Effect.runPromise(harnessesLocal(target.statePath, environment, { action, harness: "codex" }).pipe(Effect.provide(fullLayer))),
+        Effect.runPromise(localPreservation(local, { preserveMcp: round % 2 === 0 }).pipe(Effect.provide(layer))),
+        Effect.runPromise(localPreservation(local).pipe(Effect.provide(layer))),
+        Effect.runPromise(readAuthoringItems(local).pipe(Effect.provide(layer))),
+      ]);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          const message = String(result.reason);
+          expect(message).not.toContain("ENOENT");
+          expect(message).not.toContain(".cf-");
+        }
+      }
+      // Read-only scans must never fail with ENOENT or expose .cf-*.tmp entries.
+      expect(results[2]!.status).toBe("fulfilled");
+      expect(results[3]!.status).toBe("fulfilled");
+      if (results[3]!.status === "fulfilled") {
+        expect(results[3]!.value.some((item) => item.path.includes(".cf-"))).toBe(false);
+      }
+    }
+  });
 
   it("refuses traversal and symlinks without reading or changing the target", async () => {
     const { target, layer, home } = fixture();

@@ -4,6 +4,7 @@ import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
+import { Predicate } from "effect";
 import { CanonfigError } from "./errors.ts";
 import { assertNoSymlinkPathComponents } from "./filesystem.ts";
 
@@ -15,14 +16,15 @@ export const MAX_BYTES = 64 * 1024 * 1024;
 
 function hasControlCharacter(value: string): boolean {
   for (let index = 0; index < value.length; index++) {
-    if (value.charCodeAt(index) <= 0x1f) return true;
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
   }
   return false;
 }
 
 export function safePath(value: string): string {
   if (!value || value.includes("\\") || /^[a-z]:/iu.test(value) || value.startsWith("/")
-    || value.split("/").some((part) => !part || part === "." || part === ".." || part === ".git"
+    || value.split("/").some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git"
       || /[:<>"|?*]/u.test(part) || hasControlCharacter(part) || /[. ]$/u.test(part)
       || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part))) {
     throw new CanonfigError("SKILL_PATH_INVALID", `Unsafe skill-relative path: ${value}`);
@@ -30,15 +32,29 @@ export function safePath(value: string): string {
   return value;
 }
 export function normalizeSource(source: string, root: string): string {
+  if (!Predicate.isString(source) || !Predicate.isString(root) || source.trim().length === 0 || hasControlCharacter(source)) {
+    throw new CanonfigError("SKILL_SOURCE_INVALID", "Use an HTTPS Git URL or an explicit local repository path");
+  }
   if (source.startsWith("https://")) {
-    const url = new URL(source);
-    if (url.username || url.password || url.search || url.hash) throw new CanonfigError("SKILL_SOURCE_INVALID", "Git source URLs cannot contain credentials, queries or fragments");
+    let url: URL;
+    try {
+      url = new URL(source);
+    } catch {
+      throw new CanonfigError("SKILL_SOURCE_INVALID", "Invalid HTTPS Git source URL");
+    }
+    if (!url.hostname || url.username || url.password || url.search || url.hash) {
+      throw new CanonfigError("SKILL_SOURCE_INVALID", "Git source URLs cannot contain credentials, queries or fragments");
+    }
     return url.href;
   }
   if (source.includes("://") || source.startsWith("-") || (!path.isAbsolute(source) && source.includes(":"))) {
     throw new CanonfigError("SKILL_SOURCE_INVALID", "Use an HTTPS Git URL or an explicit local repository path");
   }
-  return path.resolve(root, source);
+  try {
+    return path.resolve(root, source);
+  } catch {
+    throw new CanonfigError("SKILL_SOURCE_INVALID", "Use an HTTPS Git URL or an explicit local repository path");
+  }
 }
 export function validateSource(source: SkillSource): void {
   if (!source.ref || source.ref.startsWith("-") || !/^[A-Za-z0-9_./-]+$/u.test(source.ref)

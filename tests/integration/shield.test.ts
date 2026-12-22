@@ -889,6 +889,58 @@ describe("Shield admission and projection", () => {
     expect(run.stdout.trim()).toBe("notes notes");
   });
 
+  it("rejects case-insensitive and prefix target collisions across projected native plugins", () => {
+    const f = fixture();
+    const encode = (text: string) => new TextEncoder().encode(text);
+    const makePlugin = (id: string, pkgName: string) => {
+      const manifest = { version: 1 as const, variants: [{ id: "qwen", harness: "qwen" as const, platforms: ["linux" as const], directory: "qwen" }] };
+      const files = [
+        { path: "plugin.jsonc", content: encode(JSON.stringify(manifest)), executable: false },
+        { path: "qwen/qwen-extension.json", content: encode(JSON.stringify({ name: pkgName, version: "1.0.0" })), executable: false },
+      ];
+      return { id, manifest, files, digest: nativePluginDigest(manifest, files), reviewed: true };
+    };
+    const model = {
+      ...emptyModel(f.folder),
+      harnesses: ["qwen" as const],
+      plugins: [makePlugin("ext-a", "SharedExt"), makePlugin("ext-b", "sharedext")],
+    };
+    const qwenLayout = adapterFor("qwen").layout(f.context, model);
+    expect(() => projectNativePlugins(model, "qwen", f.context, qwenLayout, { contents: [], diagnostics: [] })).toThrow(/collides/i);
+
+    const makeCodexPlugin = (id: string, pkgName: string) => {
+      const manifest = { version: 1 as const, variants: [{ id: "codex", harness: "codex" as const, platforms: ["linux" as const], directory: "codex" }] };
+      const files = [
+        { path: "plugin.jsonc", content: encode(JSON.stringify(manifest)), executable: false },
+        { path: "codex/.codex-plugin/plugin.json", content: encode(JSON.stringify({ name: pkgName, version: "1.0.0" })), executable: false },
+      ];
+      return { id, manifest, files, digest: nativePluginDigest(manifest, files), reviewed: true };
+    };
+    const codexModel = {
+      ...emptyModel(f.folder),
+      harnesses: ["codex" as const],
+      plugins: [makeCodexPlugin("cx-a", "SharedPkg"), makeCodexPlugin("cx-b", "sharedpkg")],
+    };
+    const codexLayout = adapterFor("codex").layout(f.context, codexModel);
+    expect(() => projectNativePlugins(codexModel, "codex", f.context, codexLayout, { contents: [], diagnostics: [] })).toThrow(/collides/i);
+
+    const makeClaudePlugin = (id: string, pkgName: string) => {
+      const manifest = { version: 1 as const, variants: [{ id: "claude", harness: "claude-code" as const, platforms: ["linux" as const], directory: "claude" }] };
+      const files = [
+        { path: "plugin.jsonc", content: encode(JSON.stringify(manifest)), executable: false },
+        { path: "claude/.claude-plugin/plugin.json", content: encode(JSON.stringify({ name: pkgName, version: "1.0.0" })), executable: false },
+      ];
+      return { id, manifest, files, digest: nativePluginDigest(manifest, files), reviewed: true };
+    };
+    const claudeModel = {
+      ...emptyModel(f.folder),
+      harnesses: ["claude-code" as const],
+      plugins: [makeClaudePlugin("cl-a", "SharedClaude"), makeClaudePlugin("cl-b", "sharedclaude")],
+    };
+    const claudeLayout = adapterFor("claude-code").layout(f.context, claudeModel);
+    expect(() => projectNativePlugins(claudeModel, "claude-code", f.context, claudeLayout, { contents: [], diagnostics: [] })).toThrow(/collides/i);
+  });
+
   it("projects an Amp plugin as a directory plugin so its relative skill paths resolve", () => {
     const f = fixture();
     const encode = (text: string) => new TextEncoder().encode(text);

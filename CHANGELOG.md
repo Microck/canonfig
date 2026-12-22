@@ -2,6 +2,30 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Backups
+
+- `canonfig export` and `canonfig import` now match credential file names such as `.env`, `.env.*`, `auth.json`, and `credentials.json` case-insensitively and reject standalone known secret token formats under non-secret variable names unless literal credentials are explicitly allowed.
+- Archive verification and export now reject manifests and folders with colliding file and directory path prefixes on case-insensitive filesystems, and reject non-POSIX signed or non-decimal PAX extended header lengths in tar archives.
+
+### Synchronization
+
+- Markdown frontmatter parsing and serialization now strip a leading UTF-8 BOM, preserve trailing newlines in YAML block scalars and lone trailing carriage returns in bodies, scan closing `---` delimiters strictly on line feeds, and wrap body-only rules starting with `---` in empty frontmatter so always-on rules round-trip without corruption.
+- ZCode agent and command frontmatter serialization now validates single-line scalars against YAML parsing so typed literals such as `0x10`, `.Inf`, and `.NaN` and control or line-separator characters round-trip as strings.
+- Native plugin projection now detects and rejects colliding target directories, case-insensitive directory entries, and duplicate config keys across projected plugins on Codex, Qwen, Claude Code, and other harnesses.
+- Authoring reads and writes now skip transient `.cf-*.tmp` staging files and OS metadata artifacts such as `.DS_Store` and `Thumbs.db`, preflight cross-file path prefix collisions before mutating disk, roll back partial multi-file edits on write failure, and serialize concurrent local harness exclusion and preservation edits under the run lock.
+- Binary archive extraction now parses tar octal header fields from raw ASCII bytes and reports invalid non-UTF-8 tar headers as structured archive errors instead of uncaught `TypeError` exceptions.
+
+### Setup
+
+- MCP server discovery during import now detects known secret token formats and `Bearer`/`Basic`/`Token` authorization literals even under non-secret environment variable or header names and replaces them with `fromEnv` references.
+
+### Skills
+
+- Skill path and source validation now reject case-variant `.git` path segments, DEL (`0x7f`) and C0 control characters, Windows drive-relative prefixes such as `C:relative/SKILL.md`, and empty or malformed HTTPS Git source URLs with structured `CanonfigError` diagnostics.
+- `canonfig skills update --apply` now tracks committed config and per-swap disk states independently of journal write failures so failed journal writes never clobber untouched installed skills or skip backup restoration, and temporarily restores owner write bits before removing read-only `0o500` skill directories during rollback and cleanup.
+
 ## v9.3.0 - 2026-12-17
 
 ### Backups

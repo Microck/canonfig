@@ -2,16 +2,29 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import { prospectiveRealPath } from "../machine/real-path.ts";
 import { CanonfigError } from "./errors.ts";
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function toPosix(value: string): string { return value.replaceAll("\\", "/").split(path.sep).join("/"); }
 export function assertSafeRelativePath(value: string): string {
-  const normalized = path.posix.normalize(toPosix(value));
+  if (value.length === 0 || hasControlCharacter(value)) {
+    throw new CanonfigError("UNSAFE_PATH", `Unsafe repository-relative path: ${value}`);
+  }
+  const posixValue = toPosix(value);
+  const normalized = path.posix.normalize(posixValue);
   if (
     normalized === "."
     || normalized === ".."
     || normalized.startsWith("../")
     || normalized.includes("/../")
     || path.posix.isAbsolute(normalized)
-    || /^[A-Za-z]:\//u.test(normalized)
+    || /^[A-Za-z]:/u.test(posixValue)
+    || /^[A-Za-z]:/u.test(normalized)
   ) {
     throw new CanonfigError("UNSAFE_PATH", `Unsafe repository-relative path: ${value}`);
   }

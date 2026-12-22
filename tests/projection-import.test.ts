@@ -944,6 +944,82 @@ describe("readImportContent", () => {
     });
   });
 
+  it("imports a Claude always-on rule starting with a horizontal rule without misparsing frontmatter", async () => {
+    const home = makeHome();
+    const folder = `${home}/.canonfig`;
+    put(`${home}/.claude/rules/thematic.md`, "---\n---\n---\nAlways apply this.\n");
+    const ctx = context(home);
+    const scan = await scanImports({ context: ctx, harnesses: ["claude-code"], folder });
+    const rule = candidate(scan, "claude-code/rules/thematic");
+    const content = await readImportContent(rule, ctx, folder);
+    expect(content.kind).toBe("text");
+    if (content.kind !== "text") throw new Error("expected text rule content");
+    const reparsed = parseMarkdownDocument(content.content);
+    expect(reparsed.data).toEqual({});
+    expect(reparsed.content).toBe("---\nAlways apply this.");
+  });
+
+  it("detects known secret tokens and auth schemes under non-secret MCP env and header names", async () => {
+    const home = makeHome();
+    const folder = `${home}/.canonfig`;
+    const ghPat = ["gh", "p_", "d4E5".repeat(9)].join("");
+    const stripeKey = ["sk", "_live_", "a1b2c3d4e5f67890"].join("");
+    const bearerSecret = "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig";
+    put(`${home}/.claude.json`, JSON.stringify({
+      mcpServers: {
+        stdioSrv: {
+          command: "node",
+          args: ["server.js"],
+          env: {
+            GH_PAT: ghPat,
+            STRIPE_BILLING: stripeKey,
+            PLAIN_MODE: "production",
+          },
+        },
+        httpSrv: {
+          type: "http",
+          url: "https://api.example.invalid/mcp",
+          headers: {
+            CUSTOM_AUTH: bearerSecret,
+            X_GH: ghPat,
+            X_PLAIN: "v1",
+          },
+        },
+      },
+    }));
+    const ctx = context(home);
+    const scan = await scanImports({ context: ctx, harnesses: ["claude-code"], folder });
+    const stdio = candidate(scan, "claude-code/mcp/stdioSrv");
+    expect([...stdio.secrets].sort((a, b) => a.fromEnv.localeCompare(b.fromEnv))).toEqual([
+      { field: "env.GH_PAT", fromEnv: "GH_PAT" },
+      { field: "env.STRIPE_BILLING", fromEnv: "STRIPE_BILLING" },
+    ]);
+    const stdioContent = await readImportContent(stdio, ctx, folder);
+    expect(JSON.stringify(stdioContent)).not.toContain(ghPat);
+    expect(JSON.stringify(stdioContent)).not.toContain(stripeKey);
+    expect(stdioContent.kind).toBe("mcp");
+    if (stdioContent.kind === "mcp" && stdioContent.server.transport === "stdio") {
+      expect(stdioContent.server.env?.GH_PAT).toEqual({ fromEnv: "GH_PAT" });
+      expect(stdioContent.server.env?.STRIPE_BILLING).toEqual({ fromEnv: "STRIPE_BILLING" });
+      expect(stdioContent.server.env?.PLAIN_MODE).toBe("production");
+    }
+
+    const http = candidate(scan, "claude-code/mcp/httpSrv");
+    expect([...http.secrets].sort((a, b) => a.fromEnv.localeCompare(b.fromEnv))).toEqual([
+      { field: "headers.CUSTOM_AUTH", fromEnv: "HTTPSRV_CUSTOM_AUTH" },
+      { field: "headers.X_GH", fromEnv: "HTTPSRV_X_GH" },
+    ]);
+    const httpContent = await readImportContent(http, ctx, folder);
+    expect(JSON.stringify(httpContent)).not.toContain(bearerSecret);
+    expect(JSON.stringify(httpContent)).not.toContain(ghPat);
+    expect(httpContent.kind).toBe("mcp");
+    if (httpContent.kind === "mcp" && httpContent.server.transport !== "stdio") {
+      expect(httpContent.server.headers?.CUSTOM_AUTH).toEqual({ fromEnv: "HTTPSRV_CUSTOM_AUTH" });
+      expect(httpContent.server.headers?.X_GH).toEqual({ fromEnv: "HTTPSRV_X_GH" });
+      expect(httpContent.server.headers?.X_PLAIN).toBe("v1");
+    }
+  });
+
   it("does not normalize away a protected symlink ancestor before processing '..'", async () => {
     const home = makeHome();
     const folder = `${home}/.canonfig`;

@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Effect, Schema } from "effect";
 import { applyEdits, modify } from "jsonc-parser";
+import { isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
-import { AUTHORING_ENTRIES, keptLocalSkillName, decodeFolderConfig, decodeLocalConfig, listFolderFiles, loadCanonicalFiles, type FolderFile } from "./folder.ts";
+import { AUTHORING_ENTRIES, keptLocalSkillName, decodeFolderConfig, decodeLocalConfig, loadCanonicalFiles, type FolderFile } from "./folder.ts";
 import { projectResources, rootContext } from "./plan.ts";
 import { preservedMcpConfig, preservedMcpHarnesses, TARGET_IDS, type TargetId } from "./model.ts";
 
@@ -78,6 +79,100 @@ const itemFrom = (path: string, files: ReadonlyMap<string, FolderFile>): Authori
   };
 };
 
+const stagingArtifactPattern = /^\.cf-[0-9a-f]+\.(?:tmp|guard)$/iu;
+const isTransientStagingName = (name: string): boolean => stagingArtifactPattern.test(name);
+const isIgnoredArtifact = (name: string, kind: "regular" | "directory"): boolean =>
+  isRuntimeArtifact(name, kind)
+  || isTransientStagingName(name)
+  || (kind === "regular" && name.toLowerCase() === "thumbs.db");
+
+const isMissingError = (error: Error): boolean =>
+  "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR");
+
+const lstatOptional = async (target: string) => {
+  try {
+    return await lstat(target);
+  } catch (error) {
+    if (error instanceof Error && isMissingError(error)) return undefined;
+    throw error;
+  }
+};
+
+const assertInsideRoot = async (realRoot: string, candidate: string): Promise<void> => {
+  const fromRoot = relative(realRoot, await realpath(candidate));
+  if (fromRoot === ".." || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot)) {
+    throw invalid(candidate, "resolves outside the Canonical Folder");
+  }
+};
+
+/** Scan one authoring directory while skipping OS/runtime artifacts and refusing links and special files. */
+const scanAuthoringDirectory = async (
+  realRoot: string,
+  relativeDirectory: string,
+): Promise<Array<{ readonly path: string; readonly executable: boolean }>> => {
+  const directory = join(realRoot, ...relativeDirectory.split("/"));
+  const rootStat = await lstatOptional(directory);
+  if (rootStat === undefined) return [];
+  if (rootStat.isSymbolicLink()) throw invalid(directory, "is a link; links are not authoring input");
+  if (!rootStat.isDirectory()) throw invalid(directory, "is not a directory");
+  await assertInsideRoot(realRoot, directory);
+  const listed = (await readdir(directory, { withFileTypes: true }))
+    .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+  const entries: Array<{ readonly path: string; readonly executable: boolean }> = [];
+  for (const entry of listed) {
+    const childPath = join(directory, entry.name);
+    if (entry.isSymbolicLink()) throw invalid(childPath, "is a link; links are not authoring input");
+    const kind = entry.isDirectory() ? "directory" : entry.isFile() ? "regular" : "special";
+    if (kind === "special") throw invalid(childPath, "is not a regular file; links and special files are not authoring input");
+    if (isIgnoredArtifact(entry.name, kind)) continue;
+    const relativePath = `${relativeDirectory}/${entry.name}`;
+    if (kind === "directory") {
+      entries.push(...await scanAuthoringDirectory(realRoot, relativePath));
+      continue;
+    }
+    const stat = await lstatOptional(childPath);
+    if (stat === undefined) continue;
+    if (!stat.isFile()) throw invalid(childPath, "is not a regular file; links and special files are not authoring input");
+    try {
+      await assertInsideRoot(realRoot, childPath);
+    } catch (error) {
+      if (error instanceof Error && isMissingError(error) && isTransientStagingName(entry.name)) continue;
+      throw error;
+    }
+    entries.push({ path: relativePath, executable: (stat.mode & 0o100) !== 0 });
+  }
+  return entries;
+};
+
+/** Detect exact, case-folded, and file/directory prefix collisions across candidate authoring paths. */
+const authoringPathCollision = (paths: ReadonlyArray<string>): { readonly path: string; readonly message: string } | undefined => {
+  const files = new Map<string, string>();
+  const directories = new Map<string, string>();
+  for (const path of paths) {
+    const folded = path.normalize("NFC").toLowerCase();
+    const existingFile = files.get(folded);
+    if (existingFile !== undefined) {
+      return { path, message: `Authoring path ${path} collides with ${existingFile}.` };
+    }
+    const existingDir = directories.get(folded);
+    if (existingDir !== undefined) {
+      return { path, message: `Authoring path ${path} collides with directory prefix of ${existingDir}.` };
+    }
+    files.set(folded, path);
+    let slash = folded.indexOf("/");
+    while (slash !== -1) {
+      const prefix = folded.slice(0, slash);
+      const blockingFile = files.get(prefix);
+      if (blockingFile !== undefined) {
+        return { path, message: `Authoring path ${path} collides with file ${blockingFile}.` };
+      }
+      if (!directories.has(prefix)) directories.set(prefix, path);
+      slash = folded.indexOf("/", slash + 1);
+    }
+  }
+  return undefined;
+};
+
 /** Reads only authoring entries, through MachineState's no-follow bounded reader. */
 const readFiles = Effect.fn("Authoring.readFiles")(function*(folder: string) {
   const machine = yield* MachineState;
@@ -86,20 +181,16 @@ const readFiles = Effect.fn("Authoring.readFiles")(function*(folder: string) {
   const names = yield* Effect.tryPromise({
     try: async () => {
       const entries: Array<{ path: string; executable: boolean }> = [];
-      // listFolderFiles handles missing entries and refuses symlinks and special files.
       for (const directory of [...AUTHORING_ENTRIES.filter((entry) => !entry.includes(".")), "local"]) {
-        for (const file of await listFolderFiles(root, directory)) entries.push({ ...file, path: `${directory}/${file.path}` });
+        entries.push(...await scanAuthoringDirectory(root, directory));
       }
       return entries;
     },
-    catch: (error) => invalid(folder, String(error)),
+    catch: (error) => error instanceof AuthoringInvalid ? error : invalid(folder, String(error)),
   });
   for (const path of ["canonfig.jsonc", "AGENTS.md"]) {
     const observed = yield* Effect.tryPromise({
-      try: () => lstat(join(root, path)).catch((error) => {
-        if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-        throw error;
-      }),
+      try: () => lstatOptional(join(root, path)),
       catch: (error) => invalid(path, String(error)),
     });
     if (observed !== undefined) {
@@ -109,8 +200,17 @@ const readFiles = Effect.fn("Authoring.readFiles")(function*(folder: string) {
   }
   let remaining = maximumAuthoringBytes;
   for (const entry of names) {
+    if (isTransientStagingName(basename(entry.path))) continue;
     const path = yield* machine.normalizePath({ path: join(root, entry.path) });
-    const content = yield* machine.readFile({ path, maximumBytes: remaining });
+    const content = yield* machine.readFile({ path, maximumBytes: remaining }).pipe(
+      Effect.map((bytes): Uint8Array | undefined => bytes),
+      Effect.catchTag("MachineFilesystemError", (error) =>
+        /\b(?:ENOENT|ENOTDIR)\b/u.test(error.message) && isTransientStagingName(basename(entry.path))
+          ? Effect.succeed(undefined)
+          : Effect.fail(error)
+      ),
+    );
+    if (content === undefined) continue;
     remaining -= content.length;
     files.set(entry.path, { content, executable: entry.executable });
   }
@@ -171,6 +271,8 @@ const prepareChanges = (target: AuthoringTarget, files: ReadonlyMap<string, Fold
       }
     }
   }
+  const collision = authoringPathCollision([...candidate.keys()]);
+  if (collision !== undefined) throw invalid(collision.path, collision.message);
   let remaining = maximumAuthoringBytes;
   for (const file of candidate.values()) {
     remaining -= file.content.byteLength;
@@ -215,38 +317,128 @@ export const writeAuthoringItemsLocked = Effect.fn("Authoring.writeItemsLocked")
     return now === undefined || file.executable !== now.executable || digest(file.content) !== digest(now.content);
   })) return yield* Effect.fail(conflict(target.folder));
   const anchor = yield* machine.normalizePath({ path: root });
-  const directories = new Set<string>();
-  for (const name of files.keys()) {
-    if (candidate.has(name)) continue;
-    const path = yield* machine.normalizePath({ path: join(root, name) });
-    yield* machine.mutateWithinRoot({ root: anchor, path, mutation: { kind: "remove" } });
-    let parent = dirname(name);
-    while (parent !== "." && parent !== "local") { directories.add(parent); parent = dirname(parent); }
-  }
-  for (const name of [...directories].sort((a, b) => b.length - a.length)) {
-    if ([...candidate.keys()].some((path) => path.startsWith(`${name}/`))) continue;
-    const path = yield* machine.normalizePath({ path: join(root, name) });
-    yield* machine.removeEmptyDirectory({ path });
-  }
-  for (const [name, file] of candidate) {
+  const toDelete = [...files.keys()].filter((name) => !candidate.has(name));
+  const deleteSet = new Set(toDelete);
+  const toWrite = [...candidate.entries()].filter(([name, file]) => {
     const prior = files.get(name);
-    if (prior !== undefined && prior.executable === file.executable && digest(prior.content) === digest(file.content)) continue;
-    const path = yield* machine.normalizePath({ path: join(root, name) });
+    return prior === undefined || prior.executable !== file.executable || digest(prior.content) !== digest(file.content);
+  });
+  // Preflight parent and target filesystem kinds before applying any deletion or write.
+  for (const [name] of toWrite) {
     const parents = name.split("/").slice(0, -1);
     for (let depth = 1; depth <= parents.length; depth++) {
-      const parent = yield* machine.normalizePath({ path: join(root, ...parents.slice(0, depth)) });
+      const parentRelative = parents.slice(0, depth).join("/");
+      if (deleteSet.has(parentRelative)) continue;
+      const parentAbsolute = join(root, ...parents.slice(0, depth));
       const exists = yield* Effect.tryPromise({
-        try: () => lstat(parent.absolute).catch((error) => {
-          if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-          throw error;
-        }),
-        catch: (error) => invalid(parent.absolute, String(error)),
+        try: () => lstatOptional(parentAbsolute),
+        catch: (error) => invalid(parentAbsolute, String(error)),
       });
-      if (exists !== undefined && !exists.isDirectory()) return yield* Effect.fail(invalid(parent.absolute, "An authoring parent must be a real directory."));
-      if (exists === undefined) yield* machine.ensureDirectory({ path: parent, mode: 0o700 });
+      if (exists !== undefined && !exists.isDirectory()) {
+        return yield* Effect.fail(invalid(parentAbsolute, "An authoring parent must be a real directory."));
+      }
     }
-    yield* machine.atomicWrite({ path, content: file.content, mode: file.executable ? 0o700 : 0o600, noReplace: prior === undefined });
+    const targetAbsolute = join(root, ...name.split("/"));
+    const targetStat = yield* Effect.tryPromise({
+      try: () => lstatOptional(targetAbsolute),
+      catch: (error) => invalid(targetAbsolute, String(error)),
+    });
+    if (targetStat !== undefined && targetStat.isDirectory() && !toDelete.some((deleted) => deleted.startsWith(`${name}/`))) {
+      return yield* Effect.fail(invalid(targetAbsolute, "An authoring file target is occupied by a directory."));
+    }
   }
+  const removedFiles: Array<{ readonly name: string; readonly file: FolderFile }> = [];
+  const writtenFiles: Array<{ readonly name: string; readonly prior: FolderFile | undefined }> = [];
+  const createdDirectories: Array<string> = [];
+  const pruneDirectory = (relativeDirectory: string, removeArtifactsOnly: boolean) => Effect.gen(function*() {
+    const directoryAbsolute = join(root, ...relativeDirectory.split("/"));
+    const listed = yield* Effect.tryPromise({
+      try: () => readdir(directoryAbsolute, { withFileTypes: true }).catch((error) => {
+        if (error instanceof Error && isMissingError(error)) return undefined;
+        throw error;
+      }),
+      catch: (error) => invalid(directoryAbsolute, String(error)),
+    });
+    if (listed === undefined) return;
+    if (removeArtifactsOnly && listed.length > 0 && listed.every((entry) => !entry.isSymbolicLink() && entry.isFile() && isIgnoredArtifact(entry.name, "regular"))) {
+      for (const entry of listed) {
+        const artifactPath = yield* machine.normalizePath({ path: join(directoryAbsolute, entry.name) });
+        yield* machine.mutateWithinRoot({ root: anchor, path: artifactPath, mutation: { kind: "remove" } });
+      }
+    }
+    const path = yield* machine.normalizePath({ path: directoryAbsolute });
+    yield* machine.removeEmptyDirectory({ path }).pipe(
+      Effect.catchTag("MachineFilesystemError", (error) =>
+        /\b(?:ENOENT|ENOTEMPTY|EEXIST)\b/u.test(error.message) ? Effect.void : Effect.fail(error)
+      ),
+    );
+  });
+  const rollback = Effect.uninterruptible(Effect.gen(function*() {
+    for (const written of [...writtenFiles].reverse()) {
+      const path = yield* machine.normalizePath({ path: join(root, ...written.name.split("/")) }).pipe(Effect.option);
+      if (path._tag === "None") continue;
+      if (written.prior === undefined) {
+        yield* machine.mutateWithinRoot({ root: anchor, path: path.value, mutation: { kind: "remove" } }).pipe(Effect.ignore);
+      } else {
+        yield* machine.atomicWrite({
+          path: path.value, content: written.prior.content, mode: written.prior.executable ? 0o700 : 0o600, noReplace: false,
+        }).pipe(Effect.ignore);
+      }
+    }
+    for (const directory of [...createdDirectories].reverse()) {
+      const path = yield* machine.normalizePath({ path: join(root, ...directory.split("/")) }).pipe(Effect.option);
+      if (path._tag === "Some") yield* machine.removeEmptyDirectory({ path: path.value }).pipe(Effect.ignore);
+    }
+    for (const removed of [...removedFiles].reverse()) {
+      const parents = removed.name.split("/").slice(0, -1);
+      for (let depth = 1; depth <= parents.length; depth++) {
+        const parent = yield* machine.normalizePath({ path: join(root, ...parents.slice(0, depth)) }).pipe(Effect.option);
+        if (parent._tag === "Some") yield* machine.ensureDirectory({ path: parent.value, mode: 0o700 }).pipe(Effect.ignore);
+      }
+      const path = yield* machine.normalizePath({ path: join(root, ...removed.name.split("/")) }).pipe(Effect.option);
+      if (path._tag === "Some") {
+        yield* machine.atomicWrite({
+          path: path.value, content: removed.file.content, mode: removed.file.executable ? 0o700 : 0o600, noReplace: false,
+        }).pipe(Effect.ignore);
+      }
+    }
+  }));
+  const applyMutations = Effect.gen(function*() {
+    const directories = new Set<string>();
+    for (const name of toDelete) {
+      const prior = files.get(name)!;
+      const path = yield* machine.normalizePath({ path: join(root, ...name.split("/")) });
+      yield* machine.mutateWithinRoot({ root: anchor, path, mutation: { kind: "remove" } });
+      removedFiles.push({ name, file: prior });
+      let parent = dirname(name);
+      while (parent !== "." && parent !== "local") { directories.add(parent); parent = dirname(parent); }
+    }
+    for (const name of [...directories].sort((a, b) => b.length - a.length)) {
+      if ([...candidate.keys()].some((path) => path.startsWith(`${name}/`))) continue;
+      yield* pruneDirectory(name, candidate.has(name));
+    }
+    for (const [name, file] of toWrite) {
+      const prior = files.get(name);
+      const path = yield* machine.normalizePath({ path: join(root, ...name.split("/")) });
+      const parents = name.split("/").slice(0, -1);
+      for (let depth = 1; depth <= parents.length; depth++) {
+        const parentRelative = parents.slice(0, depth).join("/");
+        const parent = yield* machine.normalizePath({ path: join(root, ...parents.slice(0, depth)) });
+        const exists = yield* Effect.tryPromise({
+          try: () => lstatOptional(parent.absolute),
+          catch: (error) => invalid(parent.absolute, String(error)),
+        });
+        if (exists !== undefined && !exists.isDirectory()) return yield* Effect.fail(invalid(parent.absolute, "An authoring parent must be a real directory."));
+        if (exists === undefined) {
+          yield* machine.ensureDirectory({ path: parent, mode: 0o700 });
+          createdDirectories.push(parentRelative);
+        }
+      }
+      yield* machine.atomicWrite({ path, content: file.content, mode: file.executable ? 0o700 : 0o600, noReplace: prior === undefined });
+      writtenFiles.push({ name, prior });
+    }
+  });
+  yield* applyMutations.pipe(Effect.onError(() => rollback));
   const scoped = scopedFiles(target, candidate);
   return changes.map(({ path }) => itemFrom(path, scoped));
 });
@@ -256,7 +448,7 @@ export const writeAuthoringItems = Effect.fn("Authoring.writeItems")(
   (effect, target) => withRunLock(target.statePath, "author folder", effect),
 );
 
-export const editAuthoringConfig = Effect.fn("Authoring.editConfig")(function*(target: AuthoringTarget, expectedDigest: string | null, edits: ReadonlyArray<AuthoringConfigEdit>, changes: ReadonlyArray<AuthoringChange> = []) {
+const editAuthoringConfigLocked = Effect.fn("Authoring.editConfigLocked")(function*(target: AuthoringTarget, expectedDigest: string | null, edits: ReadonlyArray<AuthoringConfigEdit>, changes: ReadonlyArray<AuthoringChange> = []) {
   const path = target.scope === "canonical" ? "canonfig.jsonc" : "local.jsonc";
   const current = yield* readAuthoringItem(target, path);
   if (current.digest !== expectedDigest) return yield* Effect.fail(conflict(path));
@@ -272,15 +464,19 @@ export const editAuthoringConfig = Effect.fn("Authoring.editConfig")(function*(t
     },
     catch: (error) => error instanceof AuthoringInvalid ? error : invalid(path, String(error)),
   });
-  return yield* writeAuthoringItems(target, [...changes, { path, expectedDigest, files: [{ path, content, executable: false }] }]);
+  return yield* writeAuthoringItemsLocked(target, [...changes, { path, expectedDigest, files: [{ path, content, executable: false }] }]);
 });
+
+export const editAuthoringConfig = Effect.fn("Authoring.editConfig")(
+  editAuthoringConfigLocked,
+  (effect, target) => withRunLock(target.statePath, "author folder", effect),
+);
 
 export type LocalPreservationChange =
   | { readonly skill: string; readonly action: "add" | "remove" }
   | { readonly preserveMcp: boolean; readonly harnesses?: ReadonlyArray<TargetId> };
 
-/** Read and edit machine-local preservation through the same digest-checked path as the GUI. */
-export const localPreservation = Effect.fn("Authoring.localPreservation")(function*(
+const readOrEditLocalPreservation = Effect.fn("Authoring.localPreservationBody")(function*(
   target: AuthoringTarget,
   change?: LocalPreservationChange,
 ) {
@@ -307,9 +503,18 @@ export const localPreservation = Effect.fn("Authoring.localPreservation")(functi
         else preserved.delete(id);
       }
     }
-    yield* editAuthoringConfig(target, item.digest, "skill" in change
+    yield* editAuthoringConfigLocked(target, item.digest, "skill" in change
       ? [{ path: ["exclusions", "skills"], value: excludeSkills }]
       : [{ path: ["exclusions", "mcp"], value: preservedMcpConfig(preserved) }]);
   }
   return { excludeSkills, preserveMcp: preserved.size === TARGET_IDS.length, preservedMcpHarnesses: [...preserved].sort() };
+});
+
+/** Read and edit machine-local preservation through the same digest-checked path as the GUI. */
+export const localPreservation = Effect.fn("Authoring.localPreservation")(function*(
+  target: AuthoringTarget,
+  change?: LocalPreservationChange,
+) {
+  if (change === undefined) return yield* readOrEditLocalPreservation(target);
+  return yield* withRunLock(target.statePath, "author folder", readOrEditLocalPreservation(target, change));
 });
