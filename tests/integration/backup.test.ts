@@ -695,4 +695,62 @@ describe("backup preflight on save, enable and check", () => {
     expect(readFileSync(join(output, ".canonfig", "AGENTS.md"), "utf8")).toBe(notes);
     expect(existsSync(join(output, ".canonfig", "canonfig.jsonc"))).toBe(false);
   }, 60_000);
+
+  it("refuses backup restores targeting dangling symlinks or symlinks resolving into the live home or folder", async () => {
+    const machine = fixture();
+    await machine.configure({ folder: true, harnesses: { mode: "none", targets: [] } });
+    await machine.run({ action: "run", name: "daily" });
+
+    // 1. Dangling symlink at restore target must be refused without writing to the symlink target.
+    const outside = join(machine.root, "outside-escape");
+    const danglingTarget = join(machine.root, "dangling-restore-link");
+    symlinkSync(outside, danglingTarget);
+    expect(await machine.fail({
+      action: "restore",
+      name: "daily",
+      target: { kind: "home", path: danglingTarget, recoverCredentials: false },
+    })).toMatchObject({ code: "BACKUP_INVALID" });
+    expect(existsSync(outside)).toBe(false);
+
+    // 2. Symlink pointing directly to live HOME must be refused.
+    const linkToHome = join(machine.root, "link-to-live-home");
+    symlinkSync(machine.home, linkToHome);
+    expect(await machine.fail({
+      action: "restore",
+      name: "daily",
+      target: { kind: "home", path: linkToHome, recoverCredentials: false },
+    })).toMatchObject({ code: "BACKUP_INVALID" });
+
+    // 3. <symlink>/.. traversal resolving to live HOME or inside live Canonical Folder is refused.
+    const linkToFolder = join(machine.root, "link-to-live-folder");
+    symlinkSync(machine.folder, linkToFolder);
+    expect(await machine.fail({
+      action: "restore",
+      name: "daily",
+      target: { kind: "home", path: `${linkToFolder}/..`, recoverCredentials: false },
+    })).toMatchObject({ code: "BACKUP_INVALID" });
+    expect(await machine.fail({
+      action: "restore",
+      name: "daily",
+      target: { kind: "home", path: `${linkToFolder}/../.canonfig/escaped`, recoverCredentials: false },
+    })).toMatchObject({ code: "BACKUP_INVALID" });
+    expect(existsSync(join(machine.folder, "escaped"))).toBe(false);
+
+    // 4. Symlink whose parent points into the live Canonical Folder is refused.
+    expect(await machine.fail({
+      action: "restore",
+      name: "daily",
+      target: { kind: "home", path: join(linkToFolder, "nested-restore"), recoverCredentials: false },
+    })).toMatchObject({ code: "BACKUP_INVALID" });
+    expect(existsSync(join(machine.folder, "nested-restore"))).toBe(false);
+
+    // 5. Normal non-existent destination still restores cleanly with exact file contents.
+    const cleanTarget = join(machine.root, "clean-restore");
+    await machine.run({
+      action: "restore",
+      name: "daily",
+      target: { kind: "home", path: cleanTarget, recoverCredentials: false },
+    });
+    expect(readFileSync(join(cleanTarget, ".canonfig", "AGENTS.md"), "utf8")).toBe(machine.original);
+  }, 60_000);
 });

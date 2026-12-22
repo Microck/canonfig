@@ -20,6 +20,7 @@ import type {
 } from "./agent-resolution.types.ts";
 import {
   argumentBounds,
+  canonicalPath,
   derivedCapabilities,
   ensureAllowedOrigin,
   ensureAllowedPath,
@@ -28,6 +29,7 @@ import {
   isNestedCommandLauncher,
   isPackageManagerCommandRunner,
   isScriptInterpreter,
+  lexicalPath,
   resolvedExecutableIdentity,
   taskBounds,
   type AuthorizationBounds,
@@ -214,18 +216,38 @@ const authorizeExecutableBehavior = (
     }
   });
 
+const resolveCanonicalWorkingDirectory = (
+  rawWorkingDirectory: string | undefined,
+): Effect.Effect<string, DeniedAgentCapabilityError> => {
+  if (rawWorkingDirectory === undefined) {
+    return Effect.fail(new DeniedAgentCapabilityError({
+      capability: "path",
+      value: "",
+    }));
+  }
+  return Effect.tryPromise(() => canonicalPath(rawWorkingDirectory, process.cwd())).pipe(
+    Effect.mapError(() => new DeniedAgentCapabilityError({
+      capability: "path",
+      value: lexicalPath(rawWorkingDirectory, process.cwd()),
+    })),
+  );
+};
+
 const resolveAuthorizedAction = (
   action: ProposedProcessAction,
   task: AgentTask,
   harness: AuthorizationBounds & AuthorizationEnvironment = taskBounds(task),
 ): Effect.Effect<ProposedProcessAction, DeniedAgentCapabilityError> =>
   Effect.gen(function*() {
-    const workingDirectory = action.workingDirectory
-      ?? task.allowedPaths[0]
-      ?? process.cwd();
+    const rawWorkingDirectory = action.workingDirectory ?? task.allowedPaths[0];
+    const executableBase = rawWorkingDirectory === undefined
+      ? process.cwd()
+      : yield* Effect.tryPromise(() => canonicalPath(rawWorkingDirectory, process.cwd())).pipe(
+        Effect.orElseSucceed(() => lexicalPath(rawWorkingDirectory, process.cwd())),
+      );
     const environment = harness.environment ?? [];
     const executable = yield* Effect.promise(() =>
-      resolvedExecutableIdentity(action.executable, environment, workingDirectory)
+      resolvedExecutableIdentity(action.executable, environment, executableBase)
     );
     if (
       executable === undefined
@@ -233,13 +255,13 @@ const resolveAuthorizedAction = (
         executable,
         task.allowedExecutables,
         environment,
-        workingDirectory,
+        executableBase,
       ))
       || !(yield* executableAllowed(
         executable,
         harness.allowedExecutables,
         environment,
-        workingDirectory,
+        executableBase,
       ))
     ) {
       return yield* new DeniedAgentCapabilityError({
@@ -265,22 +287,15 @@ const resolveAuthorizedAction = (
     yield* authorizeExecutableBehavior(
       executable,
       action.arguments,
-      workingDirectory,
+      executableBase,
       task,
       harness,
       "executable-behavior",
     );
-    const authorizedWorkingDirectory = action.workingDirectory
-      ?? task.allowedPaths[0];
-    if (authorizedWorkingDirectory === undefined) {
-      return yield* new DeniedAgentCapabilityError({
-        capability: "path",
-        value: action.workingDirectory ?? "",
-      });
-    }
+    const authorizedWorkingDirectory = yield* resolveCanonicalWorkingDirectory(rawWorkingDirectory);
     yield* ensureAllowedPath(
       authorizedWorkingDirectory,
-      authorizedWorkingDirectory,
+      process.cwd(),
       task.allowedPaths,
       harness.allowedPaths,
     );
@@ -293,8 +308,8 @@ const resolveAuthorizedAction = (
       );
     }
     for (const [index, argument] of action.arguments.entries()) {
-      const { path, origins } = argumentBounds(argument, executable, action.arguments[index - 1]);
-      if (path !== undefined) {
+      const { paths, origins } = argumentBounds(argument, executable, action.arguments[index - 1]);
+      for (const path of paths) {
         yield* ensureAllowedPath(
           path,
           authorizedWorkingDirectory,
@@ -328,6 +343,7 @@ const resolveAuthorizedAction = (
     return {
       ...action,
       executable,
+      workingDirectory: authorizedWorkingDirectory,
     };
   });
 
@@ -341,13 +357,24 @@ export const authorizeAction = (
 const resolveAuthorizedVerification = (
   task: AgentTask,
   harness: AuthorizationBounds & AuthorizationEnvironment,
-): Effect.Effect<ReadonlyArray<string>, DeniedAgentCapabilityError> =>
+): Effect.Effect<
+  {
+    readonly command: ReadonlyArray<string>;
+    readonly workingDirectory: string;
+  },
+  DeniedAgentCapabilityError
+> =>
   Effect.gen(function*() {
     const requestedExecutable = task.verification.command[0] ?? "";
-    const workingDirectory = task.allowedPaths[0] ?? process.cwd();
+    const rawWorkingDirectory = task.allowedPaths[0];
+    const executableBase = rawWorkingDirectory === undefined
+      ? process.cwd()
+      : yield* Effect.tryPromise(() => canonicalPath(rawWorkingDirectory, process.cwd())).pipe(
+        Effect.orElseSucceed(() => lexicalPath(rawWorkingDirectory, process.cwd())),
+      );
     const environment = harness.environment ?? [];
     const executable = yield* Effect.promise(() =>
-      resolvedExecutableIdentity(requestedExecutable, environment, workingDirectory)
+      resolvedExecutableIdentity(requestedExecutable, environment, executableBase)
     );
     if (
       executable === undefined
@@ -355,13 +382,13 @@ const resolveAuthorizedVerification = (
         executable,
         task.allowedExecutables,
         environment,
-        workingDirectory,
+        executableBase,
       ))
       || !(yield* executableAllowed(
         executable,
         harness.allowedExecutables,
         environment,
-        workingDirectory,
+        executableBase,
       ))
       || derivedCapabilities(executable, task.verification.command.slice(1)).size > 0
     ) {
@@ -374,17 +401,24 @@ const resolveAuthorizedVerification = (
     yield* authorizeExecutableBehavior(
       executable,
       verificationArguments,
-      workingDirectory,
+      executableBase,
       task,
       harness,
       "verification-executable-behavior",
     );
+    const authorizedWorkingDirectory = yield* resolveCanonicalWorkingDirectory(rawWorkingDirectory);
+    yield* ensureAllowedPath(
+      authorizedWorkingDirectory,
+      process.cwd(),
+      task.allowedPaths,
+      harness.allowedPaths,
+    );
     for (const [index, argument] of verificationArguments.entries()) {
-      const { path, origins } = argumentBounds(argument, executable, verificationArguments[index - 1]);
-      if (path !== undefined) {
+      const { paths, origins } = argumentBounds(argument, executable, verificationArguments[index - 1]);
+      for (const path of paths) {
         yield* ensureAllowedPath(
           path,
-          workingDirectory,
+          authorizedWorkingDirectory,
           task.allowedPaths,
           harness.allowedPaths,
         );
@@ -405,7 +439,10 @@ const resolveAuthorizedVerification = (
         harness.allowedOrigins,
       );
     }
-    return [executable, ...verificationArguments];
+    return {
+      command: [executable, ...verificationArguments],
+      workingDirectory: authorizedWorkingDirectory,
+    };
   });
 
 export const resolveAuthorizedProposal = (
@@ -416,6 +453,7 @@ export const resolveAuthorizedProposal = (
   {
     readonly proposal: AgentActionProposal;
     readonly verificationCommand: ReadonlyArray<string>;
+    readonly verificationWorkingDirectory: string;
   },
   DeniedAgentCapabilityError
 > =>
@@ -424,10 +462,11 @@ export const resolveAuthorizedProposal = (
       proposal.actions,
       (action) => resolveAuthorizedAction(action, task, harness),
     );
-    const verificationCommand = yield* resolveAuthorizedVerification(task, harness);
+    const verification = yield* resolveAuthorizedVerification(task, harness);
     return {
       proposal: { ...proposal, actions },
-      verificationCommand,
+      verificationCommand: verification.command,
+      verificationWorkingDirectory: verification.workingDirectory,
     };
   });
 

@@ -2,6 +2,32 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Security
+
+- Agent path authorization now resolves symlinks segment by segment before collapsing `..` segments, expands `~` against the user home directory while rejecting `~user` paths, checks attached short-option path arguments (such as `-o/etc/passwd` and `-C..`), and requires Windows UNC paths to match an explicitly allowed `\\host\share` root.
+- Agent execution now resolves each proposed `workingDirectory` once against the current directory, validates the verification `workingDirectory` against both task and harness `allowedPaths`, rejects leading-whitespace `npm` operands or flags that bypass package-manager bounds, and redacts resolved harness `secretBindings` values from all resolution errors.
+- CLI and browser redaction now scrubs `Authorization: Token` credentials, detects Unicode-escaped JSON credential keys after stray quotes, continues scanning URL query parameters when URL userinfo has malformed percent-encoding, redacts flag-bound CLI secret values across sibling arguments and output fields, and performs structural JSON redaction without corrupting JSON syntax.
+
+### Shield
+
+- Generated Shield hook guards now resolve symlink segments incrementally before applying `..`, blocking writes through dangling symlinks, symlink-parent traversals, and symlinks placed inside exempt skill directories.
+- Concurrent same-process writes to `.shield/log.jsonl` now serialize per log file and rewrite through unique temporary files so log entries are never dropped or lost to temp-file collisions.
+
+### Secrets
+
+- Storing or transferring secrets now validates the 128-secret capacity limit before creating `secrets-transaction.json` or writing credentials, and cleanly rolls back unpublished manifest write failures so a failed first secret write no longer leaves the secret store wedged.
+- Resolving symbolic `secretBindings` now retries up to three times when a concurrent secret rotation swaps the native credential reference, matching `loadNamedSecret` without retrying locked or unchanged credentials.
+
+### Backups
+
+- Offline backup restore now rejects dangling symlinks, symlinked destinations, and symlink-traversal targets resolving onto the live home directory or Canonical Folder before staging, and copies restored files into anchored directories with `O_NOFOLLOW`.
+
+### Publication
+
+- Publishing with `canonfig source publish` now requires every `secretBindings[*].secret` entry to be a valid shared-secret name containing no literal credentials, and rejects non-array `secretBindings` shapes that attempt to bypass credential scanning.
+
 ## v9.3.0 - 2026-12-17
 
 ### Backups

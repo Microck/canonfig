@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { basename, delimiter, join } from "node:path";
-import { tmpdir } from "node:os";
+import { basename, delimiter, join, relative, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
 import {
   access,
   chmod,
@@ -16,6 +16,7 @@ import {
 import { Effect, Schema } from "effect";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { prospectiveRealPath } from "../src/machine/real-path.ts";
 import { assertRealPathInside, resolveInside } from "../src/skills/path.ts";
 import { AgentTaskId } from "../src/domain/brand.ts";
 import type { AgentTask } from "../src/domain/synchronization.ts";
@@ -1351,6 +1352,287 @@ describe("agent resolution", () => {
     ));
     expect(error).toBeInstanceOf(AgentOutputLimitError);
     expect(count).toBe(3);
+  });
+
+  it("resolves symlinks incrementally before applying .. segments in prospectiveRealPath and authorization", async () => {
+    const outside = await realpath(await mkdtemp(join(tmpdir(), "canonfig-agent-symlink-outside-")));
+    try {
+      const deep = join(outside, "deep", "sub");
+      await mkdir(deep, { recursive: true });
+      await symlink(deep, join(directory, "link"));
+      expect(await prospectiveRealPath(`${join(directory, "link")}/../secret`)).toBe(join(outside, "deep", "secret"));
+      expect(await prospectiveRealPath("link/../secret", directory)).toBe(join(outside, "deep", "secret"));
+
+      await symlink(join(outside, "missing", "sub"), join(directory, "dangling"));
+      expect(await prospectiveRealPath(`${join(directory, "dangling")}/../secret`)).toBe(join(outside, "missing", "secret"));
+      expect(await prospectiveRealPath(`${join(directory, "missing", "a")}/../b`)).toBe(join(directory, "missing", "b"));
+
+      await symlink(join(directory, "loop-b"), join(directory, "loop-a"));
+      await symlink(join(directory, "loop-a"), join(directory, "loop-b"));
+      await expect(prospectiveRealPath(join(directory, "loop-a"))).rejects.toMatchObject({ code: "ELOOP" });
+
+      for (const escapingArgument of ["link/../secret", `${join(directory, "link")}/../secret`, "dangling/../secret", "./loop-a", join(directory, "loop-a")]) {
+        const denied = await Effect.runPromise(
+          authorizeAction(action({ arguments: [escapingArgument] }), task(directory), harness(directory)).pipe(Effect.flip),
+        );
+        expect(denied).toMatchObject({ capability: "path" });
+      }
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves relative workingDirectory once to a canonical absolute path and binds execution to it", async () => {
+    const relativeName = "nonexistent-double-resolve-check";
+    const doubleResolved = resolve(process.cwd(), relativeName, relativeName);
+    const doubleResolveTask = task(doubleResolved, {
+      allowedPaths: [doubleResolved],
+      allowedExecutables: [join(directory, "tool"), join(directory, "verify")],
+      verification: { command: [join(directory, "verify")] },
+    });
+    const doubleResolveHarness = {
+      ...harness(doubleResolved, [join(directory, "tool"), join(directory, "verify")]),
+      allowedPaths: [doubleResolved],
+    };
+    const denied = await Effect.runPromise(
+      authorizeAction(
+        action({ executable: join(directory, "tool"), workingDirectory: relativeName }),
+        doubleResolveTask,
+        doubleResolveHarness,
+      ).pipe(Effect.flip),
+    );
+    expect(denied).toMatchObject({ capability: "path" });
+
+    const relativeAllowed = relative(process.cwd(), directory);
+    const recording = new RecordingExecutor(proposal(action({ workingDirectory: relativeAllowed })));
+    const result = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
+      policy: "agent-apply",
+      task: task(directory),
+      harness: harness(directory),
+    }));
+    expect(result.outcome).toBe("applied");
+    expect(recording.invocations[1]?.workingDirectory).toBe(directory);
+  });
+
+  it("validates verification workingDirectory against harness allowedPaths", async () => {
+    const outside = await realpath(await mkdtemp(join(tmpdir(), "canonfig-verify-outside-")));
+    try {
+      const outsideLink = join(directory, "verify-link");
+      await symlink(outside, outsideLink);
+      for (const badPaths of [[outside, directory], [], [outsideLink]] as const) {
+        const recording = new RecordingExecutor({ summary: "no actions", actions: [] });
+        const denied = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
+          policy: "agent-apply",
+          task: task(directory, { allowedPaths: [...badPaths] }),
+          harness: harness(directory),
+        }).pipe(Effect.flip));
+        expect(denied).toMatchObject({ capability: "path" });
+        expect(recording.invocations).toHaveLength(1);
+      }
+
+      const recording = new RecordingExecutor(proposal(action()));
+      const applied = await Effect.runPromise(makeAgentResolver(recording.execute).resolve({
+        policy: "agent-apply",
+        task: task(directory, { allowedPaths: [relative(process.cwd(), directory)] }),
+        harness: harness(directory),
+      }));
+      expect(applied.outcome).toBe("applied");
+      expect(recording.invocations[2]?.workingDirectory).toBe(directory);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("expands tilde paths against homedir and rejects ~user paths", async () => {
+    const home = await realpath(homedir());
+    expect(await prospectiveRealPath(join(home, "sub"))).toBe(join(home, "sub"));
+    for (const tildeArgument of ["~", "~/.ssh/id_rsa", "--output=~/.ssh/id_rsa", "~root/.ssh/id_rsa", "~otheruser"]) {
+      const denied = await Effect.runPromise(
+        authorizeAction(action({ arguments: [tildeArgument] }), task(directory), harness(directory)).pipe(Effect.flip),
+      );
+      expect(denied).toMatchObject({ capability: "path" });
+    }
+    const deniedUserEvenUnderRoot = await Effect.runPromise(
+      authorizeAction(
+        action({ arguments: ["~root/.ssh/id_rsa"] }),
+        task(directory, { allowedPaths: ["/"] }),
+        { ...harness(directory), allowedPaths: ["/"] },
+      ).pipe(Effect.flip),
+    );
+    expect(deniedUserEvenUnderRoot).toMatchObject({ capability: "path" });
+  });
+
+  it("rejects leading or trailing whitespace on npm operands bypassing origin or path bounds", async () => {
+    const npm = join(directory, "npm");
+    await writeFile(npm, "#!/bin/sh\nexit 0\n");
+    await chmod(npm, 0o755);
+    const allowedExecutables = [npm, "verify"];
+    const boundedTask = task(directory, {
+      allowedExecutables,
+      allowedOrigins: ["https://packages.example.test"],
+    });
+    const boundedHarness = {
+      ...harness(directory, allowedExecutables),
+      allowedOrigins: ["https://packages.example.test"],
+    };
+
+    for (const remoteSpec of [
+      " github:owner/repo",
+      "  owner/repo",
+      "owner/repo ",
+      " npm:owner/repo",
+      " npm:alias@github:owner/repo",
+      " git+ssh://git@github.com/owner/repo.git",
+      " git@github.com:owner/repo.git",
+    ]) {
+      const denied = await Effect.runPromise(
+        authorizeAction(
+          action({ executable: npm, arguments: ["install", "--registry=https://packages.example.test", remoteSpec] }),
+          boundedTask,
+          boundedHarness,
+        ).pipe(Effect.flip),
+      );
+      expect(denied).toMatchObject({ capability: "network-origin" });
+    }
+
+    for (const pathSpec of [" file:../private-package", "  ../private-package"]) {
+      const denied = await Effect.runPromise(
+        authorizeAction(
+          action({ executable: npm, arguments: ["install", "--offline", pathSpec] }),
+          boundedTask,
+          boundedHarness,
+        ).pipe(Effect.flip),
+      );
+      expect(denied).toMatchObject({ capability: "path" });
+    }
+
+    const leadingSpaceFlag = await Effect.runPromise(
+      authorizeAction(
+        action({ executable: npm, arguments: ["install", "--registry=https://packages.example.test", " --ignore-scripts=false"] }),
+        boundedTask,
+        boundedHarness,
+      ).pipe(Effect.flip),
+    );
+    expect(leadingSpaceFlag).toMatchObject({ capability: "nested-command-launcher" });
+  });
+
+  it("checks attached path operands on short options without rejecting normal flags", async () => {
+    const outside = await realpath(await mkdtemp(join(tmpdir(), "canonfig-short-opt-outside-")));
+    try {
+      await symlink(outside, join(directory, "escape"));
+      for (const escapingOption of [
+        "-o/etc/passwd",
+        "-f../outside",
+        "-C/etc",
+        "-C..",
+        "-o~/.ssh/id_rsa",
+        "-ofile:../outside",
+        "-vf../outside",
+        "-vo~/.ssh/id_rsa",
+        "-oescape",
+        "-fescape/file",
+      ]) {
+        const denied = await Effect.runPromise(
+          authorizeAction(action({ arguments: [escapingOption] }), task(directory), harness(directory)).pipe(Effect.flip),
+        );
+        expect(denied, escapingOption).toMatchObject({ capability: "path" });
+      }
+
+      await expect(Effect.runPromise(
+        authorizeAction(
+          action({ arguments: ["-v", "-rf", "-fsubdir/file.txt", "-o./inside.txt"] }),
+          task(directory),
+          harness(directory),
+        ),
+      )).resolves.toBeUndefined();
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects Windows UNC paths outside matching explicit UNC roots", async () => {
+    expect(pathWithin("\\\\evil\\share\\file", "/")).toBe(false);
+    expect(pathWithin("\\\\evil\\share\\file", "/tmp/allowed")).toBe(false);
+    expect(pathWithin("\\\\evil\\share\\file", "C:\\allowed")).toBe(false);
+    expect(pathWithin("\\\\evil\\share\\file", "\\\\good\\share")).toBe(false);
+    expect(pathWithin("\\\\evil\\share2\\file", "\\\\evil\\share")).toBe(false);
+    expect(pathWithin("\\\\?\\C:\\Windows", "\\\\?\\C:\\")).toBe(false);
+    expect(pathWithin("\\\\server\\share\\sub\\file", "\\\\SERVER\\SHARE")).toBe(true);
+    expect(pathWithin("\\\\server\\share\\sub\\..\\other", "\\\\server\\share\\sub")).toBe(false);
+
+    const denied = await Effect.runPromise(
+      authorizeAction(
+        action({ arguments: ["\\\\evil\\share\\file"] }),
+        task(directory, { allowedPaths: ["/"] }),
+        { ...harness(directory), allowedPaths: ["/"] },
+      ).pipe(Effect.flip),
+    );
+    expect(denied).toMatchObject({ capability: "path" });
+  });
+
+  it("redacts resolved harness secretBindings values from AgentResolutionError instances", async () => {
+    const boundSecret = "bound-harness-secret-do-not-leak";
+    const resolveBindings = () => Effect.succeed([{ name: "HARNESS_TOKEN", value: boundSecret }]);
+    const boundHarness = {
+      ...harness(directory),
+      secretBindings: [{ name: "HARNESS_TOKEN", secret: "shared-harness-token" }],
+    };
+
+    const invalidResponseExecutor: ControlledExecutor = () =>
+      Effect.fail(new AgentProcessError({
+        executable: join(directory, "tool"),
+        message: `crash echoing ${boundSecret}`,
+      }));
+    const processError = await Effect.runPromise(makeAgentResolver(invalidResponseExecutor, resolveBindings).resolve({
+      policy: "agent-propose",
+      task: task(directory),
+      harness: boundHarness,
+    }).pipe(Effect.flip));
+    expect(JSON.stringify(processError)).not.toContain(boundSecret);
+    expect(JSON.stringify(processError)).toContain("[REDACTED]");
+
+    const deniedProposalExecutor: ControlledExecutor = (input) => {
+      const stdout = JSON.stringify(proposal(action({ executable: `denied-${boundSecret}` })));
+      return Effect.succeed({
+        executable: input.executable,
+        arguments: input.arguments,
+        exitCode: 0,
+        signal: null,
+        outputBytes: Buffer.byteLength(stdout),
+        stdout,
+        stderr: "",
+      });
+    };
+    const deniedError = await Effect.runPromise(makeAgentResolver(deniedProposalExecutor, resolveBindings).resolve({
+      policy: "agent-propose",
+      task: task(directory),
+      harness: boundHarness,
+    }).pipe(Effect.flip));
+    expect(deniedError).toBeInstanceOf(DeniedAgentCapabilityError);
+    expect(JSON.stringify(deniedError)).not.toContain(boundSecret);
+
+    const failingVerificationExecutor: ControlledExecutor = (input) => {
+      const isHarness = input.executable === process.execPath;
+      const stdout = isHarness ? JSON.stringify({ summary: "ok", actions: [] }) : "";
+      const stderr = isHarness ? "" : `verify failed with ${boundSecret}`;
+      return Effect.succeed({
+        executable: input.executable,
+        arguments: input.arguments,
+        exitCode: isHarness ? 0 : 1,
+        signal: null,
+        outputBytes: Buffer.byteLength(stdout) + Buffer.byteLength(stderr),
+        stdout,
+        stderr,
+      });
+    };
+    const verificationError = await Effect.runPromise(makeAgentResolver(failingVerificationExecutor, resolveBindings).resolve({
+      policy: "agent-apply",
+      task: task(directory, { verification: { command: ["verify", boundSecret], expectContains: "ok" } }),
+      harness: boundHarness,
+    }).pipe(Effect.flip));
+    expect(verificationError._tag).toBe("AgentVerificationError");
+    expect(JSON.stringify(verificationError)).not.toContain(boundSecret);
+    expect(JSON.stringify(verificationError)).toContain("[REDACTED]");
   });
 });
 

@@ -58,26 +58,89 @@ const textInput = typeof args === "string" ? args : "";
 if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = { command: args }; } }
 let cwd = args?.cwd ?? args?.workdir ?? args?.working_directory ?? args?.Cwd ?? raw.cwd ?? input.cwd;
 const expand = (value) => value.replace(/^~(?=[/\\\\]|$)/, home).replace(/\\$\\{?HOME\\}?|%USERPROFILE%/g, home);
-const resolve = (value) => path.resolve(cwd, expand(value));
-const physical = (value) => {
-  try { return fs.realpathSync(value); }
-  catch (error) {
-    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
-    const parent = path.dirname(value);
-    return parent === value ? value : path.join(physical(parent), path.basename(value));
+const separatorPattern = process.platform === "win32" ? /[\\\\/]+/ : /\\/+/;
+const splitParts = (value) => {
+  const parsed = path.parse(value);
+  const root = parsed.root;
+  const segments = value.slice(root.length).split(separatorPattern).filter((segment) => segment && segment !== ".");
+  return { root, segments };
+};
+const isAbsoluteRoot = (root) => root.length > 0 && (process.platform !== "win32" || !/^[A-Za-z]:$/.test(root));
+const effectiveRoot = (root, anchor) => process.platform === "win32" && (root === "\\\\" || root === "/") ? path.parse(path.resolve(anchor)).root : path.resolve(root);
+const physical = (value, base = cwd) => {
+  const expanded = expand(value);
+  const target = splitParts(expanded);
+  let current;
+  const pending = [];
+  if (isAbsoluteRoot(target.root)) {
+    current = effectiveRoot(target.root, base);
+    for (let index = target.segments.length - 1; index >= 0; index--) pending.push(target.segments[index]);
+  } else {
+    const anchor = splitParts(target.root.length > 0 ? path.resolve(target.root) : expand(base));
+    if (isAbsoluteRoot(anchor.root)) {
+      current = effectiveRoot(anchor.root, process.cwd());
+      const combined = [...anchor.segments, ...target.segments];
+      for (let index = combined.length - 1; index >= 0; index--) pending.push(combined[index]);
+    } else {
+      const currentWorking = splitParts(process.cwd());
+      current = effectiveRoot(currentWorking.root, process.cwd());
+      const combined = [...currentWorking.segments, ...anchor.segments, ...target.segments];
+      for (let index = combined.length - 1; index >= 0; index--) pending.push(combined[index]);
+    }
   }
+  const tail = [];
+  let symlinks = 0;
+  while (pending.length > 0) {
+    const segment = pending.pop();
+    if (segment === "..") {
+      if (tail.length > 0) tail.pop();
+      else current = path.dirname(current);
+      continue;
+    }
+    if (tail.length > 0) { tail.push(segment); continue; }
+    const next = path.join(current, segment);
+    let status;
+    try { status = fs.lstatSync(next); }
+    catch (error) {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") { tail.push(segment); continue; }
+      throw error;
+    }
+    if (status.isSymbolicLink()) {
+      symlinks += 1;
+      if (symlinks > 40) {
+        const loop = new Error("Too many levels of symbolic links");
+        loop.code = "ELOOP";
+        throw loop;
+      }
+      const link = splitParts(fs.readlinkSync(next));
+      if (isAbsoluteRoot(link.root)) {
+        current = effectiveRoot(link.root, current);
+        tail.length = 0;
+      }
+      for (let index = link.segments.length - 1; index >= 0; index--) pending.push(link.segments[index]);
+      continue;
+    }
+    current = next;
+  }
+  let real = current;
+  try { real = fs.realpathSync(current); }
+  catch (error) { if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error; }
+  return tail.length > 0 ? path.join(real, ...tail) : real;
 };
 const within = (value, root) => { if (process.platform !== "linux") { value = value.toLowerCase(); root = root.toLowerCase(); } return value === root || value.startsWith(root + path.sep); };
 let blockedRelative = "";
 let blockedPath = "";
 let blockedInstaller = "";
-const match = (value, ancestors = false) => {
-  const absolute = resolve(value);
-  const actual = physical(absolute);
-  if (exemptPaths.some((root) => within(absolute, root) || within(actual, physical(root)))) return undefined;
-  const root = protectedPaths.find((root) => within(absolute, root) || within(actual, physical(root)) || (ancestors && (within(root, absolute) || within(physical(root), actual))));
+const match = (value, ancestors = false, base = cwd) => {
+  const absolute = path.resolve(base, expand(value));
+  const actual = physical(value, base);
+  const absoluteExempt = exemptPaths.some((root) => within(absolute, root));
+  const actualExempt = exemptPaths.some((root) => within(actual, physical(root)));
+  const actualProtected = actualExempt ? undefined : protectedPaths.find((root) => within(actual, physical(root)) || (ancestors && within(physical(root), actual)));
+  const absoluteProtected = absoluteExempt ? undefined : protectedPaths.find((root) => within(absolute, root) || (ancestors && within(root, absolute)));
+  const root = actualProtected ?? absoluteProtected;
   if (root) {
-    blockedRelative = within(actual, physical(root)) ? path.relative(physical(root), actual) : path.relative(root, absolute);
+    blockedRelative = actualProtected ? path.relative(physical(root), actual) : path.relative(root, absolute);
     blockedPath = absolute;
   }
   return root;
@@ -168,7 +231,7 @@ if (shellTool) {
       if (token === ">" || token === ">>") {
         if (tokens[i + 1] && tokens[i + 1] !== "&") {
           const target = unquote(tokens[i + 1]);
-          for (const state of states) blocked ??= match(path.resolve(state.directory, expand(operand(target, state.bindings))));
+          for (const state of states) blocked ??= match(operand(target, state.bindings), false, state.directory);
         }
         i++;
         continue;
@@ -192,7 +255,7 @@ if (shellTool) {
             next = { ...state, bindings };
           } else if (name === "cd") {
             const target = expand(args.find(arg => !arg.startsWith("-")) ?? home);
-            next = { ...state, directory: path.resolve(state.directory, target) };
+            next = { ...state, directory: physical(target, state.directory) };
           } else if (name) {
             commands.push({ name, args, directory: state.directory });
           }
@@ -249,11 +312,12 @@ if (shellTool) {
       const destination = directory ?? operands.pop();
       if (!destination) return;
       // A move removes each source tree. An existing destination directory only receives its named children.
-      const intoDirectory = !exact && (directory || fs.statSync(resolve(destination), { throwIfNoEntry: false })?.isDirectory());
+      const resolvedDestination = physical(destination);
+      const intoDirectory = !exact && (directory || fs.statSync(resolvedDestination, { throwIfNoEntry: false })?.isDirectory());
       if (!intoDirectory) blocked ??= match(destination, recursive);
       for (const source of operands) {
         if (moving) blocked ??= match(source, true);
-        if (intoDirectory) blocked ??= match(path.join(resolve(destination), path.basename(source)), recursive);
+        if (intoDirectory) blocked ??= match(path.join(resolvedDestination, path.basename(source)), recursive);
       }
     };
     for (const { name, args, directory } of commands) {

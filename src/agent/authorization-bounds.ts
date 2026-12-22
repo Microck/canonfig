@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import { access, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, delimiter, isAbsolute, posix, relative, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -285,7 +286,10 @@ const arePackageManagerFlagsAllowed = (
   if (policy === undefined) return true;
   for (let index = startIndex; index < arguments_.length; index += 1) {
     const token = arguments_[index]!;
-    if (!token.startsWith("-")) continue;
+    if (!token.startsWith("-")) {
+      if (token.trimStart().startsWith("-")) return false;
+      continue;
+    }
     if (token === "--" || token.startsWith("---")) return false;
     if (policy.booleanFlags.has(token)) {
       // Reject separated Boolean overrides (for example npm's --offline false).
@@ -478,22 +482,53 @@ export const executableAllowed = (
     return false;
   });
 
+const isUncPath = (value: string): boolean =>
+  value.startsWith("\\\\") || (process.platform === "win32" && value.startsWith("//"));
+
+const uncRoot = (value: string): string | undefined => {
+  const match = /^(?:\\\\|\/\/)([^\\/]+)[\\/]([^\\/]+)(?:[\\/]|$)/u.exec(value);
+  if (match === null) return undefined;
+  const host = match[1]!;
+  const share = match[2]!;
+  if (host === "?" || host === ".") return undefined;
+  return `\\\\${host.toLowerCase()}\\${share.toLowerCase()}`;
+};
+
+const isWindowsDrivePath = (value: string): boolean =>
+  /^[A-Za-z]:[\\/]/u.test(value);
+
 const isWindowsPath = (value: string): boolean =>
-  /^[A-Za-z]:[\\/]/u.test(value) || value.startsWith("\\\\");
+  isWindowsDrivePath(value) || isUncPath(value);
 
 /**
  * Whether `path` is `root` or below it, compared per path segment (so `bin2`
- * is not inside `bin`) and case-insensitively for Windows paths.
+ * is not inside `bin`) and case-insensitively for Windows paths. UNC paths
+ * only match inside an explicitly allowed matching `\\host\share` root.
  */
 export const pathWithin = (path: string, root: string): boolean => {
-  const windows = isWindowsPath(path) || isWindowsPath(root);
-  const difference = windows
+  if (isUncPath(path) || isUncPath(root)) {
+    const pathRoot = uncRoot(path);
+    const allowedRoot = uncRoot(root);
+    if (pathRoot === undefined || allowedRoot === undefined || pathRoot !== allowedRoot) {
+      return false;
+    }
+    const difference = win32.relative(win32.normalize(root), win32.normalize(path));
+    return difference === "" || (
+      difference !== ".."
+      && !difference.startsWith("..\\")
+      && !win32.isAbsolute(difference)
+    );
+  }
+  const pathDrive = isWindowsDrivePath(path);
+  const rootDrive = isWindowsDrivePath(root);
+  if (pathDrive !== rootDrive) return false;
+  const difference = pathDrive
     ? win32.relative(win32.resolve(root), win32.resolve(path))
     : relative(resolve(root), resolve(path));
   return difference === "" || (
     difference !== ".."
-    && !difference.startsWith(windows ? "..\\" : "../")
-    && !(windows ? win32.isAbsolute(difference) : isAbsolute(difference))
+    && !difference.startsWith(pathDrive ? "..\\" : "../")
+    && !(pathDrive ? win32.isAbsolute(difference) : isAbsolute(difference))
   );
 };
 
@@ -502,33 +537,86 @@ const pathApi = (value: string, base: string): typeof posix =>
     ? win32
     : posix;
 
+const expandTilde = (
+  value: string,
+): { readonly path: string; readonly baseOverride?: string } | undefined => {
+  if (value === "~") return { path: homedir() };
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return { path: value.slice(2), baseOverride: homedir() };
+  }
+  if (value.startsWith("~")) return undefined;
+  return { path: value };
+};
+
 export const lexicalPath = (value: string, base: string): string => {
-  const api = pathApi(value, base);
-  return api.resolve(base, value);
+  const expanded = expandTilde(value);
+  if (expanded === undefined) return value;
+  const effectiveBase = expanded.baseOverride ?? base;
+  const api = pathApi(expanded.path, effectiveBase);
+  return api.resolve(effectiveBase, expanded.path);
 };
 
 export const canonicalPath = async (value: string, base: string): Promise<string> => {
-  const absolute = lexicalPath(value, base);
-  if (isWindowsPath(absolute) && process.platform !== "win32") {
-    return win32.normalize(absolute).toLowerCase();
+  const expanded = expandTilde(value);
+  if (expanded === undefined) {
+    throw new Error(`Unsupported tilde user path: ${value}`);
   }
-  return prospectiveRealPath(absolute);
+  const effectiveBase = expanded.baseOverride ?? base;
+  if (
+    (isWindowsPath(expanded.path) || isWindowsPath(effectiveBase))
+    && process.platform !== "win32"
+  ) {
+    const normalized = win32.normalize(
+      isWindowsPath(expanded.path) ? expanded.path : win32.resolve(effectiveBase, expanded.path),
+    );
+    return normalized.toLowerCase();
+  }
+  return prospectiveRealPath(expanded.path, effectiveBase);
 };
 
 export const optionValue = (argument: string): string | undefined => {
   if (!argument.startsWith("-")) return undefined;
   const separator = argument.indexOf("=");
-  return separator > 0 ? argument.slice(separator + 1) : undefined;
+  if (separator > 0) return argument.slice(separator + 1);
+  if (/^-[A-Za-z].+$/u.test(argument)) return argument.slice(2);
+  return undefined;
+};
+
+const shortPathFlags = new Set(["o", "O", "f", "C", "t", "T", "d", "I", "L", "w"]);
+
+const combinedShortOptionPath = (argument: string): string | undefined => {
+  if (!argument.startsWith("-") || argument.startsWith("--") || argument.includes("=")) return undefined;
+  const match = /^-[A-Za-z]{2,}(\.\.(?:[\\/].*)?|~(?:[\\/].*)?|[A-Za-z]:[\\/].*|\\\\.*|(?:git\+file|file|link|portal|workspace):.+)$/iu
+    .exec(argument);
+  return match?.[1];
 };
 
 const packageTarget = (value: string, npmOperand: boolean): string => {
-  const target = value.replace(/^\s*(?:@[^@\s/\\]+\/)?[A-Za-z0-9._~-]+(?:\s*\[[^\]]+\])?\s*@\s*(?=.+)/u, "");
-  // Preserve SCP-style user@host:path unless the target names a package protocol.
-  if (/^[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:/u.test(value)
-    && !/^(?:file|link|portal|workspace|npm|github|gitlab|bitbucket|gist|ssh|ftp|sftp|git|https?):/iu.test(target)) return value;
-  // Python accepts literal directory names containing @. Only unwrap a direct URI.
-  if (!npmOperand) return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(target) ? target : value;
-  return target.replace(/^npm:/iu, "");
+  const trimmed = value.trim();
+  if (!npmOperand) {
+    const target = trimmed
+      .replace(/^(?:@[^@\s/\\]+\/)?[A-Za-z0-9._~-]+(?:\s*\[[^\]]+\])?\s*@\s*(?=.+)/u, "")
+      .trim();
+    // Preserve SCP-style user@host:path unless the target names a package protocol.
+    if (/^[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:/u.test(trimmed)
+      && !/^(?:file|link|portal|workspace|npm|github|gitlab|bitbucket|gist|ssh|ftp|sftp|git|https?):/iu.test(target)) return trimmed;
+    // Python accepts literal directory names containing @. Only unwrap a direct URI.
+    return /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(target) ? target : trimmed;
+  }
+  let current = trimmed;
+  while (true) {
+    const withoutNpm = current.replace(/^npm:\s*/iu, "").trim();
+    const target = withoutNpm
+      .replace(/^(?:@[^@\s/\\]+\/)?[A-Za-z0-9._~-]+(?:\s*\[[^\]]+\])?\s*@\s*(?=.+)/u, "")
+      .trim();
+    // Preserve SCP-style user@host:path unless the target names a package protocol.
+    const next = /^[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:/u.test(withoutNpm)
+      && !/^(?:file|link|portal|workspace|npm|github|gitlab|bitbucket|gist|ssh|ftp|sftp|git|https?):/iu.test(target)
+      ? withoutNpm
+      : target.replace(/^npm:\s*/iu, "").trim();
+    if (next === current) return current;
+    current = next;
+  }
 };
 
 const unwrapPathSpecifier = (value: string) => {
@@ -556,9 +644,13 @@ const argumentPath = (argument: string, raw: string): string | undefined => {
   const optionName = argument.includes("=")
     ? argument.slice(0, argument.indexOf("=")).replace(/^-+/u, "")
     : undefined;
-  const pathOption = optionName !== undefined
+  const shortFlag = !argument.includes("=") && /^-[A-Za-z].+$/u.test(argument)
+    ? argument[1]
+    : undefined;
+  const pathOption = (optionName !== undefined
     && /(?:^|[-_])(?:output|path|file|dir|directory|destination|dest|target|prefix|root|cwd|config|cache|store|write)(?:$|[-_])/iu
-      .test(optionName);
+      .test(optionName))
+    || (shortFlag !== undefined && shortPathFlags.has(shortFlag));
   return explicitPath
       || pathOption
       || posix.isAbsolute(value)
@@ -586,7 +678,15 @@ export const argumentBounds = (argument: string, executable: string, previousArg
   const npmOperand = isOperand && (manager === "npm" || manager === "pnpm");
   const packageOperand = npmOperand || (isOperand && (manager === "pip" || manager === "uv"));
   const raw = packageOperand ? packageTarget(argument, npmOperand) : option ?? argument;
-  return { path: argumentPath(argument, raw), origins: argumentOrigins(argument, raw, npmOperand) };
+  const paths: Array<string> = [];
+  const primaryPath = argumentPath(argument, raw);
+  if (primaryPath !== undefined) paths.push(primaryPath);
+  const combinedPath = combinedShortOptionPath(argument);
+  if (combinedPath !== undefined) {
+    const resolved = argumentPath(argument, combinedPath);
+    if (resolved !== undefined && !paths.includes(resolved)) paths.push(resolved);
+  }
+  return { paths, origins: argumentOrigins(argument, raw, npmOperand) };
 };
 
 const argumentOrigins = (argument: string, raw: string, npmOperand: boolean): ReadonlyArray<string> => {
@@ -621,10 +721,10 @@ export const ensureAllowedPath = (
   Effect.tryPromise(async () => {
     const canonical = await canonicalPath(path, workingDirectory);
     const taskBoundsRoots = await Promise.all(taskRoots.map((root) =>
-      canonicalPath(root, workingDirectory)
+      canonicalPath(root, process.cwd())
     ));
     const harnessBoundsRoots = await Promise.all(harnessRoots.map((root) =>
-      canonicalPath(root, workingDirectory)
+      canonicalPath(root, process.cwd())
     ));
     return taskBoundsRoots.some((root) => pathWithin(canonical, root))
       && harnessBoundsRoots.some((root) => pathWithin(canonical, root));

@@ -38,18 +38,42 @@ const quotedValue = "\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'";
 const wide = { around: "\\s*", after: "\\s*", flag: "\\s+" };
 const admitted = { around: "[ \\t]*", after: "[ \\t]*(?:\\r?\\n[ \\t]+)?", flag: "[ \\t]+" };
 
+const authHeaderName = /^(?:authorization|proxy-authorization)$/iu;
+const wideAuthSchemeFollow = /^(?:Bearer|Basic|Token)\s+[^\s"',;}\]\\]/iu;
+const admittedAuthSchemeFollow = /^(?:Bearer|Basic|Token)[ \t]+[^\s"',;}\]\\]/iu;
+
+/**
+ * True when an `assignedCredential` match only captured the scheme word
+ * (`Bearer`, `Basic`, or `Token`) of an Authorization header that
+ * `authorizationCredential` handles in full with its following secret.
+ */
+export const isSupersededAuthSchemeMatch = (
+  text: string,
+  match: RegExpExecArray,
+  valueGroup: number,
+  allowNewline = true,
+): boolean => {
+  if (valueGroup !== 4) return false;
+  const field = match[2];
+  const encoded = match[4];
+  if (field === undefined || encoded === undefined || !authHeaderName.test(field)) return false;
+  if (!/^(?:Bearer|Basic|Token)$/iu.test(encoded)) return false;
+  const valueStart = match.index + match[0].length - encoded.length;
+  return (allowNewline ? wideAuthSchemeFollow : admittedAuthSchemeFollow).test(text.slice(valueStart));
+};
+
 const assignmentPatterns = (gap: typeof wide) => {
   const assigned = new RegExp(
     `(?<![A-Za-z0-9_-])(--)?(${embeddedName})(${gap.around}[=:]${gap.after})`
-    + `(\\[REDACTED\\]|${quotedValue}|${embeddedEnvironmentReference}|(?:${environmentSymbol}|[^\\s&,;\\]}])+)`,
+    + `(\\[REDACTED\\]|${quotedValue}|${embeddedEnvironmentReference}|(?:${environmentSymbol}|[^\\s&,;\\]}"\\\\])+)`,
     "giu",
   );
   const spacedFlag = new RegExp(
-    `(--(?:${embeddedName}))(${gap.flag})(${quotedValue}|${embeddedEnvironmentReference}|\\S+)`,
+    `(--(?:${embeddedName}))(${gap.flag})(${quotedValue}|${embeddedEnvironmentReference}|(?:${environmentSymbol}|[^\\s&,;\\]}"'\\\\])+)`,
     "giu",
   );
   const authorization = new RegExp(
-    `(\\b(?:authorization|proxy-authorization)${gap.around}[:=]${gap.after})((?:Bearer|Basic)${gap.flag}(?:${environmentSymbol}(?=$|[\\s"',;}\\]])|(?:${environmentSymbol}|[^\\s"',;}\\]])+))`,
+    `(\\b(?:authorization|proxy-authorization)${gap.around}[:=]${gap.after})((?:Bearer|Basic|Token)${gap.flag}(?:${environmentSymbol}(?=$|[\\s"',;}\\]\\\\])|(?:${environmentSymbol}|[^\\s"',;}\\]\\\\])+))`,
     "giu",
   );
   return { assigned, spacedFlag, authorization };
@@ -65,7 +89,7 @@ export const quotedCredentialKey = new RegExp(
 export const commandFlag = /^--([A-Za-z][A-Za-z0-9_-]*)(?:=(.*))?$/su;
 export const spacedCredentialFlag = widePatterns.spacedFlag;
 export const privateKeyBlock = /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z ]+ )?PRIVATE KEY-----/gu;
-export const urlUserInformation = /\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/]*@/giu;
+export const urlUserInformation = /\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/"']*@/giu;
 export const authorizationCredential = widePatterns.authorization;
 /** Patterns for masking output: match broadly, since an extra mask is harmless. */
 export const credentialAssignments = [
@@ -176,15 +200,32 @@ function* jsonCredentialValues(text: string): Generator<string> {
     if (ch === "\"") {
       const { end, closed } = readQuotedString(text, index);
       const start = index;
-      index = end;
-      if (!closed) continue;
+      if (!closed) {
+        index = end;
+        continue;
+      }
       const value = matchJsonCredentialValue(text, text.slice(start, end), end);
-      if (value !== undefined) yield value;
+      if (value !== undefined) {
+        yield value;
+        index = end;
+        continue;
+      }
+      // A stray quote on the same line can pair with a following JSON key's
+      // opening quote; resume from the closing quote so keys stay synchronized.
+      index = end - 1;
       continue;
     }
     index += 1;
   }
 }
+
+const decodeUriPart = (value: string): string => {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+};
 
 /** Collect only credential-shaped literals already present in this output. */
 export const collectLiteralCredentialValues = (text: string): Array<string> => {
@@ -197,11 +238,12 @@ export const collectLiteralCredentialValues = (text: string): Array<string> => {
       || (encoded.startsWith("'") && encoded.endsWith("'"))) {
       values.add(encoded.slice(1, -1));
     }
-    const authorization = /^(?:Bearer|Basic|Token)\s+(.+)$/u.exec(value);
+    const authorization = /^(?:Bearer|Basic|Token)\s+(.+)$/iu.exec(value);
     if (authorization?.[1] !== undefined) values.add(authorization[1]);
   };
   for (const [pattern, valueGroup] of credentialAssignments) {
     for (const match of text.matchAll(pattern)) {
+      if (isSupersededAuthSchemeMatch(text, match, valueGroup, true)) continue;
       const encoded = match[valueGroup]!;
       // JSON non-string scalars are masked at their assignment position, not
       // treated as credential strings that poison unrelated output-wide text.
@@ -219,8 +261,7 @@ export const collectLiteralCredentialValues = (text: string): Array<string> => {
     try {
       const url = new URL(`${match[0]}redaction.invalid`);
       for (const encoded of [url.username, url.password]) {
-        let decoded = encoded;
-        try { decoded = decodeURIComponent(encoded); } catch { /* Keep the encoded literal. */ }
+        const decoded = decodeUriPart(encoded);
         if (isEnvironmentReference(decoded)) continue;
         collect(encoded);
         collect(decoded);
@@ -232,8 +273,7 @@ export const collectLiteralCredentialValues = (text: string): Array<string> => {
       const colon = userinfo.indexOf(":");
       const parts = colon === -1 ? [userinfo] : [userinfo.slice(0, colon), userinfo.slice(colon + 1)];
       for (const encoded of parts) {
-        let decoded = encoded;
-        try { decoded = decodeURIComponent(encoded); } catch { /* Keep the literal. */ }
+        const decoded = decodeUriPart(encoded);
         if (isEnvironmentReference(decoded)) continue;
         collect(encoded);
         collect(decoded);
@@ -244,7 +284,8 @@ export const collectLiteralCredentialValues = (text: string): Array<string> => {
     try {
       const url = new URL(match[0]);
       for (const encoded of [url.username, url.password]) {
-        const decoded = decodeURIComponent(encoded);
+        if (encoded.length === 0) continue;
+        const decoded = decodeUriPart(encoded);
         if (decoded.length === 0 || isEnvironmentReference(decoded)) continue;
         collect(decoded);
         collect(encoded);
@@ -264,6 +305,7 @@ export const containsLiteralCredential = (text: string): boolean => {
   if (text.matchAll(privateKeyBlock).next().done === false) return true;
   for (const [pattern, valueGroup] of admittedCredentialAssignments) {
     for (const match of text.matchAll(pattern)) {
+      if (isSupersededAuthSchemeMatch(text, match, valueGroup, false)) continue;
       const value = unquote(match[valueGroup]!);
       if (value.length > 0 && !isEnvironmentReference(value)) return true;
     }
@@ -275,8 +317,8 @@ export const containsLiteralCredential = (text: string): boolean => {
   for (const match of text.matchAll(embeddedUrl)) {
     try {
       const url = new URL(match[0]);
-      if (url.username.length > 0 && !isEnvironmentReference(decodeURIComponent(url.username))) return true;
-      if (url.password.length > 0 && !isEnvironmentReference(decodeURIComponent(url.password))) return true;
+      if (url.username.length > 0 && !isEnvironmentReference(decodeUriPart(url.username))) return true;
+      if (url.password.length > 0 && !isEnvironmentReference(decodeUriPart(url.password))) return true;
       for (const [name, value] of url.searchParams) {
         if (isSecretField(name) && value.length > 0 && !isEnvironmentReference(value)) return true;
       }

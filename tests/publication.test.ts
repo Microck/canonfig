@@ -15,11 +15,12 @@ import { DatabaseSync } from "node:sqlite";
 import { Effect, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { SourceSignature } from "../src/domain/brand.ts";
-import type { ProfileRevision } from "../src/domain/profile.ts";
+import { ResourceId, SourceSignature } from "../src/domain/brand.ts";
+import type { ProfileResourceInput, ProfileRevision } from "../src/domain/profile.ts";
 import type { ConfigValue } from "../src/domain/resource.ts";
 import { sourceTextEnd } from "../src/domain/text-composition.ts";
 import { InvalidPublicationInputError, PublicationSourceError } from "../src/profile/profile-catalog.errors.ts";
+import { publicationCredentialIssue } from "../src/profile/publication-credentials.ts";
 import { compileFolder, compileReviewedFolder, makePublication, type ProfileRevisionSigner } from "../src/profile/publication.ts";
 import { StateRepository } from "../src/state/state-repository.service.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
@@ -610,6 +611,25 @@ describe("publishing the Canonical Folder", () => {
       expect(persisted(fixture.database)).toEqual({ revisions: 0, blobs: 0, approvals: 0 });
     },
   );
+
+  it("rejects literal credentials and invalid secret names in secretBindings during publication", () => {
+    const resourceWith = (secret: string): ReadonlyArray<ProfileResourceInput> => [{
+      id: Schema.decodeUnknownSync(ResourceId)("harness:codex"),
+      kind: "config",
+      target: "canonfig.jsonc#harness",
+      spec: {
+        kind: "config",
+        format: "json",
+        keys: [{
+          path: "harness",
+          value: { secretBindings: [{ name: "API_TOKEN", secret }] },
+        }],
+      },
+    }];
+    expect(publicationCredentialIssue(resourceWith("shared-mcp-token"))).toBeUndefined();
+    expect(publicationCredentialIssue(resourceWith("Bearer ghp_literal123"))).toContain("secretBindings[0].secret");
+    expect(publicationCredentialIssue(resourceWith("token:literal-secret"))).toContain("secretBindings[0].secret");
+  });
 
   it("refuses a folder whose revision metadata exceeds the transport budget", async () => {
     const fixture = workspace();
