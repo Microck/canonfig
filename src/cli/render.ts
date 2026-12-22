@@ -3,8 +3,8 @@ import { Schema } from "effect";
 import { CliExitCode, failureCategoryForExitCode, type CliFailureCategory } from "./exit-codes.ts";
 import { nextSteps, type NextStep } from "./next-steps.ts";
 import { renderHumanSummary } from "./human-summary.ts";
-import { isEnvironmentReference, isSecretField } from "../secrets/credential-policy.ts";
-import { redactArguments, redactText } from "./redaction.ts";
+import { collectLiteralCredentialValues, isEnvironmentReference, isSecretField } from "../secrets/credential-policy.ts";
+import { collectArgumentSecretValues, redactArguments, redactText } from "./redaction.ts";
 import type { CliPayload } from "./source-commands.ts";
 
 export type CliOutputFormat = "human" | "json";
@@ -99,8 +99,16 @@ const ordered = (value: CliPayload): CliPayload => {
  * or in free text does not leak through a non-secret-shaped field.
  */
 const collectSecretValues = (value: CliPayload, harnessBindings = false, path: PayloadPath = []): Array<string> => {
-  if (Array.isArray(value)) return value.flatMap((entry, index) => collectSecretValues(entry, harnessBindings, [...path, index]));
-  if (Schema.is(Schema.String)(value)) return [];
+  if (Array.isArray(value)) {
+    if (Schema.is(StringArray)(value)) {
+      return [
+        ...collectArgumentSecretValues(value),
+        ...value.flatMap((entry) => collectLiteralCredentialValues(entry)),
+      ];
+    }
+    return value.flatMap((entry, index) => collectSecretValues(entry, harnessBindings, [...path, index]));
+  }
+  if (Schema.is(Schema.String)(value)) return collectLiteralCredentialValues(value);
   if (value === null || Schema.is(Schema.Number)(value) || Schema.is(Schema.Boolean)(value)) return [];
   const found: Array<string> = [];
   const namedSecret = "name" in value
@@ -169,10 +177,13 @@ export const renderCliResult = (
   // Only this command's documented binding DTO carries symbolic names in a
   // legacy field called `secret`. Do not relax arbitrary secret-shaped fields.
   const harnessBindings = result.command === "agent.harness.get" || result.command === "agent.harness.set";
-  const known = knownSecretsFor(result.data, secrets, harnessBindings);
+  const known = [...new Set([
+    ...knownSecretsFor(result.data, secrets, harnessBindings),
+    ...collectLiteralCredentialValues(result.message),
+  ])];
   const data = result.data === undefined
     ? undefined
-    : sanitizeCliData(result.data, secrets, harnessBindings);
+    : sanitizeCliData(result.data, known, harnessBindings);
   const message = redactText(result.message, known);
   const next = nextSteps(result.command, data, result.exitCode, result.code);
   if (format === "json") {

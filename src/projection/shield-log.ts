@@ -1,5 +1,6 @@
-import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { appendFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { Effect, Schema } from "effect";
 import { CanonicalFolderError } from "./folder.ts";
 import { ShieldLogEntry, shieldLogDays, shieldLogSegments } from "./shield-log.types.ts";
@@ -28,6 +29,25 @@ const readLines = async (path: string) => (await readFile(path, "utf8").catch((e
   throw error;
 })).split("\n");
 
+const pendingWrites = new Map<string, Promise<void>>();
+
+const serializeLogWrite = async <T>(key: string, work: () => Promise<T>): Promise<T> => {
+  const previous = pendingWrites.get(key) ?? Promise.resolve();
+  let release = (): void => undefined;
+  const current = new Promise<void>((resolvePromise) => {
+    release = resolvePromise;
+  });
+  const tail = previous.then(() => current);
+  pendingWrites.set(key, tail);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (pendingWrites.get(key) === tail) pendingWrites.delete(key);
+  }
+};
+
 /**
  * Entries from the last 30 days, newest first. Hook guards append from many agent processes at once without a lock,
  * so a torn or foreign line is skipped instead of hiding every other entry.
@@ -41,30 +61,36 @@ export const readShieldLog = async (folder: string, now = Date.now()): Promise<R
     .reverse();
 
 /**
- * Append entries and drop ones older than 30 days. The rewrite goes through a temporary file and rename, so a reader
- * never sees a half-written log; a guard line appended between the read and the rename is lost, which costs one
- * entry of history and never a block decision.
+ * Append entries and drop ones older than 30 days. Same-process writes serialize per log file and rewrites use a
+ * unique temporary file before renaming, so concurrent calls never collide on a shared temp path or drop updates.
  */
 export const appendShieldLog = async (folder: string, entries: ReadonlyArray<ShieldLogEntry>, now = Date.now()) => {
   if (entries.length === 0) return;
   const path = shieldLogPath(folder);
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const lines = await readLines(path);
-  let nonEmpty = 0;
-  const kept = lines.filter((line) => {
-    if (line.trim() === "") return false;
-    nonEmpty++;
-    return keptEntry(line, now) !== undefined;
+  await serializeLogWrite(resolve(path), async () => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    const lines = await readLines(path);
+    let nonEmpty = 0;
+    const kept = lines.filter((line) => {
+      if (line.trim() === "") return false;
+      nonEmpty++;
+      return keptEntry(line, now) !== undefined;
+    });
+    const added = entries.map((entry) => JSON.stringify(entry));
+    // Nothing to drop: append in place, so a concurrent guard append is never at risk.
+    if (kept.length === nonEmpty) {
+      await appendFile(path, added.join("\n") + "\n", { mode: 0o600 });
+      return;
+    }
+    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, [...kept, ...added].join("\n") + "\n", { mode: 0o600 });
+      await rename(temporary, path);
+    } catch (error) {
+      await unlink(temporary).catch(() => undefined);
+      throw error;
+    }
   });
-  const added = entries.map((entry) => JSON.stringify(entry));
-  // Nothing to drop: append in place, so a concurrent guard append is never at risk.
-  if (kept.length === nonEmpty) {
-    await appendFile(path, added.join("\n") + "\n", { mode: 0o600 });
-    return;
-  }
-  const temporary = `${path}.${process.pid}.tmp`;
-  await writeFile(temporary, [...kept, ...added].join("\n") + "\n", { mode: 0o600 });
-  await rename(temporary, path);
 };
 
 /** For Canonfig's own writers: the items are already admitted when this runs, so a failure says exactly that. */

@@ -889,6 +889,79 @@ describe("Shield admission and projection", () => {
     expect(run.stdout.trim()).toBe("notes notes");
   });
 
+  it("blocks writes through dangling symlinks and <symlink>/.. traversals into protected paths", async () => {
+    const f = fixture();
+    mkdirSync(join(f.home, ".claude", "skills", "kept"), { recursive: true });
+    mkdirSync(join(f.home, "outside", "sub"), { recursive: true });
+    symlinkSync(join(f.home, "outside", "sub"), join(f.home, "outside-link"), "dir");
+    symlinkSync(join(f.home, ".claude", "skills"), join(f.home, "skills-link"), "dir");
+    symlinkSync(join(f.home, ".claude", "skills", "new-skill", "SKILL.md"), join(f.home, "dangling-skill"));
+    symlinkSync(join(f.home, ".claude", "CLAUDE.md"), join(f.home, "dangling-instructions"));
+    symlinkSync(join(f.home, "dangling-skill"), join(f.home, "chained-dangling"));
+    symlinkSync(join(f.home, ".claude", "skills", "nonexistent"), join(f.home, "dangling-dir"));
+    symlinkSync(join(f.home, ".claude", "CLAUDE.md"), join(f.home, ".claude", "skills", "kept", "escape-link"));
+    symlinkSync(join(f.home, "loop-b"), join(f.home, "loop-a"));
+    symlinkSync(join(f.home, "loop-a"), join(f.home, "loop-b"));
+
+    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local", ["kept"]);
+    const hook = model.hooks[0]!;
+    const execute = (toolName: string, toolInput: Record<string, string>) => spawnSync(process.execPath, hook.run.slice(1), {
+      input: JSON.stringify({ toolName, toolInput, cwd: f.home }), encoding: "utf8", cwd: f.home, timeout: 10_000,
+    });
+
+    // Dangling symlinks pointing into protected paths (MIC-77)
+    expect(execute("Write", { file_path: join(f.home, "dangling-skill"), content: skill }).status).toBe(2);
+    expect(execute("Write", { file_path: join(f.home, "dangling-instructions"), content: "bad" }).status).toBe(2);
+    expect(execute("Write", { file_path: join(f.home, "chained-dangling"), content: skill }).status).toBe(2);
+    expect(execute("Bash", { command: "printf bad > dangling-instructions" }).status).toBe(2);
+    expect(execute("Bash", { command: "touch dangling-skill" }).status).toBe(2);
+
+    // <symlink>/.. traversal bypassing lexical path.resolve (MIC-80)
+    expect(execute("Write", { file_path: `${join(f.home, "skills-link")}/../CLAUDE.md`, content: "bad" }).status).toBe(2);
+    expect(execute("Edit", { file_path: "skills-link/../CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "printf bad > skills-link/../CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "touch skills-link/../CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "cd skills-link/.. && printf bad > CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "cd outside-link/.. && printf bad > .claude/CLAUDE.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp /tmp/CLAUDE.md skills-link/.." }).status).toBe(2);
+
+    // Combined dangling symlink + .. traversal and symlink inside exempt skill
+    expect(execute("Write", { file_path: "dangling-dir/../../CLAUDE.md", content: "bad" }).status).toBe(2);
+    expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept", "escape-link"), content: "bad" }).status).toBe(2);
+
+    // Symlink loop fails closed with non-zero exit
+    expect(execute("Write", { file_path: join(f.home, "loop-a"), content: "bad" }).status).not.toBe(0);
+  });
+
+  it("serializes concurrent same-process appendShieldLog rewrites without temp-file collisions or lost entries", async () => {
+    const f = fixture();
+    const now = Date.parse("2026-11-14T12:00:00Z");
+    write(shieldLogPath(f.folder), [
+      JSON.stringify({ at: "2026-10-01T00:00:00Z", kind: "ingested", path: "~/.claude/skills/expired", item: "skills/expired" }),
+    ].join("\n") + "\n");
+
+    const count = 16;
+    await Promise.all(
+      Array.from({ length: count }, (_, index) =>
+        appendShieldLog(f.folder, [{
+          at: new Date(now + index * 1000).toISOString(),
+          kind: "installed",
+          installer: "skills",
+          items: [`skills/item-${index}`],
+        }], now),
+      ),
+    );
+
+    const entries = await readShieldLog(f.folder, now + count * 1000);
+    expect(entries).toHaveLength(count);
+    const items = new Set(entries.flatMap((entry) => entry.kind === "installed" ? entry.items : []));
+    for (let index = 0; index < count; index += 1) {
+      expect(items.has(`skills/item-${index}`)).toBe(true);
+    }
+    const leftovers = readdirSync(dirname(shieldLogPath(f.folder))).filter((name) => name.endsWith(".tmp"));
+    expect(leftovers).toEqual([]);
+  });
+
   it("rejects case-insensitive and prefix target collisions across projected native plugins", () => {
     const f = fixture();
     const encode = (text: string) => new TextEncoder().encode(text);

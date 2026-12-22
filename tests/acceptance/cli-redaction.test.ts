@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import { CliExitCode } from "../../src/cli/exit-codes.ts";
-import { redactArguments, redactText } from "../../src/cli/redaction.ts";
+import { redactArguments, redactJson, redactText } from "../../src/cli/redaction.ts";
 import { literalCredentialLocation } from "../../src/profile/publication-credentials.ts";
-import { containsLiteralCredential, isSecretField } from "../../src/secrets/credential-policy.ts";
+import { collectLiteralCredentialValues, containsLiteralCredential, isSecretField } from "../../src/secrets/credential-policy.ts";
 import { renderCliResult, renderUsageFailure, sanitizeCliData } from "../../src/cli/render.ts";
 
 const secret = "disposable-redaction-fixture";
@@ -420,4 +420,114 @@ it("does not exempt unrelated, nested, or explicitly known secrets", () => {
   expect(harness).not.toContain("test-only-bound-name");
   expect(harness).not.toContain("test-only-nested");
   expect(sanitizeCliData(data)).toMatchObject({ secretBindings: [{ secret: "[REDACTED]" }] });
+});
+
+describe("credential scanning, auth schemes, and structural JSON redaction regressions", () => {
+  it("detects Unicode-escaped JSON credential keys after a stray quote on the same line", () => {
+    expect(containsLiteralCredential('note " {"\\u0070assword":"fixture"}')).toBe(true);
+    expect(containsLiteralCredential('a " b {"\\u0074oken":"fixture"}')).toBe(true);
+    const redacted = redactText('note " {"\\u0070assword":"stray-quote-secret"} echo stray-quote-secret');
+    expect(redacted).not.toContain("stray-quote-secret");
+  });
+
+  it("keeps collecting URL query-param credentials when URL userinfo has malformed percent-encoding", () => {
+    const querySecret = "query-secret-after-bad-percent";
+    const text = `https://user%ZZ:pass@example.test/?api_key=${querySecret} echo ${querySecret}`;
+    expect(collectLiteralCredentialValues(text)).toContain(querySecret);
+    expect(containsLiteralCredential(text)).toBe(true);
+    const redacted = redactText(text);
+    expect(redacted).not.toContain(querySecret);
+    expect(redacted).not.toContain("user%ZZ");
+
+    // Apostrophes inside URL userinfo and backslash-prefixed/containing credential assignments remain redacted and rejected.
+    const apoUrl = "https://alice:pa'ss@example.test/?ok=1";
+    expect(containsLiteralCredential(apoUrl)).toBe(true);
+    expect(collectLiteralCredentialValues(apoUrl)).toContain("pa'ss");
+    expect(redactText(apoUrl)).toBe("https://[REDACTED]@example.test/?ok=1");
+    expect(redactText(`failed on '${apoUrl}'`)).toBe("failed on 'https://[REDACTED]@example.test/?ok=1'");
+
+    expect(containsLiteralCredential("password=\\literal-secret")).toBe(true);
+    expect(redactText("password=\\literal-secret")).toBe("password=[REDACTED]");
+    expect(containsLiteralCredential("password=mid\\tail-secret")).toBe(true);
+    expect(redactText("password=mid\\tail-secret")).toBe("password=[REDACTED]");
+    expect(containsLiteralCredential("run --token \\flag-secret")).toBe(true);
+    expect(redactText("run --token \\flag-secret")).toBe("run --token [REDACTED]");
+  });
+
+  it("redacts Authorization Token credentials without poisoning unrelated Token text", () => {
+    const tokenSecret = ["ghp", "syntheticTokenSecret987"].join("_");
+    const text = `Authorization: Token ${tokenSecret}\nToken header check\necho ${tokenSecret}`;
+    const redacted = redactText(text);
+    expect(redacted).toBe("Authorization: [REDACTED]\nToken header check\necho [REDACTED]");
+    expect(redactText(`Proxy-Authorization: token ${tokenSecret}`)).toBe("Proxy-Authorization: [REDACTED]");
+    expect(redactText("Authorization: Token ${API_TOKEN}")).toBe("Authorization: Token ${API_TOKEN}");
+    expect(containsLiteralCredential(`Authorization: Token ${tokenSecret}`)).toBe(true);
+    expect(containsLiteralCredential("Authorization: Token ${API_TOKEN}")).toBe(false);
+  });
+
+  it("keeps JSON valid when redacting serialized strings and supports structural JSON redaction", () => {
+    for (const payload of [
+      { message: "password=json-quote-secret" },
+      { message: "run --token json-flag-secret" },
+      { message: "Authorization: Token json-auth-secret" },
+      { message: "password=json-newline-secret\nnext-line" },
+    ]) {
+      const redactedText = redactText(JSON.stringify(payload));
+      expect(() => JSON.parse(redactedText)).not.toThrow();
+      expect(redactedText).not.toContain("secret");
+    }
+
+    const structured = redactJson({
+      message: 'password="quoted\\secret"',
+      note: 'quoted\\secret',
+      args: ["--token", "flag-secret-value", "--echo", "flag-secret-value"],
+      extra: "saw flag-secret-value",
+    });
+    expect(JSON.stringify(structured)).not.toContain("quoted");
+    expect(JSON.stringify(structured)).not.toContain("flag-secret-value");
+    expect(structured).toEqual({
+      message: "password=[REDACTED]",
+      note: "[REDACTED]",
+      args: ["--token", "[REDACTED]", "--echo", "[REDACTED]"],
+      extra: "saw [REDACTED]",
+    });
+  });
+
+  it("scrubs CLI flag-bound secrets from sibling arguments, messages, and JSON fields", () => {
+    const cliSecret = "cli-flag-bound-secret-xyz";
+    expect(redactArguments(["--password", cliSecret, "--note", `saw ${cliSecret}`])).toEqual([
+      "--password", "[REDACTED]", "--note", "saw [REDACTED]",
+    ]);
+    expect(redactArguments(["--note", `saw ${cliSecret}`, "--password", cliSecret])).toEqual([
+      "--note", "saw [REDACTED]", "--password", "[REDACTED]",
+    ]);
+    expect(redactArguments([`--token=${cliSecret}`, "--note", cliSecret])).toEqual([
+      "--token=[REDACTED]", "--note", "[REDACTED]",
+    ]);
+    for (const format of ["json", "human"] as const) {
+      const output = renderCliResult({
+        command: "sync.apply",
+        message: `failed on ${cliSecret}`,
+        data: { args: ["--password", cliSecret], detail: `seen ${cliSecret}` },
+        exitCode: CliExitCode.verificationOrApplyFailure,
+      }, format);
+      expect(output).not.toContain(cliSecret);
+      expect(output).toContain("[REDACTED]");
+      if (format === "json") expect(() => JSON.parse(output)).not.toThrow();
+    }
+  });
+
+  it("requires valid non-credential secret names in secretBindings[*].secret and rejects non-array shapes", () => {
+    expect(literalCredentialLocation("harness", {
+      secretBindings: [{ name: "API_TOKEN", secret: "shared-mcp-token" }],
+    })).toBeUndefined();
+    for (const badSecret of ["Bearer ghp_literal123", "token:literal-secret", "has space", "a/b"]) {
+      expect(literalCredentialLocation("harness", {
+        secretBindings: [{ name: "API_TOKEN", secret: badSecret }],
+      }), badSecret).toContain("secretBindings[0].secret");
+    }
+    expect(literalCredentialLocation("harness", {
+      secretBindings: { nested: { name: "API_TOKEN", secret: "shared-mcp-token" } },
+    })).toContain("secretBindings.nested.secret");
+  });
 });

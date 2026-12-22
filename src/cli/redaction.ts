@@ -6,8 +6,10 @@ import {
   collectLiteralCredentialValues,
   credentialAssignments,
   commandFlag,
+  isEnvironmentReference,
   isSecretField,
   isEncodedEnvironmentReference,
+  isSupersededAuthSchemeMatch,
   privateKeyBlock,
   quotedCredentialKey,
   urlUserInformation,
@@ -104,6 +106,7 @@ export const redactText = (
   }
   for (const [pattern, valueGroup] of credentialAssignments) {
     for (const match of text.matchAll(pattern)) {
+      if (isSupersededAuthSchemeMatch(text, match, valueGroup, true)) continue;
       const value = match[valueGroup]!;
       const end = match.index + match[0].length;
       const start = end - value.length;
@@ -143,11 +146,49 @@ export const redactText = (
   return renderRanges(text, [...ranges, ...literalRanges(text, known)]);
 };
 
+/** Collect secret values bound to secret-shaped CLI flags (`--name=value` or `--name value`). */
+export const collectArgumentSecretValues = (
+  values: ReadonlyArray<string>,
+): Array<string> => {
+  const found = new Set<string>();
+  const add = (raw: string): void => {
+    if (raw.length === 0 || raw === replacement || isEncodedEnvironmentReference(raw)) return;
+    found.add(raw);
+    const trimmed = raw.trim();
+    if (trimmed.length > 0 && trimmed !== raw && trimmed !== replacement && !isEncodedEnvironmentReference(trimmed)) {
+      found.add(trimmed);
+    }
+    const authorization = /^(?:Bearer|Basic|Token)\s+(.+)$/iu.exec(trimmed);
+    if (
+      authorization?.[1] !== undefined
+      && authorization[1] !== replacement
+      && !isEncodedEnvironmentReference(authorization[1])
+    ) {
+      found.add(authorization[1]);
+    }
+  };
+  let nextIsSecret = false;
+  for (const value of values) {
+    if (nextIsSecret) {
+      nextIsSecret = false;
+      add(value);
+      continue;
+    }
+    const flag = commandFlag.exec(value);
+    if (flag !== null && isSecretField(flag[1]!)) {
+      if (flag[2] !== undefined) add(flag[2]);
+      else nextIsSecret = true;
+    }
+  }
+  return [...found];
+};
+
 /** Preserve argv structure while recognizing both --name=value and --name value. */
 export const redactArguments = (
   values: ReadonlyArray<string>,
   secrets: ReadonlyArray<string> = [],
 ): Array<string> => {
+  const combined = [...new Set([...secrets, ...collectArgumentSecretValues(values)])];
   let redactNext = false;
   return values.map((value) => {
     if (redactNext) {
@@ -160,6 +201,84 @@ export const redactArguments = (
       redactNext = true;
       return value;
     }
-    return redactText(value, secrets);
+    return redactText(value, combined);
   });
+};
+
+const StringArray = Schema.Array(Schema.String);
+
+const collectJsonSecrets = (value: Schema.Json): Array<string> => {
+  if (Array.isArray(value)) {
+    return Schema.is(StringArray)(value)
+      ? [
+        ...collectArgumentSecretValues(value),
+        ...value.flatMap((entry) => collectLiteralCredentialValues(entry)),
+      ]
+      : value.flatMap(collectJsonSecrets);
+  }
+  if (Schema.is(Schema.String)(value)) return collectLiteralCredentialValues(value);
+  if (
+    value === null
+    || Schema.is(Schema.Number)(value)
+    || Schema.is(Schema.Boolean)(value)
+  ) return [];
+  const found: Array<string> = [];
+  const namedSecret = "name" in value
+    && Schema.is(Schema.String)(value.name)
+    && isSecretField(value.name);
+  for (const [key, entry] of Object.entries(value)) {
+    if (
+      Schema.is(Schema.String)(entry)
+      && (isSecretField(key) || (namedSecret && key === "value"))
+      && entry !== replacement
+      && !isEnvironmentReference(entry)
+    ) {
+      found.push(entry);
+    } else {
+      found.push(...collectJsonSecrets(entry));
+    }
+  }
+  return found;
+};
+
+const redactJsonNode = (
+  value: Schema.Json,
+  secrets: ReadonlyArray<string>,
+): Schema.Json => {
+  if (Array.isArray(value)) {
+    return Schema.is(StringArray)(value)
+      ? redactArguments(value, secrets)
+      : value.map((entry) => redactJsonNode(entry, secrets));
+  }
+  if (Schema.is(Schema.String)(value)) return redactText(value, secrets);
+  if (
+    value === null
+    || Schema.is(Schema.Number)(value)
+    || Schema.is(Schema.Boolean)(value)
+  ) return value;
+  const result: { [key: string]: Schema.Json } = {};
+  const namedSecret = "name" in value
+    && Schema.is(Schema.String)(value.name)
+    && isSecretField(value.name);
+  for (const [key, entry] of Object.entries(value)) {
+    Object.defineProperty(result, key, {
+      enumerable: true,
+      configurable: true,
+      writable: true,
+      value: (isSecretField(key) || (namedSecret && key === "value"))
+          && !(Schema.is(Schema.String)(entry) && isEnvironmentReference(entry))
+        ? replacement
+        : redactJsonNode(entry, secrets),
+    });
+  }
+  return result;
+};
+
+/** Structurally redact a JSON value without regex-rewriting serialized JSON syntax. */
+export const redactJson = (
+  value: Schema.Json,
+  secrets: ReadonlyArray<string> = [],
+): Schema.Json => {
+  const known = [...new Set([...collectJsonSecrets(value), ...secrets])];
+  return redactJsonNode(value, known);
 };

@@ -30,6 +30,7 @@ import { macosMachineStateLayer } from "../../src/machine/macos.layer.ts";
 import {
   CredentialStorageError,
   HumanActionRequiredError,
+  MachineFilesystemError,
   UnconfirmedPublicationError,
 } from "../../src/machine/machine-state.errors.ts";
 import { MachineState } from "../../src/machine/machine-state.service.ts";
@@ -48,7 +49,7 @@ import {
 } from "../../src/secrets/secret-store.ts";
 import { readSecretInput, runSecretsCli } from "../../src/secrets/cli.ts";
 import { fetchSharedSecrets } from "../../src/secrets/secret-client.ts";
-import { resolveSecretBindings } from "../../src/secrets/secret-bindings.ts";
+import { loadNamedSecret, resolveSecretBindings } from "../../src/secrets/secret-bindings.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
 
@@ -1112,4 +1113,227 @@ it("honors a manifest lock held by another Node process and permits retry after 
   } finally { child.stdin.end(); await exited; }
   await runFollower(setup, storeSecret("existing", "retried"));
   expect(await storedValue(setup, "existing")).toBe("retried");
+});
+
+it("recovers cleanly when the first secret manifest publish fails before writing secrets.json", async () => {
+  const setup = fixture();
+  let created: typeof CredentialReference.Type | undefined;
+  const failingPublish = Layer.effect(MachineState, Effect.map(MachineState, (machine) => ({
+    ...machine,
+    storeCredential: (input: Parameters<typeof machine.storeCredential>[0]) =>
+      machine.storeCredential(input).pipe(Effect.tap((reference) => Effect.sync(() => { created = reference; }))),
+    atomicWrite: (input: Parameters<typeof machine.atomicWrite>[0]) =>
+      input.path.absolute.endsWith("secrets.json")
+        ? Effect.fail(new MachineFilesystemError({
+          operation: "atomicWrite",
+          path: input.path.absolute,
+          message: "simulated disk-full error before manifest rename",
+        }))
+        : machine.atomicWrite(input),
+  }))).pipe(Layer.provide(setup.followerMachine));
+
+  await expect(Effect.runPromise(storeSecret("first", "secret-v1").pipe(Effect.provide(failingPublish))))
+    .rejects.toMatchObject({ category: "storage", publication: "not-published" });
+  expect(created).toBeDefined();
+  await expect(access(join(setup.followerHome, ".canonfig", "secrets.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(access(join(setup.followerHome, ".canonfig", "secrets-transaction.json"))).rejects.toMatchObject({ code: "ENOENT" });
+
+  // Retry succeeds cleanly without getting bricked by a missing manifest.
+  await runFollower(setup, storeSecret("first", "secret-v2"));
+  expect(await storedValue(setup, "first")).toBe("secret-v2");
+  if (created !== undefined) {
+    const orphaned = created;
+    await expect(runFollower(setup, Effect.flatMap(MachineState, (machine) =>
+      machine.loadCredential({ reference: orphaned })))).rejects.toBeDefined();
+  }
+});
+
+it("recovers a Publishing journal with an empty previous manifest when secrets.json never existed, but refuses when previous was non-empty", async () => {
+  const setup = fixture();
+  const txPath = join(setup.followerHome, ".canonfig", "secrets-transaction.json");
+  await mkdir(join(setup.followerHome, ".canonfig"), { recursive: true });
+  const emptyPrevTx = {
+    version: 1,
+    state: {
+      _tag: "Publishing",
+      previous: { schemaVersion: 1, secrets: [], retiredReferences: [] },
+      created: [],
+      next: { schemaVersion: 1, secrets: [], retiredReferences: [] },
+    },
+  };
+  await writeFile(txPath, `${JSON.stringify(emptyPrevTx, null, 2)}\n`);
+  await runFollower(setup, storeSecret("recovered", "ok"));
+  expect(await storedValue(setup, "recovered")).toBe("ok");
+  await expect(access(txPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+  const setupNonEmpty = fixture();
+  await runFollower(setupNonEmpty, storeSecret("existing", "keep"));
+  const before = await readSecretManifest(setupNonEmpty);
+  await rm(join(setupNonEmpty.followerHome, ".canonfig", "secrets.json"));
+  const nonEmptyPrevTx = {
+    version: 1,
+    state: {
+      _tag: "Publishing",
+      previous: {
+        schemaVersion: 1,
+        secrets: before.secrets.map((entry) => ({
+          name: entry.name,
+          reference: entry.reference,
+          origin: "local",
+        })),
+        retiredReferences: [],
+      },
+      created: [],
+      next: { schemaVersion: 1, secrets: [], retiredReferences: [] },
+    },
+  };
+  await writeFile(
+    join(setupNonEmpty.followerHome, ".canonfig", "secrets-transaction.json"),
+    `${JSON.stringify(nonEmptyPrevTx, null, 2)}\n`,
+  );
+  await expect(runFollower(setupNonEmpty, storeSecret("other", "new")))
+    .rejects.toMatchObject({ message: expect.stringContaining("manifest disappeared") });
+});
+
+it("rejects storing a 129th secret before creating a transaction journal or credential", async () => {
+  const setup = fixture();
+  const initialSecrets = Array.from({ length: 127 }, (_, index) => ({
+    name: `secret-${index}`,
+    value: `value-${index}`,
+  }));
+  await runFollower(setup, applyTransferredSecrets({ schemaVersion: 1, secrets: initialSecrets }));
+  await runFollower(setup, storeSecret("local-127", "local-value"));
+  const manifestBefore = await readSecretManifest(setup);
+  expect(manifestBefore.secrets).toHaveLength(128);
+
+  await expect(runFollower(setup, storeSecret("secret-128", "overflow")))
+    .rejects.toMatchObject({ category: "usage", message: expect.stringContaining("128") });
+  await expect(access(join(setup.followerHome, ".canonfig", "secrets-transaction.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect((await readSecretManifest(setup)).secrets).toHaveLength(128);
+
+  await runFollower(setup, storeSecret("local-127", "updated-local"));
+  expect(await storedValue(setup, "local-127")).toBe("updated-local");
+
+  // Combined local + transferred secrets exceeding 128 must fail before creating a transaction or credentials.
+  const combined = fixture();
+  await runFollower(combined, storeSecret("local-a", "a"));
+  await runFollower(combined, storeSecret("local-b", "b"));
+  const transferred127 = Array.from({ length: 127 }, (_, index) => ({
+    name: `transferred-${index}`,
+    value: `value-${index}`,
+  }));
+  await expect(runFollower(combined, applyTransferredSecrets({ schemaVersion: 1, secrets: transferred127 })))
+    .rejects.toMatchObject({ category: "usage", message: expect.stringContaining("128") });
+  await expect(access(join(combined.followerHome, ".canonfig", "secrets-transaction.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect((await readSecretManifest(combined)).secrets.map((entry) => entry.name)).toEqual(["local-a", "local-b"]);
+
+  // A single batch over 128 fails at decode before touching secrets-transaction.json or secrets.json.
+  const fresh = fixture();
+  const oversizedBatch = Array.from({ length: 129 }, (_, index) => ({
+    name: `batch-${index}`,
+    value: `value-${index}`,
+  }));
+  await expect(runFollower(fresh, applyTransferredSecrets({ schemaVersion: 1, secrets: oversizedBatch })))
+    .rejects.toMatchObject({ category: "transport" });
+  await expect(access(join(fresh.followerHome, ".canonfig", "secrets-transaction.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(access(join(fresh.followerHome, ".canonfig", "secrets.json"))).rejects.toMatchObject({ code: "ENOENT" });
+}, 30_000);
+
+it("retries resolveSecretBindings and loadNamedSecret across concurrent secret rotation and stops on unchanged or bounded failures", async () => {
+  const setup = fixture();
+  await runFollower(setup, storeSecret("api-key", "value-v1"));
+  const initialRef = (await readSecretManifest(setup)).secrets[0]!.reference;
+
+  let rotatedOnce = false;
+  const rotatingLayer = Layer.effect(MachineState, Effect.map(MachineState, (machine) => ({
+    ...machine,
+    loadCredential: (input: Parameters<typeof machine.loadCredential>[0]) => {
+      if (!rotatedOnce && input.reference === initialRef) {
+        rotatedOnce = true;
+        return storeSecret("api-key", "value-v2").pipe(
+          Effect.provideService(MachineState, machine),
+          Effect.andThen(machine.loadCredential(input)),
+        );
+      }
+      return machine.loadCredential(input);
+    },
+  }))).pipe(Layer.provide(setup.followerMachine));
+
+  const resolved = await Effect.runPromise(
+    resolveSecretBindings([{ name: "API_TOKEN", secret: "api-key" }]).pipe(Effect.provide(rotatingLayer)),
+  );
+  expect(resolved).toEqual([{ name: "API_TOKEN", value: "value-v2" }]);
+
+  const v2Ref = (await readSecretManifest(setup)).secrets[0]!.reference;
+  let rotatedNamed = false;
+  const rotatingNamedLayer = Layer.effect(MachineState, Effect.map(MachineState, (machine) => ({
+    ...machine,
+    loadCredential: (input: Parameters<typeof machine.loadCredential>[0]) => {
+      if (!rotatedNamed && input.reference === v2Ref) {
+        rotatedNamed = true;
+        return storeSecret("api-key", "value-v3").pipe(
+          Effect.provideService(MachineState, machine),
+          Effect.andThen(machine.loadCredential(input)),
+        );
+      }
+      return machine.loadCredential(input);
+    },
+  }))).pipe(Layer.provide(setup.followerMachine));
+
+  const loaded = await Effect.runPromise(loadNamedSecret("api-key").pipe(Effect.provide(rotatingNamedLayer)));
+  expect(loaded !== undefined ? Redacted.value(loaded) : undefined).toBe("value-v3");
+
+  let unchangedAttempts = 0;
+  const lockedLayer = Layer.effect(MachineState, Effect.map(MachineState, (machine) => ({
+    ...machine,
+    loadCredential: (input: Parameters<typeof machine.loadCredential>[0]) => Effect.sync(() => {
+      unchangedAttempts += 1;
+    }).pipe(Effect.andThen(Effect.fail(new CredentialStorageError({
+      operation: "load credential",
+      reference: input.reference,
+      message: "keychain locked",
+    })))),
+  }))).pipe(Layer.provide(setup.followerMachine));
+
+  await expect(Effect.runPromise(
+    resolveSecretBindings([{ name: "API_TOKEN", secret: "api-key" }]).pipe(Effect.provide(lockedLayer)),
+  )).rejects.toMatchObject({ category: "storage", message: expect.stringContaining("binding API_TOKEN") });
+  expect(unchangedAttempts).toBe(1);
+
+  let removedDuringLoad = false;
+  const removingLayer = Layer.effect(MachineState, Effect.map(MachineState, (machine) => ({
+    ...machine,
+    loadCredential: (input: Parameters<typeof machine.loadCredential>[0]) => {
+      if (!removedDuringLoad) {
+        removedDuringLoad = true;
+        return removeSecret("api-key").pipe(
+          Effect.provideService(MachineState, machine),
+          Effect.andThen(machine.loadCredential(input)),
+        );
+      }
+      return machine.loadCredential(input);
+    },
+  }))).pipe(Layer.provide(setup.followerMachine));
+
+  await expect(Effect.runPromise(
+    resolveSecretBindings([{ name: "API_TOKEN", secret: "api-key" }]).pipe(Effect.provide(removingLayer)),
+  )).rejects.toMatchObject({ category: "usage", message: expect.stringContaining("unknown secret for binding API_TOKEN") });
+
+  await runFollower(setup, storeSecret("churn", "v0"));
+  let churnCount = 0;
+  const churningLayer = Layer.effect(MachineState, Effect.map(MachineState, (machine) => ({
+    ...machine,
+    loadCredential: (input: Parameters<typeof machine.loadCredential>[0]) => {
+      churnCount += 1;
+      return storeSecret("churn", `v${churnCount}`).pipe(
+        Effect.provideService(MachineState, machine),
+        Effect.andThen(machine.loadCredential(input)),
+      );
+    },
+  }))).pipe(Layer.provide(setup.followerMachine));
+
+  await expect(Effect.runPromise(
+    resolveSecretBindings([{ name: "CHURN_TOKEN", secret: "churn" }]).pipe(Effect.provide(churningLayer)),
+  )).rejects.toMatchObject({ category: "storage", message: expect.stringContaining("binding CHURN_TOKEN") });
+  expect(churnCount).toBe(4);
 });

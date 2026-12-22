@@ -55,7 +55,7 @@ const SecretTransaction = Schema.Union([
 type SecretTransaction = typeof SecretTransaction.Type;
 const secretTransitions = {
   Preparing: ["Storing", "Publishing"], Storing: ["Preparing"],
-  Publishing: ["PublishedUnconfirmed", "Committed"], PublishedUnconfirmed: [], Committed: [],
+  Publishing: ["Preparing", "PublishedUnconfirmed", "Committed"], PublishedUnconfirmed: [], Committed: [],
 } satisfies Record<SecretTransaction["_tag"], ReadonlyArray<SecretTransaction["_tag"]>>;
 
 export const TransferredSecretsSchema = Schema.Struct({
@@ -465,7 +465,17 @@ const recoverSecretTransaction = () => Effect.gen(function*() {
     return yield* secretError("state", "recover secret transaction",
       `a credential write was interrupted for native item ${state.credentialName}; inspect that item and every created reference listed in secrets-transaction.json in the platform credential store. Remove only unreferenced items, then remove secrets-transaction.json and retry. Existing active manifest entries were not changed`);
   }
-  if (state._tag !== "Preparing" && !(yield* pathExists(paths.manifest.absolute))) {
+  const manifestExists = yield* pathExists(paths.manifest.absolute);
+  const hadPriorManifest = state._tag !== "Committed"
+    && (state.previous.secrets.length > 0 || state.previous.retiredReferences.length > 0);
+  if (
+    !manifestExists
+    && (
+      state._tag === "PublishedUnconfirmed"
+      || state._tag === "Committed"
+      || (state._tag === "Publishing" && hadPriorManifest)
+    )
+  ) {
     return yield* secretError("state", "recover secret transaction",
       "the secret manifest disappeared during publication; preserve secrets-transaction.json and all native credentials. Inspect the journal's previous and next manifests, restore the intended secrets.json, then retry. No credentials were deleted");
   }
@@ -505,10 +515,21 @@ const secretTransaction = (previous: SecretManifest) => {
       const created = state.created;
       const next: SecretManifest = { schemaVersion: 1, secrets, retiredReferences };
       yield* transition({ _tag: "Publishing", previous, next, created });
+      const rollbackUnpublished = () => Effect.gen(function*() {
+        yield* transition({ _tag: "Preparing", previous, created });
+        const machine = yield* MachineState;
+        const active = new Set(previous.secrets.map(entry => String(entry.reference)));
+        for (const reference of created) {
+          if (!active.has(String(reference))) {
+            yield* machine.removeCredential(reference);
+          }
+        }
+        yield* clearSecretTransaction();
+      }).pipe(Effect.ignore);
       yield* writeManifest(secrets, retiredReferences).pipe(Effect.tapError(error =>
         error.publication === "published-unconfirmed"
           ? transition({ _tag: "PublishedUnconfirmed", previous, next, created })
-          : Effect.void));
+          : rollbackUnpublished()));
       yield* transition({ _tag: "Committed", next });
       yield* removeRetiredReferences(secrets, retiredReferences, operation);
       yield* clearSecretTransaction();
@@ -595,6 +616,11 @@ export const storeSecret = (
         "store secret",
       );
     }
+    const nextNames = [
+      ...current.secrets.filter((secret) => secret.name !== validName).map((secret) => secret.name),
+      validName,
+    ];
+    yield* validateUniqueNames(nextNames, "store secret");
     const transaction = secretTransaction(current);
     const reference = yield* transaction.store(validName, validValue);
     const next = [
@@ -713,6 +739,10 @@ export const applyTransferredSecrets = (
     }
     const preserved = current.secrets.filter((secret) => secret.origin === "local");
     const replaced = current.secrets.filter((secret) => secret.origin === "source");
+    yield* validateUniqueNames(
+      [...preserved.map((secret) => secret.name), ...incoming.map((secret) => secret.name)],
+      "apply transferred secrets",
+    );
     const created: SecretManifestEntry[] = [];
     const transaction = secretTransaction(current);
     for (const secret of incoming) {

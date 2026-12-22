@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { Effect, Schema } from "effect";
-import { redactText } from "../../cli/redaction.ts";
+import { redactJson } from "../../cli/redaction.ts";
 import { CliCommandFailure, type CliPayload } from "../../cli/source-commands.ts";
 import { RunId } from "../../domain/brand.ts";
 import { MachineState } from "../../machine/machine-state.service.ts";
@@ -28,7 +28,7 @@ import {
 import { EmptyBody, commandFailure, maximumAuthoringBodyBytes, mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
 const invalid = (message: string) => new CliCommandFailure({ category: "usage-or-configuration", message });
-const printable = <Value>(value: Value): Schema.Json => Schema.decodeUnknownSync(Schema.Json)(JSON.parse(redactText(JSON.stringify(value))));
+const printable = <Value>(value: Value): Schema.Json => redactJson(Schema.decodeUnknownSync(Schema.Json)(JSON.parse(JSON.stringify(value))));
 const itemResponse = (item: AuthoringItem): GuiLocalItem => ({
   path: item.path, digest: item.digest,
   files: item.files.map(({ path, digest, content, executable }) => ({ path, digest, base64: Buffer.from(content).toString("base64"), executable })),

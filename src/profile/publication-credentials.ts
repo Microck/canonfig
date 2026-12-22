@@ -63,6 +63,7 @@ const literalCredentialPath = (
     isString(record.fromSecret)
     && Object.keys(record).length === 1
     && isSecretName(record.fromSecret)
+    && !containsLiteralCredential(record.fromSecret)
   ) return undefined;
   const namedCredential = isString(record.name) && isSecretField(record.name);
   for (const [name, entry] of Object.entries(record)) {
@@ -70,10 +71,12 @@ const literalCredentialPath = (
     if (
       name === "secret"
       && path.at(-2) === "secretBindings"
+      && Schema.is(Schema.Number)(path.at(-1))
       && isString(record.name)
       && record.name.trim().length > 0
       && isString(entry)
-      && entry.trim().length > 0
+      && isSecretName(entry)
+      && !containsLiteralCredential(entry)
       && Object.keys(record).every((key) => key === "name" || key === "secret")
     ) continue;
     path.push(name);

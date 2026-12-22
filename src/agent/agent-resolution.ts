@@ -85,8 +85,9 @@ const runResolution = (
   executor: ControlledExecutor,
   resolveBindings: SecretBindingResolver,
   input: AgentResolutionInput,
-): Effect.Effect<AgentResolutionOutcome, AgentResolutionError> =>
-  Effect.gen(function*() {
+): Effect.Effect<AgentResolutionOutcome, AgentResolutionError> => {
+  let activeSecrets: ReadonlyArray<string> = input.secrets ?? [];
+  const execution: Effect.Effect<AgentResolutionOutcome, AgentResolutionError> = Effect.gen(function*() {
     yield* validateAgentTask(input.task);
     const baseSecrets = input.secrets ?? [];
     const baseRecordedTask = redactAgentTask(input.task, baseSecrets);
@@ -129,6 +130,7 @@ const runResolution = (
       ...baseSecrets,
       ...boundEnvironment.map((entry) => entry.value),
     ];
+    activeSecrets = secrets;
     const recordedTask = redactAgentTask(input.task, secrets);
 
     const deadline = Date.now() + input.task.timeLimitSeconds * 1_000;
@@ -199,7 +201,7 @@ const runResolution = (
 
     const executions: Array<CapturedProcess> = [];
     for (const action of proposal.actions) {
-      const workingDirectory = action.workingDirectory ?? input.task.allowedPaths[0];
+      const workingDirectory = action.workingDirectory;
       if (workingDirectory === undefined) {
         return yield* new DeniedAgentCapabilityError({
           capability: "path",
@@ -242,7 +244,7 @@ const runResolution = (
     const rawObserved = yield* executor({
       executable: verificationExecutable,
       arguments: verificationArguments,
-      workingDirectory: input.task.allowedPaths[0],
+      workingDirectory: authorized.verificationWorkingDirectory,
       environment: input.harness.environment,
       timeoutMilliseconds: remainingTime(deadline),
       maximumInputBytes: 0,
@@ -288,6 +290,10 @@ const runResolution = (
       verification,
     };
   });
+  return execution.pipe(
+    Effect.mapError((error) => redactResolutionError(error, activeSecrets)),
+  );
+};
 
 const redactResolutionError = (
   error: AgentResolutionError,
@@ -345,9 +351,7 @@ export const makeAgentResolver = (
   executor: ControlledExecutor,
   resolveBindings: SecretBindingResolver = noSecretBindings,
 ): AgentResolver => ({
-  resolve: (input) => runResolution(executor, resolveBindings, input).pipe(
-    Effect.mapError((error) => redactResolutionError(error, input.secrets ?? [])),
-  ),
+  resolve: (input) => runResolution(executor, resolveBindings, input),
 });
 
 const noSecretBindings: SecretBindingResolver = (bindings) =>

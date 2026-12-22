@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { constants, createReadStream, createWriteStream } from "node:fs";
-import { chmod, copyFile, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, matchesGlob, resolve } from "node:path";
+import { basename, dirname, join, matchesGlob, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import { Effect, Option, Redacted, Schema } from "effect";
 import { ContentDigest, CredentialReference, Timestamp } from "../domain/brand.ts";
+import { openAnchoredDirectory } from "../machine/anchored-directory.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
+import { prospectiveRealPath } from "../machine/real-path.ts";
 import { selectedRoots } from "./backup-categories.ts";
 import { adapterFor, BUILTIN_ADAPTERS } from "../projection/adapters/index.ts";
 import { caseCollision, ArchiveIntegrityError, collectArchiveConfiguration, machineIdentity, MANIFEST_PATH, manifestSigningPayload, MAXIMUM_MANIFEST_BYTES, SIGNATURE_PATH, verifyArchiveStream, type ArchiveSigner, type ArchiveSignerError, type ExportManifest, type ManifestFile } from "../projection/archive.ts";
@@ -330,6 +332,21 @@ interface VerifiedBackup {
   readonly signer: string | undefined;
 }
 
+const assertMissingRestoreDestination = async (path: string): Promise<void> => {
+  const status = await lstat(path).catch((error) => {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (status !== undefined) {
+    throw new BackupIoError(
+      "BACKUP_INVALID",
+      status.isSymbolicLink()
+        ? "Offline recovery refuses symbolic links at the destination path"
+        : "Offline recovery needs a new HOME directory that does not already exist",
+    );
+  }
+};
+
 /** A new private HOME only. No path from a remote manifest can reach the running machine's HOME. */
 const restoreHome = async (verified: VerifiedBackup, output: string, scratch: string, references: ReadonlyMap<string, CredentialReference>) => {
   const stagedHome = join(scratch, "restore-home");
@@ -354,18 +371,74 @@ const restoreHome = async (verified: VerifiedBackup, output: string, scratch: st
     restoredFiles += 1;
   }
   const recovery = await restoreRecovery({ extracted: verified.extracted, home: stagedHome, recovery: verified.recovery, references });
-  // Every payload has been verified before the destination becomes visible. mkdir refuses existing paths.
-  await mkdir(output, { mode: 0o700 });
-  const publish = async (directory: string, relativePath: string): Promise<void> => {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const path = join(relativePath, entry.name);
-      if (entry.isDirectory()) { await mkdir(join(output, path), { mode: 0o700 }); await publish(join(directory, entry.name), path); }
-      else await copyFile(join(directory, entry.name), join(output, path), constants.COPYFILE_EXCL);
+  // Every payload has been verified before the destination becomes visible. Refuse existing paths and symlinks.
+  const canonicalOutput = await prospectiveRealPath(output);
+  await assertMissingRestoreDestination(output);
+  if (canonicalOutput !== output) await assertMissingRestoreDestination(canonicalOutput);
+  const parentDirectory = dirname(canonicalOutput);
+  const parentAnchor = await openAnchoredDirectory(parentDirectory, parentDirectory);
+  let createdRoot = false;
+  try {
+    await mkdir(join(parentAnchor.base, basename(canonicalOutput)), { mode: 0o700 });
+    createdRoot = true;
+    await parentAnchor.verify();
+  } finally {
+    await parentAnchor.close();
+  }
+  const copyNoFollow = async (source: string, destination: string): Promise<void> => {
+    const mode = (await stat(source)).mode & 0o777;
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+    const sourceHandle = await open(source, constants.O_RDONLY);
+    try {
+      const targetHandle = await open(destination, flags, mode);
+      try {
+        const buffer = Buffer.allocUnsafe(64 * 1024);
+        while (true) {
+          const { bytesRead } = await sourceHandle.read(buffer, 0, buffer.length, null);
+          if (bytesRead === 0) break;
+          let offset = 0;
+          while (offset < bytesRead) {
+            const { bytesWritten } = await targetHandle.write(buffer, offset, bytesRead - offset);
+            offset += bytesWritten;
+          }
+        }
+        await targetHandle.chmod(mode);
+      } finally {
+        await targetHandle.close();
+      }
+    } finally {
+      await sourceHandle.close();
     }
   };
-  try { await publish(stagedHome, ""); }
-  catch (cause) { await rm(output, { recursive: true, force: true }); throw cause; }
-  return { output, files: restoredFiles, ...recovery };
+  const publish = async (directory: string, targetDirectory: string): Promise<void> => {
+    const anchor = await openAnchoredDirectory(canonicalOutput, targetDirectory);
+    try {
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        const source = join(directory, entry.name);
+        const destination = join(anchor.base, entry.name);
+        if (entry.isDirectory()) {
+          await mkdir(destination, { mode: 0o700 });
+          await publish(source, join(targetDirectory, entry.name));
+        } else {
+          await copyNoFollow(source, destination);
+        }
+      }
+      await anchor.verify();
+    } finally {
+      await anchor.close();
+    }
+  };
+  try { await publish(stagedHome, canonicalOutput); }
+  catch (cause) {
+    if (createdRoot) {
+      const status = await lstat(canonicalOutput).catch(() => undefined);
+      if (status?.isDirectory() && !status.isSymbolicLink()) {
+        await rm(canonicalOutput, { recursive: true, force: true });
+      }
+    }
+    throw cause;
+  }
+  return { output: canonicalOutput, files: restoredFiles, ...recovery };
 };
 
 const importArchive = (verified: VerifiedBackup, scratch: string) => backupWork("Prepare Canonical Folder import", async signal => {
@@ -445,9 +518,27 @@ export const backupCommand = Effect.fn("Backup.command")(function*(context: Back
       return { snapshot: verified.snapshot.id, signer: verified.signer,
         outcome: yield* importLocal(context.statePath, archive, request.target.dryRun ? "plan" : "apply", request.target.replace, undefined, opened.policy.maximumFiles) };
     }
-    const output = resolve(request.target.path);
+    const targetPath = request.target.path;
     const home = (yield* machine.userDirectories()).home.absolute;
-    if (output === home || below(folder, output)) return yield* new BackupError({ code: "BACKUP_INVALID", message: "Offline recovery needs a new HOME directory outside the active Canonical Folder" });
+    const output = yield* backupWork("Validate recovery destination", async () => {
+      await assertMissingRestoreDestination(targetPath);
+      const resolvedOutput = await prospectiveRealPath(targetPath);
+      await assertMissingRestoreDestination(resolvedOutput);
+      const resolvedHome = await prospectiveRealPath(home);
+      const resolvedFolder = await prospectiveRealPath(folder);
+      if (
+        resolvedOutput === resolvedHome
+        || below(resolvedFolder, resolvedOutput)
+        || below(resolvedOutput, resolvedFolder)
+        || below(resolvedOutput, resolvedHome)
+      ) {
+        throw new BackupIoError(
+          "BACKUP_INVALID",
+          "Offline recovery needs a new HOME directory outside the active Canonical Folder",
+        );
+      }
+      return resolvedOutput;
+    });
     const recoverCredentials = request.target.recoverCredentials;
     const restored = yield* withRecoveryCredentials({ recovery: verified.recovery, recoverCredentials, keep: true }, references =>
       backupWork("Restore into new private HOME", () => restoreHome(verified, output, opened.scratch, references)));
