@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { constants as filesystemConstants } from "node:fs";
+import { chmod, lstat, mkdir, open, realpath, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve, win32 } from "node:path";
 
 import { Effect, Redacted, Schema } from "effect";
@@ -69,7 +70,7 @@ const resolveOwnedPath = (
   reference: CredentialReferenceType,
   roots: ReadonlyArray<string>,
   platform: MachinePlatform,
-): Effect.Effect<string, CredentialStorageError> => {
+): Effect.Effect<{ readonly path: string; readonly root: string }, CredentialStorageError> => {
   const value = String(reference);
   if (!value.startsWith(localFilePrefix)) {
     return Effect.fail(new CredentialStorageError({
@@ -81,19 +82,19 @@ const resolveOwnedPath = (
   const api = pathApiFor(platform);
   const resolved = api.resolve(value.slice(localFilePrefix.length));
   const parent = api.dirname(resolved);
-  const owned = roots.some((root) =>
+  const matchedRoot = roots.find((root) =>
     platform === "windows"
       ? parent.toLowerCase() === root.toLowerCase()
       : parent === root
   );
-  if (!owned) {
+  if (matchedRoot === undefined) {
     return Effect.fail(new CredentialStorageError({
       operation: "resolve credential reference",
       reference: value,
       message: `credential reference is outside the private credential directory (${roots[0]}). If XDG_DATA_HOME or LOCALAPPDATA changed since the secret was stored, unset it or re-sync secrets.`,
     }));
   }
-  return Effect.succeed(resolved);
+  return Effect.succeed({ path: resolved, root: matchedRoot });
 };
 
 /**
@@ -125,6 +126,10 @@ export const createPrivateCredentialStore = (
     yield* Effect.tryPromise({
       try: async () => {
         await mkdir(root, { recursive: true, mode: 0o700 });
+        const rootStats = await lstat(root);
+        if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+          throw new Error(`private credential directory must be a real directory: ${root}`);
+        }
         if (options.platform !== "windows") {
           await chmod(root, 0o700);
         }
@@ -240,7 +245,6 @@ export const createPrivateCredentialStore = (
           try: async () => {
             await rename(temporary, target);
             if (options.platform !== "windows") {
-              await chmod(target, 0o600);
               let directoryHandle: Awaited<ReturnType<typeof open>> | undefined;
               try {
                 directoryHandle = await open(root, "r");
@@ -268,9 +272,54 @@ export const createPrivateCredentialStore = (
 
     load: Effect.fn("MachineState.loadCredential")(function*(input: LoadCredentialInput) {
       yield* requireAvailable("load credential");
-      const path = yield* resolveOwnedPath(input.reference, ownedRoots, options.platform);
+      const { path, root: matchedRoot } = yield* resolveOwnedPath(input.reference, ownedRoots, options.platform);
       const bytes = yield* Effect.tryPromise({
-        try: () => readFile(path),
+        try: async () => {
+          const rootStats = await lstat(matchedRoot);
+          if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+            throw new Error(`private credential directory must be a real directory: ${matchedRoot}`);
+          }
+          const entryStats = await lstat(path);
+          if (entryStats.isSymbolicLink()) {
+            throw new Error("credential entry must not be a symbolic link");
+          }
+          if (!entryStats.isFile()) {
+            throw new Error("credential entry must be a regular file");
+          }
+          const openFlags = filesystemConstants.O_RDONLY
+            | (options.platform !== "windows" ? (filesystemConstants.O_NOFOLLOW ?? 0) : 0);
+          const handle = await open(path, openFlags);
+          try {
+            const handleStats = await handle.stat();
+            if (!handleStats.isFile()) {
+              throw new Error("credential entry must be a regular file");
+            }
+            if (handleStats.size > maximumCredentialBytes) {
+              throw new Error("credential exceeds the private credential size limit");
+            }
+            const [realRoot, realPath] = await Promise.all([realpath(matchedRoot), realpath(path)]);
+            const realParent = api.dirname(realPath);
+            const withinRoot = options.platform === "windows"
+              ? realParent.toLowerCase() === realRoot.toLowerCase()
+              : realParent === realRoot;
+            if (!withinRoot) {
+              throw new Error(`credential file resolves outside the private credential directory (${matchedRoot})`);
+            }
+            if (options.platform !== "windows") {
+              const afterStats = await lstat(path);
+              if (
+                afterStats.isSymbolicLink()
+                || afterStats.dev !== handleStats.dev
+                || afterStats.ino !== handleStats.ino
+              ) {
+                throw new Error("credential entry changed during read");
+              }
+            }
+            return await handle.readFile();
+          } finally {
+            await handle.close().catch(() => undefined);
+          }
+        },
         catch: (cause) =>
           new CredentialStorageError({
             operation: "load credential",
@@ -290,9 +339,18 @@ export const createPrivateCredentialStore = (
 
     remove: Effect.fn("MachineState.removeCredential")(function*(reference: CredentialReferenceType) {
       yield* requireAvailable("remove credential");
-      const path = yield* resolveOwnedPath(reference, ownedRoots, options.platform);
+      const { path, root: matchedRoot } = yield* resolveOwnedPath(reference, ownedRoots, options.platform);
       yield* Effect.tryPromise({
         try: async () => {
+          try {
+            const rootStats = await lstat(matchedRoot);
+            if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+              throw new Error(`private credential directory must be a real directory: ${matchedRoot}`);
+            }
+          } catch (cause) {
+            if (errorCode(cause) === "ENOENT") return;
+            throw cause;
+          }
           try {
             await rm(path, { force: false });
           } catch (cause) {

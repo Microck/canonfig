@@ -533,7 +533,7 @@ const schedulerExpression = (
 const systemdQuote = (
   value: string,
   field: string,
-  role: "executable" | "argument",
+  role: "executable" | "argument" | "environment",
 ): Effect.Effect<string, InvalidSchedulerJobError> => {
   if (/[\n\r\0]/u.test(value)) {
     return Effect.fail(new InvalidSchedulerJobError({
@@ -541,20 +541,26 @@ const systemdQuote = (
       message: "systemd command values must be single-line and contain no NUL bytes",
     }));
   }
-  // systemd applies three passes to ExecStart=, so three escapes are needed:
-  // "%" specifiers (%h, %i, ...) expand on the raw line before word splitting,
-  // then the shell-like unquoting removes "\\" and "\"" escapes, and at start
-  // time "$VAR" / "${VAR}" expand inside argument words, quoted or not. A
-  // literal "%" survives only as "%%" and a literal "$" only as "$$"
-  // (systemd.unit(5) "Specifiers", systemd.service(5) "Command lines"). The
-  // first word is exempt from the last pass: systemd never expands variables
-  // in the program path, so "$$" there names a file that does not exist.
-  // Home-directory runtime paths from nvm or an npm prefix land here, so both
-  // characters are real.
-  const quoted = value
+  // systemd applies three passes to ExecStart= (and the first two to
+  // Environment=): "%" specifiers (%h, %i, ...) expand on the raw line before
+  // word splitting, then C-style unquoting removes "\\", "\"", and "\xHH"
+  // escapes, and at start time "$VAR" / "${VAR}" expand inside ExecStart=
+  // argument words, quoted or not. A literal "%" survives only as "%%" and a
+  // literal "$" only as "$$" (systemd.unit(5) "Specifiers", systemd.service(5)
+  // "Command lines", systemd.exec(5) "Environment="). The program path and
+  // Environment= assignments are exempt from "$VAR" expansion, so "$$" there
+  // would remain literal.
+  let quoted = "";
+  const escaped = value
     .replaceAll("\\", "\\\\")
     .replaceAll("\"", "\\\"")
     .replaceAll("%", "%%");
+  for (let index = 0; index < escaped.length; index += 1) {
+    const code = escaped.charCodeAt(index);
+    quoted += code < 0x20 || code === 0x7f
+      ? `\\x${code.toString(16).padStart(2, "0")}`
+      : escaped[index]!;
+  }
   return Effect.succeed(
     `"${role === "argument" ? quoted.replaceAll("$", () => "$$") : quoted}"`,
   );
@@ -588,6 +594,7 @@ const renderSystemdJob = (
     const executableDirectory = dirname(executable);
     const servicePath = [...new Set([executableDirectory, "/usr/local/bin", "/usr/bin", "/bin"])]
       .join(":");
+    const pathEnvironment = yield* systemdQuote(`PATH=${servicePath}`, "executable", "environment");
     const serviceName = `${job.name}.service`;
     return {
       platform: "linux",
@@ -605,7 +612,7 @@ const renderSystemdJob = (
         // installing runtime's bin directory plus standard system locations,
         // so npm-managed tools installed beside that runtime remain verifiable
         // without inheriting shell startup state.
-        `Environment="PATH=${servicePath}"`,
+        `Environment=${pathEnvironment}`,
         `ExecStart=${command}`,
         "",
       ].join("\n"),

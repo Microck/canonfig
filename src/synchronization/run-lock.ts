@@ -1,6 +1,7 @@
 import { cacheSuccessfulProcessIdentity, processIdentity } from "./process-identity.ts";
 import { randomUUID } from "node:crypto";
-import { link, open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { constants as filesystemConstants, type Stats } from "node:fs";
+import { link, lstat, open, rename, unlink } from "node:fs/promises";
 
 import { Effect, Option, Schema, type Scope } from "effect";
 
@@ -33,6 +34,8 @@ type LockRecord = typeof LockRecord.Type;
  * owner; an older one was left by a process killed while creating it.
  */
 const unreadableLockGraceMilliseconds = 5_000;
+const maxAcquireAttempts = 64;
+const noFollowReadFlags = filesystemConstants.O_RDONLY | (filesystemConstants.O_NOFOLLOW ?? 0);
 
 const ErrorWithCode = Schema.Struct({ code: Schema.String });
 
@@ -61,18 +64,47 @@ type Holder =
   | { readonly state: "live"; readonly record?: LockRecord | undefined }
   | { readonly state: "stale"; readonly text: string };
 
-const inspectHolder = async (path: string): Promise<Holder> => {
-  let text: string;
-  let modified: number;
+const readRegularLockFile = async (path: string): Promise<{ readonly text: string; readonly modified: number } | undefined> => {
+  let metadata: Stats;
   try {
-    [text, modified] = await Promise.all([
-      readFile(path, "utf8"),
-      stat(path).then((metadata) => metadata.mtimeMs),
-    ]);
+    metadata = await lstat(path);
   } catch (cause) {
-    if (errorCode(cause) === "ENOENT") return { state: "missing" };
+    if (errorCode(cause) === "ENOENT") return undefined;
     throw cause;
   }
+  if (metadata.isSymbolicLink()) {
+    throw new Error(`run lock path is a symbolic link; remove ${path} before retrying`);
+  }
+  if (!metadata.isFile()) {
+    throw new Error(`run lock path is not a regular file; remove ${path} before retrying`);
+  }
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(path, noFollowReadFlags);
+  } catch (cause) {
+    const code = errorCode(cause);
+    if (code === "ENOENT") return undefined;
+    if (code === "ELOOP") {
+      throw new Error(`run lock path is a symbolic link; remove ${path} before retrying`);
+    }
+    throw cause;
+  }
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw new Error(`run lock path is not a regular file; remove ${path} before retrying`);
+    }
+    const text = await handle.readFile("utf8");
+    return { text, modified: stats.mtimeMs };
+  } finally {
+    await handle.close();
+  }
+};
+
+const inspectHolder = async (path: string): Promise<Holder> => {
+  const existing = await readRegularLockFile(path);
+  if (existing === undefined) return { state: "missing" };
+  const { text, modified } = existing;
   const record = parseRecord(text);
   if (record === undefined) {
     return Date.now() - modified < unreadableLockGraceMilliseconds
@@ -101,7 +133,8 @@ const removeStaleLock = async (path: string, staleText: string): Promise<void> =
     throw cause;
   }
   try {
-    if (await readFile(retired, "utf8") === staleText) return;
+    const retiredFile = await readRegularLockFile(retired);
+    if (retiredFile?.text === staleText) return;
     await link(retired, path).catch((cause: unknown) => {
       if (errorCode(cause) !== "EEXIST") throw cause;
     });
@@ -114,7 +147,7 @@ const ownProcessIdentity = cacheSuccessfulProcessIdentity(() => processIdentity(
 const acquire = async (path: string, operation: string, requireIdentity = false): Promise<LockRecord | RunLockHeldError> => {
   const identity = await ownProcessIdentity();
   if (requireIdentity && identity === undefined) throw new Error("The operating system could not verify this process start identity; the Source lease was not acquired");
-  for (;;) {
+  for (let attempt = 0; attempt < maxAcquireAttempts; attempt += 1) {
     const record: LockRecord = {
       pid: process.pid,
       operation,
@@ -145,11 +178,12 @@ const acquire = async (path: string, operation: string, requireIdentity = false)
     }
     if (holder.state === "stale") await removeStaleLock(path, holder.text);
   }
+  throw new Error(`could not acquire run lock after ${maxAcquireAttempts} attempts due to concurrent lock churn at ${path}`);
 };
 
 const release = async (path: string, token: string): Promise<void> => {
-  const current = await readFile(path, "utf8").catch(() => undefined);
-  if (current !== undefined && parseRecord(current)?.token === token) {
+  const current = await readRegularLockFile(path).catch(() => undefined);
+  if (current !== undefined && parseRecord(current.text)?.token === token) {
     await unlink(path).catch(() => undefined);
   }
 };

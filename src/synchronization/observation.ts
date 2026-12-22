@@ -9,7 +9,22 @@ import { MachineState } from "../machine/machine-state.service.ts";
 import type { MachineFilesystemError } from "../machine/machine-state.errors.ts";
 import type { MachineDirectoryEntry } from "../machine/machine-state.types.ts";
 import { sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
-import { configFailureDetail, managedNativeConfig, nativeConfigKeysDigest, parseNativeConfigDocument, renderConfigDocument } from "./config-codec.ts";
+import {
+  configFailureDetail,
+  getNativeConfigPath,
+  managedNativeConfig,
+  nativeConfigKeysDigest,
+  parseNativeConfigDocument,
+  renderConfigDocument,
+  serializeNativeConfigDocument,
+  setNativeConfigPath,
+} from "./config-codec.ts";
+import {
+  isNativeObject,
+  nativeValuesEqual,
+  type NativeConfigObject,
+  type NativeConfigValue,
+} from "./config-value.ts";
 import { defaultSynchronizationExecutionLimits } from "./executor.ts";
 import { toolInstallMethods } from "./tool-installer.ts";
 import { installedToolVersion } from "./installed-tool-version.ts";
@@ -32,6 +47,36 @@ import { recipeSourceDetails } from "../domain/recipe-versions.ts";
 const installedVersionTimeoutMilliseconds = 60_000;
 
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+const sortNativeValue = (value: NativeConfigValue): NativeConfigValue =>
+  Array.isArray(value)
+    ? value.map(sortNativeValue)
+    : isNativeObject(value)
+    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortNativeValue(value[key]!)]))
+    : value;
+
+const fullNativeConfigDigest = (
+  format: Extract<DesiredResource, { readonly kind: "config" }>["format"],
+  document: NativeConfigObject,
+): string => {
+  const sorted = Object.fromEntries(
+    Object.keys(document).sort().map((key) => [key, sortNativeValue(document[key]!)]),
+  );
+  return sha256BytesHex(encoder.encode(serializeNativeConfigDocument(format, sorted)));
+};
+
+const hasUnmanagedConfigKeys = (
+  document: NativeConfigObject,
+  keys: ReadonlyArray<string>,
+): boolean => {
+  const projected: NativeConfigObject = {};
+  for (const key of keys) {
+    const value = getNativeConfigPath(document, key);
+    if (value !== undefined) setNativeConfigPath(projected, key, value);
+  }
+  return !nativeValuesEqual(document, projected);
+};
 
 const isNotFoundFilesystemError = (
   error: MachineFilesystemError,
@@ -126,7 +171,7 @@ const observeFile = (
 
 const observeConfig = (
   decoded: {
-    readonly resource: Pick<ProfileRevision["resources"][number], "target"> & { readonly id?: ResourceId };
+    readonly resource: Pick<ProfileRevision["resources"][number], "target" | "policy"> & { readonly id?: ResourceId };
   },
   desired: Extract<DesiredResource, { readonly kind: "config" }>,
   applied: AppliedResourceRecord | undefined,
@@ -158,13 +203,19 @@ const observeConfig = (
         const current = managedNativeConfig(decoded.resource.id, parseNativeConfigDocument(desired.format, decoder.decode(bytes)), applied);
         // The owned values go through the exact rendering the desired digest
         // used, key ordering included, so an unchanged file observes equal.
+        // Under `replace`, Canonfig owns the entire config document, so extra
+        // unmanaged keys on disk must invalidate the observed digest instead
+        // of being hidden behind key projection.
         const appliedKeysDigest = applied?.ownership !== "ConfigKeys" || applied.configFormat !== desired.format
           ? undefined
           : nativeConfigKeysDigest(desired.format, current, applied.ownedKeys);
+        const digest = decoded.resource.policy === "replace" && hasUnmanagedConfigKeys(current, desired.keys)
+          ? fullNativeConfigDigest(desired.format, current)
+          : nativeConfigKeysDigest(desired.format, current, desired.keys)
+            ?? sha256BytesHex(renderConfigDocument({ format: desired.format, keys: [] }));
         return {
           state: "present",
-          digest: nativeConfigKeysDigest(desired.format, current, desired.keys)
-            ?? sha256BytesHex(renderConfigDocument({ format: desired.format, keys: [] })),
+          digest,
           executable: false,
           objectKind: "regular",
           appliedKeysDigest,

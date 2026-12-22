@@ -36,6 +36,7 @@ import {
 } from "../src/domain/synchronization.ts";
 import {
   EarlierStateFormatError,
+  EnrollmentStateConflictError,
   MachineRoleConflictError,
   RevisionImmutableError,
 } from "../src/state/state-repository.errors.ts";
@@ -828,5 +829,294 @@ describe("StateRepository SQLite adapter", () => {
       verifiedActions: 1,
       passedVerifications: 1,
     });
+  });
+
+  it("breaks same-timestamp ties in latestDeploymentReceipt using rowid DESC like latestCompletedRun", async () => {
+    const path = databasePath();
+    const sameTimestamp = "2026-08-15T12:00:00.000Z";
+    const result = await runWithRepository(
+      path,
+      Effect.gen(function*() {
+        const repository = yield* StateRepository;
+        yield* repository.registerFollower({ follower: follower() });
+        const rev1 = revision("revision-1", 1);
+        const rev2 = revision("revision-2", 2);
+        yield* repository.publishRevision({ revision: rev1 });
+        yield* repository.publishRevision({ revision: rev2 });
+        yield* repository.recordCompletedRun({
+          id: asRunId("run-z-first"),
+          follower: follower().id,
+          revision: rev1.id,
+          startedAt: sameTimestamp,
+          completedAt: sameTimestamp,
+          outcome: decode(SynchronizationOutcomeSchema)({
+            outcome: "Converged",
+            run: "run-z-first",
+            verified: [],
+          }),
+          evidence: {
+            run: asRunId("run-z-first"),
+            revision: rev1.id,
+            outcome: "Converged",
+            completedAt: sameTimestamp,
+            totalActions: 0,
+            mutatingActions: 0,
+            verifiedActions: 0,
+            passedVerifications: 0,
+            passedVerificationMethods: [],
+          },
+          appliedResources: [],
+          recordDeploymentReceipt: true,
+        });
+        yield* repository.recordCompletedRun({
+          id: asRunId("run-a-second"),
+          follower: follower().id,
+          revision: rev2.id,
+          startedAt: sameTimestamp,
+          completedAt: sameTimestamp,
+          outcome: decode(SynchronizationOutcomeSchema)({
+            outcome: "Converged",
+            run: "run-a-second",
+            verified: [],
+          }),
+          evidence: {
+            run: asRunId("run-a-second"),
+            revision: rev2.id,
+            outcome: "Converged",
+            completedAt: sameTimestamp,
+            totalActions: 0,
+            mutatingActions: 0,
+            verifiedActions: 0,
+            passedVerifications: 0,
+            passedVerificationMethods: [],
+          },
+          appliedResources: [],
+          recordDeploymentReceipt: true,
+        });
+        return {
+          latestRun: yield* repository.latestCompletedRun(follower().id),
+          latestReceipt: yield* repository.latestDeploymentReceipt(follower().id),
+        };
+      }),
+    );
+    expect(result.latestRun?.run).toBe("run-a-second");
+    expect(result.latestReceipt?.run).toBe("run-a-second");
+    expect(result.latestReceipt?.revision).toBe("revision-2");
+  });
+
+  it("cleans up pending enrollments when an invitation is removed or expires without locking out the follower identity", async () => {
+    const path = databasePath();
+    const fingerprint = decode(CertificateFingerprint)("a".repeat(64));
+    const alice = follower("follower-alice");
+    const credRef1 = decode(CredentialReference)("local-file:/tmp/cred-1");
+    const credRef2 = decode(CredentialReference)("local-file:/tmp/cred-2");
+    const credRef3 = decode(CredentialReference)("local-file:/tmp/cred-3");
+    const code1 = decode(ContentDigest)("1".repeat(64));
+    const nonce1 = decode(ContentDigest)("2".repeat(64));
+    const credDigest1 = decode(ContentDigest)("3".repeat(64));
+    const code2 = decode(ContentDigest)("4".repeat(64));
+    const nonce2 = decode(ContentDigest)("5".repeat(64));
+    const credDigest2 = decode(ContentDigest)("6".repeat(64));
+    const code3 = decode(ContentDigest)("7".repeat(64));
+    const nonce3 = decode(ContentDigest)("8".repeat(64));
+    const credDigest3 = decode(ContentDigest)("9".repeat(64));
+
+    const result = await runWithRepository(
+      path,
+      Effect.gen(function*() {
+        const repository = yield* StateRepository;
+        yield* repository.createEnrollmentInvitation({
+          codeDigest: code1,
+          nonceDigest: nonce1,
+          intendedSourceFingerprint: fingerprint,
+          tlsFingerprint: fingerprint,
+          endpoint: "https://source.test:4443",
+          groups: alice.groups,
+          expiresAt: "2026-08-15T13:00:00Z",
+        });
+        yield* repository.consumeEnrollmentInvitation({
+          codeDigest: code1,
+          nonceDigest: nonce1,
+          intendedSourceFingerprint: fingerprint,
+          tlsFingerprint: fingerprint,
+          follower: alice,
+          credentialDigest: credDigest1,
+          credentialReference: credRef1,
+          consumedAt: "2026-08-15T12:00:00Z",
+        });
+        yield* repository.removeEnrollmentInvitation(code1);
+        const pendingAfterRemove = yield* repository.listPendingEnrollments();
+        const retiringAfterRemove = yield* repository.listEnrollmentCredentialRetirements();
+        const finalizeAfterRemove = yield* Effect.flip(repository.finalizeEnrollment({
+          follower: alice.id,
+          credentialDigest: credDigest1,
+          credentialReference: credRef1,
+        }));
+
+        yield* repository.createEnrollmentInvitation({
+          codeDigest: code2,
+          nonceDigest: nonce2,
+          intendedSourceFingerprint: fingerprint,
+          tlsFingerprint: fingerprint,
+          endpoint: "https://source.test:4443",
+          groups: alice.groups,
+          expiresAt: "2026-08-15T13:00:00Z",
+        });
+        yield* repository.consumeEnrollmentInvitation({
+          codeDigest: code2,
+          nonceDigest: nonce2,
+          intendedSourceFingerprint: fingerprint,
+          tlsFingerprint: fingerprint,
+          follower: alice,
+          credentialDigest: credDigest2,
+          credentialReference: credRef2,
+          consumedAt: "2026-08-15T12:30:00Z",
+        });
+
+        yield* repository.createEnrollmentInvitation({
+          codeDigest: code3,
+          nonceDigest: nonce3,
+          intendedSourceFingerprint: fingerprint,
+          tlsFingerprint: fingerprint,
+          endpoint: "https://source.test:4443",
+          groups: alice.groups,
+          expiresAt: "2026-08-15T15:00:00Z",
+        });
+        yield* repository.consumeEnrollmentInvitation({
+          codeDigest: code3,
+          nonceDigest: nonce3,
+          intendedSourceFingerprint: fingerprint,
+          tlsFingerprint: fingerprint,
+          follower: alice,
+          credentialDigest: credDigest3,
+          credentialReference: credRef3,
+          consumedAt: "2026-08-15T14:00:00Z",
+        });
+        const pendingAfterReenroll = yield* repository.listPendingEnrollments();
+        const retiringAfterExpiry = yield* repository.listEnrollmentCredentialRetirements();
+        return {
+          pendingAfterRemove,
+          retiringAfterRemove,
+          finalizeAfterRemove,
+          pendingAfterReenroll,
+          retiringAfterExpiry,
+        };
+      }),
+    );
+
+    expect(result.pendingAfterRemove).toEqual([]);
+    expect(result.retiringAfterRemove).toEqual([{ _tag: "Retiring", credentialReference: credRef1 }]);
+    expect(result.finalizeAfterRemove).toBeInstanceOf(EnrollmentStateConflictError);
+    expect(result.pendingAfterReenroll).toEqual([{
+      follower: alice.id,
+      codeDigest: code3,
+      credentialDigest: credDigest3,
+      credentialReference: credRef3,
+    }]);
+    expect(result.retiringAfterExpiry).toEqual([
+      { _tag: "Retiring", credentialReference: credRef1 },
+      { _tag: "Retiring", credentialReference: credRef2 },
+    ]);
+  });
+
+  it("keeps Pending takeovers Reserved during resource and run promotion and never downgrades Owned takeovers to Reserved", async () => {
+    const path = databasePath();
+    const surfaceResource = asResourceId("harness:claude:skills");
+    const run = asRunId("run-takeover-lifecycle");
+    const appliedRecord = {
+      resource: surfaceResource,
+      revision: revision().id,
+      digest: digestA,
+      appliedAt: "2026-08-15T12:00:00Z",
+      ownership: "WholeFile" as const,
+      kind: "file" as const,
+      policy: "replace" as const,
+      target: "~/.claude/skills/guide.md",
+      executable: false,
+      mode: 0o600,
+    };
+
+    const result = await runWithRepository(
+      path,
+      Effect.gen(function*() {
+        const repository = yield* StateRepository;
+        yield* repository.registerFollower({ follower: follower() });
+        yield* repository.publishRevision({ revision: revision() });
+
+        yield* repository.recordHarnessTakeovers([{
+          _tag: "Reserved",
+          harness: "claude",
+          surface: "skills",
+          root: "/home/user/.claude/skills",
+          run,
+          takenOverAt: "2026-08-15T12:00:00Z",
+          backup: { _tag: "Pending" },
+        }]);
+
+        yield* repository.recordAppliedResourceChange(follower().id, run, {
+          kind: "applied",
+          record: appliedRecord,
+        });
+        const afterIncremental = yield* repository.loadHarnessTakeovers();
+
+        yield* repository.recordCompletedRun({
+          id: run,
+          follower: follower().id,
+          revision: revision().id,
+          startedAt: "2026-08-15T12:00:00Z",
+          completedAt: "2026-08-15T12:01:00Z",
+          outcome: decode(SynchronizationOutcomeSchema)({
+            outcome: "Converged",
+            run: "run-takeover-lifecycle",
+            verified: [surfaceResource],
+          }),
+          evidence: {
+            run,
+            revision: revision().id,
+            outcome: "Converged",
+            completedAt: "2026-08-15T12:01:00Z",
+            totalActions: 1,
+            mutatingActions: 1,
+            verifiedActions: 1,
+            passedVerifications: 1,
+            passedVerificationMethods: ["sha256"],
+          },
+          appliedResources: [appliedRecord],
+        });
+        const afterPendingRun = yield* repository.loadHarnessTakeovers();
+
+        yield* repository.recordHarnessTakeovers([{
+          _tag: "Reserved",
+          harness: "claude",
+          surface: "skills",
+          root: "/home/user/.claude/skills",
+          run,
+          takenOverAt: "2026-08-15T12:00:00Z",
+          backup: { _tag: "Snapshot", id: "snap-1" },
+        }]);
+        yield* repository.recordAppliedResourceChange(follower().id, run, {
+          kind: "applied",
+          record: appliedRecord,
+        });
+        const afterPromotion = yield* repository.loadHarnessTakeovers();
+
+        yield* repository.recordHarnessTakeovers([{
+          _tag: "Reserved",
+          harness: "claude",
+          surface: "skills",
+          root: "/home/user/.claude/skills",
+          run,
+          takenOverAt: "2026-08-15T12:00:00Z",
+          backup: { _tag: "Snapshot", id: "snap-1" },
+        }]);
+        const afterReReserve = yield* repository.loadHarnessTakeovers();
+        return { afterIncremental, afterPendingRun, afterPromotion, afterReReserve };
+      }),
+    );
+
+    expect(result.afterIncremental).toMatchObject([{ _tag: "Reserved", backup: { _tag: "Pending" } }]);
+    expect(result.afterPendingRun).toMatchObject([{ _tag: "Reserved", backup: { _tag: "Pending" } }]);
+    expect(result.afterPromotion).toMatchObject([{ _tag: "Owned", backup: { _tag: "Snapshot", id: "snap-1" } }]);
+    expect(result.afterReReserve).toMatchObject([{ _tag: "Owned", backup: { _tag: "Snapshot", id: "snap-1" } }]);
   });
 });

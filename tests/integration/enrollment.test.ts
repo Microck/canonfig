@@ -567,6 +567,35 @@ describe("loopback HTTPS enrollment", () => {
     expect(authenticated.follower.id).toBe(prepared.follower.id);
   });
 
+  it("cleans up pending enrollment on invitation removal so the follower name can enroll with a fresh invitation", async () => {
+    const setup = fixture();
+    const server = await start(setup);
+    const firstGrant = await invitation(setup, server);
+    const prepared = await runFollower(setup, enrollFollower({
+      invitation: firstGrant, followerName: "Reinvitable Host", finalize: false,
+    }));
+    await runSource(setup, Effect.flatMap(makeEnrollment(), (enrollment) =>
+      enrollment.removeInvitation(firstGrant.code)));
+
+    const finalizeError = await failure(finalizeFollowerEnrollment({
+      endpoint: server.endpoint,
+      tlsFingerprint: prepared.tlsFingerprint,
+      credentialReference: prepared.credentialReference,
+    }).pipe(Effect.provide(setup.followerMachine)));
+    expect(finalizeError).toBeInstanceOf(InvalidFollowerCredentialError);
+
+    const freshGrant = await invitation(setup, server);
+    const enrolled = await runFollower(setup, enrollFollower({
+      invitation: freshGrant, followerName: "Reinvitable Host",
+    }));
+    const authenticated = await runFollower(setup, authenticateFollower({
+      endpoint: server.endpoint,
+      tlsFingerprint: enrolled.tlsFingerprint,
+      credentialReference: enrolled.credentialReference,
+    }));
+    expect(authenticated.follower.id).toBe(enrolled.follower.id);
+  });
+
   it.each(["cancel", "reprepare", "revoke", "restart"] as const)(
     "retries %s credential retirement after a real deletion failure",
     async (operation) => {

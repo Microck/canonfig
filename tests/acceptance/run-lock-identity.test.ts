@@ -1,5 +1,11 @@
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Effect } from "effect";
 import { expect, it } from "vitest";
+import { MachineFilesystemError } from "../../src/machine/machine-state.errors.ts";
 import { cacheSuccessfulProcessIdentity, darwinProcessIdentity, processIdentity } from "../../src/synchronization/process-identity.ts";
+import { runLockHolder, runLockPath, withRunLock } from "../../src/synchronization/run-lock.ts";
 
 it("retries a transient process identity failure and caches only a success", async () => {
   let attempts = 0;
@@ -34,4 +40,40 @@ it.skipIf(process.platform !== "darwin")("reads a live macOS process with a UUID
   const first = await processIdentity(process.pid);
   expect(first).toMatch(/^darwin:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:/u);
   expect(await processIdentity(process.pid)).toBe(first);
+});
+
+it.skipIf(process.platform === "win32")("rejects symlinks and non-regular files at the run lock path instead of busy-looping", async () => {
+  const root = await mkdtemp(join(tmpdir(), "canonfig-run-lock-symlink-"));
+  const statePath = join(root, "state.sqlite");
+  const lockPath = runLockPath(statePath);
+  try {
+    await symlink(join(root, "does-not-exist"), lockPath);
+    const danglingFailure = await Effect.runPromise(
+      Effect.flip(withRunLock(statePath, "sync", Effect.succeed("ran"))),
+    );
+    expect(danglingFailure).toBeInstanceOf(MachineFilesystemError);
+    expect(danglingFailure.message).toContain("symbolic link");
+    expect(await Effect.runPromise(runLockHolder(statePath))).toBeUndefined();
+    await rm(lockPath);
+
+    const external = join(root, "outside.txt");
+    await writeFile(external, "keep intact");
+    await symlink(external, lockPath);
+    const liveFailure = await Effect.runPromise(
+      Effect.flip(withRunLock(statePath, "sync", Effect.succeed("ran"))),
+    );
+    expect(liveFailure).toBeInstanceOf(MachineFilesystemError);
+    expect(liveFailure.message).toContain("symbolic link");
+    expect(await readFile(external, "utf8")).toBe("keep intact");
+    await rm(lockPath);
+
+    await mkdir(lockPath);
+    const directoryFailure = await Effect.runPromise(
+      Effect.flip(withRunLock(statePath, "sync", Effect.succeed("ran"))),
+    );
+    expect(directoryFailure).toBeInstanceOf(MachineFilesystemError);
+    expect(directoryFailure.message).toContain("not a regular file");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

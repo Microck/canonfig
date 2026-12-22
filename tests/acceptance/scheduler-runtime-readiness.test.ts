@@ -3,8 +3,10 @@ import { chmod, copyFile, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { Effect } from "effect";
 import { installedSystemdCommand, installedLaunchdCommand, installedWindowsCommand,
   installedBindingProblem, linuxExecutableHeader, nativeExecutableHeader } from "../../src/machine/installed-scheduler-command.ts";
+import { renderNativeService } from "../../src/machine/native-service.ts";
 
 describe("installed scheduler command decoding", () => {
   it.skipIf(process.platform !== "win32").each(["cmd", "bat"])("keeps a present Windows %s binding unverified", async (extension) => {
@@ -40,9 +42,36 @@ describe("installed scheduler command decoding", () => {
       executable: "/tmp/node %$", arguments: ["/tmp/main %$.js", "sync"],
     });
     expect(installedSystemdCommand('Environment="PATH=/tmp/bin:/usr/bin"\nExecStart="/tmp/wrapper" "sync"')?.searchPath).toEqual(["/tmp/bin", "/usr/bin"]);
+    expect(installedSystemdCommand('Environment="PATH=/opt/my\\"dir\\\\a%%20:/usr/bin"\nExecStart="/tmp/wrapper" "sync"')?.searchPath).toEqual(['/opt/my"dir\\a%20', "/usr/bin"]);
+    expect(installedSystemdCommand('Environment="PATH=/opt/%h/bin:/usr/bin"\nExecStart="/tmp/wrapper" "sync"')?.searchPath).toBeUndefined();
     expect(installedSystemdCommand('ExecStart="/tmp/node" "$HOME/main.js"')).toBeUndefined();
     expect(installedSystemdCommand('ExecStart=/tmp/node main.js')).toBeUndefined();
     expect(installedSystemdCommand('ExecStart="/tmp/node"\nExecStart="/tmp/other"')).toBeUndefined();
+  });
+
+  it("round-trips renderNativeService systemd Environment=PATH values containing escaped quotes, backslashes, and percent signs", async () => {
+    const trickyPath = '/opt/my"dir\\sub%20:/usr/local/bin:/usr/bin';
+    const rendered = await Effect.runPromise(renderNativeService({
+      name: {
+        stem: "canonfig-watch",
+        launchdLabel: "dev.canonfig.watch",
+        description: "Canonfig watcher",
+      },
+      platform: "linux",
+      home: "/home/tester",
+      executable: '/opt/my"dir\\sub%20/node',
+      arguments: ["/opt/canonfig/main.js", "watch"],
+      environment: [
+        { name: "CANONFIG_OTHER", value: 'hello "world"' },
+        { name: "PATH", value: trickyPath },
+      ],
+      logPath: "/home/tester/.local/state/canonfig/watch.log",
+    }));
+    expect(installedSystemdCommand(rendered.definition)).toEqual({
+      executable: '/opt/my"dir\\sub%20/node',
+      arguments: ["/opt/canonfig/main.js", "watch"],
+      searchPath: ['/opt/my"dir\\sub%20', "/usr/local/bin", "/usr/bin"],
+    });
   });
   it("decodes launchd arguments and XML entities", () => {
     expect(installedLaunchdCommand('<key>ProgramArguments</key><array><string>/tmp/node &amp; tools</string><string>/tmp/&quot;main&quot;.js</string><string>sync</string></array>')).toEqual({

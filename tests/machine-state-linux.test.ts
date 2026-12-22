@@ -16,12 +16,14 @@ import { basename, dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
-import { Cause, Effect, Redacted } from "effect";
+import { Cause, Effect, Redacted, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { CredentialStorageError } from "../src/machine/machine-state.errors.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
+import { CredentialReference } from "../src/domain/brand.ts";
+import { installedSystemdCommand } from "../src/machine/installed-scheduler-command.ts";
 import { linuxSystemExecutable } from "../src/machine/system-executable.ts";
 import { machineStateContract } from "./contract/machine-state.contract.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
@@ -587,6 +589,47 @@ describe("systemd unit rendering", () => {
         'ExecStart="/home/user/.nvm/v24%%h$1/bin/node" "sync" "--path" '
           + '"a \\"100%%\\" $${HOME} $$HOME \\\\ value"',
       );
+      expect(rendered.service).toContain(
+        'Environment="PATH=/home/user/.nvm/v24%%h$1/bin:/usr/local/bin:/usr/bin:/bin"',
+      );
+      expect(installedSystemdCommand(rendered.service)).toEqual({
+        executable: "/home/user/.nvm/v24%h$1/bin/node",
+        arguments: ["sync", "--path", 'a "100%" ${HOME} $HOME \\ value'],
+        searchPath: ["/home/user/.nvm/v24%h$1/bin", "/usr/local/bin", "/usr/bin", "/bin"],
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("escapes quotes, backslashes, specifiers, and control characters in Environment=PATH and round-trips cleanly", async () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-systemd-env-escape-"));
+    try {
+      const trickyDirectory = '/opt/my"dir\\a%20\t" "LD_PRELOAD=/tmp/pwn.so';
+      const trickyExecutable = trickyDirectory + "/node";
+      const rendered = await Effect.runPromise(
+        Effect.gen(function*() {
+          const machine = yield* MachineState;
+          return yield* machine.renderSchedulerJob({
+            name: "canonfig-sync",
+            description: "Canonfig follower synchronization",
+            executable: { platform: "linux", absolute: trickyExecutable },
+            arguments: ["sync"],
+            calendar: { kind: "daily", localTime: "00:00" },
+          });
+        }).pipe(Effect.provide(linuxMachineStateLayer({ environment: environment(root) }))),
+      );
+
+      const envLines = rendered.service.split("\n").filter((line) => line.startsWith("Environment="));
+      expect(envLines).toHaveLength(1);
+      expect(envLines[0]).toBe(
+        'Environment="PATH=/opt/my\\"dir\\\\a%%20\\x09\\" \\"LD_PRELOAD=/tmp/pwn.so:/usr/local/bin:/usr/bin:/bin"',
+      );
+      expect(installedSystemdCommand(rendered.service)).toEqual({
+        executable: trickyExecutable,
+        arguments: ["sync"],
+        searchPath: [trickyDirectory, "/usr/local/bin", "/usr/bin", "/bin"],
+      });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -775,6 +818,77 @@ describe("Autonomous outside-folder private credential storage", () => {
       expect(failure._tag).toBe("CredentialStorageError");
       expect(failure.message).toContain("outside the private credential directory");
       expect(failure.message).toContain("XDG_DATA_HOME");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects symlinks inside the credential directory and symlinked credential roots on load", async () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-linux-cred-symlink-"));
+    try {
+      const store = join(root, "credentials");
+      mkdirSync(store, { mode: 0o700 });
+      const outside = join(root, "outside-secret.txt");
+      writeFileSync(outside, "TOP_SECRET_OUTSIDE_FILE", { mode: 0o600 });
+
+      const layer = linuxMachineStateLayer({
+        credentialDirectory: store,
+        environment: environment(root),
+      });
+
+      const realRef = await Effect.runPromise(
+        Effect.flatMap(MachineState, (machine) =>
+          machine.storeCredential({ name: "legit", value: Redacted.make("legit-value") }),
+        ).pipe(Effect.provide(layer)),
+      );
+
+      const externalLink = join(store, "external.credential");
+      symlinkSync(outside, externalLink);
+      const externalFailure = await Effect.runPromise(
+        Effect.flatMap(MachineState, (machine) =>
+          machine.loadCredential({ reference: Schema.decodeUnknownSync(CredentialReference)("local-file:" + externalLink) }),
+        ).pipe(Effect.provide(layer), Effect.flip),
+      );
+      expect(externalFailure._tag).toBe("CredentialStorageError");
+      expect(externalFailure.message).toContain("symbolic link");
+
+      const internalLink = join(store, "internal.credential");
+      symlinkSync(String(realRef).slice("local-file:".length), internalLink);
+      const internalFailure = await Effect.runPromise(
+        Effect.flatMap(MachineState, (machine) =>
+          machine.loadCredential({ reference: Schema.decodeUnknownSync(CredentialReference)("local-file:" + internalLink) }),
+        ).pipe(Effect.provide(layer), Effect.flip),
+      );
+      expect(internalFailure._tag).toBe("CredentialStorageError");
+      expect(internalFailure.message).toContain("symbolic link");
+
+      const danglingLink = join(store, "dangling.credential");
+      symlinkSync(join(root, "missing"), danglingLink);
+      const danglingFailure = await Effect.runPromise(
+        Effect.flatMap(MachineState, (machine) =>
+          machine.loadCredential({ reference: Schema.decodeUnknownSync(CredentialReference)("local-file:" + danglingLink) }),
+        ).pipe(Effect.provide(layer), Effect.flip),
+      );
+      expect(danglingFailure._tag).toBe("CredentialStorageError");
+      expect(danglingFailure.message).toContain("symbolic link");
+
+      const linkedStore = join(root, "linked-credentials");
+      symlinkSync(store, linkedStore);
+      const linkedLayer = linuxMachineStateLayer({
+        credentialDirectory: linkedStore,
+        environment: environment(root),
+      });
+      const linkedRef = Schema.decodeUnknownSync(CredentialReference)(
+        "local-file:" + join(linkedStore, basename(String(realRef).slice("local-file:".length))),
+      );
+      const rootFailure = await Effect.runPromise(
+        Effect.flatMap(MachineState, (machine) => machine.loadCredential({ reference: linkedRef })).pipe(
+          Effect.provide(linkedLayer),
+          Effect.flip,
+        ),
+      );
+      expect(rootFailure._tag).toBe("CredentialStorageError");
+      expect(rootFailure.message).toContain("real directory");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
