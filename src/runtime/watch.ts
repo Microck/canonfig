@@ -70,7 +70,7 @@ export const readWatchPass = (stateDirectory: string): Effect.Effect<WatchPass |
 
 // Watch parents as well as install trees: an installer can create a missing
 // skills directory or atomically replace a config file after startup.
-const watchInstallPaths = (changed: () => void, fail: (error: Error) => void) => {
+const watchInstallPaths = (changed: (path: string) => void, fail: (error: Error) => void) => {
   const handles = new Map<string, FSWatcher>();
   const close = () => {
     for (const handle of handles.values()) handle.close();
@@ -82,14 +82,19 @@ const watchInstallPaths = (changed: () => void, fail: (error: Error) => void) =>
     const subscribe = (path: string, names?: Set<string>) => {
       const handle = watch(path, { recursive: !names }, (_, name) => {
         if (names && name !== null && !names.has(name)) return;
-        changed();
-        // Catch writes below a newly created or replaced root during the quiet window.
-        if (names && handles.get(path) === handle) {
-          try { arm(paths); } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+        const entry = name === null ? path : join(path, name);
+        changed(entry);
+        // Catch writes below a newly created or replaced root during the quiet window. A config file has no watcher of
+        // its own, and rearming for one would miss installs while the other watchers are closed.
+        if (!names || handles.get(path) !== handle) return;
+        try {
+          if (handles.has(entry) || lstatSync(entry, { throwIfNoEntry: false })?.isDirectory()) arm(paths);
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
         }
       });
       handle.on("error", (error) => {
-        if ("code" in error && (error.code === "ENOENT" || error.code === "EPERM")) changed();
+        if ("code" in error && (error.code === "ENOENT" || error.code === "EPERM")) changed(path);
         else fail(error);
       });
       handles.set(path, handle);
@@ -107,7 +112,8 @@ const watchInstallPaths = (changed: () => void, fail: (error: Error) => void) =>
       for (const [parent, names] of parents) if (!handles.has(parent)) subscribe(parent, names);
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-        changed();
+        // A path vanished while arming. Its own name says nothing about what else moved, so report every root.
+        for (const path of paths) changed(path);
         return;
       }
       close();
@@ -127,10 +133,14 @@ const watchInstallPaths = (changed: () => void, fail: (error: Error) => void) =>
  * a shallow one that sees top-level files and directories come and go. A
  * recursive watcher on the whole folder would also register every snapshot
  * under `.backups/`, which can exhaust the Linux inotify watch limit.
+ *
+ * With `installs`, `pass` also gets the paths that changed since the last pass
+ * began, or undefined at start and on a retry, when it must check everything.
+ * It returns undefined when those changes needed no check, which reports nothing.
  */
 export const watchFolder = (
   folder: string,
-  pass: (arm?: (paths: readonly string[]) => void) => Promise<WatchPass>,
+  pass: (arm?: (paths: readonly string[]) => void, changes?: ReadonlySet<string>) => Promise<WatchPass | undefined>,
   report: (pass: WatchPass) => void,
   signal: AbortSignal,
   quietMilliseconds = watchQuietMilliseconds,
@@ -140,7 +150,8 @@ export const watchFolder = (
     const directories = new Map<string, FSWatcher>();
     let top: FSWatcher | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let inflight: Promise<WatchPass> | undefined;
+    let inflight: Promise<WatchPass | undefined> | undefined;
+    let changes = new Set<string>();
     let pending = false;
     let retried = false;
     let stopped = false;
@@ -180,7 +191,10 @@ export const watchFolder = (
       retried = false;
       schedule(quietMilliseconds);
     };
-    const native = installs && watchInstallPaths(changed, fail);
+    const native = installs && watchInstallPaths((path) => {
+      changes.add(path);
+      changed();
+    }, fail);
     const fire = async () => {
       if (stopped) return;
       if (inflight !== undefined) {
@@ -188,9 +202,11 @@ export const watchFolder = (
         return;
       }
       pending = false;
-      let result: WatchPass;
+      const seen = changes.size > 0 ? changes : undefined;
+      changes = new Set();
+      let result: WatchPass | undefined;
       try {
-        inflight = pass(native ? paths => { if (!stopped) native.arm(paths); } : undefined);
+        inflight = pass(native ? paths => { if (!stopped) native.arm(paths); } : undefined, seen);
         result = await inflight;
       } catch (error) {
         fail(error instanceof Error ? error : new Error(String(error)));
@@ -199,10 +215,10 @@ export const watchFolder = (
         inflight = undefined;
       }
       if (stopped) return;
-      report(result);
+      if (result !== undefined) report(result);
       if (timer !== undefined) return;
       if (pending) schedule(quietMilliseconds);
-      else if (result.outcome === "failed" && result.category === "conflict-or-drift" && !retried) {
+      else if (result?.outcome === "failed" && result.category === "conflict-or-drift" && !retried) {
         retried = true;
         schedule(conflictRetryMilliseconds);
       }

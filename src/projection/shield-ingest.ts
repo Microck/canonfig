@@ -1,5 +1,5 @@
 import { lstat, readFile, realpath, rm } from "node:fs/promises";
-import { basename, dirname, join, relative, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { Effect, Schema } from "effect";
 import { formatConfigPath } from "../domain/config-path.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
@@ -18,16 +18,23 @@ import { homeRelative, recordShieldLog } from "./shield-log.ts";
 
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message: `Shield: ${message}` });
 
-/** An existing managed item is drift, never a newly installed item to adopt. */
-const wasManaged = (candidate: ImportCandidate, records: ReadonlyArray<AppliedResourceRecord>, loaded: LoadedFolder): boolean => {
-  if (candidate.category === "mcp") return loaded.model.mcp.some(([name]) => name === candidate.name)
-    || records.some((record) => record.target === candidate.path && record.ownership === "ConfigKeys" && record.mcpNames?.includes(candidate.name));
-  return records.some((record) => {
-    if (candidate.path === record.target) return record.ownership !== "DirectoryEntries" || record.ownedFiles.length > 0;
-    if (record.ownership !== "DirectoryEntries") return false;
-    const part = relative(record.target, candidate.path).split(sep).join("/");
-    return record.ownedFiles.some((entry) => entry.path === part || entry.path.startsWith(`${part}/`));
-  });
+/**
+ * Every path Canonfig's applied records own: a target it wrote, and in a shared directory each owned entry and the
+ * folders above it. Built once per check, since a scan asks about thousands of paths.
+ */
+const managedPaths = (records: ReadonlyArray<AppliedResourceRecord>): ReadonlySet<string> => {
+  const paths = new Set<string>();
+  for (const record of records) {
+    if (record.ownership !== "DirectoryEntries") {
+      paths.add(record.target);
+      continue;
+    }
+    if (record.ownedFiles.length > 0) paths.add(record.target);
+    for (const file of record.ownedFiles) {
+      for (let path = join(record.target, file.path); path !== record.target && !paths.has(path); path = dirname(path)) paths.add(path);
+    }
+  }
+  return paths;
 };
 
 /** Caller holds the sync lock. Read, validate and admit the whole batch before removing any foreign entry. */
@@ -58,12 +65,20 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   const { target, context, loaded } = input;
   if (!loaded.local.shield?.enabled) return emptyAdmission();
   const machine = yield* MachineState;
+  const managed = managedPaths(input.applied);
+  // An existing managed item is drift, never a newly installed item to adopt.
+  const wasManaged = (candidate: ImportCandidate): boolean => candidate.category === "mcp"
+    ? loaded.model.mcp.some(([name]) => name === candidate.name)
+      || input.applied.some((record) => record.target === candidate.path && record.ownership === "ConfigKeys" && record.mcpNames?.includes(candidate.name))
+    : managed.has(candidate.path);
   const native = yield* Effect.tryPromise({
     try: () => scanNativeInstalls(context, loaded.model, input.applied),
     catch: (error) => failure(target.folder, String(error)),
   });
   const scan = yield* Effect.tryPromise({
-    try: () => scanImports({ context, harnesses: loaded.model.harnesses, folder: target.folder }),
+    try: () => scanImports({ context, harnesses: loaded.model.harnesses, folder: target.folder,
+      // Installer staging homes admit managed paths too, so only they need every skill read.
+      isManaged: input.installer ? undefined : (path) => managed.has(path) }),
     catch: (error) => failure(target.folder, String(error)),
   });
   // A machine's excludeSkills and preserveMcp keep those items native on purpose, so Shield leaves them where they are
@@ -77,7 +92,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     loaded.model.surfaces[id]?.includes(candidate.category) ?? true);
   const candidates = [...new Map(scan.candidates.filter((candidate) =>
     selected(candidate) && !insidePlugin(candidate.path)
-    && (!wasManaged(candidate, input.applied, loaded) || input.installer)
+    && (!wasManaged(candidate) || input.installer)
     && !keptLocal(candidate)
     && !(input.unchanged?.has(candidate.digest) && candidate.category === "mcp" && loaded.model.mcp.some(([name]) => name === candidate.name)))
     .map((candidate) => [`${candidate.path}\0${candidate.name}`, candidate])).values()];
@@ -132,6 +147,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     } else changes.set(admission.change.path, admission.change);
     plugins.push({ install, digest: admission.digest, target: admission.change.path, aliases: new Map() });
   }
+  const nativeSkills = [...scan.candidates.filter((item) => item.category === "skills"), ...scan.managedSkills];
   const projectedDirectories = new Set<string>();
   // Directories this sync replaces wholesale: a selected category that the machine does not share via appendLocal.
   const replacedDirectories = new Set<string>();
@@ -166,8 +182,8 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   // A skill linked into a package must stay behind the package's review gate.
   if (native.roots.length) {
     const admitted = new Set(candidates.map(candidate => candidate.path));
-    for (const candidate of scan.candidates) {
-      if (candidate.category !== "skills" || insidePlugin(candidate.path)) continue;
+    for (const candidate of nativeSkills) {
+      if (insidePlugin(candidate.path)) continue;
       const path = yield* Effect.tryPromise({ try: () => realpath(candidate.path), catch: error => failure(candidate.path, String(error)) });
       if (!insidePlugin(path)) continue;
       packageSkills.add(candidate.path);
@@ -175,13 +191,13 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       if (owner) {
         if (!admitted.has(candidate.path)) return yield* failure(candidate.path, "Replace this machine-kept skill link with an independent copy before syncing");
         owner.aliases.set(candidate.path, path);
-      } else if (!loaded.model.appendLocal.includes("skills") && inProjection(candidate.path)) {
+      } else if (input.projection !== undefined && !loaded.model.appendLocal.includes("skills") && inProjection(candidate.path)) {
         return yield* failure(candidate.path, "Move this skill link outside the managed directory before syncing. It points into a skipped plugin and would be removed.");
       }
     }
   }
   const retained = new Set<string>();
-  const sharedSkills = new Set(scan.candidates.filter(item => item.source === "agents" && item.category === "skills").map(item => item.path));
+  const sharedSkills = new Set(nativeSkills.filter(item => item.source === "agents").map(item => item.path));
   const configPath = target.scope === "local" ? "local.jsonc" : "canonfig.jsonc";
   const configItem = items.find((item) => item.path === configPath);
   const configBefore = configItem?.files[0]?.content;

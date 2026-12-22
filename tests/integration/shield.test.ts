@@ -9,12 +9,12 @@ import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { withRunLock } from "../../src/synchronization/run-lock.ts";
 import { loadCanonicalFolder } from "../../src/projection/folder.ts";
-import { readImportContent, scanImports } from "../../src/projection/import.ts";
+import { mcpConfigDigests, readImportContent, scanImports } from "../../src/projection/import.ts";
 import { ingestShield } from "../../src/projection/shield-ingest.ts";
 import { buildProjection } from "../../src/projection/plan.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
 import { shieldModel } from "../../src/projection/shield.ts";
-import { nativeInstallChange } from "../../src/projection/shield-plugins.ts";
+import { isPluginSessionMarker, nativeInstallChange } from "../../src/projection/shield-plugins.ts";
 import { nativePluginIssue, nativePackage, nativePluginDigest, projectNativePlugins } from "../../src/projection/native-plugin.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
 import { emptyModel } from "../../src/projection/detect.ts";
@@ -58,6 +58,47 @@ function fixture() {
 }
 
 describe("Shield admission and projection", () => {
+  it("lists managed skills without reading them, and still finds new and copied ones", async () => {
+    const f = fixture();
+    const projected = join(f.home, ".config", "opencode", "skills");
+    const claude = join(f.home, ".claude", "skills");
+    const named = (name: string) => skill.replace("name: sample", `name: ${name}`);
+    // Reading this one would report its missing frontmatter.
+    write(join(projected, "unread", "SKILL.md"), "no frontmatter\n");
+    write(join(projected, "copied", "SKILL.md"), named("copied"));
+    write(join(claude, "copied", "SKILL.md"), named("copied"));
+    write(join(claude, "fresh", "SKILL.md"), named("fresh"));
+    const scan = await scanImports({
+      context: f.context, harnesses: ["opencode"], folder: f.folder,
+      isManaged: (path) => path.startsWith(projected),
+    });
+    expect(scan.skipped).toEqual([]);
+    expect(scan.managedSkills.map((item) => item.path)).toEqual([join(projected, "copied"), join(projected, "unread")]);
+    // The identical copy OpenCode reads from Claude's folder still resolves to the managed skill.
+    expect(scan.candidates.map((item) => item.path)).toEqual([join(projected, "copied"), join(claude, "fresh")]);
+  });
+
+  it("notices a new server in a config that two harnesses share", async () => {
+    const f = fixture();
+    const root = join(f.home, "shared");
+    const config = join(root, "config.toml");
+    const context: RootContext = { ...f.context, environment: (name) =>
+      name === "CODEX_HOME" || name === "KIMI_CODE_HOME" ? root : f.context.environment(name) };
+    const digest = async () => (await mcpConfigDigests({ context, harnesses: ["codex", "kimi"], folder: f.folder })).get(config);
+    const before = await digest();
+    write(config, 'model = "example"\n');
+    expect(await digest()).toBe(before);
+    write(config, '[mcp_servers.docs]\ncommand = "docs"\n');
+    expect(await digest()).not.toBe(before);
+  });
+
+  it("recognizes only session markers inside a plugin cache", () => {
+    const plugin = join("/home/user/.claude/plugins/cache", "market", "plugin", "1.0.0");
+    expect(isPluginSessionMarker(join(plugin, ".in_use", "5726"))).toBe(true);
+    expect(isPluginSessionMarker(join(plugin, "SKILL.md"))).toBe(false);
+    expect(isPluginSessionMarker("/home/user/.claude/skills/.in_use/SKILL.md")).toBe(false);
+  });
+
   it("hands a shared skill to an installed writer on append-local sync", async () => {
     const f = fixture();
     write(join(f.folder, "canonfig.jsonc"), JSON.stringify({
@@ -100,6 +141,11 @@ describe("Shield admission and projection", () => {
     mkdirSync(dirname(alias), { recursive: true });
     symlinkSync(source, alias, "junction");
     await expect(f.sync()).rejects.toThrow("skipped plugin");
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    // A plain ingest replaces no directory, so the link must not block an unrelated skill.
+    write(join(f.home, ".claude", "skills", "other", "SKILL.md"), skill.replace("name: sample", "name: other"));
+    await f.ingest();
+    expect(existsSync(join(f.folder, "local", "skills", "other", "SKILL.md"))).toBe(true);
     expect(lstatSync(alias).isSymbolicLink()).toBe(true);
     expect(readFileSync(join(alias, "SKILL.md"), "utf8")).toBe(skill);
   });

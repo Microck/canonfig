@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -62,6 +62,61 @@ describe.skipIf(process.platform === "win32")("watchFolder", () => {
     } finally {
       abort.abort();
       await running;
+    }
+  });
+
+  it("tells each pass which install paths changed, and reports nothing for a pass that needed no check", async () => {
+    const folder = await temporary();
+    const config = join(folder, "config.json");
+    const skills = join(folder, "skills");
+    await mkdir(skills);
+    const abort = new AbortController();
+    const passes = countingPass();
+    const seen: Array<ReadonlyArray<string> | undefined> = [];
+    const reported: Array<WatchPass> = [];
+    const startup = passes.next();
+    const running = watchFolder(folder, async (_arm, changes) => {
+      seen.push(changes && [...changes]);
+      const result = await passes.pass();
+      return changes?.has(config) ? undefined : result;
+    }, (pass) => reported.push(pass), abort.signal, 50, [config, skills]);
+    try {
+      await startup;
+      const ignored = passes.next();
+      await writeFile(config, "{}");
+      await ignored;
+      const installed = passes.next();
+      await writeFile(join(skills, "SKILL.md"), "new skill");
+      await installed;
+      await settle();
+      expect(seen).toEqual([undefined, [config], [join(skills, "SKILL.md")]]);
+      expect(reported).toHaveLength(2);
+    } finally {
+      abort.abort();
+      await running;
+    }
+  });
+
+  // Root ignores directory permissions, and only Linux reports a write through a descriptor opened before the change.
+  it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("stops cleanly when a changed install path can no longer be inspected", async () => {
+    const folder = await temporary();
+    const parent = join(folder, "harness");
+    const config = join(parent, "config.json");
+    await mkdir(parent);
+    await writeFile(config, "{}");
+    const file = await open(config, "w");
+    const passes = countingPass();
+    const startup = passes.next();
+    const running = watchFolder(folder, passes.pass, () => undefined, new AbortController().signal, 50, [config]);
+    const stopped = expect(running).rejects.toThrow("EACCES");
+    try {
+      await startup;
+      await chmod(parent, 0o600);
+      await file.write("{ }");
+      await stopped;
+    } finally {
+      await chmod(parent, 0o700);
+      await file.close();
     }
   });
 

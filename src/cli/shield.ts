@@ -12,6 +12,7 @@ import { parseConfigDocument } from "../synchronization/config-codec.ts";
 import { detectHarnesses } from "../projection/detect.ts";
 import { adapterFor } from "../projection/adapters/index.ts";
 import { editAuthoringConfig, readAuthoringItem, writeAuthoringItems, type AuthoringTarget } from "../projection/authoring.ts";
+import { mcpConfigDigests } from "../projection/import.ts";
 import { CanonicalFolderError, decodeLocalConfig, loadCanonicalFolder } from "../projection/folder.ts";
 import { NativePluginManifest, NATIVE_PLUGIN_HARNESSES, nativePluginDigest } from "../projection/native-plugin.ts";
 import { parseSurfaceResourceId } from "../domain/brand.ts";
@@ -19,6 +20,7 @@ import { rootContext } from "../projection/plan.ts";
 import { TARGET_IDS } from "../projection/model.ts";
 import { ingestShield, prepareShield } from "../projection/shield-ingest.ts";
 import { addNativePlugin, installerKind, redirectInstaller, shieldLaunch } from "../projection/shield-install.ts";
+import { isPluginSessionMarker } from "../projection/shield-plugins.ts";
 import { shieldExemptPaths, shieldPaths } from "../projection/shield.ts";
 
 export type ShieldInput =
@@ -235,11 +237,22 @@ export const followerShieldWatch = Effect.fn("Shield.watch")(function*(statePath
   if (!loaded.local.shield?.enabled) return yield* new CanonicalFolderError({ path: folder, message: "Enable Shield before watching installs on a Follower." });
   const context = yield* rootContext(name => process.env[name]);
   const paths = [...shieldPaths(loaded.model, context), join(folder, "canonfig.jsonc"), join(folder, "local", "local.jsonc")];
+  // Taken before the caller scans, so a server added during the scan still differs from it.
+  const readServers = () => mcpConfigDigests({ context, harnesses: loaded.model.harnesses, folder });
+  const servers = yield* Effect.tryPromise({ try: readServers, catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }) });
+  /** Whether changes at these paths could add an install. Harnesses rewrite their configs and markers all day. */
+  const mayInstall = async (changes: ReadonlySet<string>): Promise<boolean> => {
+    const paths = [...changes].filter((path) => !isPluginSessionMarker(path));
+    if (paths.some((path) => !servers.has(path))) return true;
+    if (paths.length === 0) return false;
+    const current = await readServers();
+    return paths.some((path) => current.get(path) !== servers.get(path));
+  };
   const pending = Effect.gen(function*() {
     const applied = yield* repository.loadAppliedResources(configuration.follower.id);
     const installed = new Set((yield* detectHarnesses(context, folder)).filter(entry => entry.installed).map(entry => entry.harness));
     const admission = yield* prepareShield({ target: { folder, statePath, scope: "local" }, context, loaded, installed, applied, projection: "apply" });
     return admission.digest !== undefined;
   });
-  return { paths, pending, follower: configuration.follower.id };
+  return { paths, pending, mayInstall, follower: configuration.follower.id };
 });
