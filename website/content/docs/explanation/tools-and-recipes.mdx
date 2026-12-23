@@ -155,6 +155,36 @@ action fails:
 Presence alone is not proof that a tool works. After apply, Canonfig runs the
 declared verification on every tool, including ones it left in place.
 
+## Raise pinned versions
+
+A pin changes only when you change it. On the Source Machine, compare every pin
+with its registry, then raise the ones you want:
+
+```bash
+canonfig tools check
+canonfig tools update --name codex
+canonfig tools update --name codex --apply
+```
+
+| Recipe method | Where Canonfig finds the newest stable version |
+| --- | --- |
+| `npm`, `pnpm`, `bun` | The `latest` tag in the npm registry, unless it names a pre-release |
+| `uv` | PyPI, unless the recipe has an `indexPolicy` or the project has only pre-releases |
+| `cargo` | crates.io |
+| `brew`, `homebrew` | Homebrew's formula list, but not taps |
+| `apt`, `winget`, `binary`, `source` | Nowhere. Canonfig lists these for you to check by hand. |
+
+`update --apply` changes only `version` fields in `canonfig.jsonc`, on every
+platform it can look up. It installs nothing and publishes nothing: review the
+change, then [publish a revision](/docs/how-to/publish-from-the-folder).
+
+A recipe with `"versionPolicy": "exact"` changes only when you name its tool.
+Canonfig never raises a recipe that also pins the download with a digest or
+tarball address, because both must change together.
+
+An update is marked "may break things" when the first number of the version
+changes, or the second number of a `0.x` version.
+
 ## Verification lookup
 
 A bare command name in a verifier, such as `ruff`, is looked up in this order:

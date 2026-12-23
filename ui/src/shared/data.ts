@@ -185,6 +185,22 @@ export const resources: Resource[] = [
     detail: { Executable: "gh", macOS: "brew install gh", Linux: "apt install gh", Windows: "winget install GitHub.cli", Login: "gh auth login" },
   },
   {
+    id: "tools/biome",
+    category: "tools",
+    path: "canonfig.jsonc tools.biome",
+    groups: [],
+    summary: "npm, pinned",
+    detail: { Executable: "biome", macOS: "npm install -g @biomejs/biome@2.2.0", Linux: "npm install -g @biomejs/biome@2.2.0", Windows: "npm install -g @biomejs/biome@2.2.0" },
+  },
+  {
+    id: "tools/typescript",
+    category: "tools",
+    path: "canonfig.jsonc tools.typescript",
+    groups: [],
+    summary: "npm, exact version",
+    detail: { Executable: "tsc", macOS: "npm install -g typescript@5.9.3", Linux: "npm install -g typescript@5.9.3", Windows: "npm install -g typescript@5.9.3" },
+  },
+  {
     id: "tools/cuda-toolkit",
     category: "tools",
     path: "canonfig.jsonc tools.cuda-toolkit",

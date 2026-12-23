@@ -1,6 +1,7 @@
 import { Data, type Effect } from "effect";
 
 import type { FleetStart } from "../domain/fleet-update.ts";
+import type { ToolUpdateInput, ToolUpdateReport } from "../domain/recipe-versions.ts";
 import type {
   FollowerId,
   GroupName,
@@ -60,6 +61,8 @@ export interface SourceCommandsService {
   readonly scan: (
     input: SourceScanInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
+  /** Compare tool pins with their registries and, with `apply`, raise them. Unanswered registries are in the report. */
+  readonly updateTools: (input: ToolUpdateInput) => Effect.Effect<ToolUpdateReport, CliCommandFailure>;
   readonly publish: (
     input: SourcePublishInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;

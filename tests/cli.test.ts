@@ -70,6 +70,7 @@ const recordingCommands = (
     startFleetUpdate: (input) => invoke("source.update", input),
     stopFleetUpdate: (apply) => invoke("source.update.stop", { apply }),
     scan: (input) => invoke("source.scan", input),
+    updateTools: (input) => invoke("tools", input).pipe(Effect.as({ digest: null, applied: input.apply, recipes: [] })),
     publish: (input) => invoke("source.publish", input),
     serve: (input) => invoke("source.serve", input),
     installService: (input) => invoke("source.service.install", input),
@@ -154,6 +155,8 @@ describe("typed CLI command boundary", () => {
     [["source", "init"], "source.init"],
     [["source", "scan"], "source.scan"],
     [["source", "scan", "--write"], "source.scan"],
+    [["tools", "check"], "tools"],
+    [["tools", "update", "--name", "gh", "--apply"], "tools"],
     [["source", "publish", "--reviewer", "operator"], "source.publish"],
     [["source", "serve"], "source.serve"],
     [[
@@ -968,6 +971,40 @@ it("routes an explicit plan digest and the global noninteractive flag", () => {
     .toMatchObject({ command: { configuration: { arguments: ["--"] } } });
 });
 
+it("parses tool names once and applies only with --apply", () => {
+  expect(evaluateCli(["tools", "check", "--name", "gh", "--name", "gh"])).toMatchObject({ command: { _tag: "ToolsCheck", names: ["gh"] } });
+  expect(evaluateCli(["tools", "update"])).toMatchObject({ command: { _tag: "ToolsUpdate", names: [], apply: false } });
+  expect(evaluateCli(["tools", "update", "--name", "gh", "--apply"])).toMatchObject({ command: { _tag: "ToolsUpdate", names: ["gh"], apply: true } });
+});
+
+it("reports the answered tools but exits 6 when a registry did not answer", async () => {
+  const recipe = { index: 0, platform: "linux", method: "npm", pinned: "1.0.0", breaking: false, detail: null };
+  const handlers = recordingCommands([]);
+  const stderr: Array<string> = [];
+  const exitCode = await Effect.runPromise(runCliWithCommands(["tools", "update", "--apply"], {
+    writeStdout: () => {}, writeStderr: (text) => stderr.push(text), setExitCode: () => {},
+  }, { ...handlers, source: { ...handlers.source, updateTools: () => Effect.succeed({ digest: "digest", applied: true, recipes: [
+    { ...recipe, tool: "gh", package: "gh", latest: "2.0.0", status: "outdated", breaking: true },
+    { ...recipe, tool: "gh", package: "gh", platform: "macos", latest: "2.0.0", status: "outdated", breaking: true },
+    { ...recipe, tool: "svgo", package: "svgo", latest: null, status: "unanswered", detail: "registry.npmjs.org could not be reached." },
+    { ...recipe, tool: "jj", package: "jj", method: "binary", latest: null, status: "manual", detail: "A new version needs a reviewed download address and checksum." },
+  ] }) } }));
+  expect(exitCode).toBe(CliExitCode.transport);
+  expect(`\n${stderr.join("")}`).toMatchInlineSnapshot(`
+    "
+    1 tool recipe could not be checked
+      updated   gh                       1.0.0 -> 2.0.0 (may break things)  npm: linux, macos
+      unknown   svgo                     1.0.0 (registry.npmjs.org could not be reached.)  npm: linux
+    check by hand:
+      A new version needs a reviewed download address and checksum.
+        jj
+    0 of 4 recipes were already up to date
+    canonfig.jsonc changed on this machine only; publish a revision to send it to Followers
+    exit 6: transport
+    "
+  `);
+});
+
 it.each(["skills", "secrets", "update", "report-issue"])("answers %s JSON help in the entrypoint", (area) => {
   const home = mkdtempSync(join(tmpdir(), "canonfig-help-"));
   try {
@@ -997,6 +1034,9 @@ it.each([
   [["profile", "select", "workstation"], "Unknown profile command: select"],
   [["source", "digest"], "Unknown source command: digest"],
   [["tunnel", "status", "extra"], "canonfig tunnel status accepts no arguments"],
+  [["tools", "check", "--apply"], "Unknown option: --apply"],
+  [["tools", "update", "gh"], "tools update takes tool names only through --name"],
+  [["tools", "update", "--apply", "--dry-run"], "tools update accepts --apply or --dry-run, not both"],
   [["source", "revoke", "--foo"], "Unknown option: --foo"],
   [["agent", "bogus"], "Unknown agent command: bogus"],
   [["follower", "bogus"], "Unknown follower command: bogus"],

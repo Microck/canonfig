@@ -53,6 +53,25 @@ it("uses the seeded shared value for the first edit and keeps the draft across p
   }
 });
 
+it("checks the demo's pinned tools and raises only the chosen ones", async () => {
+  const close = await fixture("source");
+  try {
+    await act(async () => ws.toolUpdates.check());
+    assert.equal(ws.toolUpdates.busy, true);
+    await wait(750);
+    const checked = ws.toolUpdates.report?.recipes ?? [];
+    assert.deepEqual(new Set(checked.map(({ tool, status }) => `${tool} ${status}`)), new Set(["gh manual", "biome outdated", "typescript held", "cuda-toolkit manual"]));
+    await act(async () => { await ws.toolUpdates.raise("demo", checked.filter(({ tool }) => tool === "biome")); });
+    const biome = ws.resources.find(({ id }) => id === "tools/biome");
+    assert.equal(biome?.detail.Linux, "npm install -g @biomejs/biome@2.3.8");
+    assert.ok(ws.pending.some(({ id, change }) => id === "tools/biome" && change === "modified"));
+    assert.equal(ws.pending.some(({ id }) => id === "tools/typescript"), false);
+    await act(async () => ws.toolUpdates.check());
+    await wait(750);
+    assert.ok(ws.toolUpdates.report?.recipes.filter(({ tool }) => tool === "biome").every(({ status }) => status === "current"));
+  } finally { await close(); }
+});
+
 it("keeps Source and Follower onboarding choices ahead of demo defaults", async () => {
   const closeSource = await fixture("source", {
     role: "source", profileName: "My Profile", harnesses: [], imported: [], service: "manual", port: 17342, scan: false,

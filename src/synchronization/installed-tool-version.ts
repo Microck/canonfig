@@ -23,7 +23,7 @@ export interface InstalledVersionQuery {
 const decoder = new TextDecoder();
 
 /** PEP 503 name normalization; uv lists normalized distribution names. */
-const pythonPackageName = (name: string): string => name.toLowerCase().replace(/[-_.]+/gu, "-");
+export const pythonPackageName = (name: string): string => name.toLowerCase().replace(/[-_.]+/gu, "-");
 
 /** Whether an installer's reported version is the version a recipe pins. */
 export const installedVersionMatches = (method: string, installed: string, pinned: string): boolean =>

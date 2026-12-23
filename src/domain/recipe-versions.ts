@@ -486,3 +486,42 @@ export const isSafeRecipe = (input: {
 
 export const isSafeSourceRevision = (value: string): boolean =>
   isSafeScalar(value, unsafeVersionCharacter) && sourceRevision.test(value);
+
+/** One recipe's pin compared with its registry. The CLI and the browser UI read the same report. */
+export const ToolRecipeCheck = Schema.Struct({
+  tool: Schema.String,
+  /** Position in the tool's `recipes`, which with `tool` addresses the pin to edit. */
+  index: Schema.Int,
+  platform: Schema.String,
+  method: Schema.String,
+  package: Schema.String,
+  pinned: Schema.NullOr(Schema.String),
+  latest: Schema.NullOr(Schema.String),
+  /**
+   * - `current`: the pin is the newest stable version, or newer.
+   * - `outdated`: an update raises this pin.
+   * - `held`: behind, but `versionPolicy` is `exact`, so it changes only when its tool is named.
+   * - `manual`: Canonfig cannot raise this pin; `detail` says why.
+   * - `unanswered`: the registry could not be read, so nothing is known.
+   */
+  status: Schema.Literals(["current", "outdated", "held", "manual", "unanswered"]),
+  /** The first version number changed, or the second one of a 0.x version. */
+  breaking: Schema.Boolean,
+  detail: Schema.NullOr(Schema.String),
+});
+export type ToolRecipeCheck = Schema.Schema.Type<typeof ToolRecipeCheck>;
+
+export const ToolUpdateReport = Schema.Struct({
+  /** Digest of the `canonfig.jsonc` these checks describe; an edit must name it. */
+  digest: Schema.NullOr(Schema.String),
+  applied: Schema.Boolean,
+  recipes: Schema.Array(ToolRecipeCheck),
+});
+export type ToolUpdateReport = Schema.Schema.Type<typeof ToolUpdateReport>;
+
+export interface ToolUpdateInput {
+  /** Tools to check; an empty list means every tool. */
+  readonly names: ReadonlyArray<string>;
+  /** Write the raised pins to `canonfig.jsonc`. */
+  readonly apply: boolean;
+}

@@ -7,6 +7,7 @@ import { createServer, type Socket } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { Schema } from "effect";
 import { GuiProfileFile, GuiProfileSnapshot, GuiRevisions, GuiSkills, GuiSkillChecks, type GuiSkillCheck } from "../../src/gui/contract/profile.ts";
+import { ToolUpdateReport } from "../../src/domain/recipe-versions.ts";
 import { GuiLocalChange } from "../../src/gui/contract/synchronization.ts";
 import { GuiOperation, GuiOperationTicket } from "../../src/gui/contract/operations.ts";
 
@@ -155,6 +156,24 @@ describe("profile GUI endpoints", () => {
     const repeated = await scan();
     expect((await gui.request("/api/profile/scan/accept", "POST", { reviewDigest: repeated.reviewDigest, confirmAll: true })).value).toMatchObject({ written: [], declared: ["black", "ruff"] });
     expect(readFileSync(configPath, "utf8")).toBe(afterWrite);
+  }, 60_000);
+  it("checks tool pins read-only and raises a reviewed pin through the config route", async () => {
+    const machine = fixture();
+    expect(machine.invoke(["source", "init"]).status).toBe(0);
+    const configPath = join(machine.folder, "canonfig.jsonc");
+    // apt has no registry to ask, so this test needs no network.
+    const original = '// Keep this comment\n{"version":1,"harnesses":[],"tools":{"rg":{"executable":"rg","recipes":[{"platform":"linux","method":"apt","package":"ripgrep","version":"13.0.0-2"}]}}}';
+    writeFileSync(configPath, original);
+    const gui = await server(machine.env);
+    const checked = await gui.request("/api/profile/tools/check", "POST", {});
+    expect(checked.status, JSON.stringify(checked.value)).toBe(200);
+    const report = Schema.decodeUnknownSync(ToolUpdateReport)(checked.value);
+    expect(report).toMatchObject({ applied: false, recipes: [{ tool: "rg", index: 0, pinned: "13.0.0-2", latest: null, status: "manual" }] });
+    expect(readFileSync(configPath, "utf8")).toBe(original);
+    const raise = () => gui.request("/api/profile/config", "PUT", { expectedDigest: report.digest, changes: [], edits: [{ path: ["tools", "rg", "recipes", 0, "version"], value: "14.1.0-1" }] });
+    expect((await raise()).value).toEqual({ saved: true });
+    expect(readFileSync(configPath, "utf8")).toBe(original.replace("13.0.0-2", "14.1.0-1"));
+    expect((await raise()).value).toMatchObject({ category: "conflict-or-drift", exitCode: 4 });
   }, 60_000);
   it("authors files and JSONC with digest conflicts, validates, scans and publishes real revisions", async () => {
     const machine = fixture();
@@ -452,7 +471,7 @@ if (args.includes("fetch")) {
     for (const path of ["/api/profile/items", "/api/revisions", "/api/skills"]) expect((await gui.request(path)).value).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
     expect((await gui.request("/api/profile/scan/accept", "POST", { reviewDigest: "reviewed", confirmAll: true })).value).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
     for (const [path, method, body] of [
-      ["/api/profile/items", "PUT", { changes: [] }], ["/api/profile/config", "PUT", { expectedDigest: null, edits: [], changes: [] }], ["/api/profile/scan", "POST", {}], ["/api/profile/validate", "POST", { items: [] }], ["/api/publications", "POST", { reviewer: "reviewer", reviewDigest: "reviewed" }], ["/api/revisions/inspect", "POST", { revision: "missing" }], ["/api/skills/track", "POST", { name: "review", source: "/missing", ref: "main", subdir: "." }], ["/api/skills/check", "POST", { names: [] }], ["/api/skills/update", "POST", { expected: [{ name: "review", path: "skills/review", previousCommit: "a", nextCommit: "b", previousDigest: "c", nextDigest: "d" }] }],
+      ["/api/profile/items", "PUT", { changes: [] }], ["/api/profile/config", "PUT", { expectedDigest: null, edits: [], changes: [] }], ["/api/profile/tools/check", "POST", {}], ["/api/profile/scan", "POST", {}], ["/api/profile/validate", "POST", { items: [] }], ["/api/publications", "POST", { reviewer: "reviewer", reviewDigest: "reviewed" }], ["/api/revisions/inspect", "POST", { revision: "missing" }], ["/api/skills/track", "POST", { name: "review", source: "/missing", ref: "main", subdir: "." }], ["/api/skills/check", "POST", { names: [] }], ["/api/skills/update", "POST", { expected: [{ name: "review", path: "skills/review", previousCommit: "a", nextCommit: "b", previousDigest: "c", nextDigest: "d" }] }],
     ] as const) expect((await gui.request(path, method, body)).value).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }, 60_000);
 });

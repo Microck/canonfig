@@ -36,6 +36,7 @@ import { authoredItems, authoredTarget, draftFiles, fieldValue, hasPlatformTarge
 import type { GuiProfileSnapshot } from "../../../src/gui/contract/profile";
 import { TARGET_IDS } from "../../../src/projection/model";
 import { GuiRequestError } from "../gui-client";
+import { ToolUpdatesDialog } from "./tool-updates";
 import { ExactItemFields, ProfileActionNotice } from "./profile-authoring-controls";
 import { ArchiveExportButton, ArchiveImportButton } from "./archive-transfer";
 import { ScheduleFields, WEEK, scheduleError, scheduleSummary, type Schedule } from "./schedule";
@@ -429,6 +430,8 @@ export function ProfileView() {
   const [discoverOpen, setDiscoverOpen] = useState(false);
   const [skillUpdatesOpen, setSkillUpdatesOpen] = useState(false);
   const skillUpdatesTrigger = useRef<HTMLButtonElement>(null);
+  const [toolUpdatesOpen, setToolUpdatesOpen] = useState(false);
+  const toolUpdatesTrigger = useRef<HTMLButtonElement>(null);
 
   const proposed = ws.proposed.filter((id) => ws.resources.some((r) => r.id === id));
   const grouped = useMemo(() => CATEGORIES.map((c) => ({ category: c, items: ws.resources.filter((r) => r.category === c) })).filter((g) => g.items.length), [ws.resources]);
@@ -476,7 +479,7 @@ export function ProfileView() {
           </>
         }
       />
-      {!detail && !discoverOpen && !skillUpdatesOpen && !ws.publishOpen && <ProfileActionNotice />}
+      {!detail && !discoverOpen && !skillUpdatesOpen && !toolUpdatesOpen && !ws.publishOpen && <ProfileActionNotice />}
       {ws.profileLive?.archive && <div className="border-b border-border px-4 py-3"><SectionLabel>Export verification</SectionLabel><Prop label="Archive">{ws.profileLive.archive.filename}</Prop><Prop label="Archive fingerprint"><Mono>{ws.profileLive.archive.sha256}</Mono></Prop><Prop label="Manifest fingerprint"><Mono>{ws.profileLive.archive.manifestSha256}</Mono></Prop><Prop label="Signer"><Mono>{ws.profileLive.archive.signer}</Mono></Prop></div>}
       <Toolbar
         right={
@@ -557,7 +560,8 @@ export function ProfileView() {
                     count={g.items.length}
                     hint={`${CATEGORY_LABEL[g.category].where}\n${CATEGORY_LABEL[g.category].hint}`}
                     minWidth={COLS_MIN}
-                    action={g.category === "skills" && ws.profileLive && ws.skillSources.length > 0 && <Button ref={skillUpdatesTrigger} type="button" variant="outline" size="xs" disabled={!ws.capabilities.profileWrite || ws.profileLive.busy && !ws.profileLive.skillObservationLost} onClick={() => setSkillUpdatesOpen(true)}>Skill updates</Button>}
+                    action={g.category === "tools" ? <Button ref={toolUpdatesTrigger} type="button" variant="outline" size="xs" className="relative after:absolute after:-inset-[9px] pointer-coarse:after:-inset-[11px]" disabled={!ws.capabilities.profileWrite || ws.toolUpdates.busy} onClick={() => { setToolUpdatesOpen(true); ws.toolUpdates.check(); }}>Tool updates</Button>
+                      : g.category === "skills" && ws.profileLive && ws.skillSources.length > 0 && <Button ref={skillUpdatesTrigger} type="button" variant="outline" size="xs" disabled={!ws.capabilities.profileWrite || ws.profileLive.busy && !ws.profileLive.skillObservationLost} onClick={() => setSkillUpdatesOpen(true)}>Skill updates</Button>}
                   />
                   <RowPresence>
                     {g.items.map((r) => (
@@ -601,6 +605,7 @@ export function ProfileView() {
       {tab === "groups" && <GroupsTab />}
       {tab === "defaults" && (ws.capabilities.profileWrite ? <DefaultsTab key={ws.profileLive?.snapshot?.items.find((item) => item.path === "canonfig.jsonc")?.digest} /> : <Body><EmptyState title="Defaults form is not available yet" body="Use the Canonfig CLI to edit defaults." /></Body>)}
       <DiscoverDialog open={discoverOpen} onOpenChange={setDiscoverOpen} />
+      <ToolUpdatesDialog open={toolUpdatesOpen} onOpenChange={setToolUpdatesOpen} onReturnFocus={() => toolUpdatesTrigger.current?.focus()} />
       <SkillUpdatesDialog open={skillUpdatesOpen} onOpenChange={setSkillUpdatesOpen} onReturnFocus={() => skillUpdatesTrigger.current?.focus()} />
     </>
   );

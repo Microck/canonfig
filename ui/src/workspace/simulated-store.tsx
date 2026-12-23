@@ -49,6 +49,7 @@ import type { Schedule } from "./schedule";
 import { TransitionError, useStateMachine } from "@/lib/state-machine";
 import { pendingChanges, simulatedPlan, transitionPublication, transitionSimulatedFollower, type PublicationEvent, type SimulatedPublication, type SimulatedFollowerEvent, type SimulatedFollowerState } from "./simulated-state";
 import { useSimulatedShield } from "./simulated-shield";
+import { useSimulatedToolUpdates } from "./simulated-tools";
 import { useSimulatedBackups } from "./simulated-backups";
 
 const READY = { loading: false, error: null };
@@ -255,6 +256,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   const later = useCallback((fn: () => void, ms: number) => void timers.current.push(window.setTimeout(fn, ms)), []);
   const readResources = useCallback(() => publicationCurrent.current.resources, [publicationCurrent]);
   const readQueue = useCallback(() => ({ pending: pendingChanges(publicationCurrent.current), nextSequence: (publicationCurrent.current.revisions[0]?.sequence ?? 0) + 1 }), [publicationCurrent]);
+  const toolUpdates = useSimulatedToolUpdates(readResources, setResources, later);
   const generation = useRef(0);
   const publish = useCallback((reviewer: string, onDone: () => void) => {
     const started = sendPublication({ kind: "publish", reviewer, generation: ++generation.current });
@@ -552,6 +554,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     demoSkillsRepo: DEMO_SKILLS_REPO,
     scannedTools: SCANNED_TOOLS,
     toolFromScan,
+    toolUpdates,
     sourceActivity: [
       { follower: "f_8c21", what: "applied revision 7", when: "12 min ago" },
       { follower: "f_3b90", what: "has a local edit to skills/code-review, kept and reported there", when: "2 h ago" },

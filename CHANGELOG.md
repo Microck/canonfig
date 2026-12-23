@@ -2,6 +2,16 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Tool versions
+
+- `canonfig tools check` compares each version pinned under `tools` in `canonfig.jsonc` with the newest stable version in npm, PyPI, crates.io or Homebrew, and marks the updates that may break things.
+- `canonfig tools update --apply` raises the pins that are behind and keeps the file's comments and layout; without `--apply` it only previews them, and `--name <id>` limits it to the tools you name.
+- Recipes with `"versionPolicy": "exact"` change only when you name the tool, and `apt`, `winget`, `binary` and `source` recipes are listed for you to check by hand.
+- A registry that does not answer is reported as unknown, never as up to date, and the command then exits 6.
+- In the browser on the Source, **Profile > Tools > Tool updates** shows the same check and raises the pins you tick.
+
 ## v9.3.2 - 2026-12-22
 
 ### Shield on Followers

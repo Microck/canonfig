@@ -5,6 +5,7 @@ import { HARNESS_NAMES, APPEND_LOCAL_CATEGORIES, SURFACE_CATEGORIES, type Harnes
 import { GuiProfileSnapshot, GuiProfileSaved, GuiProfileValidation, GuiRevisions, GuiRevisionInspection, GuiScanReview, GuiSkills, GuiTrackedSkill, GuiSkillChecks, profileEndpoints, type GuiProfileConfigWrite, type GuiSkillCheck } from "../../../../src/gui/contract/profile";
 import { GuiArchiveDownload, GuiSecrets, GuiSecretSummary, GuiSecretRemoval } from "../../../../src/gui/contract/synchronization";
 import { GuiOperationTicket } from "../../../../src/gui/contract/operations";
+import { ToolUpdateReport } from "../../../../src/domain/recipe-versions";
 import { GuiRequestError, type GuiSession, type WorkspaceBackend } from "../../gui-client";
 import type { DiscoveryState, PublicationState, ProfileSlice, ProfileEdit } from "../workspace-types";
 import { authoredItems, itemWrite, object, strings } from "../profile-authoring";
@@ -58,6 +59,7 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
   const skillTicket = useRef<SkillTicket | null>(null);
   const updateSkillTicket = (next: SkillTicket | null) => { skillTicket.current = next; setActiveSkillTicket(next); };
   const [skillResult, setSkillResult] = useState<NonNullable<ProfileSlice["profileLive"]>["skillResult"]>(null);
+  const [toolReport, setToolReport] = useState<ToolUpdateReport | null>(null);
   useEffect(() => () => active.current?.abort(), []);
   async function run(action: (signal: AbortSignal) => Promise<unknown>, refresh = true, resumeSkill = false) {
     if (active.current || skillTicket.current && !resumeSkill) {
@@ -227,8 +229,22 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
     }),
     checkSkills: (names) => skillAction({ kind: "check", names }), updateSkills: (expected) => skillAction({ kind: "update", expected }),
   };
+  const toolUpdates: ProfileSlice["toolUpdates"] = {
+    busy: profileLive.busy, error: profileLive.error, report: toolReport,
+    check: () => { void run(async (signal) => {
+      setToolReport(null);
+      setToolReport(await backend.request(profileEndpoints.toolUpdates, ToolUpdateReport, signal, { method: "POST", body: {} }));
+    }, false); },
+    raise: (digest, recipes) => run(async (signal) => {
+      await backend.request(profileEndpoints.config, GuiProfileSaved, signal, { method: "PUT", body: {
+        expectedDigest: digest, changes: [],
+        edits: recipes.map(({ tool, index, latest }) => ({ path: ["tools", tool, "recipes", index, "version"], value: latest })),
+      } });
+      setToolReport(null);
+    }),
+  };
   return {
-    profileLive, profileState: resourceState([items, revisions, skills, secrets]), profileStates: { items, revisions, skills, secrets },
+    profileLive, toolUpdates, profileState: resourceState([items, revisions, skills, secrets]), profileStates: { items, revisions, skills, secrets },
     profile, profileName: profile.name, profileSchedule: scheduleOf(config.scheduleDefault), proposed: [], publishOpen, setPublishOpen, resources,
     setResources: (update) => { if (!items.data) return; const next = typeof update === "function" ? update(resources) : update; const changed = next.find((entry) => resources.find((before) => before.id === entry.id) !== entry); const removed = resources.find((entry) => !next.some((after) => after.id === entry.id)); if (changed) void saveItem(items.data, resources.find((entry) => entry.id === changed.id), changed, undefined, changed.change === "removed"); else if (removed) void saveItem(items.data, removed, removed, undefined, true); },
     readResources: () => resources, readQueue: () => ({ pending: [], nextSequence: undefined }),
