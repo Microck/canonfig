@@ -523,7 +523,7 @@ const summarizeTools = (data: PayloadRecord, outline: Outline): boolean => {
   const count = (status: string) => recipes.filter((recipe) => recipe.status === status).length;
   outline.lines.push(`${count("current")} of ${recipes.length} recipes ${applied ? "were already" : "are"} up to date`);
   if (applied) outline.lines.push("canonfig.jsonc changed on this machine only; publish a revision to send it to Followers");
-  else if (count("outdated") > 0) outline.lines.push("nothing was changed; tools update --apply raises the outdated pins");
+  else if (count("outdated") > 0) outline.lines.push("nothing was changed; tools update --apply raises the outdated pins (repeat any --name you used)");
   outlineRest(outline, data, ["recipes", "applied", "digest"]);
   return true;
 };

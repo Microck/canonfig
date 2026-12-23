@@ -56,7 +56,7 @@ const validPath = (path: string) => path.length > 0 && !path.includes("\\") && !
 const configurationKeys: Readonly<Record<string, true>> = Object.fromEntries(["harnesses", "surfaces", "mcp", "hooks", "settings", "tools", "credentials", "groups", "scheduleDefault", "local", "resources", "profile"].map((key) => [key, true]));
 const localKeys: Readonly<Record<string, true>> = Object.fromEntries(["mcp", "settings", "exclusions", "backups", "shield"].map((key) => [key, true]));
 const invalid = (path: string, message: string) => new AuthoringInvalid({ path, message });
-const conflict = (path: string) => new AuthoringConflict({ path, message: `${path} changed since it was read. Reload it before saving; no authoring files were written.` });
+export const conflict = (path: string) => new AuthoringConflict({ path, message: `${path} changed since it was read. Reload it before saving; no authoring files were written.` });
 
 /** File items plus whole skill and plugin directories are write units, never arbitrary paths. */
 const itemPath = (path: string, scope: AuthoringTarget["scope"]): boolean => {

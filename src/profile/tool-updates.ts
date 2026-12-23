@@ -11,7 +11,7 @@ import {
   type ToolUpdateReport,
 } from "../domain/recipe-versions.ts";
 import type { ToolRecipeRef } from "../domain/resource.ts";
-import { AuthoringInvalid, editAuthoringConfig, readAuthoringItem, type AuthoringTarget } from "../projection/authoring.ts";
+import { AuthoringInvalid, conflict, editAuthoringConfig, readAuthoringItem, type AuthoringTarget } from "../projection/authoring.ts";
 import { decodeFolderConfig } from "../projection/folder.ts";
 import { compareInstalledVersion, pythonPackageName } from "../synchronization/installed-tool-version.ts";
 
@@ -202,5 +202,7 @@ export const updateToolPins = Effect.fn("ToolUpdates.update")(function*(
     .map(({ tool, index, latest }) => ({ path: ["tools", tool, "recipes", index, "version"], value: latest }));
   // The digest refuses the edit if canonfig.jsonc changed while the registries answered.
   if (apply && edits.length > 0) yield* editAuthoringConfig(target, item.digest, edits);
+  // With nothing to raise, a changed file would still make this report describe pins that are gone.
+  else if (apply && (yield* readAuthoringItem(target, path)).digest !== item.digest) return yield* conflict(path);
   return { digest: item.digest, applied: apply && edits.length > 0, recipes } satisfies ToolUpdateReport;
 });

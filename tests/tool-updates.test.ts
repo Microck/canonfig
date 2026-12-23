@@ -142,12 +142,16 @@ it("reports a registry that did not answer as unknown and still raises the other
   expect(config().match(/"version": "1\.0\.1"/gu)).toHaveLength(1);
 });
 
-it("refuses an unknown tool before any request, and a file edited while the registry answered", async () => {
-  const edited = await fixture({ tool: [npm("tool", "1.0.0")] }, { "/tool/latest": { version: "1.0.1" } }, (path) => {
+it("refuses an unknown tool before any request", async () => {
+  const { run, requests } = await fixture({ tool: [npm("tool", "1.0.0")] }, {});
+  expect(await Effect.runPromise(Effect.flip(run({ names: ["missing"] })))).toMatchObject({ _tag: "AuthoringInvalid", message: "no tool is named missing" });
+  expect(requests).toEqual([]);
+});
+
+it.each(["1.0.1", "1.0.0"])("refuses a file edited while the registry answered %s", async (latest) => {
+  const edited = await fixture({ tool: [npm("tool", "1.0.0")] }, { "/tool/latest": { version: latest } }, (path) => {
     writeFileSync(path, readFileSync(path, "utf8").replace("Keep this comment", "Edited by hand"));
   });
-  expect(await Effect.runPromise(Effect.flip(edited.run({ names: ["missing"] })))).toMatchObject({ _tag: "AuthoringInvalid", message: "no tool is named missing" });
-  expect(edited.requests).toEqual([]);
   expect(await Effect.runPromise(Effect.flip(edited.run({ apply: true })))).toMatchObject({ _tag: "AuthoringConflict" });
   expect(edited.config()).toContain('"version": "1.0.0"');
   expect(edited.config()).toContain("Edited by hand");
