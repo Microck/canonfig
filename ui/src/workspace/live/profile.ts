@@ -5,6 +5,7 @@ import { HARNESS_NAMES, APPEND_LOCAL_CATEGORIES, SURFACE_CATEGORIES, type Harnes
 import { GuiProfileSnapshot, GuiProfileSaved, GuiProfileValidation, GuiRevisions, GuiRevisionInspection, GuiScanReview, GuiSkills, GuiTrackedSkill, GuiSkillChecks, profileEndpoints, type GuiProfileConfigWrite, type GuiSkillCheck } from "../../../../src/gui/contract/profile";
 import { GuiArchiveDownload, GuiSecrets, GuiSecretSummary, GuiSecretRemoval } from "../../../../src/gui/contract/synchronization";
 import { GuiOperationTicket } from "../../../../src/gui/contract/operations";
+import { ToolUpdateReport } from "../../../../src/domain/recipe-versions";
 import { GuiRequestError, type GuiSession, type WorkspaceBackend } from "../../gui-client";
 import type { DiscoveryState, PublicationState, ProfileSlice, ProfileEdit } from "../workspace-types";
 import { authoredItems, itemWrite, object, strings } from "../profile-authoring";
@@ -58,6 +59,7 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
   const skillTicket = useRef<SkillTicket | null>(null);
   const updateSkillTicket = (next: SkillTicket | null) => { skillTicket.current = next; setActiveSkillTicket(next); };
   const [skillResult, setSkillResult] = useState<NonNullable<ProfileSlice["profileLive"]>["skillResult"]>(null);
+  const [toolReport, setToolReport] = useState<ToolUpdateReport | null>(null);
   useEffect(() => () => active.current?.abort(), []);
   async function run(action: (signal: AbortSignal) => Promise<unknown>, refresh = true, resumeSkill = false) {
     if (active.current || skillTicket.current && !resumeSkill) {
@@ -216,6 +218,18 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
         method: "POST", body: { reviewDigest: reviewed.reviewDigest, confirmAll: true },
       }));
     },
+    toolReport,
+    checkTools: () => { void run(async (signal) => {
+      setToolReport(null);
+      setToolReport(await backend.request(profileEndpoints.toolUpdates, ToolUpdateReport, signal, { method: "POST", body: {} }));
+    }, false); },
+    raiseTools: (digest, recipes) => run(async (signal) => {
+      await backend.request(profileEndpoints.config, GuiProfileSaved, signal, { method: "PUT", body: {
+        expectedDigest: digest, changes: [],
+        edits: recipes.map(({ tool, index, latest }) => ({ path: ["tools", tool, "recipes", index, "version"], value: latest })),
+      } });
+      setToolReport(null);
+    }),
     inspectRevision,
     trackSkill: (name, source, ref, subdir) => run(async (signal) => {
       setSkillBusy(`track:skills/${name}`);

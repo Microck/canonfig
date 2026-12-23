@@ -448,6 +448,22 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     ],
   },
   {
+    title: "Tool versions",
+    areas: ["tools"],
+    usage: [
+      "tools check [--name <id>]...",
+      "tools update [--name <id>]... [--apply | --dry-run]",
+    ],
+    notes: [
+      "check compares each version pinned under tools in ~/.canonfig/canonfig.jsonc with the",
+      "newest stable version in npm, PyPI, crates.io or Homebrew. apt, winget, binary and",
+      "source recipes are listed for you to check by hand.",
+      "update previews the new pins; --apply writes them and keeps the file's comments.",
+      "Nothing is installed or published. Recipes with versionPolicy exact change only when named.",
+      "Both exit 6 when a registry did not answer; the other results still count.",
+    ],
+  },
+  {
     title: "Upstream skills (details: canonfig skills --help)",
     areas: ["skills"],
     usage: [

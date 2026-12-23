@@ -43,6 +43,7 @@ export default defineProject({
       "tests/upgrade-gate.test.ts",
       "tests/synchronization-planner.test.ts",
       "tests/installed-tool-version.test.ts",
+      "tests/tool-updates.test.ts",
       "tests/contract/**/*.test.ts",
       "tests/integration/**/*.test.ts",
       "tests/acceptance/**/*.test.ts",

@@ -851,11 +851,23 @@ const evaluateScheduleCommand = ({ action, rest, format }: AreaContext): CliOutc
   return invalid(`Unknown schedule command: ${action ?? ""}`);
 };
 
-const commandGroups = new Set(["source", "follower", "profile", "tunnel", "setup", "agent", "schedule"]);
+const evaluateToolsCommand = ({ action, rest, format }: AreaContext): CliOutcome => {
+  if (action !== "check" && action !== "update") return invalid(`Unknown tools command: ${action ?? ""}`);
+  const options = parseOptions(rest, new Set(["--name"]), new Set(action === "update" ? ["--apply", "--dry-run"] : []));
+  if (options.positionals.length > 0) return invalid(`tools ${action} takes tool names only through --name`);
+  const names = [...new Set(options.values.get("--name") ?? [])];
+  if (action === "check") return command({ _tag: "ToolsCheck", names }, format);
+  const apply = options.switches.has("--apply");
+  if (apply && options.switches.has("--dry-run")) return invalid("tools update accepts --apply or --dry-run, not both");
+  return command({ _tag: "ToolsUpdate", names, apply }, format);
+};
+
+const commandGroups = new Set(["source", "tools", "follower", "profile", "tunnel", "setup", "agent", "schedule"]);
 
 const areaEvaluators = new Map<string, (context: AreaContext) => CliOutcome>([
   ["ui", evaluateUiCommand],
   ["source", evaluateSourceCommand],
+  ["tools", evaluateToolsCommand],
   ["follower", evaluateFollowerCommand],
   ["profile", evaluateProfileCommand],
   ["sync", evaluateSyncCommand],

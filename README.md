@@ -264,6 +264,20 @@ canonfig skills update --apply
 local edits block an update rather than being discarded. see
 [tracking, local edits and recovery](docs/skill-updates.md).
 
+## update pinned tools
+
+compare the versions pinned under `tools` with their registries, then raise the
+ones you want:
+
+```sh
+canonfig tools check
+canonfig tools update --name gh --apply
+```
+
+only `canonfig.jsonc` changes. publish a revision to send the new versions to
+followers. see
+[raise pinned versions](https://canonfig.micr.dev/docs/explanation/tools-and-recipes/#raise-pinned-versions).
+
 ## updates
 
 `canonfig update` installs stable same-major releases for user-owned global npm

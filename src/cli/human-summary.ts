@@ -489,6 +489,45 @@ const summarizeScan = (data: PayloadRecord, outline: Outline): boolean => {
   return true;
 };
 
+const summarizeTools = (data: PayloadRecord, outline: Outline): boolean => {
+  if (!isList(data.recipes)) return false;
+  const recipes = recordsOf(data.recipes);
+  const applied = data.applied === true;
+  const labels = new Map([["outdated", applied ? "updated" : "outdated"], ["held", "held"], ["manual", "by hand"], ["unanswered", "unknown"]]);
+  // A tool usually pins the same version on several platforms, and one reason
+  // covers many tools, so rows that differ only in platform or tool are joined.
+  const rows = new Map<string, Array<string>>();
+  const byHand = new Map<string, Array<string>>();
+  const add = (groups: Map<string, Array<string>>, key: string, value: string) => groups.set(key, [...groups.get(key) ?? [], value]);
+  for (const recipe of recipes) {
+    const status = textOf(recipe.status) ?? "";
+    if (status === "current") continue;
+    const tool = textOf(recipe.tool) ?? "";
+    const latest = textOf(recipe.latest);
+    const detail = textOf(recipe.detail);
+    if (status === "manual" && latest === undefined) {
+      add(byHand, detail ?? "", tool);
+      continue;
+    }
+    const notes = [recipe.breaking === true ? "may break things" : undefined, detail].filter((note) => note !== undefined).join("; ");
+    add(
+      rows,
+      `  ${column(labels.get(status), 9)} ${column(tool, 24)} ${textOf(recipe.pinned) ?? "no version"}`
+        + `${latest === undefined ? "" : ` -> ${latest}`}${notes === "" ? "" : ` (${notes})`}  ${textOf(recipe.method) ?? ""}: `,
+      textOf(recipe.platform) ?? "",
+    );
+  }
+  for (const [row, platforms] of rows) outline.lines.push(`${row}${platforms.join(", ")}`);
+  if (byHand.size > 0) outline.lines.push("check by hand:");
+  for (const [reason, tools] of byHand) outline.lines.push(`  ${reason}`, `    ${[...new Set(tools)].join(", ")}`);
+  const count = (status: string) => recipes.filter((recipe) => recipe.status === status).length;
+  outline.lines.push(`${count("current")} of ${recipes.length} recipes ${applied ? "were already" : "are"} up to date`);
+  if (applied) outline.lines.push("canonfig.jsonc changed on this machine only; publish a revision to send it to Followers");
+  else if (count("outdated") > 0) outline.lines.push("nothing was changed; tools update --apply raises the outdated pins");
+  outlineRest(outline, data, ["recipes", "applied", "digest"]);
+  return true;
+};
+
 // ── setup ─────────────────────────────────────────────────────────────────
 
 const summarizeSetupItems = (
@@ -611,6 +650,7 @@ const summaries: ReadonlyArray<readonly [(command: string) => boolean, (data: Pa
   [(command) => command === "profile.list", summarizeProfileList],
   [(command) => command === "source.digest", summarizeDigests],
   [(command) => command === "source.scan", summarizeScan],
+  [(command) => command.startsWith("tools."), summarizeTools],
   [(command) => command.startsWith("setup."), summarizeSetup],
 ];
 

@@ -1223,6 +1223,43 @@ A credential-store failure exits 3 with the store's recovery text. See
 
 See [Run Canonfig unattended](/docs/how-to/run-unattended#headless-linux-credential-storage).
 
+## Tool versions
+
+```bash
+canonfig tools check
+canonfig tools check --name gh --name codex
+canonfig tools update --name codex
+canonfig tools update --name codex --apply
+```
+
+Compares the versions pinned under `tools` in `canonfig.jsonc` with the newest
+stable version in each recipe's registry. Runs on the Source Machine only. See
+[Raise pinned versions](/docs/explanation/tools-and-recipes#raise-pinned-versions).
+
+| Option | Value |
+| --- | --- |
+| `--name <id>` | A tool under `tools`. Repeat it for several (default: all). Naming a tool also lets `update` change its `exact` recipes. |
+| `--apply` | `update` only. Write the new versions. Without it, `update` previews them. |
+| `--dry-run` | `update` only. Preview explicitly. |
+
+With `--json`, each entry in `data.recipes` has one of these `status` values:
+
+| `status` | Meaning |
+| --- | --- |
+| `current` | The pin is the newest stable version, or newer. |
+| `outdated` | `update` raises this pin. |
+| `held` | A newer version exists, but `versionPolicy` is `exact` and the tool was not named. |
+| `manual` | Check it by hand. `detail` says why. |
+| `unanswered` | The registry could not be read. |
+
+If any registry could not be read, the command exits 6. The other results are
+still shown, and `--apply` still writes them. If `canonfig.jsonc` changes while
+the registries answer, `--apply` writes nothing and exits 4.
+
+In the browser on the Source, open **Profile > Tools > Tool updates**. It checks
+every tool, and you tick the ones to raise. Tools with an `exact` pin start
+unticked. Neither the browser nor the command publishes a revision.
+
 ## Upstream skills
 
 ```bash

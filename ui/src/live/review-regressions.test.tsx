@@ -971,6 +971,46 @@ it("reviews all tracked skills, invalidates preview on selection changes and app
   } finally { await app.close(); }
 });
 
+it("checks tool pins on open, leaves exact pins unticked and raises only the ticked ones", async () => {
+  const recipe = { index: 0, platform: "linux", method: "npm", package: "tool", pinned: "1.0.0", latest: "2.0.0", status: "outdated", breaking: true, detail: null };
+  const report = { digest: "reviewed-digest", applied: false, recipes: [
+    { ...recipe, tool: "gh" }, { ...recipe, tool: "gh", index: 1, platform: "macos" },
+    { ...recipe, tool: "exact", status: "held", breaking: false, detail: "Pinned." },
+    { ...recipe, tool: "svgo", latest: null, status: "unanswered", breaking: false, detail: "registry.npmjs.org could not be reached." },
+    { ...recipe, tool: "jj", method: "binary", latest: null, status: "manual", breaking: false, detail: "A new version needs a reviewed download address and checksum." },
+    { ...recipe, tool: "node", latest: "1.0.0", status: "current", breaking: false },
+  ] };
+  const tools = { gh: { executable: "gh", recipes: [{ platform: "linux", method: "npm", package: "tool", version: "1.0.0" }] } };
+  let refuse = true;
+  const app = await fixture("/source/profile", {
+    ...sourceResponses(), "/api/profile/tools/check": report,
+    "/api/profile/items": { ...profile, config: { ...profile.config, tools }, items: [{ path: "canonfig.jsonc", digest: "loaded-digest", files: [] }] },
+  }, (path, method, _body, outgoing) => {
+    if (path !== "/api/profile/config" || method !== "PUT") return false;
+    if (refuse) { outgoing.statusCode = 409; outgoing.end(JSON.stringify({ category: "conflict-or-drift", exitCode: 4, message: "canonfig.jsonc changed since it was read." })); }
+    else outgoing.end('{"saved":true}');
+    return true;
+  });
+  const dialog = () => document.querySelector('[role="dialog"]');
+  try {
+    await until(() => !app.container.querySelector('[aria-busy="true"]'), "Profile did not load");
+    await click("Tool updates");
+    await until(() => dialog()?.textContent?.includes("Newer versions") === true, "Opening did not check the tools");
+    const text = dialog()?.textContent ?? "";
+    for (const shown of ["1.0.0 → 2.0.0. May break things (linux, macos)", "Pinned to an exact version", "could not be reached. svgo", "checksum. jj", "1 of 6 recipes are up to date."]) assert.ok(text.includes(shown), `Missing ${shown} in ${text}`);
+    await click("Raise 2 pins");
+    await until(() => dialog()?.querySelector('[role="alert"]')?.textContent?.includes("changed since it was read") === true, "The conflict was not shown in the dialog");
+    refuse = false;
+    await click("Check again");
+    await until(() => dialog()?.textContent?.includes("Newer versions") === true, "The second check did not load");
+    await click("Raise 2 pins");
+    await until(() => dialog() === null, "The dialog did not close after saving");
+    const version = (index: number) => ({ path: ["tools", "gh", "recipes", index, "version"], value: "2.0.0" });
+    assert.deepEqual(app.mutations.at(-1), { path: "/api/profile/config", body: { expectedDigest: "reviewed-digest", changes: [], edits: [version(0), version(1)] } });
+    assert.equal(app.mutations.some(({ path }) => path === "/api/publications"), false);
+  } finally { await app.close(); }
+});
+
 it("resumes a lost batch poll without resubmitting and applies its explicit reviewed set", async () => {
   let lost = true;
   const app = await fixture("/source/profile", { ...sourceResponses(), "/api/profile/items": trackedProfile, "/api/skills": { version: 1, skills: trackedSkills } }, (path, method, _body, outgoing) => {

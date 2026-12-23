@@ -6,6 +6,7 @@ import { Effect, Match } from "effect";
 
 import type { FollowerId, GroupName, ProfileRevisionId } from "../domain/brand.ts";
 import type { AgentPolicy } from "../domain/identity.ts";
+import type { ToolUpdateInput } from "../domain/recipe-versions.ts";
 import type { EnrollmentInvitationGrant } from "../enrollment/enrollment.types.ts";
 import type { GuiQueriesService } from "../gui/queries.ts";
 import { runGui } from "../gui/server.ts";
@@ -65,6 +66,8 @@ export type CliCommand =
     /** Insert the reviewed tool entries into canonfig.jsonc. */
     readonly write: boolean;
   }
+  | { readonly _tag: "ToolsCheck"; readonly names: ReadonlyArray<string> }
+  | { readonly _tag: "ToolsUpdate"; readonly names: ReadonlyArray<string>; readonly apply: boolean }
   | { readonly _tag: "SourcePublish"; readonly reviewer: string }
   | {
     readonly _tag: "SourceServe";
@@ -229,6 +232,8 @@ const staticCommandNames = {
   Ui: "ui",
   SourceInit: "source.init",
   SourceScan: "source.scan",
+  ToolsCheck: "tools.check",
+  ToolsUpdate: "tools.update",
   SourcePublish: "source.publish",
   SourceServe: "source.serve",
   SourceServiceInstall: "source.service.install",
@@ -280,6 +285,17 @@ export const commandName = (value: CliCommand): string => {
   }
 };
 
+/** Answered pins are still reported and applied, but a registry that did not answer never looks like success. */
+const updateTools = (source: SourceCommandsService, input: ToolUpdateInput): Effect.Effect<CliPayload, CliCommandFailure> =>
+  source.updateTools(input).pipe(Effect.flatMap((report) => {
+    const unanswered = report.recipes.filter(({ status }) => status === "unanswered").length;
+    return unanswered === 0 ? Effect.succeed(report) : Effect.fail(new CliCommandFailure({
+      category: "transport",
+      message: `${unanswered} tool ${unanswered === 1 ? "recipe" : "recipes"} could not be checked`,
+      details: report,
+    }));
+  }));
+
 const executeCommand = <Requirements = never>(
   value: Exclude<CliCommand, { readonly _tag: "Ui" }>,
   { source, follower, setup }: CliCommandHandlers,
@@ -288,6 +304,8 @@ const executeCommand = <Requirements = never>(
   Match.valueTags(value, {
     SourceInit: () => source.initialize(),
     SourceScan: ({ write }) => source.scan({ write }),
+    ToolsCheck: ({ names }) => updateTools(source, { names, apply: false }),
+    ToolsUpdate: ({ names, apply }) => updateTools(source, { names, apply }),
     SourcePublish: ({ reviewer }) => source.publish({ reviewer }),
     SourceServe: ({ hostname, port }) => source.serve({ hostname, port }),
     SourceServiceInstall: ({ hostname, port }) => source.installService({ hostname, port }),

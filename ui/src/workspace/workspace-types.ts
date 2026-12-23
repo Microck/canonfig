@@ -10,6 +10,7 @@ import type { Schedule } from "./schedule";
 import type { WorkspaceBackend } from "../gui-client";
 import type { GuiEnrollment, GuiInvitationDownload, GuiMachines } from "../../../src/gui/contract/enrollment";
 import type { Schema } from "effect";
+import type { ToolRecipeCheck, ToolUpdateReport } from "../../../src/domain/recipe-versions";
 import type { GuiProfileSnapshot, GuiProfileValidation, GuiProfileConfigWrite, GuiSkillCheck } from "../../../src/gui/contract/profile";
 import type { GuiArchiveDownload } from "../../../src/gui/contract/synchronization";
 import type { GuiShield, GuiShieldRequest } from "../../../src/gui/contract/shield";
@@ -261,6 +262,11 @@ export interface ProfileSlice {
     validate: () => Promise<boolean>;
     scan: () => Promise<boolean>;
     acceptScan: () => Promise<boolean>;
+    /** The latest tool check, until canonfig.jsonc changes here. */
+    toolReport: ToolUpdateReport | null;
+    checkTools: () => void;
+    /** Writes the reviewed pins. `digest` is the report's, so a changed canonfig.jsonc refuses them. */
+    raiseTools: (digest: string | null, recipes: readonly ToolRecipeCheck[]) => Promise<boolean>;
     inspectRevision: (id: string) => () => void;
     trackSkill: (name: string, source: string, ref: string, subdir: string) => Promise<boolean>;
     checkSkills: (names: readonly string[]) => void;

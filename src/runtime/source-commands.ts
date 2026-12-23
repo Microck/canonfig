@@ -20,6 +20,7 @@ import { startSourceServer } from "../enrollment/source-server.ts";
 import { CredentialStorageError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { scanFolder } from "../profile/discovery.ts";
+import { updateToolPins } from "../profile/tool-updates.ts";
 import {
   InvalidPublicationResourcesError,
   PublicationSigningError,
@@ -144,6 +145,10 @@ export const makeSourceCommands = (
       stopFleetUpdate: (apply) => asSource("stop a Fleet Update", mapFailure(enrollment.stopFleetUpdate(apply)).pipe(Effect.map(payload))),
       scan: (input) =>
         asSource("scan its folder for tools", mapFailure(scanFolder({ folder, ...input })).pipe(Effect.map(payload))),
+      updateTools: (input) =>
+        mapFailure(refuseOnFollower(repository, "check its tool pins")).pipe(
+          Effect.andThen(mapFailure(updateToolPins(folder, input).pipe(Effect.provideService(MachineState, machine)))),
+        ),
       publish: (input) =>
         asSource("publish a revision", Effect.gen(function*() {
           const { signer } = yield* loadSourceSigner(enrollment);
