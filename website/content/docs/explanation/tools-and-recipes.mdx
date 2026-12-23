@@ -168,8 +168,8 @@ canonfig tools update --name codex --apply
 
 | Recipe method | Where Canonfig finds the newest stable version |
 | --- | --- |
-| `npm`, `pnpm`, `bun` | The `latest` tag in the npm registry |
-| `uv` | PyPI, unless the recipe has an `indexPolicy` |
+| `npm`, `pnpm`, `bun` | The `latest` tag in the npm registry, unless it names a pre-release |
+| `uv` | PyPI, unless the recipe has an `indexPolicy` or the project has only pre-releases |
 | `cargo` | crates.io |
 | `brew`, `homebrew` | Homebrew's formula list, but not taps |
 | `apt`, `winget`, `binary`, `source` | Nowhere. Canonfig lists these for you to check by hand. |

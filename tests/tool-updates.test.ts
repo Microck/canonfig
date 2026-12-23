@@ -81,6 +81,25 @@ it("reads the newest stable version from each registry's own format", async () =
   expect(config()).toBe(before);
 });
 
+// A post-release is stable, but the installer cannot order it against the pin, so it is listed for a person to check.
+it("never raises a pin to a pre-release", async () => {
+  const uv = (name: string) => ({ platform: "linux", method: "uv", package: name, version: "1.0.0" });
+  const { run, config } = await fixture({
+    beta: [npm("beta", "1.0.0")], built: [npm("built", "1.0.0")], candidate: [uv("candidate")], dev: [uv("dev")], post: [uv("post")],
+  }, {
+    "/beta/latest": { version: "2.0.0-beta.1" },
+    "/built/latest": { version: "1.0.1+build-7" },
+    "/pypi/candidate/json": { info: { version: "2.0.0rc1" } },
+    "/pypi/dev/json": { info: { version: "2.0.0.dev3" } },
+    "/pypi/post/json": { info: { version: "1.0.0.post1" } },
+  });
+  const report = await Effect.runPromise(run({ apply: true }));
+  expect(statuses(report)).toEqual([
+    ["beta", null, "manual"], ["built", "1.0.1+build-7", "outdated"], ["candidate", null, "manual"], ["dev", null, "manual"], ["post", "1.0.0.post1", "manual"],
+  ]);
+  expect(config()).not.toMatch(/beta\.1|rc1|dev3/u);
+});
+
 it("raises one tool's pin on every platform, asks once, and changes nothing else", async () => {
   const { run, requests, config } = await fixture({
     tool: [npm("tool", "1.0.0"), npm("tool", "1.0.0", { platform: "macos" }), { platform: "windows", method: "winget", package: "Vendor.Tool", version: "1.0.0" }],

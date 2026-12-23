@@ -560,7 +560,7 @@ export function ProfileView() {
                     count={g.items.length}
                     hint={`${CATEGORY_LABEL[g.category].where}\n${CATEGORY_LABEL[g.category].hint}`}
                     minWidth={COLS_MIN}
-                    action={g.category === "tools" && ws.profileLive ? <Button ref={toolUpdatesTrigger} type="button" variant="outline" size="xs" disabled={!ws.capabilities.profileWrite || ws.profileLive.busy} onClick={() => { setToolUpdatesOpen(true); ws.profileLive?.checkTools(); }}>Tool updates</Button>
+                    action={g.category === "tools" ? <Button ref={toolUpdatesTrigger} type="button" variant="outline" size="xs" className="relative after:absolute after:-inset-[9px] pointer-coarse:after:-inset-[11px]" disabled={!ws.capabilities.profileWrite || ws.toolUpdates.busy} onClick={() => { setToolUpdatesOpen(true); ws.toolUpdates.check(); }}>Tool updates</Button>
                       : g.category === "skills" && ws.profileLive && ws.skillSources.length > 0 && <Button ref={skillUpdatesTrigger} type="button" variant="outline" size="xs" disabled={!ws.capabilities.profileWrite || ws.profileLive.busy && !ws.profileLive.skillObservationLost} onClick={() => setSkillUpdatesOpen(true)}>Skill updates</Button>}
                   />
                   <RowPresence>

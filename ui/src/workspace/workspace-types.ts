@@ -262,15 +262,19 @@ export interface ProfileSlice {
     validate: () => Promise<boolean>;
     scan: () => Promise<boolean>;
     acceptScan: () => Promise<boolean>;
-    /** The latest tool check, until canonfig.jsonc changes here. */
-    toolReport: ToolUpdateReport | null;
-    checkTools: () => void;
-    /** Writes the reviewed pins. `digest` is the report's, so a changed canonfig.jsonc refuses them. */
-    raiseTools: (digest: string | null, recipes: readonly ToolRecipeCheck[]) => Promise<boolean>;
     inspectRevision: (id: string) => () => void;
     trackSkill: (name: string, source: string, ref: string, subdir: string) => Promise<boolean>;
     checkSkills: (names: readonly string[]) => void;
     updateSkills: (checks: readonly GuiSkillCheck[]) => void;
+  };
+  toolUpdates: {
+    busy: boolean;
+    error: GuiRequestError | null;
+    /** The latest check, until its pins are raised. */
+    report: ToolUpdateReport | null;
+    check: () => void;
+    /** Writes the reviewed pins. `digest` is the report's, so a changed canonfig.jsonc refuses them. */
+    raise: (digest: string | null, recipes: readonly ToolRecipeCheck[]) => Promise<boolean>;
   };
   profileState: ResourceState;
   profileStates: Record<"items" | "revisions" | "skills" | "secrets", ResourceState>;

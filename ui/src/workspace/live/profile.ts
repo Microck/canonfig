@@ -218,18 +218,6 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
         method: "POST", body: { reviewDigest: reviewed.reviewDigest, confirmAll: true },
       }));
     },
-    toolReport,
-    checkTools: () => { void run(async (signal) => {
-      setToolReport(null);
-      setToolReport(await backend.request(profileEndpoints.toolUpdates, ToolUpdateReport, signal, { method: "POST", body: {} }));
-    }, false); },
-    raiseTools: (digest, recipes) => run(async (signal) => {
-      await backend.request(profileEndpoints.config, GuiProfileSaved, signal, { method: "PUT", body: {
-        expectedDigest: digest, changes: [],
-        edits: recipes.map(({ tool, index, latest }) => ({ path: ["tools", tool, "recipes", index, "version"], value: latest })),
-      } });
-      setToolReport(null);
-    }),
     inspectRevision,
     trackSkill: (name, source, ref, subdir) => run(async (signal) => {
       setSkillBusy(`track:skills/${name}`);
@@ -241,8 +229,22 @@ export function useLiveProfile(backend: WorkspaceBackend, session: GuiSession, r
     }),
     checkSkills: (names) => skillAction({ kind: "check", names }), updateSkills: (expected) => skillAction({ kind: "update", expected }),
   };
+  const toolUpdates: ProfileSlice["toolUpdates"] = {
+    busy: profileLive.busy, error: profileLive.error, report: toolReport,
+    check: () => { void run(async (signal) => {
+      setToolReport(null);
+      setToolReport(await backend.request(profileEndpoints.toolUpdates, ToolUpdateReport, signal, { method: "POST", body: {} }));
+    }, false); },
+    raise: (digest, recipes) => run(async (signal) => {
+      await backend.request(profileEndpoints.config, GuiProfileSaved, signal, { method: "PUT", body: {
+        expectedDigest: digest, changes: [],
+        edits: recipes.map(({ tool, index, latest }) => ({ path: ["tools", tool, "recipes", index, "version"], value: latest })),
+      } });
+      setToolReport(null);
+    }),
+  };
   return {
-    profileLive, profileState: resourceState([items, revisions, skills, secrets]), profileStates: { items, revisions, skills, secrets },
+    profileLive, toolUpdates, profileState: resourceState([items, revisions, skills, secrets]), profileStates: { items, revisions, skills, secrets },
     profile, profileName: profile.name, profileSchedule: scheduleOf(config.scheduleDefault), proposed: [], publishOpen, setPublishOpen, resources,
     setResources: (update) => { if (!items.data) return; const next = typeof update === "function" ? update(resources) : update; const changed = next.find((entry) => resources.find((before) => before.id === entry.id) !== entry); const removed = resources.find((entry) => !next.some((after) => after.id === entry.id)); if (changed) void saveItem(items.data, resources.find((entry) => entry.id === changed.id), changed, undefined, changed.change === "removed"); else if (removed) void saveItem(items.data, removed, removed, undefined, true); },
     readResources: () => resources, readQueue: () => ({ pending: [], nextSequence: undefined }),

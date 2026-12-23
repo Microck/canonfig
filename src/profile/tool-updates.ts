@@ -49,6 +49,10 @@ interface Unknown {
 }
 type Answer = { readonly latest: string } | Unknown;
 
+/** Registries fall back to a pre-release when a package has no stable version, and npm's `latest` can be set to one. */
+const stable = (version: string, preRelease: RegExp): string | null =>
+  preRelease.test(version.split("+", 1)[0]!) ? null : version;
+
 const NpmRelease = Schema.fromJsonString(Schema.Struct({ version: Schema.String }));
 const PypiProject = Schema.fromJsonString(Schema.Struct({ info: Schema.Struct({ version: Schema.String }) }));
 // Null when a crate has only pre-releases.
@@ -63,14 +67,15 @@ const lookupFor = (recipe: ToolRecipeRef, registries: ToolRegistries): Lookup | 
     case "bun":
       return {
         url: `${registries.npm}/${recipe.package.replace("/", "%2f")}/latest`,
-        version: (json) => Schema.decodeUnknownSync(NpmRelease)(json).version,
+        version: (json) => stable(Schema.decodeUnknownSync(NpmRelease)(json).version, /-/u),
       };
     case "uv":
       if (recipe.indexPolicy !== undefined) return { status: "manual", detail: "It installs from its own package index. Check that index." };
       return {
         // PyPI redirects other spellings of a name, and redirects are refused.
         url: `${registries.pypi}/pypi/${pythonPackageName(recipe.package)}/json`,
-        version: (json) => Schema.decodeUnknownSync(PypiProject)(json).info.version,
+        // PEP 440 spells these a, b, c, rc, alpha, beta, pre, preview and dev; `post` releases are stable.
+        version: (json) => stable(Schema.decodeUnknownSync(PypiProject)(json).info.version, /[abc]|pre|dev/iu),
       };
     case "cargo":
       return {
