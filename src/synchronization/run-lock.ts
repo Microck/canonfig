@@ -220,44 +220,40 @@ export const acquireRunLockScoped = (
     (record) => Effect.promise(() => release(path, record.token))).pipe(Effect.asVoid);
 };
 
-/** Wait for another process to release the lock instead of failing at once. */
-export interface RunLockWait {
-  readonly milliseconds: number;
-  /** Called once, when the wait starts. */
-  readonly onWait?: ((held: RunLockHeldError) => void) | undefined;
-}
-
 /** The slowest syncs seen on real machines took about nine minutes. */
 export const syncLockWaitMilliseconds = 15 * 60 * 1_000;
-const lockPollMilliseconds = 500;
 
-const acquireWaiting = Effect.fn("RunLock.wait")(function*(path: string, operation: string, wait: RunLockWait) {
-  const deadline = Date.now() + wait.milliseconds;
+/**
+ * Wait until no other process holds the run lock, or the time runs out. It takes nothing, so the caller can be
+ * interrupted at any moment, must still acquire the lock, and should decide what to run only afterwards: the process
+ * it waited for may have changed this machine's role. A lock this process holds is never waited for.
+ */
+export const waitForRunLock = Effect.fn("RunLock.wait")(function*(
+  stateLocation: string,
+  milliseconds: number,
+  onWait?: (holder: { readonly pid: number; readonly operation: string }) => void,
+) {
+  const deadline = Date.now() + milliseconds;
   for (let told = false;; told = true) {
-    const attempt = yield* Effect.result(acquireEffect(path, operation));
-    if (attempt._tag === "Success") return attempt.success;
-    const error = attempt.failure;
-    // This process may hold the lock further up the call, and would then wait for itself.
-    if (!(error instanceof RunLockHeldError) || error.pid === process.pid || Date.now() >= deadline) return yield* Effect.fail(error);
-    if (!told) wait.onWait?.(error);
-    yield* Effect.sleep(lockPollMilliseconds);
+    const holder = yield* runLockHolder(stateLocation);
+    if (holder === undefined || holder.pid === process.pid || Date.now() >= deadline) return;
+    if (!told) onWait?.(holder);
+    yield* Effect.sleep(500);
   }
 });
 
 /**
  * Run `effect` while holding the follower's run lock. Fails with
- * `RunLockHeldError`, before `effect` starts, when a live process holds it,
- * at once or after `wait`.
+ * `RunLockHeldError`, before `effect` starts, when a live process holds it.
  */
 export const withRunLock = <A, E, R>(
   stateLocation: string,
   operation: string,
   effect: Effect.Effect<A, E, R>,
-  wait?: RunLockWait,
 ): Effect.Effect<A, E | RunLockHeldError | MachineFilesystemError, R> => {
   const path = runLockPath(stateLocation);
   return Effect.acquireUseRelease(
-    wait === undefined ? acquireEffect(path, operation) : acquireWaiting(path, operation, wait),
+    acquireEffect(path, operation),
     () => effect,
     (record) => Effect.promise(() => release(path, record.token)),
   );

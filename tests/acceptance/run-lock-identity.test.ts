@@ -2,11 +2,11 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect } from "effect";
+import { Effect, Fiber } from "effect";
 import { expect, it } from "vitest";
 import { MachineFilesystemError } from "../../src/machine/machine-state.errors.ts";
 import { cacheSuccessfulProcessIdentity, darwinProcessIdentity, processIdentity } from "../../src/synchronization/process-identity.ts";
-import { runLockHolder, runLockPath, withRunLock } from "../../src/synchronization/run-lock.ts";
+import { runLockHolder, runLockPath, waitForRunLock, withRunLock } from "../../src/synchronization/run-lock.ts";
 
 it("retries a transient process identity failure and caches only a success", async () => {
   let attempts = 0;
@@ -79,26 +79,35 @@ it.skipIf(process.platform === "win32")("rejects symlinks and non-regular files 
   }
 });
 
-it("waits for another process to release the lock, and still fails when the wait runs out", async () => {
+it("waits until another process releases the lock, the time runs out or the caller stops", async () => {
   const root = await mkdtemp(join(tmpdir(), "canonfig-run-lock-wait-"));
   const statePath = join(root, "state.sqlite");
   const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   try {
     const held = JSON.stringify({ pid: other.pid, operation: "sync --apply", since: new Date().toISOString(), token: "other" });
     await writeFile(runLockPath(statePath), held);
-    const waits: Array<number | undefined> = [];
-    const wait = { milliseconds: 30_000, onWait: (error: { readonly pid?: number | undefined }) => waits.push(error.pid) };
-    const expired = await Effect.runPromise(Effect.flip(withRunLock(statePath, "sync", Effect.succeed("ran"), { milliseconds: 100 })));
-    expect(expired).toMatchObject({ _tag: "RunLockHeldError", pid: other.pid });
-    const waiting = Effect.runPromise(withRunLock(statePath, "sync", Effect.succeed("ran"), wait));
+    await Effect.runPromise(waitForRunLock(statePath, 100));
+    expect(await Effect.runPromise(Effect.flip(withRunLock(statePath, "sync", Effect.succeed("ran")))))
+      .toMatchObject({ _tag: "RunLockHeldError", pid: other.pid });
+
+    // Ctrl+C interrupts the command, which must not sit out the wait.
+    const stopped = Effect.runFork(waitForRunLock(statePath, 60_000));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const before = Date.now();
+    await Effect.runPromise(Fiber.interrupt(stopped));
+    expect(Date.now() - before).toBeLessThan(2_000);
+
+    const waits: Array<number> = [];
+    let done = false;
+    const waiting = Effect.runPromise(waitForRunLock(statePath, 60_000, ({ pid }) => waits.push(pid))).then(() => { done = true; });
     await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(done).toBe(false);
     expect(await readFile(runLockPath(statePath), "utf8")).toBe(held);
     await rm(runLockPath(statePath));
-    expect(await waiting).toBe("ran");
+    await waiting;
     expect(waits).toEqual([other.pid]);
     // A run that already holds the lock would otherwise wait for itself.
-    const nested = withRunLock(statePath, "outer", Effect.flip(withRunLock(statePath, "inner", Effect.succeed("ran"), wait)));
-    expect(await Effect.runPromise(nested)).toMatchObject({ _tag: "RunLockHeldError", pid: process.pid });
+    await Effect.runPromise(withRunLock(statePath, "outer", waitForRunLock(statePath, 60_000)));
   } finally {
     other.kill();
     await rm(root, { recursive: true, force: true });

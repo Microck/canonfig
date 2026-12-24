@@ -1099,4 +1099,4 @@ export const synchronizeFollower = Effect.fn(
     clientSteps: clientSteps.length === 0 ? undefined : clientSteps,
   };
 }, (effect, ...args) =>
-  args[1] === "plan" ? effect : withRunLock(args[0], "sync --apply", effect, args[2].wait));
+  args[1] === "plan" ? effect : withRunLock(args[0], "sync --apply", effect));
