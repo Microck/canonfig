@@ -1,5 +1,6 @@
 import { shieldRoutes } from "./routes/shield.ts";
 import { backupRoutes } from "./routes/backup.ts";
+import { historyRoutes } from "./routes/history.ts";
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
@@ -200,6 +201,7 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
     ...sessionRoutes(deps),
     ...shieldRoutes(deps),
     ...backupRoutes(deps),
+    ...historyRoutes(deps),
     ...(yield* Effect.all([
       profileRoutes(deps),
       enrollmentRoutes(deps),

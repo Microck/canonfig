@@ -62,7 +62,7 @@ export const createRuntimeCommands = (
     const statePath = defaultStatePath(options);
     const folder = dirname(statePath);
     const [source, follower, setup, queries] = yield* Effect.all([
-      makeSourceCommands(folder),
+      makeSourceCommands(statePath),
       makeFollowerCommands(
         statePath,
         options.doctorSource ?? doctorSourceFromEnvironment(),

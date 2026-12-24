@@ -66,6 +66,7 @@ it("pins the classified error tags exposed in CLI JSON", () => {
       "FileSizeLimitError",
       "FollowerNotFoundError",
       "FollowerSynchronizationConfigurationError",
+      "HistoryError",
       "HumanActionRequiredError",
       "ImportChangedError",
       "ImportSizeLimitError",

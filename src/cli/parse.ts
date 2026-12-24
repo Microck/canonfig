@@ -1,4 +1,5 @@
 import { NATIVE_PLUGIN_HARNESSES } from "../projection/native-plugin.ts";
+import { revisionSelector, type HistoryRequest } from "../gui/contract/history.ts";
 import { BackupName, SnapshotId, type BackupRequest } from "../backup/backup.types.ts";
 import { Option, Schema } from "effect";
 
@@ -510,6 +511,31 @@ const evaluateShieldCommand = ({ action, rest, format }: AreaContext): CliOutcom
   return invalid("Unknown Shield command; use canonfig shield --help");
 };
 
+const evaluateHistoryCommand = ({ action, rest, format }: AreaContext): CliOutcome => {
+  const history = (request: HistoryRequest) => command({ _tag: "History", request }, format);
+  if (action === "enable") {
+    const options = parseOptions(rest, new Set(["--remote", "--branch"]), new Set());
+    if (options.positionals.length !== 0) return invalid("Usage: canonfig history enable [--remote <url>] [--branch <name>]");
+    const remote = one(options, "--remote");
+    return history({ action, branch: one(options, "--branch"), remote: remote === "" ? null : remote });
+  }
+  if (action === "diff" || action === "restore") {
+    const options = parseOptions(rest, new Set(action === "restore" ? ["--reviewer"] : []), new Set());
+    const [from, to] = options.positionals;
+    if (from === undefined || !revisionSelector.test(from)
+      || (action === "diff" ? options.positionals.length > 2 || (to !== undefined && !revisionSelector.test(to)) : to !== undefined)) {
+      return invalid(action === "diff" ? "Usage: canonfig history diff <rev> [<rev>]" : "Usage: canonfig history restore <rev> [--reviewer <name>]");
+    }
+    if (action === "diff") return history(to === undefined ? { action, from } : { action, from, to });
+    const reviewer = one(options, "--reviewer");
+    return history(reviewer === undefined ? { action, revision: from } : { action, revision: from, reviewer });
+  }
+  if (rest.length === 0 && (action === undefined || action === "disable" || action === "push")) {
+    return history({ action: action ?? "list" });
+  }
+  return invalid("Choose a history command. Run 'canonfig history --help' for usage.");
+};
+
 const evaluateBackupCommand = ({ action, rest, format }: AreaContext): CliOutcome => {
   if (action === "status" || action === "schedule") {
     const options = parseOptions(rest, new Set(), new Set());
@@ -875,6 +901,7 @@ const areaEvaluators = new Map<string, (context: AreaContext) => CliOutcome>([
   ["local", evaluateLocalCommand],
   ["restore", evaluateRestoreCommand],
   ["shield", evaluateShieldCommand],
+  ["history", evaluateHistoryCommand],
   ["backup", evaluateBackupCommand],
   ["export", evaluateExportCommand],
   ["import", evaluateImportCommand],

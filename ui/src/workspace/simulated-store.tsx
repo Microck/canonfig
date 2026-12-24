@@ -48,6 +48,7 @@ import { useWorkspaceNavigation } from "./navigation-state";
 import type { Schedule } from "./schedule";
 import { TransitionError, useStateMachine } from "@/lib/state-machine";
 import { pendingChanges, simulatedPlan, transitionPublication, transitionSimulatedFollower, type PublicationEvent, type SimulatedPublication, type SimulatedFollowerEvent, type SimulatedFollowerState } from "./simulated-state";
+import { useSimulatedHistory } from "./simulated-history";
 import { useSimulatedShield } from "./simulated-shield";
 import { useSimulatedToolUpdates } from "./simulated-tools";
 import { useSimulatedBackups } from "./simulated-backups";
@@ -220,7 +221,7 @@ function demoDigest(sequence: number, summary: string): string {
   return `sha256:${hex.slice(0, 4)}…${hex.slice(4)}`;
 }
 
-function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Setup | null): Omit<Workspace, "admin" | "shield" | "backup"> {
+function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Setup | null): Omit<Workspace, "admin" | "shield" | "backup" | "history"> {
   const { role } = route;
   // Fresh out of onboarding, the workspace holds only what the person just set up.
   const newSource = role === "source" && setup?.role === "source" ? setup : null;
@@ -258,13 +259,13 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   const readQueue = useCallback(() => ({ pending: pendingChanges(publicationCurrent.current), nextSequence: (publicationCurrent.current.revisions[0]?.sequence ?? 0) + 1 }), [publicationCurrent]);
   const toolUpdates = useSimulatedToolUpdates(readResources, setResources, later);
   const generation = useRef(0);
-  const publish = useCallback((reviewer: string, onDone: () => void) => {
+  const publishAs = useCallback((reviewer: string, onDone: () => void, restored?: string) => {
     const started = sendPublication({ kind: "publish", reviewer, generation: ++generation.current });
     if (started.kind !== "publishing") throw new TransitionError("Demo publication", started.kind, "publish");
     later(() => {
       const seq = started.sequence;
       const mark = { added: "+", modified: "~", removed: "−" } as const;
-      const summary = started.frozen.map((change) => `${mark[change.change]}${change.area === "group" ? `group ${change.id}` : change.id}`).join(", ");
+      const summary = restored ?? started.frozen.map((change) => `${mark[change.change]}${change.area === "group" ? `group ${change.id}` : change.id}`).join(", ");
       const reachable = followers.filter((follower) => follower.state !== "offline").map((follower) => follower.id);
       sendPublication({ kind: "published", generation: started.generation, revision: { id: `demo-revision-${seq}`, sequence: seq, digest: demoDigest(seq, summary), publishedAt: "Just now", reviewer, changes: summary }, followers: reachable });
       setProposed((previous) => previous.filter((id) => !started.frozen.some((change) => change.area === "item" && change.id === id)));
@@ -281,6 +282,13 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       }, 1400 + index * 1100));
     }, 1600);
   }, [sendPublication, followers, later]);
+  const publish = useCallback((reviewer: string, onDone: () => void) => { publishAs(reviewer, onDone); }, [publishAs]);
+  const demoRestoreRevision = useCallback((sequence: number, reviewer: string, onDone: () => void) => {
+    // The restored folder replaces unpublished edits, so none of them reach the new revision.
+    for (const edit of publicationCurrent.current.edits) removeProfileEdit(edit);
+    setResources((items) => items.flatMap((item) => item.change === "added" ? [] : [{ ...item, change: undefined }]));
+    publishAs(reviewer, onDone, `restored revision ${sequence}`);
+  }, [publicationCurrent, removeProfileEdit, setResources, publishAs]);
 
   // Harness state on this machine. A machine fresh out of onboarding hasn't taken over any harness yet,
   // so it has no pinned roots and no takeover snapshots.
@@ -589,6 +597,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     nextSequence,
     publishing,
     publish,
+    demoRestoreRevision,
     syncing,
     changeGroups,
     setChangeGroups,
@@ -676,7 +685,8 @@ function SimulatedWorkspace({ route, navigate, setup, children }: {
   if (route.role === "unconfigured") throw new Error("The demo requires a Source or Follower workspace.");
   const shield = useSimulatedShield(route.role, workspace.folderPath, workspace.demoWatch?.setWatch);
   const backup = useSimulatedBackups(route.role, workspace.machineName);
-  return <WorkspaceContext value={{ ...workspace, admin, shield, backup }}><DemoScreenContext>{children}</DemoScreenContext></WorkspaceContext>;
+  const { history, publish } = useSimulatedHistory(workspace);
+  return <WorkspaceContext value={{ ...workspace, publish, admin, shield, backup, history }}><DemoScreenContext>{children}</DemoScreenContext></WorkspaceContext>;
 }
 
 function DemoScreenContext({ children }: { children: ReactNode }) {

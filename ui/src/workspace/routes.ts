@@ -21,6 +21,7 @@ const SOURCE_PATHS: Record<SourceView, string> = {
   backups: "backups",
   shield: "shield",
   secrets: "secrets",
+  history: "settings/history",
   service: "settings/service",
   setup: "settings/setup",
   doctor: "settings/health",

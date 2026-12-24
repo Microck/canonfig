@@ -327,6 +327,9 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
   expect(JSON.parse(watchRefusal.stderr)).toMatchObject({
     command: "watch", category: "usage-or-configuration",
   });
+  const history = follower.invoke(["history"]);
+  expect(history.status).toBe(2);
+  expect(JSON.parse(history.stderr).message).toContain("cannot use Canonical Folder history");
   const api = await gui(follower);
   for (const path of ["/api/imports/preview", "/api/imports"]) {
     const input = { base64: "YWJj", replace: true };
@@ -335,6 +338,10 @@ it("plans and applies an enrolled follower and performs digest-checked local ope
       : input;
     expect((await api.call(path, "POST", request)).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
   }
+  expect((await api.call("/api/history/status")).payload).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
+  expect(await api.operation("/api/history", { action: "enable", branch: "main" })).toMatchObject({
+    state: "failed", failure: { category: "usage-or-configuration", exitCode: 2 },
+  });
   for (const path of [
     "/api/sync/plan", "/api/sync/apply", "/api/sync/reviews",
     "/api/secrets/sync", "/api/tunnel/start", "/api/tunnel/stop", "/api/enrollment", "/api/schedule",

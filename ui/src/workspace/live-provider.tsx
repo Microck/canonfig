@@ -12,6 +12,7 @@ import { useLiveMachines } from "./live/machines";
 import { useLiveFollower } from "./live/follower";
 import { useLiveAdministration } from "./live/administration";
 import { useLiveShield } from "./live/shield";
+import { useLiveHistory } from "./live/history";
 import { useLiveBackups } from "./live/backups";
 import { LiveResourceCache, LiveResourcesContext, resourceState } from "./live/resource";
 import { isRouteForRole } from "./nav";
@@ -27,6 +28,7 @@ export function livePageResources(session: GuiSession, route: WorkspaceRoute): r
     ...(session.role === "source" ? { overview: ["/api/revisions", "/api/watch"] } : {}),
     profile: ["/api/profile/items", "/api/revisions", ...(route.profileTab === "items" ? ["/api/skills"] : []), ...(route.profileTab === "harnesses" ? ["/api/harnesses"] : []), ...(route.profileTab === "groups" ? ["/api/machines"] : [])],
     revisions: ["/api/revisions"],
+    history: ["/api/history/status"],
     machines: session.role === "source"
       ? ["/api/machines", "/api/profile/items", "/api/source-look", ...(route.machinesMode === "map" ? ["/api/harnesses", "/api/local/items"] : [])]
       : ["/api/enrollment", "/api/source-look", ...(route.machinesMode === "map" ? ["/api/harnesses", "/api/local/items"] : [])],
@@ -80,6 +82,7 @@ function LiveWorkspace({ backend, session, route, cache, paths, onInstalled, chi
   const shield = useLiveShield(backend, session, invalidate);
   const follower = useLiveFollower(backend, session, invalidate);
   const backup = useLiveBackups(backend, invalidate);
+  const history = useLiveHistory(backend, invalidate);
   const service = admin.service.data;
   const backupState = resourceState([backup.state, follower.followerStates.backups, follower.followerStates.local]);
   // Show the skeleton only before the first data arrives. Refreshes must not remount backup forms.
@@ -100,6 +103,7 @@ function LiveWorkspace({ backend, session, route, cache, paths, onInstalled, chi
     local: follower.followerStates.local,
     // The skeleton shows only before the first read; refreshes after a change keep the page mounted.
     shield: { ...resourceState([shield.state, follower.followerStates.harnesses]), loading: shield.data === null && shield.state.loading },
+    history: { ...history.state, loading: history.state.loading && history.status === null },
     backups: { ...backupState, loading: backupState.loading && backupsPending },
     tunnel: follower.followerStates.tunnel,
     machine: resourceState([follower.followerState, follower.followerStates.local]),
@@ -107,7 +111,7 @@ function LiveWorkspace({ backend, session, route, cache, paths, onInstalled, chi
   };
   const resource = resources[route.view];
   const workspace: Workspace = {
-    ...overview, ...profile, ...machines, ...follower, admin, shield, backup,
+    ...overview, ...profile, ...machines, ...follower, admin, shield, backup, history,
     profileTab: route.profileTab, machinesMode: route.machinesMode,
     endpoint: session.role === "source" ? service?.endpoint ?? "" : machines.endpoint,
     sourceMachine: { ...machines.sourceMachine, ...(session.role === "source" && service ? { endpoint: service.endpoint, platform: service.platform, service: service.state } : {}) },

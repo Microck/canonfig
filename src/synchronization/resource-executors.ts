@@ -634,7 +634,8 @@ const prepareRemoval = (
           }
           yield* machine.removeEmptyDirectory({ path: root }).pipe(
             Effect.catchTag("MachineFilesystemError", (error) =>
-              /\b(?:ENOTEMPTY|EEXIST|ENOENT)\b/u.test(error.message) ? Effect.void : Effect.fail(error)
+              error.message.includes("ENOENT") || (detail.requireAbsent !== true && /\b(?:ENOTEMPTY|EEXIST)\b/u.test(error.message))
+                ? Effect.void : Effect.fail(error)
             ),
           );
         });

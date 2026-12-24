@@ -13,6 +13,7 @@ import type { Schema } from "effect";
 import type { ToolRecipeCheck, ToolUpdateReport } from "../../../src/domain/recipe-versions";
 import type { GuiProfileSnapshot, GuiProfileValidation, GuiProfileConfigWrite, GuiSkillCheck } from "../../../src/gui/contract/profile";
 import type { GuiArchiveDownload } from "../../../src/gui/contract/synchronization";
+import type { HistoryDiff, HistoryOperationResult, HistoryRequest, HistoryStatus } from "../../../src/gui/contract/history";
 import type { GuiShield, GuiShieldRequest } from "../../../src/gui/contract/shield";
 import type { ExactDraft } from "./profile-authoring";
 
@@ -26,6 +27,7 @@ export type SourceView =
   | "sync"
   | "local"
   | "backups"
+  | "history"
   | "secrets"
   | "service"
   | "setup"
@@ -439,10 +441,27 @@ export interface BackupSlice {
   run: (request: GuiBackupRequest) => Promise<{ readonly warnings: ReadonlyArray<string>; readonly removed?: ReadonlyArray<string> } | null>;
 }
 
+/** What a History operation resolves to: a diff for `diff`, otherwise its warnings and Takeover Snapshot. */
+export type HistoryResult = typeof HistoryOperationResult.Type | { readonly diff: typeof HistoryDiff.Type };
+
+/** Settings > History on a Source. Live reads /api/history/status and posts to /api/history; the demo simulates the same shapes. */
+export interface HistorySlice {
+  /** Null before the first read, and on a Follower. */
+  status: typeof HistoryStatus.Type | null;
+  state: ResourceState;
+  /** The running or last operation: loading while it runs, its error after a failure. */
+  action: ResourceState;
+  /** Resolves to null when the operation failed. */
+  run: (request: HistoryRequest) => Promise<HistoryResult | null>;
+}
+
 /** The single store contract consumed by all workspace screens. */
 export interface Workspace extends OverviewSlice, ProfileSlice, MachinesSlice, FollowerSlice {
+  /** Demo only: discard unpublished edits and publish an earlier revision again, as a History restore does. */
+  demoRestoreRevision?: (sequence: number, reviewer: string, onDone: () => void) => void;
   demoProjection?: typeof import("./demo-projection").demoProjection;
   admin: AdministrationSlice;
   shield: ShieldSlice;
   backup: BackupSlice;
+  history: HistorySlice;
 }

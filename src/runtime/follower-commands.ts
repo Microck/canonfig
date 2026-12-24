@@ -1,4 +1,5 @@
 import { followerShieldWatch, runShield, shieldStatus } from "../cli/shield.ts";
+import { historyCommand } from "../history/history.ts";
 import { backupCommand } from "../backup/backup.ts";
 import { reconcileBackupSchedules } from "../backup/backup-schedule.ts";
 import { randomUUID } from "node:crypto";
@@ -93,7 +94,7 @@ import {
 } from "./doctor.ts";
 import { readFollowerFleet } from "./follower-fleet-update.ts";
 import { currentScheduleFires, describeUnattendedRuns } from "./readiness.ts";
-import { loadSourceSigner } from "./source-commands.ts";
+import { loadSourceSigner, publishFolder } from "./source-commands.ts";
 import { readWatchPass, recordWatchPass, watchFolder, watchService } from "./watch.ts";
 
 /**
@@ -912,6 +913,14 @@ export const makeFollowerCommands = (
           Effect.mapError(error => error instanceof CliCommandFailure ? error : commandFailure(error)),
         );
       },
+      history: request => mapFailure(historyCommand({
+        statePath,
+        publish: reviewer => publishFolder(enrollment, dirname(statePath), { reviewer }).pipe(
+          Effect.provideService(StateRepository, repository), Effect.provideService(MachineState, machine)),
+        environment: name => process.env[name],
+      }, request).pipe(
+        Effect.provideService(StateRepository, repository), Effect.provideService(MachineState, machine),
+      )).pipe(Effect.flatMap(value => "outcome" in value ? outcomePayload(value) : Effect.succeed(payload(value)))),
       backup: request => mapFailure(backupCommand({ statePath,
         sourceSigner: loadSourceSigner(enrollment).pipe(Effect.map(({ archiveSigner }) => archiveSigner)),
         environment: name => process.env[name],

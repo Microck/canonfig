@@ -3,8 +3,10 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { Effect, Layer, Redacted, Schema } from "effect";
+import { transportEnvironment } from "../../src/git/git-transport.ts";
 import { afterEach, describe, expect, it } from "vitest";
 import { requireCapturePermission, validateBackupPolicy } from "../../src/backup/backup-config.ts";
 import { openBackupStorage } from "../../src/backup/backup-storage.ts";
@@ -612,6 +614,48 @@ describe("backup preflight on save, enable and check", () => {
     const record = spawnSync("git", ["--git-dir", repository, "ls-tree", "--name-only", `refs/heads/canonfig-backup/daily/${owner}/records/${snapshots[0]!.id}`], { encoding: "utf8" });
     expect(record.stdout.trim()).toBe("snapshot.json");
     expect(await machine.run({ action: "verify", name: "daily" })).toMatchObject({ verified: true });
+  }, 60_000);
+
+  it.each(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])("honors %s during Git preflight and backup while ignoring inline overrides", async selector => {
+    const machine = fixture();
+    const repository = join(machine.root, "backups.git");
+    bareRepository(repository);
+    const alias = join(machine.root, "alias");
+    mkdirSync(alias);
+    const remote = pathToFileURL(alias).href;
+    const config = join(machine.root, "transport.gitconfig");
+    writeFileSync(config, `[url "${pathToFileURL(repository).href}"]\n\tinsteadOf = ${remote}\n`);
+    await machine.run({ action: "password", name: "recovery", value: Redacted.make("frost library maple canvas") });
+    await withEnvironment({ HOME: machine.home, XDG_CONFIG_HOME: join(machine.home, ".config"), [selector]: config,
+      GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "protocol.file.allow", GIT_CONFIG_VALUE_0: "never",
+      GIT_CONFIG_PARAMETERS: "'protocol.file.allow=never'",
+    }, async () => {
+      expect(await machine.configure({ destination: { kind: "git", remote }, passwordReference: "recovery" }))
+        .toMatchObject({ warnings: [] });
+      await machine.run({ action: "run", name: "daily" });
+      expect((await machine.list()).snapshots).toHaveLength(1);
+    });
+  }, 60_000);
+
+  it("keeps the user's Git sign-in settings for transfers and drops repository overrides", async () => {
+    const machine = fixture();
+    const settings = { GIT_ASKPASS: "/opt/askpass", GIT_SSH: "/opt/ssh", GIT_SSL_CAINFO: "/opt/ca.pem", GIT_PROXY_COMMAND: "/opt/proxy" };
+    const transport = await withEnvironment({ ...settings, GIT_DIR: "/elsewhere", GIT_CONFIG_COUNT: "0" }, () => transportEnvironment({
+      executable: "git", repository: join(machine.root, "none.git"), cwd: machine.root, signal: AbortSignal.timeout(10_000),
+    }));
+    expect(transport).toMatchObject(settings);
+    for (const name of ["GIT_SSH_COMMAND", "GIT_DIR", "GIT_CONFIG_COUNT"]) expect(transport).not.toHaveProperty(name);
+  });
+
+  it("checks a SHA-1 Git destination with an ambient SHA-256 default", async () => {
+    const machine = fixture();
+    const repository = join(machine.root, "backups.git");
+    bareRepository(repository);
+    await machine.run({ action: "password", name: "recovery", value: Redacted.make("frost library maple canvas") });
+    const saved = await withEnvironment({ GIT_DEFAULT_HASH: "sha256" }, () => machine.configure({
+      destination: { kind: "git", remote: pathToFileURL(repository).href }, passwordReference: "recovery",
+    }));
+    expect(saved).toMatchObject({ warnings: [] });
   }, 60_000);
 
   it.skipIf(!hasRclone)("refuses a missing rclone, an unknown remote name, and accepts a configured one", async () => {

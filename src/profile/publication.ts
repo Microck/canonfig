@@ -1,3 +1,5 @@
+import type { HistoryError } from "../history/history-config.ts";
+import type { HistoryCapture, HistoryFile } from "../history/history-repository.ts";
 import { validateBackupPolicy } from "../backup/backup-config.ts";
 import { assertProfileMetadataBudget } from "./metadata-budget.ts";
 import { createHash } from "node:crypto";
@@ -64,6 +66,16 @@ import { asJson, canonicalJson, sha256BytesHex } from "./profile-codec.ts";
  * credential-looking literal stops publication before anything is signed.
  */
 
+export interface PublicationHistoryInput {
+  readonly revision: ProfileRevision;
+  /** There are authored bytes to stage only when SQLite is about to publish a new revision. */
+  readonly candidate?: {
+    readonly previous: ProfileRevision | undefined;
+    readonly files: ReadonlyArray<HistoryFile>;
+    readonly reviewer: string;
+  };
+}
+
 export interface PublishFolderInput {
   /** The Canonical Folder, `~/.canonfig/`. */
   readonly folder: string;
@@ -77,7 +89,14 @@ export interface PublishFolderInput {
    */
   readonly reviewedDigest?: string | undefined;
   readonly publishedAt: string;
+  /**
+   * Runs before the revision is stored; its failure stops the publication.
+   * The effect it returns runs once the revision is stored and cannot fail it.
+   */
+  readonly prepareHistory?: (input: PublicationHistoryInput) => Effect.Effect<Effect.Effect<HistoryCapture | undefined>, HistoryError>;
 }
+
+export type PublishedFolder = ProfileRevision & { readonly history?: HistoryCapture };
 
 /**
  * Signing owns credential access behind this boundary. Callers supply only a
@@ -166,7 +185,7 @@ const scheduleDefaultOf = (calendar: string): ScheduleDefault => {
  * sources relative to the folder. Groups and `requires` must name items the
  * folder declares, and every file under `hooks/` must be a script a hook runs.
  */
-export const folderProfile = async (folder: string, observedFiles?: ReadonlyMap<string, FolderFile>): Promise<MachineProfile> => {
+const readPublication = async (folder: string, observedFiles?: ReadonlyMap<string, FolderFile>) => {
   const authored = await loadAuthoredFolder(folder, observedFiles);
   const config = authored.config;
   const configPath = resolve(folder, "canonfig.jsonc");
@@ -375,7 +394,7 @@ export const folderProfile = async (folder: string, observedFiles?: ReadonlyMap<
     if (users.some((user) => !groupsOf.has(user))) continue;
     groupsOf.set(id, [...new Set(users.flatMap((user) => groupsOf.get(user)!))].sort(compareText));
   }
-  return normalizeMachineProfile({
+  const profile = normalizeMachineProfile({
     id: config.profile.id,
     version: 2,
     name: config.profile.name,
@@ -386,6 +405,7 @@ export const folderProfile = async (folder: string, observedFiles?: ReadonlyMap<
     }),
     scheduleDefault: config.scheduleDefault === undefined ? undefined : scheduleDefaultOf(config.scheduleDefault),
   });
+  return { profile, configFile: authored.configFile };
 };
 
 /** `..` as a whole path segment, in either separator style. */
@@ -515,8 +535,8 @@ const resolveResourceSources = (
 
 const compileFolderInputs = (folder: string, observedFiles?: ReadonlyMap<string, FolderFile>) =>
   Effect.gen(function*() {
-    const profile = yield* Effect.tryPromise({
-      try: () => folderProfile(folder, observedFiles),
+    const { profile, configFile } = yield* Effect.tryPromise({
+      try: () => readPublication(folder, observedFiles),
       catch: (cause) => new InvalidPublicationInputError({
         reason: cause instanceof CanonicalFolderError
           ? `${cause.path} ${cause.message}`
@@ -541,15 +561,49 @@ const compileFolderInputs = (folder: string, observedFiles?: ReadonlyMap<string,
             reason: cause instanceof Error ? cause.message : `resource bytes could not be encoded: ${String(cause)}`,
           }),
     });
-    return { profile, encoded };
+    return { profile, configFile, sources, encoded };
   });
 
 /** Compile the Canonical Folder from disk without signing or storing anything. */
 export const compileFolder = (folder: string) => compileFolderInputs(folder);
 
+/**
+ * Compile what this Source could publish, without signing or storing anything:
+ * the folder on disk, or the `observedFiles` a History restore is about to write.
+ */
+export const preparePublication = (
+  folder: string,
+  repository: StateRepository["Service"],
+  observedFiles?: ReadonlyMap<string, FolderFile>,
+) =>
+  Effect.gen(function*() {
+    const compiled = yield* compileFolderInputs(folder, observedFiles);
+    // One Source publishes one Machine Profile. Followers select it by id,
+    // so a second id would leave them on the first.
+    const published = (yield* repository.listRevisions()).find((revision) => revision.profileId !== compiled.profile.id);
+    if (published !== undefined) {
+      return yield* new InvalidPublicationInputError({
+        reason: `this Source publishes profile ${published.profileId}; set "profile.id" in canonfig.jsonc back to ${published.profileId}`,
+      });
+    }
+    return compiled;
+  });
+
 /** Validate the exact files that supplied the reviewed item digests. */
 export const compileReviewedFolder = (folder: string, files: ReadonlyMap<string, FolderFile>) =>
   compileFolderInputs(folder, files).pipe(Effect.map(({ profile, encoded }) => ({ profile, reviewDigest: encoded.digest })));
+
+/** The authored files behind a revision, named by the digests it signs. */
+const publishedFiles = (
+  profile: MachineProfile, configFile: FolderFile, sources: ResolvedSourceFiles,
+): ReadonlyArray<HistoryFile> => {
+  const executable = new Set(profile.resources.flatMap(({ spec }) =>
+    spec.kind === "skill" ? spec.files.filter((file) => file.executable).map((file) => file.source)
+      : spec.kind === "file" && spec.executable ? [spec.source] : []));
+  return [{ path: "canonfig.jsonc", ...configFile }, ...[...sources].map(([path, file]) => ({
+    path, executable: executable.has(path), source: file.path, digest: file.blob,
+  }))];
+};
 
 interface UnsignedRevision {
   readonly id: ProfileRevision["id"];
@@ -579,7 +633,7 @@ export const makePublication = (
 ) => {
   const publish = (
     input: PublishFolderInput,
-  ): Effect.Effect<ProfileRevision, ProfileCatalogPublishError> =>
+  ): Effect.Effect<PublishedFolder, ProfileCatalogPublishError> =>
     Effect.gen(function*() {
       if (input.reviewer.trim().length === 0) {
         return yield* new InvalidPublicationInputError({ reason: "reviewer is required" });
@@ -588,15 +642,7 @@ export const makePublication = (
         try: () => Schema.decodeUnknownSync(Timestamp)(input.publishedAt),
         catch: (cause) => new InvalidPublicationInputError({ reason: `invalid publication timestamp: ${String(cause)}` }),
       });
-      const { profile, encoded } = yield* compileFolder(input.folder);
-      // One Source publishes one Machine Profile. Followers select it by id,
-      // so a second id would leave them on the first.
-      const published = (yield* repository.listRevisions()).find((revision) => revision.profileId !== profile.id);
-      if (published !== undefined) {
-        return yield* new InvalidPublicationInputError({
-          reason: `this Source publishes profile ${published.profileId}; set "profile.id" in canonfig.jsonc back to ${published.profileId}`,
-        });
-      }
+      const { profile, configFile, sources, encoded } = yield* preparePublication(input.folder, repository);
       // The approval below names this digest, and storing the blobs rejects a
       // file that no longer matches it, so checking it here binds the review
       // to exactly the content the revision carries.
@@ -628,6 +674,15 @@ export const makePublication = (
         }),
       });
 
+      const persist = (publication: PublicationHistoryInput) => Effect.gen(function*() {
+        const { revision } = publication;
+        yield* validateMetadata(revision);
+        const finishHistory = input.prepareHistory === undefined ? undefined : yield* input.prepareHistory(publication);
+        yield* repository.publishRevision({ revision, blobs: encoded.blobs, approval });
+        const history = finishHistory === undefined ? undefined : yield* finishHistory;
+        return history === undefined ? revision : { ...revision, history };
+      });
+
       // Publishing the content that is already latest is idempotent. Storing
       // its blobs again repairs a Source that lost blob rows.
       const latest = yield* repository.getLatestRevision(profile.id);
@@ -638,9 +693,7 @@ export const makePublication = (
             message: "the latest revision digest names different content",
           });
         }
-        yield* validateMetadata(latest);
-        yield* repository.publishRevision({ revision: latest, blobs: encoded.blobs, approval });
-        return latest;
+        return yield* persist({ revision: latest });
       }
 
       // Any other content becomes the next sequence, including content an
@@ -701,9 +754,9 @@ export const makePublication = (
         groups: unsigned.groups,
         scheduleDefault: unsigned.scheduleDefault,
       };
-      yield* validateMetadata(revision);
-      yield* repository.publishRevision({ revision, blobs: encoded.blobs, approval });
-      return revision;
+      return yield* persist({ revision, candidate: {
+        previous: latest, files: publishedFiles(profile, configFile, sources), reviewer: input.reviewer,
+      } });
     });
 
   return { publish };
