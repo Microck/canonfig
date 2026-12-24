@@ -930,9 +930,10 @@ export const resolveAgentTasks = Effect.fn("FollowerOrchestration.resolveAgentTa
 /**
  * `canonfig sync` on a follower: fetch and verify the latest authorized
  * revision, then plan and (with `apply`) run its mirror, tools and
- * projection as one journaled run. See {@link planFollowerRun}.
+ * projection as one journaled run. See {@link planFollowerRun}. The caller of
+ * an apply holds the run lock.
  */
-export const synchronizeFollower = Effect.fn(
+export const applyFollowerSynchronization = Effect.fn(
   "FollowerOrchestration.synchronize",
 )(function*(
   stateLocation: string,
@@ -1098,5 +1099,10 @@ export const synchronizeFollower = Effect.fn(
     warnings: result.warnings,
     clientSteps: clientSteps.length === 0 ? undefined : clientSteps,
   };
-}, (effect, ...args) =>
-  args[1] === "plan" ? effect : withRunLock(args[0], "sync --apply", effect));
+});
+
+/** {@link applyFollowerSynchronization} for a caller that does not hold the run lock. */
+export const synchronizeFollower = (...args: Parameters<typeof applyFollowerSynchronization>) => {
+  const synchronization = applyFollowerSynchronization(...args);
+  return args[1] === "plan" ? synchronization : withRunLock(args[0], "sync --apply", synchronization);
+};

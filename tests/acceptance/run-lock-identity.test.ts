@@ -6,7 +6,7 @@ import { Effect, Fiber } from "effect";
 import { expect, it } from "vitest";
 import { MachineFilesystemError } from "../../src/machine/machine-state.errors.ts";
 import { cacheSuccessfulProcessIdentity, darwinProcessIdentity, processIdentity } from "../../src/synchronization/process-identity.ts";
-import { runLockHolder, runLockPath, waitForRunLock, withRunLock } from "../../src/synchronization/run-lock.ts";
+import { runLockHolder, runLockPath, withRunLock, withRunLockAfterWaiting } from "../../src/synchronization/run-lock.ts";
 
 it("retries a transient process identity failure and caches only a success", async () => {
   let attempts = 0;
@@ -83,31 +83,32 @@ it("waits until another process releases the lock, the time runs out or the call
   const root = await mkdtemp(join(tmpdir(), "canonfig-run-lock-wait-"));
   const statePath = join(root, "state.sqlite");
   const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const waits: Array<number | undefined> = [];
+  const run = (milliseconds: number) =>
+    withRunLockAfterWaiting(statePath, "sync", Effect.succeed("ran"), milliseconds, ({ pid }) => waits.push(pid));
   try {
     const held = JSON.stringify({ pid: other.pid, operation: "sync --apply", since: new Date().toISOString(), token: "other" });
     await writeFile(runLockPath(statePath), held);
-    await Effect.runPromise(waitForRunLock(statePath, 100));
-    expect(await Effect.runPromise(Effect.flip(withRunLock(statePath, "sync", Effect.succeed("ran")))))
-      .toMatchObject({ _tag: "RunLockHeldError", pid: other.pid });
+    expect(await Effect.runPromise(Effect.flip(run(100)))).toMatchObject({ _tag: "RunLockHeldError", pid: other.pid });
 
     // Ctrl+C interrupts the command, which must not sit out the wait.
-    const stopped = Effect.runFork(waitForRunLock(statePath, 60_000));
+    const stopped = Effect.runFork(run(60_000));
     await new Promise((resolve) => setTimeout(resolve, 100));
     const before = Date.now();
     await Effect.runPromise(Fiber.interrupt(stopped));
     expect(Date.now() - before).toBeLessThan(2_000);
-
-    const waits: Array<number> = [];
-    let done = false;
-    const waiting = Effect.runPromise(waitForRunLock(statePath, 60_000, ({ pid }) => waits.push(pid))).then(() => { done = true; });
-    await new Promise((resolve) => setTimeout(resolve, 700));
-    expect(done).toBe(false);
     expect(await readFile(runLockPath(statePath), "utf8")).toBe(held);
+
+    waits.length = 0;
+    const waiting = Effect.runPromise(run(60_000));
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
     await rm(runLockPath(statePath));
-    await waiting;
+    expect(await waiting).toBe("ran");
     expect(waits).toEqual([other.pid]);
+    expect(await Effect.runPromise(runLockHolder(statePath))).toBeUndefined();
     // A run that already holds the lock would otherwise wait for itself.
-    await Effect.runPromise(withRunLock(statePath, "outer", waitForRunLock(statePath, 60_000)));
+    expect(await Effect.runPromise(withRunLock(statePath, "outer", Effect.flip(run(60_000)))))
+      .toMatchObject({ _tag: "RunLockHeldError", pid: process.pid });
   } finally {
     other.kill();
     await rm(root, { recursive: true, force: true });

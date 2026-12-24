@@ -224,25 +224,6 @@ export const acquireRunLockScoped = (
 export const syncLockWaitMilliseconds = 15 * 60 * 1_000;
 
 /**
- * Wait until no other process holds the run lock, or the time runs out. It takes nothing, so the caller can be
- * interrupted at any moment, must still acquire the lock, and should decide what to run only afterwards: the process
- * it waited for may have changed this machine's role. A lock this process holds is never waited for.
- */
-export const waitForRunLock = Effect.fn("RunLock.wait")(function*(
-  stateLocation: string,
-  milliseconds: number,
-  onWait?: (holder: { readonly pid: number; readonly operation: string }) => void,
-) {
-  const deadline = Date.now() + milliseconds;
-  for (let told = false;; told = true) {
-    const holder = yield* runLockHolder(stateLocation);
-    if (holder === undefined || holder.pid === process.pid || Date.now() >= deadline) return;
-    if (!told) onWait?.(holder);
-    yield* Effect.sleep(500);
-  }
-});
-
-/**
  * Run `effect` while holding the follower's run lock. Fails with
  * `RunLockHeldError`, before `effect` starts, when a live process holds it.
  */
@@ -259,3 +240,31 @@ export const withRunLock = <A, E, R>(
   );
 };
 
+/**
+ * `withRunLock` that waits its turn, up to `milliseconds`, while another process holds the lock. Only taking and
+ * releasing the lock are protected from interruption, so Ctrl+C ends the wait at once.
+ */
+export const withRunLockAfterWaiting = <A, E, R>(
+  stateLocation: string,
+  operation: string,
+  effect: Effect.Effect<A, E, R>,
+  milliseconds: number,
+  onWait?: (held: RunLockHeldError) => void,
+): Effect.Effect<A, E | RunLockHeldError | MachineFilesystemError, R> => {
+  const path = runLockPath(stateLocation);
+  return Effect.uninterruptibleMask((restore) => Effect.gen(function*() {
+    const deadline = Date.now() + milliseconds;
+    let told = false;
+    const take: Effect.Effect<LockRecord, RunLockHeldError | MachineFilesystemError> = acquireEffect(path, operation).pipe(
+      Effect.catchTag("RunLockHeldError", (held) => {
+        // A lock this process holds would never be released while it waits.
+        if (held.pid === process.pid || Date.now() >= deadline) return Effect.fail(held);
+        if (!told) onWait?.(held);
+        told = true;
+        return restore(Effect.sleep(500)).pipe(Effect.andThen(Effect.suspend(() => take)));
+      }),
+    );
+    const record = yield* take;
+    return yield* restore(effect).pipe(Effect.ensuring(Effect.promise(() => release(path, record.token))));
+  }));
+};
