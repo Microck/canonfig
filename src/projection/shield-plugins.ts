@@ -4,6 +4,7 @@ import { Schema } from "effect";
 import { formatConfigPath } from "../domain/config-path.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
 import type { AuthoringChange } from "./authoring.ts";
+import { isCodexOwnMarketplace } from "../domain/runtime-artifacts.ts";
 import { adapterFor } from "./adapters/index.ts";
 import type { RootContext } from "./harness.ts";
 import type { CanonicalModel, SkillFile } from "./model.ts";
@@ -151,6 +152,11 @@ export const scanNativeInstalls = async (context: RootContext, model: CanonicalM
           const copies = cached.get(plugin.name) ?? [];
           for (const version of await entries(directory)) {
             if (!version.isDirectory()) continue;
+            // Codex's own plugins come back after every move, so they stay where they are. Their skills still count as plugin content.
+            if (harness === "codex" && isCodexOwnMarketplace(market.name)) {
+              roots.push(join(directory, version.name));
+              continue;
+            }
             collect({ path: join(directory, version.name), harness,
               disable: harness === "claude-code"
                 ? { path: join(layout.root, "settings.json"), format: "json", key: formatConfigPath(["enabledPlugins", `${plugin.name}@${market.name}`]) }
