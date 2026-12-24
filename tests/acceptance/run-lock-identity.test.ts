@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Effect, Fiber } from "effect";
 import { expect, it } from "vitest";
 import { MachineFilesystemError } from "../../src/machine/machine-state.errors.ts";
@@ -84,16 +85,20 @@ it("waits until another process releases the lock, the time runs out or the call
   const statePath = join(root, "state.sqlite");
   const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   const waits: Array<number | undefined> = [];
-  const run = (milliseconds: number) =>
-    withRunLockAfterWaiting(statePath, "sync", Effect.succeed("ran"), milliseconds, ({ pid }) => waits.push(pid));
+  let waitStarted = () => {};
+  const run = (milliseconds: number) => withRunLockAfterWaiting(statePath, "sync", Effect.succeed("ran"), milliseconds, ({ pid }) => {
+    waits.push(pid);
+    waitStarted();
+  });
   try {
     const held = JSON.stringify({ pid: other.pid, operation: "sync --apply", since: new Date().toISOString(), token: "other" });
     await writeFile(runLockPath(statePath), held);
     expect(await Effect.runPromise(Effect.flip(run(100)))).toMatchObject({ _tag: "RunLockHeldError", pid: other.pid });
 
     // Ctrl+C interrupts the command, which must not sit out the wait.
+    const started = new Promise<void>((resolve) => { waitStarted = resolve; });
     const stopped = Effect.runFork(run(60_000));
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await started;
     const before = Date.now();
     await Effect.runPromise(Fiber.interrupt(stopped));
     expect(Date.now() - before).toBeLessThan(2_000);
@@ -119,12 +124,13 @@ it("runs every sync that waited for the same process, one after another", async 
   const home = await mkdtemp(join(tmpdir(), "canonfig-run-lock-queue-"));
   const folder = join(home, ".canonfig");
   const statePath = join(folder, "state.sqlite");
+  const log = join(home, "command.log");
   const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   try {
     await mkdir(folder);
     await writeFile(join(folder, "canonfig.jsonc"), '{"version":1,"harnesses":[]}');
     await writeFile(runLockPath(statePath), JSON.stringify({ pid: other.pid, operation: "sync --apply", since: new Date().toISOString(), token: "other" }));
-    const env = { ...process.env, HOME: home, USERPROFILE: home, CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials") };
+    const env = { ...process.env, HOME: home, USERPROFILE: home, CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials"), CANONFIG_LOG_FILE: log };
     const syncs = Array.from({ length: 4 }, () => new Promise<string>((done) => {
       const child = spawn(process.execPath, ["--import", "tsx", resolve("src/runtime/main.ts"), "sync", "--apply", "--json"], { env });
       let output = "";
@@ -132,11 +138,47 @@ it("runs every sync that waited for the same process, one after another", async 
       child.stderr.on("data", (chunk) => { output += chunk; });
       child.on("close", (code) => done(code === 0 ? "ok" : output));
     }));
-    await new Promise((resolve) => setTimeout(resolve, 6_000));
+    // Every sync has started and met the held lock before it goes. One that did not wait would have failed by then.
+    await expect.poll(() => readFile(log, "utf8").then((text) => text.split('"command.started"').length - 1, () => 0), { timeout: 30_000 }).toBe(4);
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
     await rm(runLockPath(statePath));
     expect(await Promise.all(syncs)).toEqual(["ok", "ok", "ok", "ok"]);
   } finally {
     other.kill();
     await rm(home, { recursive: true, force: true });
+  }
+}, 60_000);
+
+it("never lets two processes hold the lock while they clean up after one that died", async () => {
+  const root = await mkdtemp(join(tmpdir(), "canonfig-run-lock-stale-"));
+  const statePath = join(root, "state.sqlite");
+  // Holders take turns, and some leave a dead process's record behind. `wx` fails if two are ever inside together.
+  const worker = `
+    import { appendFileSync, rmSync, writeFileSync } from "node:fs";
+    import { Effect } from "effect";
+    import { runLockPath, withRunLock } from ${JSON.stringify(pathToFileURL(resolve("src/synchronization/run-lock.ts")).href)};
+    const statePath = ${JSON.stringify(statePath)};
+    const end = Date.now() + 5_000;
+    while (Date.now() < end) {
+      await Effect.runPromise(withRunLock(statePath, "test", Effect.promise(async () => {
+        try { writeFileSync(statePath + ".inside", "", { flag: "wx" }); } catch { appendFileSync(statePath + ".log", "overlap "); return; }
+        await new Promise((done) => setTimeout(done, 2));
+        rmSync(statePath + ".inside");
+        appendFileSync(statePath + ".log", "ran ");
+        if (Math.random() < 0.4) writeFileSync(runLockPath(statePath), JSON.stringify({ pid: 4194303, operation: "dead", since: "", token: String(Math.random()) }));
+      })).pipe(Effect.ignore));
+      await new Promise((done) => setTimeout(done, 1));
+    }`;
+  const script = resolve(`tests/acceptance/.run-lock-worker-${process.pid}.mts`);
+  try {
+    await writeFile(script, worker);
+    await Promise.all(Array.from({ length: 6 }, () => new Promise((done) =>
+      spawn(process.execPath, ["--import", "tsx", script], { stdio: "ignore" }).on("close", done))));
+    const events = (await readFile(`${statePath}.log`, "utf8")).trim().split(" ");
+    expect(events.filter((event) => event === "ran").length).toBeGreaterThan(20);
+    expect(events).not.toContain("overlap");
+  } finally {
+    await rm(script, { force: true });
+    await rm(root, { recursive: true, force: true });
   }
 }, 60_000);

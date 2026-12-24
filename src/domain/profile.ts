@@ -1031,7 +1031,8 @@ export const validateResourcePathConflicts = (
     for (let end = filePath.length; end > 0; end = filePath.lastIndexOf("/", end - 1)) {
       for (const match of byPath.get(filePath.slice(0, end)) ?? []) {
         // Equal paths find each other from both sides, so keep that pair once.
-        if (match !== index && (end < filePath.length || match > index)) {
+        // Settings in one file overlap only when they are the same setting, and there can be thousands of them.
+        if (match !== index && (end < filePath.length || match > index) && overlaps(claims[index]!, claims[match]!)) {
           candidates[Math.min(index, match)]!.push(Math.max(index, match));
         }
       }
