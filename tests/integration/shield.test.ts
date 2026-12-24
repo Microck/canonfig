@@ -598,7 +598,7 @@ describe("Shield admission and projection", () => {
     const applied = await f.sync();
     expect(applied.planDigest).toBe(plan.planDigest);
     expect(applied.outcome).toMatchObject({ outcome: "Converged" });
-    expect(applied.shield?.warnings).toContainEqual(expect.stringContaining("has different canonical code"));
+    expect(applied.diagnostics).toEqual(plan.diagnostics);
     expect(existsSync(join(f.home, ".claude", "skills", "sample", "SKILL.md"))).toBe(true);
     // Neither copy of the plugin changes, and the new code is never admitted without a review.
     expect(existsSync(cached("26.1218.42203"))).toBe(true);
@@ -615,18 +615,21 @@ describe("Shield admission and projection", () => {
     expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBe("2.0.0");
   });
 
-  it("refuses a changed Qwen extension at the path its reviewed copy projects to", async () => {
+  it.each([
+    { harness: "qwen", command: "qwen", manifest: [".qwen", "extensions", "example", "qwen-extension.json"] },
+    { harness: "codex", command: "codex", manifest: [".codex", "plugins", "cache", "canonfig", "example", "local", ".codex-plugin", "plugin.json"] },
+  ])("refuses a changed $harness plugin at the path its reviewed copy projects to", async ({ harness, command, manifest: segments }) => {
     const f = fixture();
-    write(join(f.home, "bin", "qwen"), "#!/bin/sh\nexit 0\n");
-    chmodSync(join(f.home, "bin", "qwen"), 0o755);
-    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["qwen"] }));
-    const manifest = join(f.home, ".qwen", "extensions", "example", "qwen-extension.json");
+    write(join(f.home, "bin", command), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(f.home, "bin", command), 0o755);
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: [harness] }));
+    const manifest = join(f.home, ...segments);
     write(manifest, JSON.stringify({ name: "example", version: "1.0.0" }));
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
     const [plugin] = (await loadCanonicalFolder(f.folder)).model.plugins;
-    const declaration = join(f.folder, "plugins", "qwen-example", "plugin.jsonc");
+    const declaration = join(f.folder, "plugins", `${harness}-example`, "plugin.jsonc");
     write(declaration, JSON.stringify({ ...JSON.parse(readFileSync(declaration, "utf8")), review: { digest: plugin!.digest, reviewer: "Test" } }));
-    // Qwen reinstalls the extension before the reviewed copy is first projected.
+    // The harness reinstalls the plugin before the reviewed copy is first projected.
     write(manifest, JSON.stringify({ name: "example", version: "2.0.0" }));
     await expect(f.sync()).rejects.toThrow("has different canonical code");
     expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBe("2.0.0");

@@ -144,9 +144,11 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
         }, catch: (error) => failure(install.path, String(error)),
       });
       if (priorDigest !== admission.digest) {
-        // Projection never replaces a marketplace cache, so one stale plugin there can't stop a sync. Any other install
-        // may sit where its reviewed copy projects to, and an installer was run to get this result: both still refuse.
-        if (input.installer || install.disable === undefined) return yield* failure(install.path, `${admission.change.path} has different canonical code; review a deliberate update, nothing was replaced`);
+        // Projection writes to no marketplace cache but Codex's `canonfig` one, so a stale plugin in the others can't
+        // stop a sync. Any other install may sit where its reviewed copy projects to, and an installer was run to get
+        // this result: both still refuse.
+        const mayBeReplaced = install.disable === undefined || basename(dirname(dirname(install.path))) === "canonfig";
+        if (input.installer || mayBeReplaced) return yield* failure(install.path, `${admission.change.path} has different canonical code; review a deliberate update, nothing was replaced`);
         warnings.push(`${admission.change.path} has different canonical code; both copies stay as they are. Exclude ${basename(admission.change.path)} in Shield to keep the installed one, or update ${admission.change.path} and review it. Installed copy: ${install.path}`);
         continue;
       }

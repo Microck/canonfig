@@ -474,10 +474,10 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
     return yield* new SynchronizationPlanChangedError({});
   }
   const shield = mode === "apply" ? yield* admission.apply : undefined;
-  // An apply reports these under `shield`; a plan admits nothing, so they would otherwise go unseen.
+  // The GUI reads only diagnostics, and a plan has no `shield` result to carry these. A Follower reports them here too.
   const diagnostics = [
     ...planned.diagnostics,
-    ...(mode === "plan" ? admission.warnings : []).map((message) => ({ code: "SHIELD_WARNING", level: "warning" as const, message })),
+    ...admission.warnings.map((message) => ({ code: "SHIELD_WARNING", level: "warning" as const, message })),
   ];
   const base = {
     mode,

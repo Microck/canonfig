@@ -15,7 +15,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 ### Shield
 
 - A Codex or Claude Code marketplace plugin that differs from its copy in the Canonical Folder no longer stops `canonfig sync`; Canonfig leaves both copies as they are, warns you with the two ways to settle it, and syncs everything else.
-- `canonfig sync --plan` on a Source or standalone machine now shows Shield's warnings, which only `--apply` showed before.
+- `canonfig sync --plan` and the browser now show Shield's warnings on a Source or standalone machine, which only the output of `--apply` showed before.
 
 ## v9.3.2 - 2026-12-22
 
