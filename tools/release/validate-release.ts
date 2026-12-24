@@ -207,8 +207,11 @@ const validatePackageContents = (
   // ceilings fit all four with about 55 KB packed and 180 KB unpacked headroom.
   // CLI agent ergonomics and prompt hooks for every harness used that packed
   // headroom (7.10.2 plus prompt hooks: 1,450,843 / 5,242,606), so the packed
-  // ceiling rises by 50 KB to leave room for the next features.
-  if (artifact.size > 1_500_000 || artifact.unpackedSize > 5_300_000) {
+  // ceiling rises by 50 KB to leave room for the next features. Tool updates and
+  // Shield fixes left 8 KB of it (1,491,949 / 5,254,016). Version history adds
+  // 20 KB packed and 75 KB unpacked, all of it its own code (1,512,000 /
+  // 5,329,389), so both ceilings rise again.
+  if (artifact.size > 1_550_000 || artifact.unpackedSize > 5_450_000) {
     fail(
       `package exceeds release budget: ${artifact.size} packed, ${artifact.unpackedSize} unpacked`,
     );
