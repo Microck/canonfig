@@ -2,7 +2,7 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
-## Unreleased
+## v9.4.0 - 2026-12-24
 
 ### Tool versions
 
