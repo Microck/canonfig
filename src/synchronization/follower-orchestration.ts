@@ -76,6 +76,7 @@ import {
   FollowerSynchronizationConfigurationError,
   type FollowerSynchronizationConfiguration,
   type FollowerAgentHarnessConfiguration,
+  sourceAnswerTimeout,
 } from "./follower-sync-config.ts";
 import {
   cleanupAbandonedStagingEntries,
@@ -181,6 +182,7 @@ const transportInput = (
   credentialReference: configuration.credentialReference,
   sourceFingerprint: configuration.source.signingFingerprint,
   timeoutMilliseconds: configuration.scheduledInvocation.timeoutMilliseconds,
+  answerTimeoutMilliseconds: sourceAnswerTimeout(configuration),
   signal,
 });
 
