@@ -21,6 +21,7 @@ function seed(role: "source" | "follower", folder: string): GuiShield {
       { at: ago(2.1), kind: "installed", installer: "mcp", items: ["mcp/linear"] },
       { at: ago(5), kind: "installed", installer: "skills", items: ["skills/web-design-guidelines"] },
       { at: ago(26), kind: "installed", installer: "plugin", items: ["plugins/session-notes"] },
+      { at: ago(28), kind: "failed", harness: "codex", reason: "EACCES" },
       { at: ago(30), kind: "ingested", path: "~/.codex/config.toml", item: "mcp/postgres" },
       { at: ago(30), kind: "ingested", path: "~/.config/opencode/plugins/opencode-git-guard", item: "plugins/opencode-git-guard" },
       { at: ago(75), kind: "ingested", path: "~/.claude/plugins/commit-helper", item: "plugins/commit-helper" },

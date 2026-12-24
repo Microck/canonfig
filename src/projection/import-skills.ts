@@ -338,6 +338,7 @@ export class SkillReader {
         if ((!source.includeHidden && name.startsWith(".")) || name === "node_modules" || source.excludedDirectories?.includes(name)
           || (hasManifest && source.pruneWithinSkill?.includes(name))) continue;
         const entry = join(directory, name);
+        if (entry === source.excludedPath) continue;
         const status = await this.inspect(entry);
         if (status.kind === "skip") { skipped(entry, status.reason); continue; }
         if (status.kind === "missing") { skipped(entry, "disappeared during discovery"); continue; }

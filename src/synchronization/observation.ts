@@ -2,7 +2,7 @@ import { Effect, Schema } from "effect";
 
 import { ContentDigest, CredentialReference, parseSurfaceResourceId, resourcesOwner, type ResourceId } from "../domain/brand.ts";
 import type { ProfileRevision, VerificationInput } from "../domain/profile.ts";
-import { isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
+import { claudeAccountSkills, isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
 import type { AppliedResourceRecord, ObservedResourceState } from "../domain/synchronization.ts";
 import { parseTextComposition } from "../domain/text-composition.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
@@ -346,7 +346,10 @@ export const observeFollowerResource = (
         const runtimeArtifacts = ignoresRuntimeArtifacts
           ? runtimeArtifactsIn(listed, new Set([...managedPaths, ...ancestors]))
           : undefined;
-        const listedPaths = listed.map((entry) => entry.path).filter((path) => !runtimeArtifacts?.has(path));
+        // Claude Code's account skills sit in the same directory. Unseen, they are neither drift nor removed.
+        const isAccountSkill = (path: string) => surface?.harness === "claude-code" && surface.surface === "skills"
+          && path.split("/", 1)[0] === claudeAccountSkills && !managedPaths.some((managed) => managed.split("/", 1)[0] === claudeAccountSkills);
+        const listedPaths = listed.map((entry) => entry.path).filter((path) => !runtimeArtifacts?.has(path) && !isAccountSkill(path));
         const candidates = new Set([
           ...ancestors,
           ...listedPaths,

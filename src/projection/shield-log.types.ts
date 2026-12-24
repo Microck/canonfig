@@ -17,6 +17,13 @@ export const ShieldLogEntry = Schema.Union([
     /** The installer phrase the guard refused, like `claude mcp add`, without its arguments. */
     installer: Schema.optional(Schema.String),
   }),
+  /** The guard itself failed, so it let the command run unchecked. */
+  Schema.Struct({
+    at: Schema.String, kind: Schema.Literal("failed"),
+    harness: Schema.optional(Schema.String),
+    /** An error code or name, like `EACCES`. Never a message, which could quote the command. */
+    reason: Schema.String,
+  }),
   /** `canonfig shield install` ran an installer in a private home and admitted what it produced. */
   Schema.Struct({
     at: Schema.String, kind: Schema.Literal("installed"),
