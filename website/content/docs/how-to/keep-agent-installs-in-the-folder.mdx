@@ -9,7 +9,7 @@ never get them. **Shield** sends those additions to your Canonical Folder
 instead: `~/.canonfig` on a Source Machine, `~/.canonfig/local` on a Follower
 Machine. It never publishes anything. Shield is set per machine.
 
-On Windows, Shield runs its guard from a file to avoid the command length limit. If you saw `spawnSync node ENAMETOOLONG` in a hook, sync after upgrading and restart the affected harness.
+If Shield's own check fails or takes longer than two seconds, the command runs anyway. Sync imports whatever the check missed.
 
 ## Turn Shield on
 
@@ -67,7 +67,13 @@ The Shield page lists the last 30 days, newest first:
 - a write a harness hook refused, with the harness and the path it tried;
 - an installer that ran through `canonfig shield install`, with what it added;
 - an item `sync --apply` found in a harness folder and moved, marked
-  **found at sync**.
+  **found at sync**;
+- a check that failed, so the command was not stopped, with an error code.
+
+Shield leaves what an app manages by itself: the skills Claude Code syncs from
+your account (`~/.claude/skills/synced/`), and the plugins Codex ships with or
+syncs from your account. They would only come back. To bring one of those
+plugins into Canonfig, use `canonfig shield add-plugin <directory> --harness codex`.
 
 The **Harnesses** list shows which listed harnesses are protected. A harness
 without hook support can't be stopped mid-install, so sync moves what it

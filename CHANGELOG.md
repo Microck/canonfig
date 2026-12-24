@@ -17,6 +17,13 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - A Codex or Claude Code marketplace plugin that differs from its copy in the Canonical Folder no longer stops `canonfig sync`; Canonfig leaves both copies as they are, warns you with the two ways to settle it, and syncs everything else.
 - `canonfig sync --plan` and the browser now show Shield's warnings on a Source or standalone machine, which only the output of `--apply` showed before.
 
+### Shield stays out of the way
+
+- Shield no longer stops an agent's command when its own check crashes, takes too long or can't follow a long script; the command runs, a crash is listed on the Shield page with only its error code, and `sync` imports whatever the check missed.
+- The check now gives up after 2 seconds instead of 5, so a busy machine holds up an agent for less time.
+- Shield no longer moves plugins that Codex ships with or syncs from your account, nor the skills Claude Code syncs from your account into `~/.claude/skills/synced/`, which came back after every sync and were imported again.
+- A sync that owns `~/.claude/skills/` no longer reports or removes `synced/`.
+
 ### Version history
 
 - `canonfig history enable` keeps a local Git commit of the Canonical Folder for each revision a Source publishes and each converged `sync --apply` that changed the folder on an unenrolled machine; it is off until you turn it on.

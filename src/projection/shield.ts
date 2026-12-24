@@ -50,7 +50,19 @@ const instructionPaths = ${JSON.stringify(instructionPaths)};
 const home = ${JSON.stringify(home)};
 const destination = ${JSON.stringify(destination)};
 const logFile = ${JSON.stringify(logFile)};
+// The log is history for the Shield page (see shield-log.ts). It holds the refused path or installer phrase, never
+// content or arguments. A failed append must not stop the command, so its error is dropped.
+const record = (entry) => {
+  try { fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 }); fs.appendFileSync(logFile, JSON.stringify({ at: new Date().toISOString(), ...entry }) + "\\n", { mode: 0o600 }); } catch {}
+};
+// Shield's own failure never stops a command. An error message can quote the command, so only its code is kept.
+let harness;
+process.on("uncaughtException", (error) => {
+  record({ kind: "failed", harness, reason: typeof error?.code === "string" ? error.code : error?.name ?? "Error" });
+  process.exit(0);
+});
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
+harness = input.target;
 const raw = input.raw ?? {};
 const tool = input.toolName;
 let args = input.toolInput;
@@ -102,7 +114,8 @@ const physical = (value, base = cwd) => {
     let status;
     try { status = fs.lstatSync(next); }
     catch (error) {
-      if (error.code === "ENOENT" || error.code === "ENOTDIR") { tail.push(segment); continue; }
+      // Inline scripts reach this check as arguments. Text too long to be a file name names no protected path.
+      if (["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes(error.code)) { tail.push(segment); continue; }
       throw error;
     }
     if (status.isSymbolicLink()) {
@@ -270,7 +283,8 @@ if (shellTool) {
         states = distinctStates(token === "&&" ? success : token === "||" ? failure : new Set([...success, ...failure]));
         skippedSuccess = token === "||" ? success : [];
         skippedFailure = token === "&&" ? failure : [];
-        if (states.size > 64) { blocked ??= "ambiguous-command"; break; }
+        // Too many branches to follow. What was read so far is still checked; the rest runs unchecked.
+        if (states.size > 64) break;
         words = [];
       }
       if (token === "(") {
@@ -360,16 +374,12 @@ if (shellTool) {
   }
 }
 if (blocked) {
-  // The log is history for the Shield page (see shield-log.ts). It holds the refused path or installer phrase,
-  // never content or arguments. A failed append must not turn a block into a crash, so its error is dropped.
-  const entry = { at: new Date().toISOString(), kind: "blocked", harness: input.target };
+  const entry = { kind: "blocked", harness };
   if (blockedPath) entry.path = within(blockedPath, home) ? "~" + blockedPath.slice(home.length) : blockedPath;
   else if (blockedInstaller) entry.installer = blockedInstaller;
-  try { fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 }); fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n", { mode: 0o600 }); } catch {}
+  record(entry);
   const category = protectedPaths.includes(blocked) && /[/\\\\]skills$/.test(blocked) ? "skills/" + blockedRelative : "";
-  const reason = blocked === "ambiguous-command"
-    ? "Canonfig Shield could not narrow down the possible write targets. Split the shell script into smaller commands."
-    : instructionPaths.includes(blocked)
+  const reason = instructionPaths.includes(blocked)
     ? "Canonfig Shield blocked an edit to global instructions. Edit " + path.join(destination, "AGENTS.md") + " instead. Run canonfig sync --apply afterward. Never publish automatically."
     : "Canonfig Shield blocked a harness installation. Write authored content to " + path.join(destination, category) + "; for installers run canonfig shield install -- <original command>. Run canonfig sync --apply afterward. Native plugins need canonfig shield review before activation. Never publish automatically.";
   console.log(JSON.stringify({ decision: "deny", reason }));
@@ -400,6 +410,7 @@ export const shieldModel = async (model: CanonicalModel, context: RootContext, s
     skills: [...model.skills, { name: shieldHookId, description: "Install agent configuration through Canonfig without contaminating harness folders.",
       files: [{ path: "SKILL.md", executable: false, content: new TextEncoder().encode(`---\nname: ${shieldHookId}\ndescription: Install skills, MCP servers and native plugins through Canonfig.\n---\n\n${instructions}`) }] }],
     hooks: [{ id: shieldHookId, event: "before_tool", matcher: { capabilities: [], tools: [] },
-      run: ["node", guard.path], timeoutMs: 5000, onFailure: "block" }, ...model.hooks],
+      // A slow or broken check must not hold up or stop the agent: sync imports whatever it misses.
+      run: ["node", guard.path], timeoutMs: 2000, onFailure: "ignore" }, ...model.hooks],
   };
 };

@@ -13,6 +13,7 @@ import { asJson, digestOf, sha256BytesHex, sha256Hex } from "../profile/profile-
 import { containsLiteralCredential, isEnvironmentReference, isSecretField } from "../secrets/credential-policy.ts";
 import { getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
 import { type ConfigJson, type ConfigObject, isConfigObject } from "../synchronization/config-value.ts";
+import { claudeAccountSkills } from "../domain/runtime-artifacts.ts";
 import { adapterFor } from "./adapters/index.ts";
 import { groupProjectedSkillNames, type SkillNameSource } from "./adapters/shared-documents.ts";
 import { emptyModel } from "./detect.ts";
@@ -877,7 +878,7 @@ const scanSurface = async (
 
 /** One shared-root traversal, retaining only readers whose discovery rules admit each item. */
 const scanSkills = async (
-  scope: ReadScope,
+  scope: HarnessReadScope,
   reader: SkillReader,
   collector: ScanCollector,
   source: ImportSource,
@@ -885,8 +886,11 @@ const scanSkills = async (
   isManaged: ((path: string) => boolean) | undefined,
 ): Promise<void> => {
   const first = readers[0]![1];
+  // Several harnesses read Claude's skills directory, so its account skills are left out by path, not by harness.
+  const claudeSkills = scope.layouts.some(([id, layout]) => id === "claude-code" && layout.skillSources.some(({ path }) => path === first.path));
   const discovery: SkillReadSource = {
     ...first,
+    excludedDirectories: claudeSkills ? [...first.excludedDirectories ?? [], claudeAccountSkills] : first.excludedDirectories,
     depth: Math.max(...readers.map(([, entry]) => entry.depth)),
     flat: readers.some(([, entry]) => entry.flat),
   };

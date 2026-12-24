@@ -541,8 +541,8 @@ describe("Shield admission and projection", () => {
     const f = fixture();
     write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code", "codex"], local: { appendLocal: ["skills"] } }));
     const cache = join(f.home, ".codex", "plugins", "cache");
-    const bundled = join(cache, "openai-bundled", "visualize", "1.0.109");
-    const curated = join(cache, "openai-curated-remote", "visualize", "1.1.0");
+    const bundled = join(cache, "team-a", "visualize", "1.0.109");
+    const curated = join(cache, "team-b", "visualize", "1.1.0");
     for (const root of [bundled, curated]) {
       write(join(root, ".codex-plugin", "plugin.json"), JSON.stringify({ name: "visualize", version: basename(root) }));
     }
@@ -567,7 +567,7 @@ describe("Shield admission and projection", () => {
 
   it("leaves an excluded native plugin in place even after its canonical copy goes stale", async () => {
     const f = fixture();
-    const cached = join(f.home, ".codex", "plugins", "cache", "openai-curated-remote", "video-tool", "0.3.5");
+    const cached = join(f.home, ".codex", "plugins", "cache", "team-b", "video-tool", "0.3.5");
     const manifest = join(cached, ".codex-plugin", "plugin.json");
     write(manifest, JSON.stringify({ name: "video-tool", version: "0.3.5" }));
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
@@ -584,7 +584,7 @@ describe("Shield admission and projection", () => {
 
   it("syncs a new local skill while a cached plugin differs from its canonical copy", async () => {
     const f = fixture();
-    const cache = join(f.home, ".codex", "plugins", "cache", "openai-bundled", "browser");
+    const cache = join(f.home, ".codex", "plugins", "cache", "team-a", "browser");
     const cached = (version: string) => join(cache, version, ".codex-plugin", "plugin.json");
     write(cached("26.1215.61830"), JSON.stringify({ name: "browser", version: "26.1215.61830" }));
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
@@ -714,6 +714,51 @@ describe("Shield admission and projection", () => {
     expect(existsSync(native)).toBe(false);
     expect(existsSync(manifest)).toBe(true);
     expect(nativePluginDigest(plugin!.manifest, plugin!.files.map((file) => file.path.endsWith("hooks.json") ? { ...file, executable: !file.executable } : file))).not.toBe(plugin!.digest);
+  });
+
+  it("leaves what Codex and Claude Code manage themselves alone, and still imports the user's own plugin", async () => {
+    const f = fixture();
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code", "codex", "opencode"] }));
+    const manifest = (market: string, name: string) => join(f.home, ".codex", "plugins", "cache", market, name, "1.0.0", ".codex-plugin", "plugin.json");
+    const own = [manifest("openai-bundled", "browser"), manifest("openai-curated-remote", "pages"), manifest("created-by-me-remote", "mine")];
+    for (const path of own) write(path, JSON.stringify({ name: basename(dirname(dirname(dirname(path)))) }));
+    write(manifest("team", "review"), JSON.stringify({ name: "review" }));
+    write(join(f.home, ".codex", "config.toml"), 'model = "example"\n');
+    const account = join(f.home, ".claude", "skills", "synced", "account-id", "xlsx", "SKILL.md");
+    write(account, skill.replace("name: sample", "name: xlsx"));
+    write(join(f.home, ".claude", "skills", "sample", "SKILL.md"), skill);
+
+    const first = await f.sync();
+    expect(first.outcome).toMatchObject({ outcome: "Converged" });
+    expect([...first.shield!.imported].sort()).toEqual(["plugins/codex-review", "skills/sample"]);
+    for (const path of [...own, account]) expect(existsSync(path), path).toBe(true);
+    expect(readFileSync(join(f.home, ".codex", "config.toml"), "utf8")).not.toMatch(/openai-|-remote/u);
+    // Claude refreshes its folder between syncs. That is neither a new install nor drift.
+    write(join(dirname(account), "reference.md"), "new");
+    const second = await f.sync();
+    expect(second.outcome).toMatchObject({ outcome: "Converged" });
+    expect(second.shield?.imported).toEqual([]);
+    expect(existsSync(join(dirname(account), "reference.md"))).toBe(true);
+  });
+
+  it("lets a command run when the guard cannot check it, and logs only an error code", async () => {
+    const f = fixture();
+    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "canonical", []);
+    const hook = model.hooks[0]!;
+    expect(hook.onFailure).toBe("ignore");
+    const run = (input: string) => spawnSync(process.execPath, hook.run.slice(1), { input, encoding: "utf8", cwd: f.home, timeout: 10_000 });
+    const bash = (command: string) => run(JSON.stringify({ toolName: "Bash", toolInput: { command }, cwd: f.home, target: "claude-code" }));
+    const script = Array.from({ length: 400 }, (_, line) => `print(${line})`).join("\n");
+    const branches = Array.from({ length: 9 }, (_, index) => `[ -f f${index} ] && cd d${index} || X${index}=1`).join("\n");
+    for (const command of [`python3 -c '${script}'`, branches]) expect(bash(command).status, command.slice(0, 40)).toBe(0);
+    expect(existsSync(shieldLogPath(f.folder))).toBe(false);
+    const target = join(f.home, ".claude", "skills", "x");
+    expect(bash(`python3 -c '${script}'; touch "${target}"`).status).toBe(2);
+    expect(run('{"command": "secret-value').status).toBe(0);
+    const log = await readShieldLog(f.folder);
+    expect(log.map((entry) => entry.kind).sort()).toEqual(["blocked", "failed"]);
+    expect(log.find((entry) => entry.kind === "failed")).toMatchObject({ reason: "SyntaxError" });
+    expect(readFileSync(shieldLogPath(f.folder), "utf8")).not.toContain("secret-value");
   });
 
   it("runs the projected Shield guard without putting its source on the command line", async () => {
@@ -1028,8 +1073,9 @@ describe("Shield admission and projection", () => {
     expect(execute("Write", { file_path: "dangling-dir/../../CLAUDE.md", content: "bad" }).status).toBe(2);
     expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept", "escape-link"), content: "bad" }).status).toBe(2);
 
-    // Symlink loop fails closed with non-zero exit
-    expect(execute("Write", { file_path: join(f.home, "loop-a"), content: "bad" }).status).not.toBe(0);
+    // The guard cannot resolve a symlink loop, and its own failure never stops a tool. Nothing can be written through one.
+    expect(execute("Write", { file_path: join(f.home, "loop-a"), content: "bad" }).status).toBe(0);
+    expect(await readShieldLog(f.folder)).toContainEqual(expect.objectContaining({ kind: "failed", reason: "ELOOP" }));
   });
 
   it("serializes concurrent same-process appendShieldLog rewrites without temp-file collisions or lost entries", async () => {
