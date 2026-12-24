@@ -12,6 +12,11 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - A registry that does not answer is reported as unknown, never as up to date, and the command then exits 6.
 - In the browser on the Source, **Profile > Tools > Tool updates** shows the same check and raises the pins you tick.
 
+### Shield
+
+- A native plugin that differs from its copy in the Canonical Folder no longer stops `canonfig sync`; Canonfig leaves both copies as they are, warns you with the two ways to settle it, and syncs everything else.
+- `canonfig sync --plan` on a Source or standalone machine now shows Shield's warnings, which only `--apply` showed before.
+
 ## v9.3.2 - 2026-12-22
 
 ### Shield on Followers

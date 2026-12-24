@@ -474,6 +474,11 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
     return yield* new SynchronizationPlanChangedError({});
   }
   const shield = mode === "apply" ? yield* admission.apply : undefined;
+  // An apply reports these under `shield`; a plan admits nothing, so they would otherwise go unseen.
+  const diagnostics = [
+    ...planned.diagnostics,
+    ...(mode === "plan" ? admission.warnings : []).map((message) => ({ code: "SHIELD_WARNING", level: "warning" as const, message })),
+  ];
   const base = {
     mode,
     shield,
@@ -483,7 +488,7 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
     harnesses: planned.harnesses.map((entry) => ({ harness: entry.harness, root: entry.layout.root })),
     notInstalled: notInstalled.length === 0 ? undefined : notInstalled,
     takeovers: takeoverSummary(planned.takeovers, backup),
-    diagnostics: planned.diagnostics.length === 0 ? undefined : planned.diagnostics,
+    diagnostics: diagnostics.length === 0 ? undefined : diagnostics,
   };
   if (mode === "plan") {
     const adoptionReviews = options.reviewLocal === true

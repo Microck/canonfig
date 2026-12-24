@@ -575,11 +575,44 @@ describe("Shield admission and projection", () => {
     const admitted = readFileSync(canonical, "utf8");
     // Codex reinstalls a default plugin it will not let the user uninstall, now at a new version.
     write(manifest, JSON.stringify({ name: "video-tool", version: "0.3.6" }));
-    await expect(f.sync("plan")).rejects.toThrow("has different canonical code");
+    expect((await f.sync("plan")).diagnostics).toContainEqual(expect.objectContaining({ message: expect.stringContaining("has different canonical code") }));
     write(join(f.folder, "local", "local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { plugins: ["codex-video-tool"] } }));
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
     expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBe("0.3.6");
     expect(readFileSync(canonical, "utf8")).toBe(admitted);
+  });
+
+  it("syncs a new local skill while a cached plugin differs from its canonical copy", async () => {
+    const f = fixture();
+    const cache = join(f.home, ".codex", "plugins", "cache", "openai-bundled", "browser");
+    const cached = (version: string) => join(cache, version, ".codex-plugin", "plugin.json");
+    write(cached("26.1215.61830"), JSON.stringify({ name: "browser", version: "26.1215.61830" }));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    const canonical = join(f.folder, "plugins", "codex-browser", "plugin.jsonc");
+    const admitted = readFileSync(canonical, "utf8");
+    write(cached("26.1218.42203"), JSON.stringify({ name: "browser", version: "26.1218.42203" }));
+    write(join(f.folder, "local", "skills", "sample", "SKILL.md"), skill);
+
+    const plan = await f.sync("plan");
+    expect(plan.diagnostics).toContainEqual(expect.objectContaining({ message: expect.stringContaining("canonfig shield exclude codex-browser") }));
+    const applied = await f.sync();
+    expect(applied.planDigest).toBe(plan.planDigest);
+    expect(applied.outcome).toMatchObject({ outcome: "Converged" });
+    expect(applied.shield?.warnings).toContainEqual(expect.stringContaining("has different canonical code"));
+    expect(existsSync(join(f.home, ".claude", "skills", "sample", "SKILL.md"))).toBe(true);
+    // Neither copy of the plugin changes, and the new code is never admitted without a review.
+    expect(existsSync(cached("26.1218.42203"))).toBe(true);
+    expect(readFileSync(canonical, "utf8")).toBe(admitted);
+  });
+
+  it("still refuses a changed plugin that the sync would delete", async () => {
+    const f = fixture();
+    const manifest = join(f.home, ".claude", "skills", "example", ".claude-plugin", "plugin.json");
+    write(manifest, JSON.stringify({ name: "example", version: "1.0.0" }));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    write(manifest, JSON.stringify({ name: "example", version: "2.0.0" }));
+    await expect(f.sync()).rejects.toThrow("has different canonical code");
+    expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBe("2.0.0");
   });
 
   it("refuses to take over Claude's skills folder while it holds an excluded plugin", async () => {
