@@ -29,12 +29,26 @@ export const GuiShieldPlugin = Schema.Struct({
 });
 export type GuiShieldPlugin = typeof GuiShieldPlugin.Type;
 
+/** An edit this machine keeps on top of a published item. */
+export const GuiLocalChange = Schema.Struct({
+  /** `skills/<name>` or `instructions`. */
+  item: Schema.String,
+  state: Schema.Literals(["merged", "landed", "conflict", "shadowed"]),
+  /** Files a person has to settle, for a conflict. */
+  conflicts: Schema.Array(Schema.String),
+  /** Published lines this machine leaves out (`-`) and lines it has instead (`+`). */
+  difference: Schema.String,
+});
+export type GuiLocalChange = typeof GuiLocalChange.Type;
+
 export const GuiShield = Schema.Struct({
   hookHarnesses: Schema.Array(Schema.String),
   status: GuiShieldStatus,
   /** The last 30 days, newest first. */
   log: Schema.Array(ShieldLogEntry),
   plugins: Schema.Array(GuiShieldPlugin),
+  /** This machine's edits to published skills and instructions, as `canonfig local changes` lists them. */
+  changes: Schema.Array(GuiLocalChange),
 });
 export type GuiShield = typeof GuiShield.Type;
 
@@ -45,5 +59,10 @@ export const GuiShieldRequest = Schema.Union([
   /** The digest the person saw; the command refuses it if the plugin's files changed since. */
   Schema.Struct({ action: Schema.Literal("review"), id: Schema.String, digest: Schema.String }),
   Schema.Struct({ action: Schema.Literals(["exclude", "include"]), id: Schema.String }),
+  Schema.Struct({
+    action: Schema.Literal("decide-change"),
+    decision: Schema.Literals(["drop", "keep", "detach"]),
+    item: Schema.String.check(Schema.isPattern(/^(?:instructions|skills\/[A-Za-z0-9][A-Za-z0-9_-]*)$/u)),
+  }),
 ]);
 export type GuiShieldRequest = typeof GuiShieldRequest.Type;

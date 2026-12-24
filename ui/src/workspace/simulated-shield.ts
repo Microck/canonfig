@@ -1,11 +1,18 @@
 // The demo's Shield page: made-up log entries and plugins in the shape /api/shield returns, so the same page
 // renders live and demo data. Changes stay in memory, like the rest of the demo.
 import { useState } from "react";
-import type { GuiShield, GuiShieldRequest } from "../../../src/gui/contract/shield";
+import type { GuiLocalChange, GuiShield, GuiShieldRequest } from "../../../src/gui/contract/shield";
 import type { ShieldSlice } from "./workspace-types";
 
 const READY = { loading: false, error: null };
 const NOTE = "Hooks apply after sync and client reload. Hard protection applies only to shield run. Mixed config files stay writable for native authentication.";
+
+/** Only a Follower keeps changes to what a Source publishes. */
+const CHANGES: ReadonlyArray<GuiLocalChange> = [
+  { item: "skills/code-review", state: "conflict", conflicts: ["SKILL.md"],
+    difference: "SKILL.md\n-Read the whole diff before you comment.\n+Read the diff and the files around it before you comment." },
+  { item: "instructions", state: "merged", conflicts: [], difference: "AGENTS.md\n-Ask before a release.\n+Ask before a release, except on this machine." },
+];
 
 /** Times count back from when the demo opened, so the entries always read as today, yesterday and this week. */
 function seed(role: "source" | "follower", folder: string): GuiShield {
@@ -15,6 +22,7 @@ function seed(role: "source" | "follower", folder: string): GuiShield {
     hookHarnesses: ["amp", "claude-code", "codex", "copilot-cli", "opencode"],
     status: { enabled: true, hard: false, scope: role === "source" ? "canonical" : "local", destination: role === "source" ? folder : `${folder}/local`,
       projected: ["amp", "claude-code", "codex", "copilot-cli", "opencode"], excludedPlugins: ["scrape-everything"], note: NOTE },
+    changes: role === "follower" ? CHANGES : [],
     log: [
       { at: ago(1.5), kind: "blocked", harness: "claude-code", path: "~/.claude/skills/pdf-tools/SKILL.md" },
       { at: ago(2), kind: "blocked", harness: "codex", installer: "codex mcp add" },
@@ -50,6 +58,12 @@ function apply(shield: GuiShield, request: GuiShieldRequest): GuiShield {
     };
     case "include": return {
       ...shield, status: { ...status, excludedPlugins: status.excludedPlugins.filter((id) => id !== request.id) },
+    };
+    // A settled or merged change stays listed; the other choices end it.
+    case "decide-change": return {
+      ...shield, changes: request.decision === "keep"
+        ? shield.changes.map((change) => change.item === request.item ? { ...change, state: "merged", conflicts: [] } : change)
+        : shield.changes.filter((change) => change.item !== request.item),
     };
   }
 }

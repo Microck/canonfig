@@ -32,6 +32,7 @@ import { MachineFilesystemError } from "../../src/machine/machine-state.errors.t
 import { MachineState } from "../../src/machine/machine-state.service.ts";
 import type { RenderedSchedulerJob, SchedulerBackend } from "../../src/machine/machine-state.types.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
+import { decideLocalChange, listLocalChanges, type LocalChangeAction } from "../../src/projection/local-change-actions.ts";
 import type { TargetId } from "../../src/projection/model.ts";
 import { nativePluginDigest } from "../../src/projection/native-plugin.ts";
 import { canonicalJson, sha256Hex } from "../../src/profile/profile-codec.ts";
@@ -368,6 +369,204 @@ describe("production follower orchestration", () => {
     expect(existsSync(join(follower.folder, "skills", "local-proof"))).toBe(false);
     expect(existsSync(join(source.folder, "skills", "local-proof"))).toBe(false);
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+  });
+
+  describe("local changes", () => {
+    const skill = (...lines: ReadonlyArray<string>) => `---\nname: review\ndescription: Review code\n---\n${lines.join("\n")}\n`;
+    const lines = ["Read the diff.", "", "Run the tests.", "", "Write the summary."];
+    const instructions = "# Rules\n\nUse short words.\n\nAsk before a release.\n";
+    const local = JSON.stringify({ shield: { enabled: true, hard: false } });
+
+    /** A converged Follower with Shield on, for two harnesses that read the same skill and instructions. */
+    const start = async (name: string, config: Readonly<Record<string, ConfigValue>> = {}) => {
+      const root = realpathSync(temporaryRoot(name));
+      const source = await startSource(root, (folder) => authorFolder(folder, { harnesses: ["claude-code", "codex"], ...config }, {
+        "AGENTS.md": instructions, "skills/review/SKILL.md": skill(...lines), "skills/review/notes.md": "One\n",
+      }));
+      const follower = await enroll(root, source, { name: "Editing follower", harnesses: ["claude-code", "codex"] });
+      write(join(follower.folder, "local", "local.jsonc"), local);
+      const converge = async () => {
+        const result = await follower.apply();
+        expect(result.outcome).toMatchObject({ outcome: "Converged" });
+        return (result.diagnostics ?? []).map(({ code }) => code).filter((code) => code.startsWith("LOCAL_CHANGE"));
+      };
+      await converge();
+      const update = async (path: string, content: string) => {
+        write(join(source.folder, path), content);
+        await source.publish();
+      };
+      const decide = (action: LocalChangeAction, item: string) => Effect.runPromise(
+        decideLocalChange({ folder: follower.folder, statePath: follower.state, scope: "local" }, action, item).pipe(Effect.provide(follower.application)));
+      return {
+        source, follower, converge, update, decide,
+        claudeSkill: join(follower.home, ".claude", "skills", "review", "SKILL.md"),
+        sharedSkill: join(follower.home, ".agents", "skills", "review", "SKILL.md"),
+        claude: join(follower.home, ".claude", "CLAUDE.md"),
+        codex: join(follower.home, ".codex", "AGENTS.md"),
+        stored: join(follower.folder, "local", "changes"),
+      };
+    };
+
+    it("keeps an edited skill, gives it to every harness and merges later updates into it", async () => {
+      const { follower, converge, update, claudeSkill, sharedSkill, stored } = await start("edit");
+      const edited = skill("Read the diff twice.", ...lines.slice(1));
+      write(claudeSkill, edited);
+      write(join(dirname(claudeSkill), "extra.md"), "Mine\n");
+      // A plan names the change and stores nothing.
+      const planned = await follower.plan();
+      expect(planned.diagnostics?.map(({ code }) => code)).toContain("LOCAL_CHANGE_STORED");
+      expect(existsSync(stored)).toBe(false);
+
+      expect(await converge()).toEqual(["LOCAL_CHANGE", "LOCAL_CHANGE_STORED"]);
+      expect(read(sharedSkill)).toBe(edited);
+      expect(read(join(dirname(sharedSkill), "extra.md"))).toBe("Mine\n");
+      // The mirror still holds what the Source published.
+      expect(read(join(follower.folder, "skills", "review", "SKILL.md"))).toBe(skill(...lines));
+      expect(kindsOf((await follower.plan()).plan, "harness:claude-code:skills")).toEqual(["no-op"]);
+
+      await update("skills/review/SKILL.md", skill(...lines.slice(0, 4), "Write a short summary."));
+      expect(await converge()).toEqual(["LOCAL_CHANGE"]);
+      const merged = skill("Read the diff twice.", ...lines.slice(1, 4), "Write a short summary.");
+      expect(read(claudeSkill)).toBe(merged);
+      expect(read(sharedSkill)).toBe(merged);
+
+      // The Source takes the change over, so there is nothing left to keep.
+      await update("skills/review/SKILL.md", merged);
+      await update("skills/review/extra.md", "Mine\n");
+      await converge();
+      expect(existsSync(join(stored, "skills", "review", "edited", "SKILL.md"))).toBe(false);
+    });
+
+    it("merges an update that arrives together with the edit", async () => {
+      const { converge, update, claudeSkill } = await start("together");
+      write(claudeSkill, skill("Read the diff twice.", ...lines.slice(1)));
+      await update("skills/review/SKILL.md", skill(...lines.slice(0, 4), "Write a short summary."));
+      await converge();
+      expect(read(claudeSkill)).toBe(skill("Read the diff twice.", ...lines.slice(1, 4), "Write a short summary."));
+    });
+
+    it("keeps this machine's version of a skill the Source changed in the same place, and syncs the rest", async () => {
+      const { follower, converge, update, decide, claudeSkill, claude } = await start("conflict");
+      const mine = skill("Read the diff twice.", ...lines.slice(1));
+      write(claudeSkill, mine);
+      await update("skills/review/SKILL.md", skill("Skim the diff.", ...lines.slice(1)));
+      await update("AGENTS.md", `${instructions}\nNew rule.\n`);
+      expect(await converge()).toEqual(["LOCAL_CHANGE_CONFLICT", "LOCAL_CHANGE_STORED"]);
+      expect(read(claudeSkill)).toBe(mine);
+      expect(read(claude)).toContain("New rule.");
+      // Another edit does not settle the conflict by itself.
+      const again = skill("Read the diff three times.", ...lines.slice(1));
+      write(claudeSkill, again);
+      expect(await converge()).toContain("LOCAL_CHANGE_CONFLICT");
+      expect(read(claudeSkill)).toBe(again);
+
+      // Keeping it settles the conflict, and later updates merge again.
+      const [listed] = await listLocalChanges(follower.folder);
+      expect(listed).toMatchObject({ item: "skills/review", state: "conflict", conflicts: ["SKILL.md"] });
+      expect(listed!.difference).toBe("SKILL.md\n-Skim the diff.\n+Read the diff three times.");
+      await decide("keep", "skills/review");
+      await update("skills/review/SKILL.md", skill("Skim the diff.", ...lines.slice(1, 4), "Write a short summary."));
+      expect(await converge()).toEqual(["LOCAL_CHANGE"]);
+      expect(read(claudeSkill)).toBe(skill("Read the diff three times.", ...lines.slice(1, 4), "Write a short summary."));
+    });
+
+    it("drops a change, or turns it into a copy that gets no more updates", async () => {
+      const { converge, update, decide, follower, claudeSkill, claude } = await start("decide");
+      write(claudeSkill, skill("Read the diff twice.", ...lines.slice(1)));
+      write(claude, read(claude).replace("Use short words.", "Use very short words."));
+      await converge();
+      await decide("drop", "instructions");
+      await expect(decide("drop", "instructions")).rejects.toThrow("no local change to instructions");
+      await expect(decide("detach", "instructions")).rejects.toThrow("cannot be detached");
+      await decide("detach", "skills/review");
+      await update("skills/review/SKILL.md", skill("Skim the diff."));
+      expect(await converge()).toEqual([]);
+      expect(read(claude)).toContain("Use short words.");
+      expect(read(claudeSkill)).toBe(skill("Read the diff twice.", ...lines.slice(1)));
+      expect(await listLocalChanges(follower.folder)).toEqual([]);
+    });
+
+    it("keeps an edited skill that the Source stopped publishing", async () => {
+      const { source, converge, decide, claudeSkill, sharedSkill } = await start("removed");
+      const mine = skill("Read the diff twice.", ...lines.slice(1));
+      write(claudeSkill, mine);
+      rmSync(join(source.folder, "skills", "review"), { recursive: true });
+      await source.publish();
+      expect(await converge()).toContain("LOCAL_CHANGE_CONFLICT");
+      expect(read(sharedSkill)).toBe(mine);
+      await expect(decide("keep", "skills/review")).rejects.toThrow("no longer publishes");
+      await decide("drop", "skills/review");
+      await converge();
+      expect(existsSync(claudeSkill)).toBe(false);
+    });
+
+    it("keeps a second edit made after a sync stored the first one but could not finish", async () => {
+      const { follower, converge, claudeSkill, claude } = await start("retry");
+      write(claudeSkill, skill("Read the diff twice.", ...lines.slice(1)));
+      // Generated text is not this machine's to change, so this file is drift and stops the run.
+      const rendered = read(claude);
+      write(claude, rendered.replace("## Canonfig Shield", "## Something else"));
+      expect((await follower.apply()).outcome).toMatchObject({ outcome: "FollowerDrift" });
+      const second = skill("Read the diff three times.", ...lines.slice(1));
+      write(claudeSkill, second);
+      write(claude, rendered);
+      await converge();
+      expect(read(claudeSkill)).toBe(second);
+    });
+
+    it("stops only for harness copies that disagree", async () => {
+      const { follower, converge, claudeSkill, sharedSkill } = await start("disagree");
+      write(claudeSkill, skill("Read the diff twice.", ...lines.slice(1)));
+      write(sharedSkill, skill(...lines.slice(0, 4), "Write a short summary."));
+      await converge();
+      const both = skill("Read the diff twice.", ...lines.slice(1, 4), "Write a short summary.");
+      expect(read(sharedSkill)).toBe(both);
+      write(claudeSkill, both.replace("twice", "three times"));
+      write(sharedSkill, both.replace("twice", "once"));
+      expect((await follower.apply()).outcome).toMatchObject({ outcome: "FollowerDrift" });
+      expect(read(claudeSkill)).toContain("three times");
+      expect(read(sharedSkill)).toContain("once");
+    });
+
+    it("writes an edit to this machine's own skill into that skill", async () => {
+      const { follower, converge, claudeSkill, sharedSkill, stored } = await start("own-copy");
+      const own = join(follower.folder, "local", "skills", "review", "SKILL.md");
+      write(own, skill("Mine."));
+      await converge();
+      write(claudeSkill, skill("Mine, edited."));
+      await converge();
+      expect(read(own)).toBe(skill("Mine, edited."));
+      expect(read(sharedSkill)).toBe(skill("Mine, edited."));
+      expect(existsSync(stored)).toBe(false);
+    });
+
+    it.each([{ config: {} }, { config: { local: { appendLocal: ["instructions"] } } }])("keeps edits to the global instructions ($config)", async ({ config }) => {
+      const { follower, converge, update, claude, codex, stored } = await start("instructions", config);
+      write(claude, read(claude).replace("Use short words.", "Use very short words."));
+      await converge();
+      expect(read(codex)).toContain("Use very short words.");
+      expect(read(join(stored, "instructions", "edited", "AGENTS.md"))).toBe(instructions.replace("short", "very short"));
+      await update("AGENTS.md", instructions.replace("a release", "any release"));
+      await converge();
+      expect(read(claude)).toContain("Use very short words.\n\nAsk before any release.\n");
+      expect(read(codex)).toContain("Use very short words.\n\nAsk before any release.\n");
+      expect(existsSync(join(follower.folder, "local", "AGENTS.md"))).toBe(false);
+    });
+
+    it("moves text added after the instructions into this machine's own", async () => {
+      const { follower, converge, claude, codex, stored } = await start("added");
+      const own = join(follower.folder, "local", "AGENTS.md");
+      write(claude, `${read(claude)}\n- This machine has no GPU.\n`);
+      write(codex, `${read(codex)}\n- Port 80 is taken.\n`);
+      await converge();
+      expect(read(own)).toBe("- This machine has no GPU.\n\n- Port 80 is taken.\n");
+      expect(read(claude).split("no GPU")).toHaveLength(2);
+      expect(read(codex)).toBe(read(claude));
+      expect(existsSync(stored)).toBe(false);
+      write(claude, read(claude).replace("no GPU", "one GPU"));
+      await converge();
+      expect(read(own)).toContain("one GPU");
+    });
   });
 
   it("observes the installed tool independently of its verifier runtime without running commands", async () => {

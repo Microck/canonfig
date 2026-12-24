@@ -18,7 +18,7 @@ import { HARNESS_NAMES, type HarnessId } from "@/shared/metadata";
 import { CliText, Mono, StatusMark } from "@/shared/shared";
 import { usePrefersReducedMotion } from "@/lib/dither";
 import { cn, SNAP } from "@/lib/utils";
-import type { GuiShield, GuiShieldPlugin } from "../../../src/gui/contract/shield";
+import type { GuiLocalChange, GuiShield, GuiShieldPlugin, GuiShieldRequest } from "../../../src/gui/contract/shield";
 import { ErrorNotice } from "../live/session";
 import { Body, PageHeader, useDialogReturnFocus } from "./kit";
 import type { ResourceState } from "./workspace-types";
@@ -33,7 +33,7 @@ const harnessName = (id: string | undefined) => (id !== undefined && id in HARNE
 /** `skills/pdf-tools` reads as "skill pdf-tools"; the folder path is the item's identity, the label is for people. */
 const ITEM_NOUN: Record<string, string> = { skills: "skill", rules: "rule", agents: "agent", commands: "command", plugins: "plugin", mcp: "MCP server" };
 function itemLabel(item: string) {
-  if (item === "AGENTS.md") return "instructions";
+  if (item === "AGENTS.md" || item === "instructions") return "instructions";
   const [category, ...rest] = item.split("/");
   const noun = category === undefined ? undefined : ITEM_NOUN[category];
   return noun === undefined || rest.length === 0 ? item : `${noun} ${rest.join("/")}`;
@@ -48,7 +48,7 @@ function blockedLabel(path: string) {
 const INSTALLER_LABEL = { skills: "skills add", mcp: "mcp add", plugin: "plugin install" } as const;
 
 /** A log row has a time; a "Needs review" row is a plugin's current state, so it has none. */
-interface Row { key: string; at?: Date; what: string; who: string; where?: string; pluginId?: string }
+interface Row { key: string; at?: Date; what: string; who: string; where?: string; pluginId?: string; change?: GuiLocalChange }
 
 const pluginIdOf = (item: string) => item.startsWith("plugins/") ? item.slice("plugins/".length) : undefined;
 
@@ -103,7 +103,7 @@ function Outcome({ pluginId, shield, onReview }: { pluginId: string | undefined;
   );
 }
 
-function LogRow({ row, index, reduced, shield, onReview }: { row: Row; index: number; reduced: boolean; shield: GuiShield; onReview: (plugin: GuiShieldPlugin) => void }) {
+function LogRow({ row, index, reduced, shield, onReview, onChange }: { row: Row; index: number; reduced: boolean; shield: GuiShield; onReview: (plugin: GuiShieldPlugin) => void; onChange: (change: GuiLocalChange) => void }) {
   return (
     <motion.li layout={reduced ? false : "position"}
       initial={{ opacity: 0, transform: reduced ? "none" : "translateY(4px)" }}
@@ -115,7 +115,9 @@ function LogRow({ row, index, reduced, shield, onReview }: { row: Row; index: nu
         <p className="text-base"><span className="font-medium">{row.what}</span> <span className="text-sm text-muted-foreground">{row.who}</span></p>
         {row.where !== undefined && <Mono className="truncate text-sm text-faint">{row.where}</Mono>}
       </div>
-      <Outcome pluginId={row.pluginId} shield={shield} onReview={onReview} />
+      {row.change !== undefined
+        ? <Button size="xs" variant="primary" onClick={() => onChange(row.change!)}>Review</Button>
+        : <Outcome pluginId={row.pluginId} shield={shield} onReview={onReview} />}
     </motion.li>
   );
 }
@@ -147,18 +149,49 @@ function ReviewDialog({ plugin, busy, error, onClose, onDecide }: { plugin: GuiS
   );
 }
 
+type ChangeDecision = Extract<GuiShieldRequest, { action: "decide-change" }>["decision"];
+
+function ChangeDialog({ change, busy, error, onClose, onDecide }: { change: GuiLocalChange; busy: boolean; error: ResourceState["error"]; onClose: () => void; onDecide: (decision: ChangeDecision) => void }) {
+  const returnFocus = useDialogReturnFocus(focusPageHeading);
+  const conflict = change.state === "conflict";
+  return (
+    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
+      <DialogContent className="grid-cols-[minmax(0,1fr)] gap-5 sm:max-w-[620px]" {...returnFocus}>
+        <DialogHeader>
+          <DialogTitle>Your change to {itemLabel(change.item)}</DialogTitle>
+          <DialogDescription>{conflict
+            ? "The Source changed the same text. This machine uses its own version until you choose. Your choice applies at the next sync."
+            : "Updates from the Source still arrive and keep this change. If you undo it here, that applies at the next sync."}</DialogDescription>
+        </DialogHeader>
+        {error && <ErrorNotice error={error} />}
+        <pre tabIndex={0} aria-label="Published lines (-) and this machine's lines (+)" className="max-h-80 overflow-auto rounded-lg border p-3 font-mono text-xs">{change.difference || "No difference from the published version."}</pre>
+        <DialogFooter>
+          {change.item !== "instructions" && change.state !== "shadowed" && <Button variant="ghost" disabled={busy} onClick={() => onDecide("detach")}>Keep mine, stop updates</Button>}
+          <Button variant="outline" disabled={busy} onClick={() => onDecide("drop")}>Use published version</Button>
+          {conflict && <Button variant="primary" disabled={busy} onClick={() => onDecide("keep")}>{busy ? "Saving…" : "Keep mine"}</Button>}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function ShieldView() {
   const ws = useWorkspace();
   const reduced = usePrefersReducedMotion();
   const [filter, setFilter] = useState<"all" | "review">("all");
   const [reviewing, setReviewing] = useState<GuiShieldPlugin | null>(null);
+  const [deciding, setDeciding] = useState<GuiLocalChange | null>(null);
   const shield = ws.shield.data;
   const busy = ws.shield.action.loading;
   if (shield === null) return <PageHeader crumbs={["Shield"]} />;
   const { status } = shield;
   const pending = shield.plugins.filter((plugin) => !plugin.reviewed);
-  const rows: Row[] = filter === "all" ? logRows(shield)
-    : pending.map((plugin) => ({ key: plugin.id, what: `plugin ${plugin.id}`, who: plugin.harnesses.map(harnessName).join(", "), pluginId: plugin.id }));
+  const conflicts = shield.changes.filter((change) => change.state === "conflict");
+  const waiting = pending.length + conflicts.length;
+  const rows: Row[] = filter === "all" ? logRows(shield) : [
+    ...conflicts.map((change) => ({ key: change.item, what: itemLabel(change.item), who: "changed here and on the Source", change })),
+    ...pending.map((plugin) => ({ key: plugin.id, what: `plugin ${plugin.id}`, who: plugin.harnesses.map(harnessName).join(", "), pluginId: plugin.id })),
+  ];
   // Group in one pass; a Map keeps days in first-seen order, which is newest first.
   const groups = new Map<string, Row[]>();
   for (const row of rows) {
@@ -177,6 +210,9 @@ export function ShieldView() {
   const decide = async (plugin: GuiShieldPlugin, approve: boolean) => {
     const done = await ws.shield.run(approve ? { action: "review", id: plugin.id, digest: plugin.digest } : { action: "exclude", id: plugin.id });
     if (done) setReviewing(null);
+  };
+  const decideChange = async (change: GuiLocalChange, decision: ChangeDecision) => {
+    if (await ws.shield.run({ action: "decide-change", decision, item: change.item })) setDeciding(null);
   };
 
   return (
@@ -207,7 +243,7 @@ export function ShieldView() {
 
             <LayoutGroup id="shield-filter">
               <div role="radiogroup" aria-label="Show" className="flex w-fit gap-1 rounded-lg bg-raised/50 p-0.5">
-                {([["all", "All"], ["review", `Needs review${pending.length > 0 ? ` · ${pending.length}` : ""}`]] as const).map(([key, label]) => (
+                {([["all", "All"], ["review", `Needs review${waiting > 0 ? ` · ${waiting}` : ""}`]] as const).map(([key, label]) => (
                   <button key={key} type="button" role="radio" aria-checked={filter === key} onClick={() => setFilter(key)}
                     className={cn("relative h-7 rounded-md px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring", filter === key ? "text-foreground" : "text-muted-foreground hover:text-foreground")}>
                     {filter === key && <motion.span layoutId="shield-filter-pill" transition={reduced ? { duration: 0 } : ENTER} className="absolute inset-0 rounded-md bg-raised" />}
@@ -226,7 +262,7 @@ export function ShieldView() {
                     <ul className="grid divide-y divide-border/70">
                       <AnimatePresence initial={false} mode="popLayout">
                         {dayRows.map((row, index) => (
-                          <LogRow key={`${filter}-${row.key}`} row={row} index={index} reduced={reduced} shield={shield} onReview={setReviewing} />
+                          <LogRow key={`${filter}-${row.key}`} row={row} index={index} reduced={reduced} shield={shield} onReview={setReviewing} onChange={setDeciding} />
                         ))}
                       </AnimatePresence>
                     </ul>
@@ -237,6 +273,20 @@ export function ShieldView() {
           </div>
 
           <aside className="grid content-start gap-6">
+            {shield.changes.length > 0 && (
+              <section aria-labelledby="shield-changes" className="grid gap-2">
+                <h2 id="shield-changes" className="text-sm font-semibold">Changed on this machine</h2>
+                {shield.changes.map((change) => (
+                  <div key={change.item} className="flex items-center justify-between gap-2 text-sm">
+                    <span className="flex min-w-0 items-center gap-2">
+                      {change.state === "conflict" && <StatusMark kind="warn" />}
+                      <span className="[overflow-wrap:anywhere]">{itemLabel(change.item)}</span>
+                    </span>
+                    <Button size="xs" variant="outline" aria-label={`View your change to ${itemLabel(change.item)}`} onClick={() => setDeciding(change)}>View</Button>
+                  </div>
+                ))}
+              </section>
+            )}
             {(approved.length > 0 || status.excludedPlugins.length > 0) && (
               <section aria-label="Plugin settings" className="grid gap-2">
                 <h2 className="text-sm font-semibold">Plugin settings</h2>
@@ -280,6 +330,7 @@ export function ShieldView() {
             </label>
           </aside>
         </div>
+        {deciding && <ChangeDialog change={deciding} busy={busy} error={ws.shield.action.error} onClose={() => setDeciding(null)} onDecide={(decision) => void decideChange(deciding, decision)} />}
         {reviewing && <ReviewDialog plugin={reviewing} busy={busy} error={ws.shield.action.error} onClose={() => setReviewing(null)} onDecide={(approve) => void decide(reviewing, approve)} />}
       </Body>
     </>

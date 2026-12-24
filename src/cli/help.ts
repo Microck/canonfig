@@ -316,6 +316,8 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     title: "Machine-local preservation",
     areas: ["local"],
     usage: [
+      "local changes [list]",
+      "local changes drop|keep|detach <item>",
       "local skills list",
       "local skills add <name>",
       "local skills remove <name>",
@@ -324,7 +326,11 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "local mcp project [--harness <id>]...",
     ],
     notes: [
-      "Edits ~/.canonfig/local/local.jsonc on Sources and Followers; concurrent edits are refused.",
+      "With Shield on, a Follower keeps edits made to published skills and to the global instructions.",
+      "changes lists them as skills/<name> or instructions, with what differs. drop goes back to the",
+      "published version. keep settles a conflict with this machine's version and still takes later",
+      "updates. detach makes a skill this machine's own copy, which gets no more updates.",
+      "The other commands edit ~/.canonfig/local/local.jsonc on Sources and Followers; concurrent edits are refused.",
       "Kept-local skill names require Source local.appendLocal to include skills.",
       "Names use lowercase letters, digits and hyphens, starting with a letter or digit.",
       "MCP preservation leaves native maps alone, not disabled; it does not verify servers work.",

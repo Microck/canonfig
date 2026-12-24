@@ -2,6 +2,17 @@
 
 Every Canonfig release, newest first. Each section is the GitHub release notes for that version.
 
+## Unreleased
+
+### Local changes
+
+- With Shield on, a Follower now keeps an edit made to a published skill or to the global instructions instead of stopping with Follower Drift, and gives the edited version to every harness on that machine.
+- Canonfig stores only the change, in `~/.canonfig/local/changes/`, so updates from the Source still arrive and are merged with it.
+- When an update and the change touch the same text, the machine keeps its own version, the item waits under **Needs review** on the Shield page, and everything else syncs.
+- Text an agent adds after the published instructions moves to `~/.canonfig/local/AGENTS.md`.
+- `canonfig local changes` lists every change with what differs; `drop` goes back to the published version, `keep` settles a conflict with this machine's version, and `detach` makes a skill the machine's own copy that gets no more updates.
+- The Shield page lists the same changes under **Changed on this machine**, with the same choices.
+
 ## v9.4.0 - 2026-12-24
 
 ### Tool versions

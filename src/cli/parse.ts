@@ -473,7 +473,14 @@ const evaluateLocalCommand = ({ arguments_, format }: AreaContext): CliOutcome =
       }, format);
     }
   }
-  return invalid("Usage: canonfig local skills list|add <name>|remove <name> | canonfig local mcp status|preserve|project [--harness <id>]...");
+  if (policy === "changes" && selected === undefined && extra.length === 0) {
+    if ((action === undefined || action === "list") && name === undefined) return command({ _tag: "Shield", input: { action: "changes" } }, format);
+    if ((action === "drop" || action === "keep" || action === "detach") && name !== undefined) {
+      if (!/^(?:instructions|skills\/[A-Za-z0-9][A-Za-z0-9_-]*)$/u.test(name)) return invalid("Name the item as 'canonfig local changes' lists it: skills/<name> or instructions.");
+      return command({ _tag: "Shield", input: { action: "decide-change", decision: action, item: name } }, format);
+    }
+  }
+  return invalid("Usage: canonfig local changes [list]|drop <item>|keep <item>|detach <item> | canonfig local skills list|add <name>|remove <name> | canonfig local mcp status|preserve|project [--harness <id>]...");
 };
 
 const evaluateRestoreCommand = ({ arguments_, format }: AreaContext): CliOutcome => {

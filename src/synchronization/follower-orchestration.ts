@@ -34,13 +34,17 @@ import type {
   RevisionMetadata,
 } from "../enrollment/enrollment.types.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
+import { previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked } from "../projection/authoring.ts";
 import { detectHarnesses } from "../projection/detect.ts";
+import { captureLocalChanges, editedInstructions, editedSkills } from "../projection/local-change-capture.ts";
 import { prepareShield } from "../projection/shield-ingest.ts";
 import {
   CanonicalFolderError,
   loadCanonicalFolder,
   type FolderFile,
+  type LoadedFolder,
 } from "../projection/folder.ts";
+import type { RootContext } from "../projection/harness.ts";
 import { mirrorItem, renderMirrorConfig, type MirrorEntry } from "../projection/mirror.ts";
 import {
   buildProjection,
@@ -69,7 +73,9 @@ import {
   sha256BytesHex,
   sha256Hex,
 } from "../profile/profile-codec.ts";
+import type { TargetId } from "../projection/model.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
+import type { HarnessTakeover } from "../state/state-repository.types.ts";
 import { renderConfigDocument } from "./config-codec.ts";
 import {
   defaultLocalExecution,
@@ -345,6 +351,40 @@ const mirrorConfigResource = Schema.decodeUnknownSync(ResourceId)("mirror:canonf
 
 const encoder = new TextEncoder();
 
+/** This machine's edits to projected skills and instructions, compared with the folder as the last sync left it. */
+const captureEdits = Effect.fn("FollowerOrchestration.captureEdits")(function*(
+  folder: string,
+  context: RootContext,
+  takeovers: ReadonlyArray<HarnessTakeover>,
+  applied: ReadonlyArray<AppliedResourceRecord>,
+  loaded: LoadedFolder,
+  installed: ReadonlySet<TargetId>,
+  mirror: ReadonlyMap<string, FolderFile>,
+) {
+  const records = releaseExcludedSkillRecords(applied, loaded.local.excludeSkills);
+  const [skills, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(records, context.platform), editedInstructions(records)]));
+  // Most syncs end here, before the folder is read a second time.
+  if (skills.length === 0 && instructions.length === 0 && loaded.changes.length === 0) return undefined;
+  // Before the first sync there is no folder, and nothing projected from it to edit.
+  const previous = yield* Effect.tryPromise({ try: () => loadCanonicalFolder(folder), catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }) }).pipe(Effect.option);
+  if (previous._tag === "None") return undefined;
+  const rendered = new Map<ResourceId, Uint8Array>();
+  if (instructions.length > 0) {
+    // Only the generated text around the instructions is needed, so a folder that no longer projects leaves the edit as drift.
+    const held = previous.value.model.harnesses.filter((harness) => !installed.has(harness));
+    const projection = yield* buildProjection(previous.value, context, takeovers, records, held, "local").pipe(Effect.option);
+    if (projection._tag === "Some") {
+      for (const { resource, artifacts } of projection.value.built) {
+        if (artifacts.length === 1) rendered.set(resource.id, artifacts[0]!.content);
+      }
+    }
+  }
+  return yield* Effect.tryPromise({
+    try: () => captureLocalChanges({ folder, platform: context.platform, skills, previous: previous.value, mirror, instructions, rendered }),
+    catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }),
+  });
+});
+
 /**
  * Plan one follower run from a verified Source revision, in three parts:
  *
@@ -460,12 +500,20 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   const installed = new Set((yield* detectHarnesses(context, folder))
     .filter((entry) => entry.installed)
     .map((entry) => entry.harness));
+  const takeovers = yield* repository.loadHarnessTakeovers();
+  const authoringTarget = { folder, scope: "local" as const, statePath: configuration.stateLocation };
+  // Edits to projected skills and instructions become local changes before anything is written over them.
+  const captured = loaded.local.shield?.enabled
+    ? yield* captureEdits(folder, context, takeovers, appliedResources, loaded, installed, mirrorFiles) : undefined;
+  if (captured !== undefined && captured.changes.length > 0) {
+    const { files } = yield* readAuthoringSnapshot(authoringTarget);
+    loaded = (yield* previewAuthoringItems(authoringTarget, files, captured.changes, mirrorFiles)).loaded;
+  }
   const admission = loaded.local.shield?.enabled ? yield* prepareShield({
-    target: { folder, scope: "local", statePath: configuration.stateLocation },
+    target: authoringTarget, captured: captured?.changes,
     context, loaded, installed, mirror: mirrorFiles, applied: appliedResources, projection: policyCurrent ? "apply" : "inspect",
   }) : undefined;
   loaded = admission?.preview ?? loaded;
-  const takeovers = yield* repository.loadHarnessTakeovers();
   // A listed harness projects only once installed; until then it is reported
   // and its earlier outputs are held, and the run can still converge.
   const notInstalled = loaded.model.harnesses.filter((harness) => !installed.has(harness));
@@ -499,6 +547,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     origin: "revision",
     originDigest: fetched.metadata.metadataDigest,
     removedByShield: admission?.removed,
+    storedEdits: captured?.stored,
     sourceRevision: Schema.decodeUnknownSync(ProfileRevisionId)(fetched.metadata.id),
     built,
     retired,
@@ -518,12 +567,20 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     takeovers: projection.takeovers,
     diagnostics: [
       ...projection.diagnostics,
+      ...(captured?.items ?? []).map((item) => ({ code: "LOCAL_CHANGE_STORED", level: "info" as const,
+        message: `Stored this machine's edit to ${item === "instructions" ? "the global instructions" : item}` })),
       ...(admission?.warnings ?? []).map(message => ({ code: "SHIELD_WARNING", level: "warning" as const, message })),
     ],
     harnesses: projection.harnesses,
     notInstalled,
     backups: loaded.local.backups,
     admission,
+    admissionDigest: captured?.digest === undefined ? admission?.digest : sha256Hex(`${captured.digest}\0${admission?.digest ?? ""}`),
+    /** Everything Shield keeps from this machine, stored before the run writes over any of it. */
+    admit: Effect.gen(function*() {
+      if (captured !== undefined && captured.changes.length > 0) yield* writeAuthoringItemsLocked(authoringTarget, captured.changes);
+      if (admission !== undefined) yield* admission.apply;
+    }),
     home: context.home,
   };
 });
@@ -987,11 +1044,11 @@ export const applyFollowerSynchronization = Effect.fn(
   yield* preflightPathLengths(followerPlan.plan.actions, followerPlan.revision.desired);
   const backup = !projection.noBackup && followerPlan.backups;
   const agent = agentConfigurationFor(configuration, scheduled, signal);
-  const planDigest = synchronizationReviewDigest(followerPlan.plan, backup, agent, followerPlan.admission?.digest);
+  const planDigest = synchronizationReviewDigest(followerPlan.plan, backup, agent, followerPlan.admissionDigest);
   if (mode === "apply" && projection.expectedPlanDigest !== undefined && projection.expectedPlanDigest !== planDigest) {
     return yield* new SynchronizationPlanChangedError({});
   }
-  if (mode === "apply" && followerPlan.admission) yield* followerPlan.admission.apply;
+  if (mode === "apply") yield* followerPlan.admit;
   const noAgentResolutions: ReadonlyArray<AgentResolutionOutcome> = [];
   // `agent-propose` records a proposal and stops, which is what the operator
   // documentation and the glossary describe. Apply used to skip resolution

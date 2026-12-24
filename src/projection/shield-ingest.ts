@@ -51,6 +51,8 @@ interface ShieldInput {
   readonly projection?: "apply" | "inspect";
   /** Digests of MCP entries earlier installer runs admitted; their config stays in the staging home, so skip them. */
   readonly unchanged?: ReadonlySet<string>;
+  /** Local changes the same run writes first, so the preview must hold them too. */
+  readonly captured?: ReadonlyArray<AuthoringChange>;
 }
 
 const emptyAdmission = (warnings: string[] = []) => ({
@@ -239,7 +241,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       const files = content.kind === "tree" ? content.files.map((file) => ({ ...file, path: `${candidate.target}/${file.path}` }))
         : [{ path: candidate.target, content: new TextEncoder().encode(content.content), executable: false }];
       const previous = items.find((item) => item.path === candidate.target);
-      const pending = changes.get(candidate.target);
+      const pending = changes.get(candidate.target) ?? input.captured?.find((change) => change.path === candidate.target);
       const existing = pending?.files ?? previous?.files;
       if (existing !== undefined && (existing.length !== files.length || files.some((file) => {
         const prior = existing.find((entry) => entry.path === file.path);
@@ -251,7 +253,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
         warnings.push(`${candidate.path}: ${message}`);
         continue;
       }
-      if (previous === undefined) changes.set(candidate.target, { path: candidate.target, expectedDigest: null, files });
+      if (existing === undefined) changes.set(candidate.target, { path: candidate.target, expectedDigest: null, files });
     }
     candidatesToAdmit.push(candidate);
   }
@@ -264,7 +266,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   const pending = [...sources.map(({ path, target, digest }) => ({ path, target, digest })), ...plugins.map(({ install, target, digest }) => ({ path: install.path, target, digest }))];
   const aliases = plugins.flatMap(plugin => [...plugin.aliases]);
   const preview = input.projection && changes.size > 0
-    ? yield* previewAuthoringItems(target, currentFiles, [...changes.values()], input.mirror)
+    ? yield* previewAuthoringItems(target, currentFiles, [...input.captured ?? [], ...changes.values()], input.mirror)
     : undefined;
   const removable = sources.filter(source => source.category !== "mcp" && !retained.has(source.path));
   const removed = [

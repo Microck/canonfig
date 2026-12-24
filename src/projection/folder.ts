@@ -9,6 +9,7 @@ import { type ContentDigest, ProfileId } from "../domain/brand.ts";
 import { configPathIssue, configPathsOverlap } from "../domain/config-path.ts";
 import { AuthoredVerificationInputSchema } from "../domain/profile.ts";
 import { AgentInstallBounds, ConfigValue, EnvironmentName, LoginRequirement, Platform, StoredSecretBinding, ToolEnvironment, ToolRecipeRef } from "../domain/resource.ts";
+import { mergeChange, type LocalChange, type MergedChange } from "./local-changes.ts";
 import { isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
 import { canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
@@ -298,6 +299,8 @@ export interface LoadedFolder {
   readonly digest: ContentDigest;
   /** Published items or setting keys shadowed by this machine's `local/` items. */
   readonly shadowed: ReadonlyArray<ShadowedLocalItem>;
+  /** This machine's edits to published items, as merged into `model`. */
+  readonly changes: ReadonlyArray<AppliedLocalChange>;
   /** Raw published/local MCP and tool declarations for non-blocking MCP diagnostics. */
   readonly mcpDiagnostics: McpDiagnosticInput;
 }
@@ -316,7 +319,7 @@ export interface ListedFile {
 }
 
 /** Where the loader reads authored entries from. */
-interface FolderSource {
+export interface FolderSource {
   readonly folder: string;
   /** Presence only: excluded local categories must not be decoded. */
   readonly holdsEntries: (path: string) => Promise<boolean>;
@@ -363,7 +366,7 @@ const byName = <Entry extends { readonly name: string }>(left: Entry, right: Ent
  * folder's own path can pass through a link (macOS `/var` is `/private/var`,
  * or a home directory on another volume), and that must not reject every file.
  */
-const diskSource = (folder: string): FolderSource => {
+export const diskSource = (folder: string): FolderSource => {
   let realFolder: Promise<string> | undefined;
   const insideFolder = async (path: string): Promise<void> => {
     realFolder ??= realpath(folder);
@@ -1187,6 +1190,135 @@ const loadAuthored = async <File extends { readonly executable: boolean }>(
 export const loadAuthoredFolder = (folder: string, files?: ReadonlyMap<string, FolderFile>): Promise<AuthoredFolder<ListedFile>> =>
   loadAuthored(files === undefined ? diskSource(folder) : mirrorSource(folder, files, true), listing);
 
+/** One edit this machine keeps on top of a published item. See local-changes.ts. */
+export interface AppliedLocalChange {
+  /** `skills/<name>` or `instructions`. */
+  readonly item: string;
+  /** `shadowed`: a full local copy of the same skill wins, so the change does nothing. */
+  readonly state: MergedChange["state"] | "shadowed";
+  /** Item-relative files a person has to settle, for a conflict. */
+  readonly conflicts: ReadonlyArray<string>;
+}
+
+/** Every file below a directory, keyed by its path relative to it. */
+export const readItemFiles = async (source: FolderSource, directory: string): Promise<ReadonlyMap<string, FolderFile>> => {
+  const files = new Map<string, FolderFile>();
+  for (const { path } of await listFiles(source, directory, true)) {
+    const file = await source.file(join(directory, ...path.split("/")));
+    if (file !== undefined) files.set(path, file);
+  }
+  return files;
+};
+
+/** Whether a skill's files still make a skill Canonfig can load under this name. */
+const loadsAsSkill = (name: string) => (files: ReadonlyMap<string, FolderFile>): boolean => {
+  const manifest = files.get("SKILL.md");
+  if (manifest === undefined) return false;
+  try {
+    const { data } = parseMarkdownDocument(new TextDecoder("utf-8", { fatal: true }).decode(manifest.content));
+    return Schema.decodeUnknownSync(SkillFrontmatter)(data).name === name;
+  } catch {
+    return false;
+  }
+};
+
+/** Whether a changed item is still usable: instructions always are. */
+export const loadsFor = (item: string) => item === "instructions" ? () => true : loadsAsSkill(item.slice("skills/".length));
+
+/** Where `local/changes/` keeps an item, and the published files it changes. */
+const changeStore = (folder: string, item: string) => join(folder, "local", "changes", ...item.split("/"));
+
+/** The change stored for one item, or undefined. */
+export const readLocalChange = async (source: FolderSource, item: string): Promise<LocalChange | undefined> => {
+  const store = changeStore(source.folder, item);
+  const [base, edited] = await Promise.all([readItemFiles(source, join(store, "base")), readItemFiles(source, join(store, "edited"))]);
+  return base.size === 0 && edited.size === 0 ? undefined : { base, edited };
+};
+
+/**
+ * The published entries with this machine's changes merged in. The loader reads through it, so merged content passes
+ * the same checks as published content and no caller sees the difference.
+ */
+const withLocalChanges = async (source: FolderSource): Promise<{ readonly source: FolderSource; readonly changes: ReadonlyArray<AppliedLocalChange> }> => {
+  const root = changeStore(source.folder, "");
+  const items: Array<string> = [];
+  for (const entry of await source.entries(root)) {
+    if (isRuntimeArtifact(entry.name, entry.kind)) continue;
+    if (entry.name === "instructions") items.push("instructions");
+    else if (entry.name === "skills") {
+      for (const skill of await source.entries(join(root, "skills"))) {
+        if (!isRuntimeArtifact(skill.name, skill.kind)) items.push(`skills/${skill.name}`);
+      }
+    } else throw failure(join(root, entry.name), "local/changes holds only skills/ and instructions/");
+  }
+  if (items.length === 0) return { source, changes: [] };
+  const changes: Array<AppliedLocalChange> = [];
+  // Merged files by absolute directory: a skill's own directory, or the folder itself for AGENTS.md.
+  const skills = new Map<string, ReadonlyMap<string, FolderFile>>();
+  let instructions: ReadonlyMap<string, FolderFile> | undefined;
+  for (const item of items) {
+    const change = await readLocalChange(source, item);
+    if (change === undefined) continue;
+    if (item === "instructions") {
+      const published = await source.file(join(source.folder, "AGENTS.md"));
+      const merged = mergeChange(change, new Map(published === undefined ? [] : [["AGENTS.md", published]]), () => true);
+      instructions = merged.files;
+      changes.push({ item, state: merged.state, conflicts: merged.state === "conflict" ? merged.paths : [] });
+      continue;
+    }
+    const name = item.slice("skills/".length);
+    if (await source.holdsEntries(join(source.folder, "local", "skills", name))) {
+      changes.push({ item, state: "shadowed", conflicts: [] });
+      continue;
+    }
+    const directory = join(source.folder, "skills", name);
+    const merged = mergeChange(change, await readItemFiles(source, directory), loadsAsSkill(name));
+    skills.set(directory, merged.files);
+    changes.push({ item, state: merged.state, conflicts: merged.state === "conflict" ? merged.paths : [] });
+  }
+  const merged = (path: string): { readonly files: ReadonlyMap<string, FolderFile>; readonly key: string } | undefined => {
+    if (instructions !== undefined && path === join(source.folder, "AGENTS.md")) return { files: instructions, key: "AGENTS.md" };
+    for (const [directory, files] of skills) {
+      if (path === directory || path.startsWith(directory + sep)) return { files, key: relative(directory, path).split(sep).join("/") };
+    }
+    return undefined;
+  };
+  const skillsDirectory = join(source.folder, "skills");
+  return {
+    changes,
+    source: {
+      ...source,
+      file: (path) => {
+        const found = merged(path);
+        return found === undefined ? source.file(path) : Promise.resolve(found.files.get(found.key));
+      },
+      executable: (path) => {
+        const found = merged(path);
+        return found === undefined ? source.executable(path) : Promise.resolve(found.files.get(found.key)?.executable);
+      },
+      entries: async (directory) => {
+        const found = merged(directory);
+        if (found !== undefined) {
+          const prefix = found.key === "" ? "" : `${found.key}/`;
+          const children = new Map<string, "directory" | "regular">();
+          for (const path of found.files.keys()) {
+            if (!path.startsWith(prefix)) continue;
+            const [name, ...rest] = path.slice(prefix.length).split("/");
+            children.set(name!, rest.length > 0 ? "directory" : "regular");
+          }
+          return [...children].map(([name, kind]) => ({ name, kind })).sort(byName);
+        }
+        const listed = await source.entries(directory);
+        if (directory !== skillsDirectory) return listed;
+        // A conflict keeps a skill the Source has removed, so its directory may not be listed.
+        const names = new Set(listed.map((entry) => entry.name));
+        const kept = [...skills.keys()].map((path) => relative(skillsDirectory, path)).filter((name) => !names.has(name));
+        return [...listed, ...kept.map((name) => ({ name, kind: "directory" as const }))].sort(byName);
+      },
+    },
+  };
+};
+
 /** Instructions followed by this machine's own: `local/AGENTS.md` after the published text. */
 const withLocalInstructions = (published: string | undefined, local: string | undefined): string | undefined => {
   if (local === undefined) return published;
@@ -1304,7 +1436,8 @@ export const readFolderSkillNames = async (folder: string): Promise<FolderSkillN
   };
 };
 
-const loadFolderSource = async (source: FolderSource): Promise<LoadedFolder> => {
+const loadFolderSource = async (published: FolderSource): Promise<LoadedFolder> => {
+  const { source, changes } = await withLocalChanges(published);
   const folder = source.folder;
   const authored = await loadAuthored(source, loading);
   const config = authored.config;
@@ -1377,5 +1510,5 @@ const loadFolderSource = async (source: FolderSource): Promise<LoadedFolder> => 
     effectiveMcp: model.mcp,
     tools: config.tools ?? {},
   };
-  return { model, authoredResources: authored.resources, local, digest: modelDigest(model, local), shadowed, mcpDiagnostics };
+  return { model, authoredResources: authored.resources, local, digest: modelDigest(model, local), shadowed, changes, mcpDiagnostics };
 };
