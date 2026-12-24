@@ -29,7 +29,7 @@ const embedded = substituted === undefined
   ? { sourceDigest: "unbuilt", commit: null }
   : (JSON.parse(substituted) as { sourceDigest: string; commit: string | null });
 
-export const packageVersion = "9.3.2";
+export const packageVersion = "9.4.0";
 
 export const supportedNodeVersions = "24.15+ or 26+";
 
