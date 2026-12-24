@@ -28,6 +28,10 @@ import { useWorkspace } from "./store";
 const ENTER = { duration: 0.2, ease: SNAP };
 const EXIT = { duration: 0.12, ease: [0.23, 1, 0.32, 1] as const };
 
+/** Hit areas of 40px, and 44px for touch, around the small row buttons and the dialog's buttons (ui/DESIGN.md). */
+const ROW_HIT = "relative after:absolute after:inset-x-0 after:-inset-y-2 pointer-coarse:after:-inset-y-2.5";
+const DIALOG_HIT = "relative after:absolute after:inset-x-0 after:-inset-y-1 pointer-coarse:after:-inset-y-1.5";
+
 const harnessName = (id: string | undefined) => (id !== undefined && id in HARNESS_NAMES ? HARNESS_NAMES[id as HarnessId] : id) ?? "An agent";
 
 /** `skills/pdf-tools` reads as "skill pdf-tools"; the folder path is the item's identity, the label is for people. */
@@ -94,7 +98,7 @@ function Outcome({ pluginId, shield, onReview }: { pluginId: string | undefined;
     <AnimatePresence mode="wait" initial={false}>
       {outcome === "review" ? (
         <motion.span key="review" exit={{ opacity: 0, transition: EXIT }}>
-          <Button size="xs" variant="primary" onClick={() => onReview(plugin!)}>Review</Button>
+          <Button size="xs" variant="outline" className={ROW_HIT} onClick={() => onReview(plugin!)}>Review</Button>
         </motion.span>
       ) : outcome !== null ? (
         <motion.span key={outcome} initial={{ opacity: 0 }} animate={{ opacity: 1, transition: ENTER }} className="text-sm text-muted-foreground">{outcome}</motion.span>
@@ -116,7 +120,7 @@ function LogRow({ row, index, reduced, shield, onReview, onChange }: { row: Row;
         {row.where !== undefined && <Mono className="truncate text-sm text-faint">{row.where}</Mono>}
       </div>
       {row.change !== undefined
-        ? <Button size="xs" variant="primary" onClick={() => onChange(row.change!)}>Review</Button>
+        ? <Button size="xs" variant="outline" className={ROW_HIT} onClick={() => onChange(row.change!)}>Review</Button>
         : <Outcome pluginId={row.pluginId} shield={shield} onReview={onReview} />}
     </motion.li>
   );
@@ -166,9 +170,9 @@ function ChangeDialog({ change, busy, error, onClose, onDecide }: { change: GuiL
         {error && <ErrorNotice error={error} />}
         <pre tabIndex={0} aria-label="Published lines (-) and this machine's lines (+)" className="max-h-80 overflow-auto rounded-lg border p-3 font-mono text-xs">{change.difference || "No difference from the published version."}</pre>
         <DialogFooter>
-          {change.item !== "instructions" && change.state !== "shadowed" && <Button variant="ghost" disabled={busy} onClick={() => onDecide("detach")}>Keep mine, stop updates</Button>}
-          <Button variant="outline" disabled={busy} onClick={() => onDecide("drop")}>Use published version</Button>
-          {conflict && <Button variant="primary" disabled={busy} onClick={() => onDecide("keep")}>{busy ? "Saving…" : "Keep mine"}</Button>}
+          {change.item !== "instructions" && change.state !== "shadowed" && <Button variant="ghost" className={DIALOG_HIT} disabled={busy} onClick={() => onDecide("detach")}>Keep mine, stop updates</Button>}
+          <Button variant="outline" className={DIALOG_HIT} disabled={busy} onClick={() => onDecide("drop")}>Use published version</Button>
+          {conflict && <Button variant="primary" className={DIALOG_HIT} disabled={busy} onClick={() => onDecide("keep")}>{busy ? "Saving…" : "Keep mine"}</Button>}
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -274,15 +278,15 @@ export function ShieldView() {
 
           <aside className="grid content-start gap-6">
             {shield.changes.length > 0 && (
-              <section aria-labelledby="shield-changes" className="grid gap-2">
+              <section aria-labelledby="shield-changes" className="grid gap-5">
                 <h2 id="shield-changes" className="text-sm font-semibold">Changed on this machine</h2>
                 {shield.changes.map((change) => (
                   <div key={change.item} className="flex items-center justify-between gap-2 text-sm">
                     <span className="flex min-w-0 items-center gap-2">
                       {change.state === "conflict" && <StatusMark kind="warn" />}
-                      <span className="[overflow-wrap:anywhere]">{itemLabel(change.item)}</span>
+                      <span className="[overflow-wrap:anywhere]">{itemLabel(change.item)}{change.state === "conflict" && <span className="block text-muted-foreground">Needs review</span>}</span>
                     </span>
-                    <Button size="xs" variant="outline" aria-label={`View your change to ${itemLabel(change.item)}`} onClick={() => setDeciding(change)}>View</Button>
+                    <Button size="xs" variant="outline" className={ROW_HIT} aria-label={`View your change to ${itemLabel(change.item)}`} onClick={() => setDeciding(change)}>View</Button>
                   </div>
                 ))}
               </section>

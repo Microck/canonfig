@@ -362,7 +362,9 @@ const captureEdits = Effect.fn("FollowerOrchestration.captureEdits")(function*(
   mirror: ReadonlyMap<string, FolderFile>,
 ) {
   const records = releaseExcludedSkillRecords(applied, loaded.local.excludeSkills);
-  const [skills, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(records, context.platform), editedInstructions(records)]));
+  // Stored changes outlive a disabled Shield, and so does removing the ones the Source has published.
+  const edited = loaded.local.shield?.enabled ? records : [];
+  const [skills, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(edited, context.platform), editedInstructions(edited)]));
   // Most syncs end here, before the folder is read a second time.
   if (skills.length === 0 && instructions.length === 0 && loaded.changes.length === 0) return undefined;
   // Before the first sync there is no folder, and nothing projected from it to edit.
@@ -503,8 +505,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   const takeovers = yield* repository.loadHarnessTakeovers();
   const authoringTarget = { folder, scope: "local" as const, statePath: configuration.stateLocation };
   // Edits to projected skills and instructions become local changes before anything is written over them.
-  const captured = loaded.local.shield?.enabled
-    ? yield* captureEdits(folder, context, takeovers, appliedResources, loaded, installed, mirrorFiles) : undefined;
+  const captured = yield* captureEdits(folder, context, takeovers, appliedResources, loaded, installed, mirrorFiles);
   if (captured !== undefined && captured.changes.length > 0) {
     const { files } = yield* readAuthoringSnapshot(authoringTarget);
     loaded = (yield* previewAuthoringItems(authoringTarget, files, captured.changes, mirrorFiles)).loaded;

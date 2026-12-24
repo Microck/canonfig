@@ -1,5 +1,6 @@
 import { diff3Merge, diffIndices } from "node-diff3";
 
+import { authoringPathCollision } from "../domain/path-collision.ts";
 import type { FolderFile } from "./folder.ts";
 
 /**
@@ -72,6 +73,9 @@ export const mergeChange = (change: LocalChange, published: ItemFiles, loads: (f
     if (merged === undefined) conflicts.push(path);
     else if (merged.file !== undefined) files.set(path, merged.file);
   }
+  // Each side can add a path that cannot exist next to the other's, such as `notes` and `notes/readme.md`.
+  const collision = authoringPathCollision([...files.keys()]);
+  if (collision !== undefined) conflicts.push(collision.path);
   // The Source removed the item, or two clean merges add up to something that does not load.
   if (conflicts.length === 0 && (published.size === 0 || !loads(files))) conflicts.push(...[...change.edited.keys()].slice(0, 1));
   if (conflicts.length > 0) return { state: "conflict", files: change.edited, paths: conflicts.sort() };

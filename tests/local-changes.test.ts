@@ -19,6 +19,15 @@ describe("merging a local change with the published version", () => {
       .toBe("one\nmine\nthree\nfour\ntheirs\n");
   });
 
+  it("keeps the machine's version when both sides add paths that cannot exist together", () => {
+    const from = files({ "SKILL.md": base });
+    for (const [mine, theirs] of [["notes", "notes/readme.md"], ["Notes.md", "notes.md"]] as const) {
+      const edited = files({ "SKILL.md": base, [mine]: "mine" });
+      const merged = mergeChange({ base: from, edited }, files({ "SKILL.md": base, [theirs]: "theirs" }), loads);
+      expect(merged).toMatchObject({ state: "conflict", files: edited });
+    }
+  });
+
   it("refuses the same line changed twice, and accepts the same change made twice", () => {
     expect(mergeText(bytes(base), bytes(base.replace("two", "mine")), bytes(base.replace("two", "theirs")))).toBeUndefined();
     expect(text(mergeText(bytes(base), bytes(base.replace("two", "same")), bytes(base.replace("two", "same"))))).toBe(base.replace("two", "same"));

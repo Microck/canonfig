@@ -486,6 +486,20 @@ describe("production follower orchestration", () => {
       expect(await listLocalChanges(follower.folder)).toEqual([]);
     });
 
+    it("removes a change the Source published while Shield is off", async () => {
+      const { follower, converge, update, claudeSkill } = await start("landed-off");
+      const mine = skill("Read the diff twice.", ...lines.slice(1));
+      write(claudeSkill, mine);
+      await converge();
+      write(join(follower.folder, "local", "local.jsonc"), "{}");
+      await update("skills/review/SKILL.md", mine);
+      await converge();
+      const next = skill("Skim the diff.", ...lines.slice(1));
+      await update("skills/review/SKILL.md", next);
+      expect(await converge()).toEqual([]);
+      expect(read(claudeSkill)).toBe(next);
+    });
+
     it("keeps an edited skill that the Source stopped publishing", async () => {
       const { source, converge, decide, claudeSkill, sharedSkill } = await start("removed");
       const mine = skill("Read the diff twice.", ...lines.slice(1));
