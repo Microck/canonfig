@@ -105,6 +105,8 @@ Every failure has at least one `next` step. Work through them yourself: do what
 `why` says, run each `agent` command with `"mutates": false`, then run the
 failed command again. Stop and ask the user when a step has `"actor": "human"`,
 when it writes, or when the same failure comes back after you followed its steps.
+`doctor` changes no configuration, but it starts each configured MCP server to
+test it and updates this machine's health report.
 Read `next` on success too. An empty array says nothing about convergence.
 Show recorded human instructions to the user. Get approval for commands that
 write, and keep the digest from the plan the user approved.

@@ -7,6 +7,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import { evaluateCli } from "../src/cli/cli.ts";
 import { cliFailureCategories, exitCodeForFailure } from "../src/cli/exit-codes.ts";
+import { renderCommandResult } from "../src/cli/command-output.ts";
 import { nextSteps } from "../src/cli/next-steps.ts";
 import { renderCliResult } from "../src/cli/render.ts";
 import {
@@ -458,6 +459,15 @@ describe("next steps after a failure", () => {
     const message = "/home/user/.canonfig/canonfig.jsonc: does not exist; scaffold the folder with 'canonfig setup plan --role source', or enroll this machine as a follower";
     expect(nextSteps("sync.apply", undefined, exitCodeForFailure("usage-or-configuration"), "CanonicalFolderError", message))
       .toEqual([{ actor: "human", instructions: message, why: "Only the owner can decide whether this machine is a Source or a Follower." }]);
+  });
+
+  it("adds the steps to a command's own failure text, and nothing to its success text", () => {
+    const written: Array<string> = [];
+    const io = { writeStdout: (text: string) => written.push(text), writeStderr: (text: string) => written.push(text), setExitCode: () => undefined };
+    const failure = { command: "skills.update", message: "Upstream is gone.", human: "Upstream is gone.\n", json: false };
+    renderCommandResult(io, { ...failure, exitCode: exitCodeForFailure("transport") });
+    renderCommandResult(io, { ...failure, human: "2 skills updated\n", exitCode: 0 });
+    expect(written).toEqual([expect.stringMatching(/^Upstream is gone\.\n\nNext steps:\n  canonfig doctor --no-input \(.*\)\n$/u), "2 skills updated\n"]);
   });
 
   it("prints the steps in JSON and for people", () => {

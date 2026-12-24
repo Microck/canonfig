@@ -1345,6 +1345,9 @@ Every failure has a `next` array with at least one step, and `status`, `sync`
 and `setup` have one on success too. A step is a command an agent can run, or
 an instruction only a person can carry out. Each entry explains why the
 step applies, and an agent entry says whether the command mutates state.
+`"mutates": false` means that the command changes no configuration. `doctor`
+is one of these, but it does start each configured MCP server to test it, and it
+updates this machine's health report, which the Source shows.
 An empty array on success gives no evidence of Convergence.
 
 Secret-like fields are

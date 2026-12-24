@@ -2,6 +2,8 @@ import { Schema } from "effect";
 
 import type { CliIo } from "./cli.ts";
 import { CliExitCode, type CliExitCode as CliExitCodeValue } from "./exit-codes.ts";
+import { nextStepLines } from "./human-summary.ts";
+import { nextSteps } from "./next-steps.ts";
 import { renderCliResult } from "./render.ts";
 import { redactText } from "./redaction.ts";
 import type { CliPayload } from "./source-commands.ts";
@@ -28,20 +30,14 @@ export const renderCommandResult = (
     readonly human?: string | undefined;
   },
 ): void => {
-  const rendered = input.json
-    ? renderCliResult({
-      command: input.command,
-      message: input.message,
-      data: input.data,
-      exitCode: input.exitCode,
-      code: input.code,
-    }, "json")
-    : (input.human === undefined ? renderCliResult({
-      command: input.command,
-      message: input.message,
-      data: input.data,
-      exitCode: input.exitCode,
-    }, "human") : redactText(input.human));
+  const { json, human, ...result } = input;
+  const rendered = json || human === undefined
+    ? renderCliResult(result, json ? "json" : "human")
+    // A command's own failure text still ends with what to do next.
+    : redactText([
+      human.trimEnd(),
+      ...(input.exitCode === CliExitCode.success ? [] : nextStepLines(nextSteps(input.command, input.data, input.exitCode, input.code, input.message))),
+    ].join("\n") + "\n");
   if (input.exitCode === CliExitCode.success) io.writeStdout(rendered);
   else io.writeStderr(rendered);
   io.setExitCode(input.exitCode);

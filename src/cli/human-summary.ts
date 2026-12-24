@@ -710,6 +710,11 @@ const failureLabels = {
   [CliExitCode.verificationOrApplyFailure]: "verification or apply failure",
 } satisfies Record<Exclude<CliExitCode, typeof CliExitCode.success>, string>;
 
+/** The "Next steps" block, for output that is not a summary too. */
+export const nextStepLines = (next: ReadonlyArray<NextStep> | undefined): ReadonlyArray<string> =>
+  next === undefined || next.length === 0 ? []
+    : ["", "Next steps:", ...next.map((step) => `  ${step.actor === "agent" ? step.command : step.instructions} (${step.why})`)];
+
 /**
  * Renders an already redacted result for a person. The message always leads,
  * a failure always ends with its exit code and category, and elided detail
@@ -730,10 +735,7 @@ export const renderHumanSummary = (
     if (!summarized) outlineValue(outline, "", "", data, 0);
   }
   const lines = [message, ...outline.lines];
-  if (next !== undefined && next.length > 0) {
-    lines.push("", "Next steps:");
-    for (const step of next) lines.push(`  ${step.actor === "agent" ? step.command : step.instructions} (${step.why})`);
-  }
+  lines.push(...nextStepLines(next));
   if (exitCode !== CliExitCode.success) {
     lines.push(`exit ${exitCode}: ${failureLabels[exitCode] ?? "failure"}`);
   }
