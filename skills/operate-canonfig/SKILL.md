@@ -101,6 +101,10 @@ changed.
 ## 4. Handle stops without losing work
 
 Read `category`, `code` when present, and `next` in JSON failures on stderr.
+Every failure has at least one `next` step. Work through them yourself: do what
+`why` says, run each `agent` command with `"mutates": false`, then run the
+failed command again. Stop and ask the user when a step has `"actor": "human"`,
+when it writes, or when the same failure comes back after you followed its steps.
 Read `next` on success too. An empty array says nothing about convergence.
 Show recorded human instructions to the user. Get approval for commands that
 write, and keep the digest from the plan the user approved.

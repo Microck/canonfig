@@ -185,7 +185,7 @@ export const renderCliResult = (
     ? undefined
     : sanitizeCliData(result.data, known, harnessBindings);
   const message = redactText(result.message, known);
-  const next = nextSteps(result.command, data, result.exitCode, result.code);
+  const next = nextSteps(result.command, data, result.exitCode, result.code, message);
   if (format === "json") {
     const envelope: RenderEnvelope = {
       schema: "canonfig.cli/v1",

@@ -1341,10 +1341,11 @@ Successes go to standard output and failures to standard error. A usage error
 with `--json` is an envelope with `status` `"error"` and `exitCode` `2`. Every
 command group, including `secrets`, uses this schema. Failures include
 `category` and include `code` when Canonfig can identify a stable error.
-`status`, `sync`, `recover`, `abandon` and `setup` include a `next` array with
-agent commands or recorded human instructions. Each entry explains why the
+Every failure has a `next` array with at least one step, and `status`, `sync`
+and `setup` have one on success too. A step is a command an agent can run, or
+an instruction only a person can carry out. Each entry explains why the
 step applies, and an agent entry says whether the command mutates state.
-An empty array gives no evidence of Convergence.
+An empty array on success gives no evidence of Convergence.
 
 Secret-like fields are
 removed from `data` before printing. With `CANONFIG_DEBUG=1`, an internal

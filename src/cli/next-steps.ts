@@ -1,6 +1,6 @@
 import { Schema } from "effect";
 import { ContentDigest } from "../domain/brand.ts";
-import { CliExitCode } from "./exit-codes.ts";
+import { CliExitCode, failureCategoryForExitCode, type CliFailureCategory } from "./exit-codes.ts";
 import type { CliPayload } from "./source-commands.ts";
 
 const isText = Schema.is(Schema.String);
@@ -110,13 +110,101 @@ const forSync = (command: string, data: PayloadRecord | undefined, exitCode: Cli
     : [agent(`sync --apply ${review}${data?.noBackup === true ? " --no-backup" : ""}`, "Review the planned actions before applying them.", true)];
 };
 
+const checkMachine = (why: string) => agent("doctor --no-input", why);
+const newInvitation = (why: string): NextStep => ({
+  actor: "human",
+  instructions: "On the Source, create a new invitation with 'canonfig source invite'. Then join again on this machine with 'canonfig follower enroll'. Never bypass an identity check.",
+  why,
+});
+
+/**
+ * What to do about an error whose fix is known, by its `code`. A step must be safe to run as printed: a command that
+ * reads, or one that writes only what the failed command needed and says so with `mutates`. Everything else falls
+ * back to the first useful check for its category below.
+ */
+const recoveries: ReadonlyMap<string, (message: string) => ReadonlyArray<NextStep>> = new Map<string, (message: string) => ReadonlyArray<NextStep>>([
+  ...["PublicationSigningError", "SourceNotInitializedError"].map((code) =>
+    [code, () => [agent("source init", "Create this machine's Source identity, if it is meant to be the Source.", true)]] as const),
+  ["HistoryError", () => [agent("history", "See the saved versions, the remote and the last push error.")]],
+  ["BackupError", () => [agent("backup status", "See each backup's settings and last result.")]],
+  // The person's files are wrong, and the message names which one.
+  ...[
+    "AuthoringInvalid", "CanonicalFolderError", "ConflictingResourceTargetError", "DependencyCycleError", "DuplicateGroupError",
+    "DuplicateResourceError", "InvalidBuildPolicyError", "InvalidConfigKeyError", "InvalidProfileScheduleError",
+    "InvalidPublicationInputError", "InvalidRecipeError", "InvalidTargetError", "MissingDependencyError",
+    "MissingGroupReferenceError", "PlannerConflictingResourcePathError", "PlannerDependencyCycleError",
+    "PlannerInvalidRecipeError", "PlannerInvalidResourcePathError", "PlannerMissingDependencyError",
+    "PlannerPolicyKindMismatchError", "PlannerResourceKindMismatchError", "PlannerTextCompositionError",
+    "PlannerVerificationContentMismatchError", "PlannerVerificationKindMismatchError", "PolicyKindMismatchError",
+    "PublicationSourceError", "ResourceSpecKindMismatchError", "UnmanageableFilesystemModeError",
+    "VerificationDigestMismatchError", "VerificationKindMismatchError",
+  ].map((code) =>
+    [code, () => planSync("Correct what the message names in ~/.canonfig, on the Source if this machine is a Follower. This plan shows whether it is fixed.")] as const),
+  ["ExecutableNotFoundError", () => [checkMachine("Install the missing program or add it to PATH. This shows whether Canonfig finds it.")]],
+  ["FollowerSynchronizationConfigurationError", () => [agent("status", "See whether this machine is enrolled, and with which Source.")]],
+  ["SourceVersionMismatchError", () => [agent("--version", "Compare this release with the Source's, then update the older machine.")]],
+  ["MachineRoleConflictError", () => [agent("status", "See this machine's role. The command belongs on the other kind of machine.")]],
+  ["FollowerNotFoundError", () => [agent("status", "Use the name or ID of an enrolled Follower.")]],
+  ["RunLockHeldError", () => [agent("status", "Wait for the other Canonfig process to finish, then run the command again.")]],
+  ...["DuplicateFollowerIdentityError", "EnrollmentStateConflictError", "SourceCredentialMismatchError"].map((code) =>
+    [code, () => [agent("status", "See this machine's enrollment before changing it.")]] as const),
+  ...["TunnelConfigurationError", "TunnelHostKeyBypassError", "TunnelProcessError", "TunnelReadinessError"].map((code) =>
+    [code, () => [agent("tunnel status", "See the tunnel's settings and last error.")]] as const),
+  ["TunnelHostKeyError", (message) => human(message, "The SSH host key changed. Only a person can confirm that the new one is genuine.")],
+  ["InsufficientDiskError", (message) => human(message, "Free disk space, then run the command again.")],
+]);
+
+const categoryRecovery = (category: CliFailureCategory, area: string, message: string): ReadonlyArray<NextStep> => {
+  switch (category) {
+    case "internal": return [
+      checkMachine("Rule out a problem on this machine. This error is probably a Canonfig bug."),
+      agent("report-issue automatic status", "See whether you may report the bug. Run the failed command again with CANONFIG_DEBUG=1 first, for a diagnostic to include."),
+    ];
+    case "usage-or-configuration": return [area === "usage"
+      ? agent("--help", "Find the right command and options.")
+      : checkMachine("Correct what the message names. This checks the rest of the setup.")];
+    case "human-action-required": return [
+      ...human(message, "A person has to do this."),
+      checkMachine("Check the result before running the command again."),
+    ];
+    case "conflict-or-drift": return [agent("sync --plan", "See what differs. Keep local edits until their owner decides where they belong."), agent("status", "See the last sync and this machine's role.")];
+    case "authentication-or-revocation": return [newInvitation("The Source and this machine no longer accept each other's identity.")];
+    case "transport": return [checkMachine("See whether the Source, the tunnel or the login fails. If the Source was only busy, wait a few minutes and run the command again.")];
+    case "verification-or-apply-failure": return [
+      agent("status", "See what was applied. A failed run is safe to plan and apply again."),
+      checkMachine("Find what stopped it on this machine."),
+    ];
+  }
+};
+
+/** Every failure gets at least one step, so an agent never has to guess from the message alone. */
+const forFailure = (command: string, message: string, exitCode: Exclude<CliExitCode, 0>, code: string | undefined): ReadonlyArray<NextStep> => {
+  const area = command.split(".", 1)[0]!;
+  const known = recoveries.get(code ?? "")?.(message);
+  if (known !== undefined && known.length > 0) return known;
+  const category = failureCategoryForExitCode(exitCode);
+  // Tool updates ask package registries, not the Source.
+  if (area === "tools" && category === "transport") return [agent("tools check", "A package registry did not answer. Wait a few minutes, then check again.")];
+  const steps = categoryRecovery(category, area, message);
+  // A check that just failed cannot explain itself.
+  const others = steps.filter((step) => step.actor === "human" || step.command.split(" ")[1] !== area);
+  if (others.length > 0) return others;
+  return [area === "doctor" ? agent("status", "See the last sync. The probes in this result name what failed.") : checkMachine("Find what is wrong on this machine.")];
+};
+
 /** Share next-step decisions across the CLI, browser and demo. */
 export const nextSteps = (
   command: string,
   data: CliPayload | undefined,
   exitCode: CliExitCode = CliExitCode.success,
   code?: string,
+  message = "",
 ): ReadonlyArray<NextStep> | undefined => {
+  const steps = forCommand(command, data, exitCode, code);
+  return exitCode === CliExitCode.success || (steps !== undefined && steps.length > 0) ? steps : forFailure(command, message, exitCode, code);
+};
+
+const forCommand = (command: string, data: CliPayload | undefined, exitCode: CliExitCode, code: string | undefined) => {
   if (command === "status") return forStatus(objectOf(data));
   if (command.startsWith("setup.")) return forSetup(objectOf(data), exitCode);
   if (command.startsWith("sync.")) {

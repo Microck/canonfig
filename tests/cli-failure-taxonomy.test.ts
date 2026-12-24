@@ -5,7 +5,10 @@ import { inspect } from "node:util";
 import { Effect, Schema } from "effect";
 import { beforeAll, describe, expect, it } from "vitest";
 
-import { exitCodeForFailure } from "../src/cli/exit-codes.ts";
+import { evaluateCli } from "../src/cli/cli.ts";
+import { cliFailureCategories, exitCodeForFailure } from "../src/cli/exit-codes.ts";
+import { nextSteps } from "../src/cli/next-steps.ts";
+import { renderCliResult } from "../src/cli/render.ts";
 import {
   classifiedErrorTags,
   describeRuntimeError,
@@ -402,5 +405,57 @@ describe("tagged error rendering", () => {
     expect(described.message).toBe(
       "publish needs an initialized Source Machine; run 'canonfig source init' first",
     );
+  });
+});
+
+describe("next steps after a failure", () => {
+  const commands = ["usage", "status", "doctor", "sync.plan", "sync.apply", "setup.apply", "source.publish", "follower.enroll", "backup.run", "tunnel.start", "report-issue"];
+
+  it("gives every classified error a step an agent can follow, whichever command failed", () => {
+    // A tag's real category varies with its fields, so each one is tried with all of them.
+    for (const code of [...classifiedErrorTags(), undefined]) {
+      for (const category of cliFailureCategories) {
+        for (const command of commands) {
+          const label = `${command} ${category} ${code}`;
+          const steps = nextSteps(command, undefined, exitCodeForFailure(category), code, "What went wrong.");
+          expect(steps?.length, label).toBeGreaterThan(0);
+          for (const step of steps!) {
+            expect(step.why, label).not.toBe("");
+            if (step.actor === "human") expect(step.instructions, label).not.toBe("");
+            // The runtime routes report-issue before this parser sees it.
+            else if (step.command !== "canonfig report-issue automatic status") expect(evaluateCli(step.command.split(" ").slice(1))._tag, `${label}: ${step.command}`).not.toBe("InvalidInput");
+          }
+        }
+      }
+    }
+  });
+
+  it("only offers a command that writes when it says so, and never repeats a failed check", () => {
+    const steps = (command: string, category: Parameters<typeof exitCodeForFailure>[0], code?: string) =>
+      nextSteps(command, undefined, exitCodeForFailure(category), code, "Message.")!;
+    for (const code of classifiedErrorTags()) {
+      for (const step of steps("source.publish", "usage-or-configuration", code)) {
+        if (step.actor === "agent") expect(step.mutates, `${code}: ${step.command}`).toBe(step.command === "canonfig source init");
+      }
+    }
+    for (const category of cliFailureCategories) {
+      expect(steps("doctor", category)).not.toContainEqual(expect.objectContaining({ command: expect.stringContaining("doctor") }));
+      expect(steps("status", category)).not.toContainEqual(expect.objectContaining({ command: "canonfig status" }));
+    }
+  });
+
+  it("prints the steps in JSON and for people", () => {
+    const result = { command: "source.publish", code: "CanonicalFolderError", exitCode: exitCodeForFailure("usage-or-configuration"), message: "skills/a/SKILL.md: needs a description" };
+    expect(JSON.parse(renderCliResult(result, "json")).next).toMatchInlineSnapshot(`
+      [
+        {
+          "actor": "agent",
+          "command": "canonfig sync --plan",
+          "mutates": false,
+          "why": "Correct what the message names in ~/.canonfig, on the Source if this machine is a Follower. This plan shows whether it is fixed.",
+        },
+      ]
+    `);
+    expect(renderCliResult(result, "human")).toContain("Next steps:\n  canonfig sync --plan");
   });
 });
