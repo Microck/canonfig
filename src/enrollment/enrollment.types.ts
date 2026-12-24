@@ -128,6 +128,8 @@ export interface RevisionMetadata {
 export interface FollowerTransportInput extends FollowerAuthenticationInput {
   readonly sourceFingerprint: typeof CertificateFingerprint.Type;
   readonly timeoutMilliseconds?: number | undefined;
+  /** Bound on waiting for a Source that accepted the connection; defaults to `timeoutMilliseconds`. */
+  readonly answerTimeoutMilliseconds?: number | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 

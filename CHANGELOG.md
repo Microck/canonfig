@@ -17,11 +17,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - A Codex or Claude Code marketplace plugin that differs from its copy in the Canonical Folder no longer stops `canonfig sync`; Canonfig leaves both copies as they are, warns you with the two ways to settle it, and syncs everything else.
 - `canonfig sync --plan` and the browser now show Shield's warnings on a Source or standalone machine, which only the output of `--apply` showed before.
 
-### Sync while the watcher runs
+### Slow Sources
 
-- `canonfig sync --apply` now waits up to 15 minutes for another Canonfig sync, such as one `canonfig watch` started, instead of failing with exit 4 right away; in a terminal it says which process it is waiting for.
-- Two Canonfig processes can no longer hold the same lock at once when both clean up after a process that was killed.
-- Planning a sync needs less CPU time in folders with thousands of files, because the check for overlapping paths no longer compares every file with every other.
+- A Follower now gives a Source that accepted its connection at least 60 seconds to answer during a sync, instead of failing after 10, so a busy Source no longer stops every sync; a Source that is switched off still fails as fast as before.
+- When the Source still does not answer in time, the error says that it may be busy and how long the Follower waited, instead of "was interrupted".
 
 ### Version history
 
@@ -29,6 +28,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - `canonfig history` lists the saved versions, `canonfig history diff <rev> [<rev>]` compares them, and `canonfig history restore <rev>` puts one back after saving a Takeover Snapshot, then publishes or applies it.
 - `canonfig history enable --remote <url>` also pushes the history to a Git repository after scanning all of it with gitleaks, and an unreachable remote never fails a publish or a sync: the commit waits for the next one or for `canonfig history push`.
 - In the browser on the Source, **Settings > History** has the same settings, versions, diffs and restore.
+
+### Sync while the watcher runs
+
+- `canonfig sync --apply` now waits up to 15 minutes for another Canonfig sync, such as one `canonfig watch` started, instead of failing with exit 4 right away; in a terminal it says which process it is waiting for.
+- Two Canonfig processes can no longer hold the same lock at once when both clean up after a process that was killed.
+- Planning a sync needs less CPU time in folders with thousands of files, because the check for overlapping paths no longer compares every file with every other.
 
 ## v9.3.2 - 2026-12-22
 

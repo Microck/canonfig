@@ -547,7 +547,7 @@ canonfig follower unenroll
 | `--stdin` | Required. The invitation is read from standard input only, never as an argument. |
 | `--name <name>` | Required. This Follower Machine's name. |
 | `--replace` | Replace this machine's existing enrollment under a different name. |
-| `--timeout-ms <ms>` | Limit for each network step. Default 10000, at most 300000. Kept for later requests, including scheduled syncs. |
+| `--timeout-ms <ms>` | Limit for each network step. Default 10000, at most 300000. Kept for later requests, including scheduled syncs, which give a Source that accepted the connection at least 60000 to answer. |
 
 Standard input must be the invitation file, at most 16384 bytes, ending within
 10 seconds. A terminal on standard input is refused. Canonfig checks that this

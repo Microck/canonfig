@@ -164,6 +164,13 @@ export const defaultLocalExecution = {
   processTimeoutMilliseconds: 10 * 60 * 1_000,
 } as const;
 
+/**
+ * How long a sync waits for a Source that accepted the connection. A busy Source can need far longer than the saved
+ * limit, which still bounds connecting, so a Source that is switched off fails as fast as before. A larger saved limit wins.
+ */
+export const sourceAnswerTimeout = (configuration: Pick<FollowerSynchronizationConfiguration, "scheduledInvocation">): number =>
+  Math.max(configuration.scheduledInvocation.timeoutMilliseconds, 60_000);
+
 export const defaultScheduledInvocation = {
   mode: "apply",
   noInput: true,
