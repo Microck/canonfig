@@ -155,3 +155,28 @@ it("older delivery completions cannot settle a newer revision delivery", async (
     assert.notEqual(ws.followers.find((item) => item.id === reachable[1].id)?.revision, ws.latest, "New revision must still be delivering");
   } finally { await close(); }
 });
+
+it("records demo publications in History and restores one as a new revision", async () => {
+  const close = await fixture("source");
+  try {
+    const before = ws.history.status!;
+    await act(async () => { await ws.history.run({ action: "enable", branch: "work" }); });
+    assert.equal(ws.history.status!.remote, before.remote);
+    assert.equal(ws.history.status!.backlog, before.entries.length);
+    await act(async () => { ws.markProfileEdit({ area: "defaults", id: "defaults", change: "modified" }); });
+    await act(async () => { ws.publish("maria", () => {}); });
+    await wait(1_700);
+    assert.deepEqual(ws.history.status!.entries.map(({ sequence }) => sequence), [8, 7, 6, 5, 4]);
+    let result: Awaited<ReturnType<typeof ws.history.run>> = null;
+    const oldest = ws.history.status!.entries.at(-1)!;
+    await act(async () => {
+      const restoring = ws.history.run({ action: "restore", revision: oldest.id, reviewer: "maria" });
+      await delay(1_700);
+      result = await restoring;
+    });
+    assert.ok(result !== null && "backup" in result);
+    assert.equal(ws.latest, 9);
+    assert.equal(ws.pending.length, 0);
+    assert.equal(ws.history.status!.entries[0]?.subject, "Revision 9: restore revision 4");
+  } finally { await close(); }
+});

@@ -13,6 +13,7 @@ const pages: [WorkspaceRole, View, string][] = [
   ["source", "local", "local-settings"],
   ["source", "backups", "backups"],
   ["source", "shield", "shield"],
+  ["source", "history", "settings/history"],
   ["source", "secrets", "secrets"],
   ["source", "service", "settings/service"],
   ["source", "setup", "settings/setup"],

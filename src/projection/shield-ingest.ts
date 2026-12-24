@@ -56,6 +56,7 @@ interface ShieldInput {
 const emptyAdmission = (warnings: string[] = []) => ({
   digest: undefined,
   preview: undefined,
+  files: undefined,
   removed: [],
   warnings,
   apply: Effect.succeed({ imported: [], digests: [], warnings }),
@@ -355,7 +356,8 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       warnings,
     };
   });
-  return { digest, preview, removed, warnings, apply };
+  // `files` is the complete folder this admission projects, so History can record exactly those bytes.
+  return { digest, preview: preview?.loaded, files: preview?.files, removed, warnings, apply };
 });
 
 export const ingestShield = (input: ShieldInput) => prepareShield(input).pipe(Effect.flatMap(admission => admission.apply));

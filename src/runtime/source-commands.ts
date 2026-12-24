@@ -4,6 +4,7 @@ import {
   sign as signPayload,
   verify as verifyPayload,
 } from "node:crypto";
+import { dirname } from "node:path";
 
 import { Effect, Redacted, Result, Schema } from "effect";
 
@@ -14,9 +15,12 @@ import {
   type SourceCommandsService,
 } from "../cli/source-commands.ts";
 import { SourceSignature } from "../domain/brand.ts";
+import { withRunLock } from "../synchronization/run-lock.ts";
 import { makeEnrollment, type EnrollmentService } from "../enrollment/enrollment.ts";
 import { deliverInvitationEnvelope } from "../enrollment/invitation-envelope.ts";
 import { startSourceServer } from "../enrollment/source-server.ts";
+import { preparePublicationHistory } from "../history/history-capture.ts";
+import { readHistorySettings } from "../history/history-config.ts";
 import { CredentialStorageError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { scanFolder } from "../profile/discovery.ts";
@@ -112,11 +116,30 @@ export const loadSourceSigner = (enrollment: EnrollmentService) =>
     return { signer, archiveSigner };
   });
 
-/** Source commands; `folder` is the Canonical Folder that holds the state database. */
-export const makeSourceCommands = (
+/** Sign and store the folder's next revision, recording it in History when that is on. A History restore already holds the run lock. */
+export const publishFolder = (
+  enrollment: EnrollmentService,
   folder: string,
+  input: { readonly reviewer: string; readonly reviewedDigest?: string | undefined },
+) =>
+  Effect.gen(function*() {
+    const machine = yield* MachineState;
+    const { signer } = yield* loadSourceSigner(enrollment);
+    return yield* makePublication(signer, yield* StateRepository).publish({
+      folder,
+      reviewer: input.reviewer,
+      reviewedDigest: input.reviewedDigest,
+      publishedAt: new Date().toISOString(),
+      prepareHistory: (publication) => preparePublicationHistory(folder, publication).pipe(Effect.provideService(MachineState, machine)),
+    });
+  });
+
+/** Source commands for the Canonical Folder that holds the state database. */
+export const makeSourceCommands = (
+  statePath: string,
 ): Effect.Effect<SourceCommandsService, never, MachineState | StateRepository> =>
   Effect.gen(function*() {
+    const folder = dirname(statePath);
     const enrollment = yield* makeEnrollment();
     const machine = yield* MachineState;
     const repository = yield* StateRepository;
@@ -151,14 +174,12 @@ export const makeSourceCommands = (
         ),
       publish: (input) =>
         asSource("publish a revision", Effect.gen(function*() {
-          const { signer } = yield* loadSourceSigner(enrollment);
-          return yield* makePublication(signer, repository).publish({
-            folder,
-            reviewer: input.reviewer,
-            reviewedDigest: input.reviewedDigest,
-            publishedAt: new Date().toISOString(),
-          });
+          const publish = publishFolder(enrollment, folder, input);
+          // Two publications must not race for History's one pending commit.
+          return yield* (yield* readHistorySettings(folder)).enabled ? withRunLock(statePath, "source publish", publish) : publish;
         }).pipe(
+          Effect.provideService(MachineState, machine),
+          Effect.provideService(StateRepository, repository),
           Effect.mapError((error) =>
             error instanceof InvalidPublicationResourcesError
               ? invalidResourcesFailure(error.errors)

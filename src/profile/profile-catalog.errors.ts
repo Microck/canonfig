@@ -1,3 +1,4 @@
+import type { HistoryError } from "../history/history-config.ts";
 import { Schema } from "effect";
 import { TaggedError } from "../domain/tagged-error.ts";
 
@@ -85,6 +86,8 @@ export type ProfileCatalogPublishError =
   | PublicationSigningError
   | InvalidPublicationSignatureError
   | StateRepositoryError
+  // History is on and could not stage the revision.
+  | HistoryError
   // The signing key could not be read from, or does not match, the native
   // credential store: a local condition with its own recovery text.
   | CredentialStorageError

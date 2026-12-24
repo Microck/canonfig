@@ -1,6 +1,9 @@
+import { captureApply } from "../history/history-capture.ts";
+import { readHistorySettings } from "../history/history-config.ts";
+import { machineIdentity } from "../state/machine-role.ts";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 
 import { Effect, Schema } from "effect";
 
@@ -29,7 +32,8 @@ import type {
 import { trustProjectedCodexHooks } from "./codex-hook-trust.ts";
 import { detectHarnesses, harnessReport } from "./detect.ts";
 import { adapterFor } from "./adapters/index.ts";
-import { CanonicalFolderError, holdsEntries, loadCanonicalFolder } from "./folder.ts";
+import { CanonicalFolderError, holdsEntries, loadCanonicalFolder, readSelectedAuthoredFiles } from "./folder.ts";
+import { recordedAuthoringFiles } from "./authoring.ts";
 import type { TargetId } from "./model.ts";
 import { prepareShield } from "./shield-ingest.ts";
 import {
@@ -42,7 +46,7 @@ import {
   type FolderPlan,
   type LocalRevisionPlan,
 } from "./plan.ts";
-import { ArchiveConflictError, ArchiveRequestError, ArchiveSecondaryError, FOLDER_FILES, journalError, machineIdentity, onArchiveError, planImport } from "./archive.ts";
+import { ArchiveConflictError, ArchiveRequestError, ArchiveSecondaryError, FOLDER_FILES, journalError, onArchiveError, planImport } from "./archive.ts";
 import {
   canonicalFolderOwner,
   discardSnapshotStaging,
@@ -218,9 +222,9 @@ export const editLocalList = (
     return listed;
   });
 
-const loadFolder = (statePath: string) =>
+const loadFolder = (statePath: string, snapshot?: Awaited<ReturnType<typeof readSelectedAuthoredFiles>>) =>
   Effect.tryPromise({
-    try: () => loadCanonicalFolder(folderOf(statePath)),
+    try: () => loadCanonicalFolder(folderOf(statePath), snapshot?.files, snapshot?.directories),
     catch: (error) =>
       error instanceof CanonicalFolderError
         ? error
@@ -254,7 +258,7 @@ const archiveCleanupDiagnostic = (run: RunIdType) =>
   `Canonfig could not finish cleaning up staging files for run ${run}. Re-run synchronization to reconcile.`;
 
 /** Execute an import or restore projection run with a folder snapshot when entries are replaced. */
-const runArchiveProjection = (
+export const runArchiveProjection = (
   statePath: string,
   follower: FollowerId,
   planned: LocalRevisionPlan,
@@ -441,15 +445,24 @@ export const writeAdoptionReviews = (
 /**
  * `canonfig sync --plan|--apply` for the local folder. A listed harness
  * projects only once installed; until then it is reported and its earlier
- * outputs are held, and the run can still converge.
+ * outputs are held, and the run can still converge. The caller of an apply
+ * holds the run lock.
  */
-export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(function*(
+export const applyLocalProjection = Effect.fn("LocalProjection.synchronize")(function*(
   statePath: string,
   mode: "plan" | "apply",
   options: LocalSyncOptions,
 ) {
   const repository = yield* StateRepository;
-  let loaded = yield* loadFolder(statePath);
+  const folder = folderOf(statePath);
+  const history = mode === "apply" && (yield* machineIdentity).role === "standalone"
+    ? yield* readHistorySettings(folder) : undefined;
+  // One read feeds both the projection and History, so an edit made during the run is never recorded as applied.
+  const authored = history?.enabled === true ? yield* Effect.tryPromise({
+    try: () => readSelectedAuthoredFiles(folder),
+    catch: (cause) => cause instanceof CanonicalFolderError ? cause : new CanonicalFolderError({ path: folder, message: String(cause) }),
+  }) : undefined;
+  let loaded = yield* loadFolder(statePath, authored);
   const context = yield* rootContext(options.environment);
   const takeovers = yield* repository.loadHarnessTakeovers();
   const applied = yield* repository.loadAppliedResources(localProjectionFollower);
@@ -503,8 +516,21 @@ export const synchronizeLocal = Effect.fn("LocalProjection.synchronize")(functio
     backup,
     home: context.home,
   });
-  return { ...base, snapshot: result.snapshot, outcome: result.outcome, warnings: result.warnings };
-}, (effect, statePath, mode) => mode === "plan" ? effect : withRunLock(statePath, "sync --apply", effect));
+  const declared = new Set([
+    ...loaded.authoredResources.flatMap((resource) => resource.kind === "file" ? [resource.source] : []),
+    ...loaded.model.hooks.map((hook) => relative(folder, hook.run[0]!).split(sep).join("/")),
+  ]);
+  // Shield may have moved native items into the folder. Record the folder this run projected, not the one it first read.
+  const recorded = history !== undefined && authored !== undefined && result.outcome.outcome === "Converged"
+    ? yield* captureApply(folder, history, recordedAuthoringFiles(admission.files ?? authored.files, declared))
+    : undefined;
+  return { ...base, snapshot: result.snapshot, outcome: result.outcome, warnings: result.warnings, history: recorded };
+});
+
+export const synchronizeLocal = (statePath: string, mode: "plan" | "apply", options: LocalSyncOptions) => {
+  const projection = applyLocalProjection(statePath, mode, options);
+  return mode === "plan" ? projection : withRunLock(statePath, "sync --apply", projection);
+};
 
 /**
  * `canonfig restore [<snapshot>]`: write a takeover snapshot back atomically,

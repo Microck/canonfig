@@ -284,12 +284,21 @@ const prepareChanges = (target: AuthoringTarget, files: ReadonlyMap<string, Fold
   return candidate;
 };
 
+/**
+ * What History records of a complete folder read: no `local/` or OS and staging leftovers, but every byte of a plugin
+ * package and every `declared` file, which `canonfig.jsonc` names and a restored version cannot load without.
+ */
+export const recordedAuthoringFiles = (files: ReadonlyMap<string, FolderFile>, declared: ReadonlySet<string>): ReadonlyMap<string, FolderFile> =>
+  new Map([...files].filter(([path]) => !path.startsWith("local/") && (path.startsWith("plugins/") || declared.has(path)
+    || !path.split("/").some((name, index, parts) => isIgnoredArtifact(name, index === parts.length - 1 ? "regular" : "directory")))));
+
 /** Preview the same authoring changes against the incoming mirror and the machine's local files. */
 export const previewAuthoringItems = (target: AuthoringTarget, files: ReadonlyMap<string, FolderFile>, changes: ReadonlyArray<AuthoringChange>, mirror?: ReadonlyMap<string, FolderFile>) =>
   Effect.tryPromise({
     try: async () => {
       const current = mirror ? new Map([...mirror, ...[...files].filter(([path]) => path.startsWith("local/"))]) : files;
-      return loadCanonicalFiles(target.folder, prepareChanges(target, current, changes));
+      const candidate = prepareChanges(target, current, changes);
+      return { loaded: await loadCanonicalFiles(target.folder, candidate), files: candidate };
     },
     catch: (error) => error instanceof AuthoringConflict || error instanceof AuthoringInvalid ? error : invalid(target.folder, String(error)),
   });

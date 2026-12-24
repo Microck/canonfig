@@ -43,6 +43,7 @@ const SOURCE_NAV: NavItem[] = [
 ];
 
 const SOURCE_SETTINGS: NavItem[] = [
+  { view: "history", label: "History", icon: ClockCounterClockwise },
   { view: "service", label: "Source service", icon: HardDrives },
   { view: "setup", label: "Setup", icon: ListChecks },
   { view: "doctor", label: "Health check", icon: Stethoscope },

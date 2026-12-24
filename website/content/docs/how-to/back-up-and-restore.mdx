@@ -63,6 +63,9 @@ Change `destination` in the policy, then run `backup configure` again.
 
 Install Git or rclone on every machine that uses that destination, including scheduled jobs. Never put a token or password in a destination URL. Configure the remote on each Follower Machine; its authentication does not travel in the Machine Profile.
 
+For a Git repository with browsable Canonical Folder files and commits, use
+[History](/docs/how-to/keep-version-history).
+
 ### Check a destination before the first run
 
 When recovering from a read-only destination, use `canonfig backup configure daily --policy daily-backup.json --paused` or switch off **Run on schedule** before saving. This skips writer checks and leaves scheduled jobs off. Resume when you want to check write access and schedule new copies.

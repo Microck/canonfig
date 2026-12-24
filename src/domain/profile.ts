@@ -56,7 +56,7 @@ import {
  * and policy-kind compatibility. These are pure functions over decoded data.
  */
 
-/** The Machine Profile `source publish` builds from the Canonical Folder (see `folderProfile`). */
+/** The Machine Profile `source publish` builds from the Canonical Folder (see `readPublication`). */
 export interface MachineProfile {
   readonly id: ProfileId;
   readonly version: number;
