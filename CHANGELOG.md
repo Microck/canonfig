@@ -33,6 +33,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - `canonfig history enable --remote <url>` also pushes the history to a Git repository after scanning all of it with gitleaks, and an unreachable remote never fails a publish or a sync: the commit waits for the next one or for `canonfig history push`.
 - In the browser on the Source, **Settings > History** has the same settings, versions, diffs and restore.
 
+### Sync while the watcher runs
+
+- `canonfig sync --apply` now waits up to 15 minutes for another Canonfig sync, such as one `canonfig watch` started, instead of failing with exit 4 right away; in a terminal it says which process it is waiting for.
+- Two Canonfig processes can no longer hold the same lock at once when both clean up after a process that was killed.
+- Planning a sync needs less CPU time in folders with thousands of files, because the check for overlapping paths no longer compares every file with every other.
+
 ## v9.3.2 - 2026-12-22
 
 ### Shield on Followers

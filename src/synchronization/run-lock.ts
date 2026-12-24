@@ -1,7 +1,7 @@
 import { cacheSuccessfulProcessIdentity, processIdentity } from "./process-identity.ts";
 import { randomUUID } from "node:crypto";
-import { constants as filesystemConstants, type Stats } from "node:fs";
-import { link, lstat, open, rename, unlink } from "node:fs/promises";
+import { constants as filesystemConstants, lstatSync, readFileSync, unlinkSync, type Stats } from "node:fs";
+import { lstat, open, unlink } from "node:fs/promises";
 
 import { Effect, Option, Schema, type Scope } from "effect";
 
@@ -120,26 +120,24 @@ const inspectHolder = async (path: string): Promise<Holder> => {
 };
 
 /**
- * Move a stale lock out of the way, but only if it is still the one that was
- * judged stale. If a competing process replaced it in between, its live lock
- * is linked back into place (never over a newer one) before retrying.
+ * Delete a lock left by a dead process, but only if it is still the one that was judged stale. Another process may
+ * have replaced it since, so the check and the deletion must be one step for everyone who cleans up. A lock file
+ * cannot guard its own cleanup, because its guard could be left behind too. SQLite's lock can: the operating system
+ * drops it when a process ends. The guarded section is synchronous, so two callers in one process never wait on each other.
+ * Its empty `.cleanup` file stays, since deleting it would let two processes lock different files.
  */
 const removeStaleLock = async (path: string, staleText: string): Promise<void> => {
-  const retired = `${path}.${randomUUID()}.stale`;
+  // Commands that never meet a stale lock should not load SQLite.
+  const { DatabaseSync } = await import("node:sqlite");
+  const guard = new DatabaseSync(`${path}.cleanup`, { timeout: 5_000 });
   try {
-    await rename(path, retired);
+    guard.exec("BEGIN EXCLUSIVE");
+    // Only a dead process wrote this text and only this section deletes it, so it cannot change before the unlink.
+    if (lstatSync(path).isFile() && readFileSync(path, "utf8") === staleText) unlinkSync(path);
   } catch (cause) {
-    if (errorCode(cause) === "ENOENT") return;
-    throw cause;
-  }
-  try {
-    const retiredFile = await readRegularLockFile(retired);
-    if (retiredFile?.text === staleText) return;
-    await link(retired, path).catch((cause: unknown) => {
-      if (errorCode(cause) !== "EEXIST") throw cause;
-    });
+    if (errorCode(cause) !== "ENOENT") throw cause;
   } finally {
-    await unlink(retired).catch(() => undefined);
+    guard.close();
   }
 };
 
@@ -220,6 +218,9 @@ export const acquireRunLockScoped = (
     (record) => Effect.promise(() => release(path, record.token))).pipe(Effect.asVoid);
 };
 
+/** The slowest syncs seen on real machines took about nine minutes. */
+export const syncLockWaitMilliseconds = 15 * 60 * 1_000;
+
 /**
  * Run `effect` while holding the follower's run lock. Fails with
  * `RunLockHeldError`, before `effect` starts, when a live process holds it.
@@ -237,3 +238,31 @@ export const withRunLock = <A, E, R>(
   );
 };
 
+/**
+ * `withRunLock` that waits its turn, up to `milliseconds`, while another process holds the lock. Only taking and
+ * releasing the lock are protected from interruption, so Ctrl+C ends the wait at once.
+ */
+export const withRunLockAfterWaiting = <A, E, R>(
+  stateLocation: string,
+  operation: string,
+  effect: Effect.Effect<A, E, R>,
+  milliseconds: number,
+  onWait?: (held: RunLockHeldError) => void,
+): Effect.Effect<A, E | RunLockHeldError | MachineFilesystemError, R> => {
+  const path = runLockPath(stateLocation);
+  return Effect.uninterruptibleMask((restore) => Effect.gen(function*() {
+    const deadline = Date.now() + milliseconds;
+    let told = false;
+    const take: Effect.Effect<LockRecord, RunLockHeldError | MachineFilesystemError> = acquireEffect(path, operation).pipe(
+      Effect.catchTag("RunLockHeldError", (held) => {
+        // A lock this process holds would never be released while it waits.
+        if (held.pid === process.pid || Date.now() >= deadline) return Effect.fail(held);
+        if (!told) onWait?.(held);
+        told = true;
+        return restore(Effect.sleep(500)).pipe(Effect.andThen(Effect.suspend(() => take)));
+      }),
+    );
+    const record = yield* take;
+    return yield* restore(effect).pipe(Effect.ensuring(Effect.promise(() => release(path, record.token))));
+  }));
+};

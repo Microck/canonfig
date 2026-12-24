@@ -45,7 +45,7 @@ import {
   harnessesLocal,
   importLocal,
   restoreLocal,
-  synchronizeLocal,
+  applyLocalProjection,
 } from "../projection/sync.ts";
 import { makeScheduleManager, validateSchedule } from "../schedule/schedule-manager.ts";
 import {
@@ -62,13 +62,13 @@ import {
   appliedFileChanges,
   clientReviewSteps,
 } from "../synchronization/client-review.ts";
-import { synchronizeFollower } from "../synchronization/follower-orchestration.ts";
+import { applyFollowerSynchronization } from "../synchronization/follower-orchestration.ts";
 import {
   defaultScheduledInvocation,
   FollowerConfigurationFields,
   type FollowerSynchronizationConfiguration,
 } from "../synchronization/follower-sync-config.ts";
-import { runLockHolder, withRunLock } from "../synchronization/run-lock.ts";
+import { runLockHolder, syncLockWaitMilliseconds, withRunLock, withRunLockAfterWaiting } from "../synchronization/run-lock.ts";
 import { followerConvergence } from "../synchronization/run-status.ts";
 import { runCancellablePromise } from "./cancellable-promise.ts";
 import {
@@ -96,6 +96,13 @@ import { readFollowerFleet } from "./follower-fleet-update.ts";
 import { currentScheduleFires, describeUnattendedRuns } from "./readiness.ts";
 import { loadSourceSigner, publishFolder } from "./source-commands.ts";
 import { readWatchPass, recordWatchPass, watchFolder, watchService } from "./watch.ts";
+
+/** Explain the pause to a person at a terminal. Services and scripts read only the result. */
+const reportLockWait = (held: { readonly operation?: string | undefined; readonly pid?: number | undefined }): void => {
+  if (process.stderr.isTTY) {
+    process.stderr.write(`Waiting for another Canonfig process to finish '${held.operation ?? "a run"}'${held.pid === undefined ? "" : ` (PID ${held.pid})`}. Press Ctrl+C to stop waiting.\n`);
+  }
+};
 
 /**
  * Agent policy belongs to an enrolled Follower Machine: only follower runs
@@ -778,7 +785,7 @@ export const makeFollowerCommands = (
           environment: (name: string) => process.env[name],
         };
         const followerWithEndpoint = (endpointOverride?: string): Effect.Effect<CliPayload, CliCommandFailure> =>
-          mapFailure(synchronizeFollower(
+          mapFailure(applyFollowerSynchronization(
             statePath,
             input.mode,
             projection,
@@ -791,7 +798,7 @@ export const makeFollowerCommands = (
             Effect.provideService(MachineState, machine),
           )).pipe(Effect.flatMap(outcomePayload));
         // The Source and unenrolled machines project their own folder.
-        const local: Effect.Effect<CliPayload, CliCommandFailure> = mapFailure(synchronizeLocal(statePath, input.mode, projection).pipe(
+        const local: Effect.Effect<CliPayload, CliCommandFailure> = mapFailure(applyLocalProjection(statePath, input.mode, projection).pipe(
           Effect.provideService(StateRepository, repository),
           Effect.provideService(MachineState, machine),
         )).pipe(Effect.flatMap(outcomePayload));
@@ -841,7 +848,7 @@ export const makeFollowerCommands = (
                 ? synchronize.pipe(Effect.map((data) => ({ payload: data, deferredFleetCheck: undefined })))
                 : execute(synchronize, endpointOverride);
             };
-            const prepared = Effect.gen(function*() {
+            const attempt = Effect.gen(function*() {
               const configuration = yield* mapFailure(repository.getFollowerSynchronizationConfiguration());
               if (input.expectedFollower !== undefined && configuration?.follower.id !== input.expectedFollower) {
                 return yield* new CliCommandFailure({ category: "conflict-or-drift", message: "Follower enrollment changed before sync." });
@@ -857,6 +864,12 @@ export const makeFollowerCommands = (
                 (endpoint) => runSync(endpoint),
               ).pipe(Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)));
             });
+            // An apply holds the lock from here on, so the role and the Source it reads cannot change under it.
+            const prepared = input.mode === "plan" ? attempt
+              : (input.waitForLock === true
+                ? withRunLockAfterWaiting(statePath, "sync --apply", attempt, syncLockWaitMilliseconds, reportLockWait)
+                : withRunLock(statePath, "sync --apply", attempt)
+              ).pipe(Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)));
             const { payload: result, deferredFleetCheck } = yield* prepared.pipe(Effect.catch((error) => {
               const failed = scheduled ? mapFailure(repository.transitionScheduledInvocation({
                 ...identity, _tag: "Failed", at: new Date().toISOString(), reason: fireFailureReason(error),
