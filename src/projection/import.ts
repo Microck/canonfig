@@ -890,7 +890,7 @@ const scanSkills = async (
   const claudeSkills = scope.layouts.some(([id, layout]) => id === "claude-code" && layout.skillSources.some(({ path }) => path === first.path));
   const discovery: SkillReadSource = {
     ...first,
-    excludedDirectories: claudeSkills ? [...first.excludedDirectories ?? [], claudeAccountSkills] : first.excludedDirectories,
+    excludedPath: claudeSkills ? joinNative(first.path, claudeAccountSkills) : undefined,
     depth: Math.max(...readers.map(([, entry]) => entry.depth)),
     flat: readers.some(([, entry]) => entry.flat),
   };

@@ -727,6 +727,12 @@ describe("Shield admission and projection", () => {
     const account = join(f.home, ".claude", "skills", "synced", "account-id", "xlsx", "SKILL.md");
     write(account, skill.replace("name: sample", "name: xlsx"));
     write(join(f.home, ".claude", "skills", "sample", "SKILL.md"), skill);
+    // Only the top-level folder is Claude's. OpenCode also reads the user's nested skills, whatever their name.
+    const nested = join(f.home, ".claude", "skills", "team", "synced");
+    write(join(nested, "SKILL.md"), skill.replace("name: sample", "name: synced"));
+    const scan = await scanImports({ context: f.context, harnesses: ["opencode"], folder: f.folder });
+    expect(scan.candidates.map(({ path }) => path).sort()).toEqual([join(f.home, ".claude", "skills", "sample"), nested]);
+    rmSync(dirname(nested), { recursive: true });
 
     const first = await f.sync();
     expect(first.outcome).toMatchObject({ outcome: "Converged" });

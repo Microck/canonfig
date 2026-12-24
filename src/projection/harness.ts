@@ -94,6 +94,8 @@ export interface SkillReadSource {
   readonly flat?: boolean;
   readonly includeHidden?: boolean;
   readonly excludedDirectories?: ReadonlyArray<string>;
+  /** One absolute directory to leave out, unlike `excludedDirectories`, which match a name at any depth. */
+  readonly excludedPath?: string | undefined;
   /** Hermes continues below a skill, except for these support directories. */
   readonly pruneWithinSkill?: ReadonlyArray<string>;
 }
