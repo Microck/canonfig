@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Effect, Fiber } from "effect";
 import { expect, it } from "vitest";
 import { MachineFilesystemError } from "../../src/machine/machine-state.errors.ts";
@@ -113,3 +113,29 @@ it("waits until another process releases the lock, the time runs out or the call
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("runs every sync that waited for the same process, one after another", async () => {
+  const home = await mkdtemp(join(tmpdir(), "canonfig-run-lock-queue-"));
+  const folder = join(home, ".canonfig");
+  const statePath = join(folder, "state.sqlite");
+  const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  try {
+    await mkdir(folder);
+    await writeFile(join(folder, "canonfig.jsonc"), '{"version":1,"harnesses":[]}');
+    await writeFile(runLockPath(statePath), JSON.stringify({ pid: other.pid, operation: "sync --apply", since: new Date().toISOString(), token: "other" }));
+    const env = { ...process.env, HOME: home, USERPROFILE: home, CANONFIG_LOCAL_CREDENTIAL_ROOT: join(home, "credentials") };
+    const syncs = Array.from({ length: 4 }, () => new Promise<string>((done) => {
+      const child = spawn(process.execPath, ["--import", "tsx", resolve("src/runtime/main.ts"), "sync", "--apply", "--json"], { env });
+      let output = "";
+      child.stdout.on("data", (chunk) => { output += chunk; });
+      child.stderr.on("data", (chunk) => { output += chunk; });
+      child.on("close", (code) => done(code === 0 ? "ok" : output));
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 6_000));
+    await rm(runLockPath(statePath));
+    expect(await Promise.all(syncs)).toEqual(["ok", "ok", "ok", "ok"]);
+  } finally {
+    other.kill();
+    await rm(home, { recursive: true, force: true });
+  }
+}, 60_000);

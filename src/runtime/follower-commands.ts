@@ -811,9 +811,17 @@ export const makeFollowerCommands = (
             const tunnelDir = join(dirname(statePath), "tunnel");
             const runSync = (endpointOverride?: string) => {
               // Dispatch from the role at execution time, after any follower update check.
-              const run = mapFailure(repository.getFollowerSynchronizationConfiguration()).pipe(
+              const dispatch = mapFailure(repository.getFollowerSynchronizationConfiguration()).pipe(
                 Effect.flatMap((current) => current === undefined && input.expectedFollower === undefined ? local : followerWithEndpoint(endpointOverride)),
               );
+              // Several syncs can wait for the same process, and only one gets the lock. The others did nothing yet, so they wait again.
+              const waitAgain = (deadline: number): typeof dispatch => dispatch.pipe(Effect.catch((error) =>
+                error.code !== "RunLockHeldError" || Date.now() >= deadline ? Effect.fail(error)
+                  : Effect.sleep(500).pipe(
+                    Effect.andThen(waitForRunLock(statePath, deadline - Date.now())),
+                    Effect.andThen(Effect.suspend(() => waitAgain(deadline))),
+                  )));
+              const run = input.waitForLock === true ? waitAgain(Date.now() + syncLockWaitMilliseconds) : dispatch;
               const refreshSecrets = input.mode === "apply"
                 ? synchronizeSharedSecrets(endpointOverride).pipe(
                   Effect.provideService(MachineState, machine),
