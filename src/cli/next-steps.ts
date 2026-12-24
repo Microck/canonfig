@@ -117,6 +117,8 @@ const newInvitation = (why: string): NextStep => ({
   why,
 });
 
+const correctFile = "Correct what the message names in ~/.canonfig, on the Source if this machine is a Follower. This plan shows whether it is fixed.";
+
 /**
  * What to do about an error whose fix is known, by its `code`. A step must be safe to run as printed: a command that
  * reads, or one that writes only what the failed command needed and says so with `mutates`. Everything else falls
@@ -127,9 +129,13 @@ const recoveries: ReadonlyMap<string, (message: string) => ReadonlyArray<NextSte
     [code, () => [agent("source init", "Create this machine's Source identity, if it is meant to be the Source.", true)]] as const),
   ["HistoryError", () => [agent("history", "See the saved versions, the remote and the last push error.")]],
   ["BackupError", () => [agent("backup status", "See each backup's settings and last result.")]],
+  // Without a folder the message offers both ways to start; otherwise it names the file to correct.
+  ["CanonicalFolderError", (message) => message.includes("canonfig.jsonc: does not exist")
+    ? human(message, "Only the owner can decide whether this machine is a Source or a Follower.")
+    : planSync(correctFile)],
   // The person's files are wrong, and the message names which one.
   ...[
-    "AuthoringInvalid", "CanonicalFolderError", "ConflictingResourceTargetError", "DependencyCycleError", "DuplicateGroupError",
+    "AuthoringInvalid", "ConflictingResourceTargetError", "DependencyCycleError", "DuplicateGroupError",
     "DuplicateResourceError", "InvalidBuildPolicyError", "InvalidConfigKeyError", "InvalidProfileScheduleError",
     "InvalidPublicationInputError", "InvalidRecipeError", "InvalidTargetError", "MissingDependencyError",
     "MissingGroupReferenceError", "PlannerConflictingResourcePathError", "PlannerDependencyCycleError",
@@ -139,7 +145,7 @@ const recoveries: ReadonlyMap<string, (message: string) => ReadonlyArray<NextSte
     "PublicationSourceError", "ResourceSpecKindMismatchError", "UnmanageableFilesystemModeError",
     "VerificationDigestMismatchError", "VerificationKindMismatchError",
   ].map((code) =>
-    [code, () => planSync("Correct what the message names in ~/.canonfig, on the Source if this machine is a Follower. This plan shows whether it is fixed.")] as const),
+    [code, () => planSync(correctFile)] as const),
   ["ExecutableNotFoundError", () => [checkMachine("Install the missing program or add it to PATH. This shows whether Canonfig finds it.")]],
   ["FollowerSynchronizationConfigurationError", () => [agent("status", "See whether this machine is enrolled, and with which Source.")]],
   ["SourceVersionMismatchError", () => [agent("--version", "Compare this release with the Source's, then update the older machine.")]],
@@ -171,24 +177,31 @@ const categoryRecovery = (category: CliFailureCategory, area: string, message: s
     case "authentication-or-revocation": return [newInvitation("The Source and this machine no longer accept each other's identity.")];
     case "transport": return [checkMachine("See whether the Source, the tunnel or the login fails. If the Source was only busy, wait a few minutes and run the command again.")];
     case "verification-or-apply-failure": return [
-      agent("status", "See what was applied. A failed run is safe to plan and apply again."),
+      agent("status", "See the last sync and what it applied. A failed sync is safe to plan and apply again."),
       checkMachine("Find what stopped it on this machine."),
     ];
   }
 };
 
+/** The name a step's command gets in results: `canonfig sync --plan` is `sync.plan`, and `canonfig history` is `history.list`. */
+const repeats = (step: NextStep, command: string): boolean => {
+  if (step.actor === "human") return false;
+  const name = step.command.split(" ").slice(1).filter((word) => word !== "--no-input").map((word) => word.replace(/^--/u, "")).join(".");
+  return name === command || `${name}.list` === command || (command === "report-issue" && name.startsWith("report-issue."));
+};
+
 /** Every failure gets at least one step, so an agent never has to guess from the message alone. */
 const forFailure = (command: string, message: string, exitCode: Exclude<CliExitCode, 0>, code: string | undefined): ReadonlyArray<NextStep> => {
   const area = command.split(".", 1)[0]!;
-  const known = recoveries.get(code ?? "")?.(message);
-  if (known !== undefined && known.length > 0) return known;
   const category = failureCategoryForExitCode(exitCode);
   // Tool updates ask package registries, not the Source.
   if (area === "tools" && category === "transport") return [agent("tools check", "A package registry did not answer. Wait a few minutes, then check again.")];
-  const steps = categoryRecovery(category, area, message);
-  // A check that just failed cannot explain itself.
-  const others = steps.filter((step) => step.actor === "human" || step.command.split(" ")[1] !== area);
-  if (others.length > 0) return others;
+  // The command that just failed cannot explain itself. It helps again only once the step has said what to correct.
+  const useful = (steps: ReadonlyArray<NextStep>) => steps.filter((step) => step.why === correctFile || !repeats(step, command));
+  const known = useful(recoveries.get(code ?? "")?.(message) ?? []);
+  if (known.length > 0) return known;
+  const steps = useful(categoryRecovery(category, area, message));
+  if (steps.length > 0) return steps;
   return [area === "doctor" ? agent("status", "See the last sync. The probes in this result name what failed.") : checkMachine("Find what is wrong on this machine.")];
 };
 

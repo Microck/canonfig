@@ -438,10 +438,26 @@ describe("next steps after a failure", () => {
         if (step.actor === "agent") expect(step.mutates, `${code}: ${step.command}`).toBe(step.command === "canonfig source init");
       }
     }
+    // Each of these reads the same broken file again, so repeating it tells an agent nothing new.
+    const checks = { "history.list": "canonfig history", "backup.status": "canonfig backup status", "tunnel.status": "canonfig tunnel status", status: "canonfig status", doctor: "canonfig doctor --no-input" };
+    for (const [command, repeated] of Object.entries(checks)) {
+      for (const code of [...classifiedErrorTags(), undefined]) {
+        for (const category of cliFailureCategories) {
+          const offered = steps(command, category, code).map((step) => step.actor === "agent" ? step.command : step.instructions);
+          expect(offered, `${command} ${category} ${code}`).not.toContain(repeated);
+        }
+      }
+    }
     for (const category of cliFailureCategories) {
       expect(steps("doctor", category)).not.toContainEqual(expect.objectContaining({ command: expect.stringContaining("doctor") }));
       expect(steps("status", category)).not.toContainEqual(expect.objectContaining({ command: "canonfig status" }));
     }
+  });
+
+  it("asks the owner for the machine's role when there is no folder yet", () => {
+    const message = "/home/user/.canonfig/canonfig.jsonc: does not exist; scaffold the folder with 'canonfig setup plan --role source', or enroll this machine as a follower";
+    expect(nextSteps("sync.apply", undefined, exitCodeForFailure("usage-or-configuration"), "CanonicalFolderError", message))
+      .toEqual([{ actor: "human", instructions: message, why: "Only the owner can decide whether this machine is a Source or a Follower." }]);
   });
 
   it("prints the steps in JSON and for people", () => {
