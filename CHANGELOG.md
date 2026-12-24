@@ -26,6 +26,11 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - A Follower now gives a Source that accepted its connection at least 60 seconds to answer during a sync, instead of failing after 10, so a busy Source no longer stops every sync; a Source that is switched off still fails as fast as before.
 - When the Source still does not answer in time, the error says that it may be busy and how long the Follower waited, instead of "was interrupted".
 
+### Errors that say what to do next
+
+- Every failed command now lists at least one next step, in the `next` array with `--json` and under **Next steps** otherwise, so an agent can work out and fix most problems by itself; before, only `status`, `sync` and `setup` did. A mistyped command still ends with the usual pointer to `canonfig --help`, and `tool run` and `mcp run` still print only a message.
+- A step is either a command, marked when it changes something, or an instruction that only a person can carry out, such as making a new invitation or confirming a changed SSH host key.
+
 ### Version history
 
 - `canonfig history enable` keeps a local Git commit of the Canonical Folder for each revision a Source publishes and each converged `sync --apply` that changed the folder on an unenrolled machine; it is off until you turn it on.

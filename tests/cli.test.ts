@@ -443,6 +443,7 @@ describe("typed CLI command boundary", () => {
       exitCode: CliExitCode.usageOrConfiguration,
       category: "usage-or-configuration",
       message: "--plan and --apply are mutually exclusive",
+      next: [{ actor: "agent", command: "canonfig --help", why: "Find the right command and options.", mutates: false }],
     });
   });
 
@@ -644,7 +645,7 @@ describe("CLI rendering and exit semantics", () => {
   it("ends a human failure with its exit code and category, without raw JSON", async () => {
     const result = await execute(["doctor"], "transport");
     expect(result.stderr).toBe(
-      "transport failure\ncredential: [REDACTED]\nexit 6: transport\n",
+      "transport failure\ncredential: [REDACTED]\n\nNext steps:\n  canonfig status (See the last sync. The probes in this result name what failed.)\nexit 6: transport\n",
     );
   });
 
@@ -1001,6 +1002,9 @@ it("reports the answered tools but exits 6 when a registry did not answer", asyn
         jj
     0 of 4 recipes were already up to date
     canonfig.jsonc changed on this machine only; publish a revision to send it to Followers
+
+    Next steps:
+      canonfig tools check (A package registry did not answer. Wait a few minutes, then check again.)
     exit 6: transport
     "
   `);
