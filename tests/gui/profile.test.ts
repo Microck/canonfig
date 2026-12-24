@@ -497,7 +497,8 @@ if (args.includes("fetch")) {
     expect(readFileSync(join(machine.folder, "AGENTS.md"), "utf8")).toBe("First version.\n");
   }, 120_000);
 
-  it("updates GUI history settings without disclosing or clearing the saved remote on a branch edit", async () => {
+  // Saving a remote needs the scanner that every push runs.
+  it.skipIf(spawnSync("gitleaks", ["version"]).error !== undefined)("updates GUI history settings without disclosing or clearing the saved remote on a branch edit", async () => {
     const machine = fixture();
     expect(machine.invoke(["source", "init"]).status).toBe(0);
     const repository = join(machine.home, "remote.git");

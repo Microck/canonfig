@@ -3,7 +3,7 @@ import { readHistorySettings } from "../history/history-config.ts";
 import { machineIdentity } from "../state/machine-role.ts";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 
 import { Effect, Schema } from "effect";
 
@@ -516,9 +516,13 @@ export const applyLocalProjection = Effect.fn("LocalProjection.synchronize")(fun
     backup,
     home: context.home,
   });
+  const declared = new Set([
+    ...loaded.authoredResources.flatMap((resource) => resource.kind === "file" ? [resource.source] : []),
+    ...loaded.model.hooks.map((hook) => relative(folder, hook.run[0]!).split(sep).join("/")),
+  ]);
   // Shield may have moved native items into the folder. Record the folder this run projected, not the one it first read.
   const recorded = history !== undefined && authored !== undefined && result.outcome.outcome === "Converged"
-    ? yield* captureApply(folder, history, recordedAuthoringFiles(admission.files ?? authored.files))
+    ? yield* captureApply(folder, history, recordedAuthoringFiles(admission.files ?? authored.files, declared))
     : undefined;
   return { ...base, snapshot: result.snapshot, outcome: result.outcome, warnings: result.warnings, history: recorded };
 });

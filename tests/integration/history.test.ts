@@ -188,6 +188,25 @@ it("records what Shield admitted during the apply, without OS leftovers", () => 
   expect(machine.invoke(["sync", "--apply"]).data.history).toBeUndefined();
 }, 60_000);
 
+it("records declared files that look like leftovers, so the version can be restored", () => {
+  const machine = fixture();
+  machine.write("canonfig.jsonc", JSON.stringify({ version: 1, harnesses: [],
+    resources: { helper: { kind: "file", target: "~/helper.pyc", source: "files/helper.pyc" } },
+    hooks: [{ id: "check", event: "session_start", run: ["hooks/check.pyc"] }] }));
+  for (const directory of ["files", "hooks"]) mkdirSync(join(machine.folder, directory));
+  machine.write("files/helper.pyc", "first");
+  machine.write("files/stray.pyc", "stray");
+  machine.write("hooks/check.pyc", "hook", 0o700);
+  machine.invoke(["history", "enable"]);
+  const first = machine.invoke(["sync", "--apply"]).data.history.commit;
+  expect(machine.object(["ls-tree", "-r", "--name-only", "canonfig"]).trim().split("\n"))
+    .toEqual(["canonfig.jsonc", "files/helper.pyc", "hooks/check.pyc"]);
+  machine.write("files/helper.pyc", "second");
+  machine.invoke(["sync", "--apply"]);
+  expect(machine.invoke(["history", "restore", first]).data.outcome.outcome).toBe("Converged");
+  expect(machine.read("files/helper.pyc")).toBe("first");
+}, 60_000);
+
 it("rejects an empty skill directory on plan and apply with or without History", () => {
   const machine = fixture();
   machine.write("canonfig.jsonc", '{"version":1,"harnesses":[]}\n');
@@ -202,7 +221,7 @@ it("rejects an empty skill directory on plan and apply with or without History",
   expect(machine.invoke(["history"]).data.entries).toEqual([]);
 }, 60_000);
 
-it("keeps the CLI history remote on branch edits and removes it with an empty remote", () => {
+it.skipIf(scannerUnavailable)("keeps the CLI history remote on branch edits and removes it with an empty remote", () => {
   const machine = fixture();
   const remote = gitRemote(machine);
   machine.invoke(["history", "enable", "--remote", remote.url]);
@@ -212,7 +231,7 @@ it("keeps the CLI history remote on branch edits and removes it with an empty re
   expect(machine.invoke(["history"]).data.branch).toBe("configuration");
 }, 60_000);
 
-it("rejects a symlinked history repository on list and push", () => {
+it.skipIf(scannerUnavailable)("rejects a symlinked history repository on list and push", () => {
   const machine = fixture();
   const remote = gitRemote(machine);
   machine.write("canonfig.jsonc", '{"version":1,"harnesses":[]}\n');
