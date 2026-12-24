@@ -1,3 +1,4 @@
+import { sourceAnswerTimeout } from "../synchronization/follower-sync-config.ts";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -93,6 +94,7 @@ export const prepareFleetSync = Effect.fn("Fleet.prepareSync")(function*(
     sourceFingerprint: configuration.source.signingFingerprint,
     credentialReference: configuration.credentialReference,
     timeoutMilliseconds: configuration.scheduledInvocation.timeoutMilliseconds,
+    answerTimeoutMilliseconds: sourceAnswerTimeout(configuration),
   };
   const fleetRequest = (report?: FleetReport) =>
     requestFleetUpdate(transport, report).pipe(
@@ -329,6 +331,7 @@ export const finishFleetSync = Effect.fn("Fleet.finishSync")(function*(
       sourceFingerprint: configuration.source.signingFingerprint,
       credentialReference: configuration.credentialReference,
       timeoutMilliseconds: configuration.scheduledInvocation.timeoutMilliseconds,
+      answerTimeoutMilliseconds: sourceAnswerTimeout(configuration),
     },
     report,
   ).pipe(

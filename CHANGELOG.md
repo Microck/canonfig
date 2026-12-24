@@ -17,6 +17,11 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - A Codex or Claude Code marketplace plugin that differs from its copy in the Canonical Folder no longer stops `canonfig sync`; Canonfig leaves both copies as they are, warns you with the two ways to settle it, and syncs everything else.
 - `canonfig sync --plan` and the browser now show Shield's warnings on a Source or standalone machine, which only the output of `--apply` showed before.
 
+### Slow Sources
+
+- A Follower now gives a Source that accepted its connection at least 60 seconds to answer during a sync, instead of failing after 10, so a busy Source no longer stops every sync; a Source that is switched off still fails as fast as before.
+- When the Source still does not answer in time, the error says that it may be busy and how long the Follower waited, instead of "was interrupted".
+
 ### Version history
 
 - `canonfig history enable` keeps a local Git commit of the Canonical Folder for each revision a Source publishes and each converged `sync --apply` that changed the folder on an unenrolled machine; it is off until you turn it on.

@@ -9,7 +9,8 @@ import {
   CertificateFingerprint,
   type CredentialReference,
 } from "../domain/brand.ts";
-import { resolveSourceEndpoint } from "../enrollment/tailnet.ts";
+import { limitSourceSocket, resolveSourceEndpoint, sourceTimeoutMessage } from "../enrollment/tailnet.ts";
+import { sourceAnswerTimeout } from "../synchronization/follower-sync-config.ts";
 import { canonfigVersionHeader } from "../enrollment/version-handshake.ts";
 import { checkSourceServerIdentity } from "../enrollment/tls-identity.ts";
 import { buildIdentity } from "../runtime/build-identity.ts";
@@ -49,6 +50,8 @@ export interface FetchSharedSecretsInput {
   readonly tlsFingerprint: typeof CertificateFingerprint.Type;
   readonly credentialReference: CredentialReference;
   readonly timeoutMilliseconds?: number | undefined;
+  /** Bound on waiting for a Source that accepted the connection; defaults to `timeoutMilliseconds`. */
+  readonly answerTimeoutMilliseconds?: number | undefined;
 }
 
 export type FetchSharedSecretsResult =
@@ -96,6 +99,7 @@ const checkedEndpoint = (
 const inspectCertificate = (
   endpoint: CheckedEndpoint,
   timeoutMilliseconds: number,
+  answerTimeoutMilliseconds: number,
 ): Effect.Effect<PinnedCertificate, SecretTransferError> =>
   Effect.tryPromise({
     try: () =>
@@ -106,7 +110,7 @@ const inspectCertificate = (
           rejectUnauthorized: false,
           minVersion: "TLSv1.2",
         });
-        socket.setTimeout(timeoutMilliseconds);
+        limitSourceSocket(socket, timeoutMilliseconds, answerTimeoutMilliseconds);
         socket.once("secureConnect", () => {
           try {
             const peer = socket.getPeerCertificate();
@@ -127,7 +131,8 @@ const inspectCertificate = (
           }
         });
         socket.once("timeout", () => {
-          socket.destroy(failure("transport", "inspect secret source", "the secret source TLS connection timed out"));
+          socket.destroy(failure("transport", "inspect secret source", socket.connecting
+            ? "the secret source TLS connection timed out" : sourceTimeoutMessage(answerTimeoutMilliseconds)));
         });
         socket.once("error", rejectCertificate);
       }),
@@ -191,7 +196,7 @@ const requestSecrets = (
           });
         });
         request.setTimeout(timeoutMilliseconds, () => {
-          request.destroy(failure("transport", "fetch shared secrets", "the secret request timed out"));
+          request.destroy(failure("transport", "fetch shared secrets", sourceTimeoutMessage(timeoutMilliseconds)));
         });
         request.once("error", rejectResponse);
         request.end();
@@ -213,7 +218,8 @@ export const fetchSharedSecrets = (
     const timeoutMilliseconds = input.timeoutMilliseconds
       ?? defaultTimeoutMilliseconds;
     const endpoint = yield* checkedEndpoint(input.endpoint, timeoutMilliseconds);
-    const certificate = yield* inspectCertificate(endpoint, timeoutMilliseconds);
+    const answerTimeoutMilliseconds = input.answerTimeoutMilliseconds ?? timeoutMilliseconds;
+    const certificate = yield* inspectCertificate(endpoint, timeoutMilliseconds, answerTimeoutMilliseconds);
     if (certificate.fingerprint !== input.tlsFingerprint) {
       return yield* failure(
         "transport",
@@ -238,7 +244,7 @@ export const fetchSharedSecrets = (
       endpoint,
       certificate,
       credential,
-      timeoutMilliseconds,
+      answerTimeoutMilliseconds,
     );
     if (response.status === 404) {
       const secrets = yield* clearTransferredSecrets();
@@ -310,6 +316,7 @@ export const synchronizeSharedSecrets = (
       tlsFingerprint: configuration.source.tlsFingerprint,
       credentialReference: configuration.credentialReference,
       timeoutMilliseconds: configuration.scheduledInvocation.timeoutMilliseconds,
+      answerTimeoutMilliseconds: sourceAnswerTimeout(configuration),
     });
     if (fetched.status === "not-shared") return fetched;
     const secrets = yield* applyTransferredSecrets(fetched.payload);
