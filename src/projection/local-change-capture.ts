@@ -11,18 +11,24 @@ import { parseTextComposition } from "../domain/text-composition.ts";
 import { asJson, canonicalJson, directoryEntriesDigest, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { itemFrom, type AuthoringChange } from "./authoring.ts";
 import { diskSource, loadsFor, readItemFiles, readLocalChange, type FolderFile, type LoadedFolder } from "./folder.ts";
-import { mergeChange, mergeText, sameFiles, type ItemFiles, type LocalChange } from "./local-changes.ts";
+import { mergeChange, mergeText, sameFiles, storedFiles, type ItemFiles, type LocalChange } from "./local-changes.ts";
 
 /**
  * Turns edits found in projected skills and instructions into local changes
  * during a Follower's sync. docs/adr/0005-local-changes.md holds the rules.
  */
 
+interface ReadFile {
+  readonly digest: string;
+  /** Undefined on Windows, which has no executable bit. */
+  readonly executable: boolean | undefined;
+}
+
 type StoredEdit =
   /** A file, by the digest of its Source text. */
-  | { readonly kind: "file"; readonly digest: string }
-  /** Skills by directory name, or "" for a surface that is one skill. Each holds the digests of the files read. */
-  | { readonly kind: "skills"; readonly skills: ReadonlyMap<string, ReadonlyMap<string, string>> };
+  | ReadFile & { readonly kind: "file" }
+  /** Skills by directory name, or "" for a surface that is one skill, with the files read. */
+  | { readonly kind: "skills"; readonly skills: ReadonlyMap<string, ReadonlyMap<string, ReadFile>> };
 
 /** Text and files this sync has read and stored, so the planner may write over them. */
 export type StoredEdits = ReadonlyMap<ResourceId, StoredEdit>;
@@ -66,13 +72,11 @@ const readProjectedSkill = async (directory: string): Promise<ItemFiles | undefi
   try {
     if (!(await lstat(directory)).isDirectory()) return undefined;
     await list("");
-    const files = await Promise.all(paths.map(async (path) => {
-      const target = join(directory, path);
-      const { mode, size } = await lstat(target);
-      if (size > maximumEditedBytes) throw new Error(`${path} is too large`);
-      return [path, { content: await readFile(target), executable: (mode & 0o100) !== 0 }] as const;
-    }));
-    return files.reduce((total, [, file]) => total + file.content.byteLength, 0) > maximumEditedBytes ? undefined : new Map(files);
+    const statuses = await Promise.all(paths.map((path) => lstat(join(directory, path))));
+    // Checked before any content is read, so a huge skill costs no memory.
+    if (statuses.reduce((total, { size }) => total + size, 0) > maximumEditedBytes) return undefined;
+    return new Map(await Promise.all(paths.map(async (path, index) =>
+      [path, { content: await readFile(join(directory, path)), executable: (statuses[index]!.mode & 0o100) !== 0 }] as const)));
   } catch {
     return undefined;
   }
@@ -196,6 +200,7 @@ export interface EditedInstructions {
   readonly recorded: string;
   /** The Source text now in the file, without the append-local text around it. */
   readonly found: string;
+  readonly executable: boolean | undefined;
 }
 
 /** One harness's copy of a skill that no longer holds what Canonfig wrote. */
@@ -219,8 +224,8 @@ export const editedSkills = async (applied: ReadonlyArray<AppliedResourceRecord>
     if (!wholeSurface && surface.surface !== "skills") continue;
     const skills = [...recordedSkills(record, wholeSurface)];
     // A few at a time: quick for hundreds of skills, without holding them all open or in memory.
-    for (let start = 0; start < skills.length; start += 16) {
-      const found = await Promise.all(skills.slice(start, start + 16).map(async ([key, owned]): Promise<EditedSkill | undefined> => {
+    for (let start = 0; start < skills.length; start += 8) {
+      const found = await Promise.all(skills.slice(start, start + 8).map(async ([key, owned]): Promise<EditedSkill | undefined> => {
         const files = await readProjectedSkill(join(record.target, key));
         // A skill that is gone entirely is put back by the planner.
         if (files === undefined || files.size === 0) return undefined;
@@ -236,19 +241,22 @@ export const editedSkills = async (applied: ReadonlyArray<AppliedResourceRecord>
 };
 
 /** The projected instruction files that no longer hold what Canonfig wrote. */
-export const editedInstructions = async (applied: ReadonlyArray<AppliedResourceRecord>): Promise<ReadonlyArray<EditedInstructions>> => {
+export const editedInstructions = async (applied: ReadonlyArray<AppliedResourceRecord>, platform: CaptureInput["platform"]): Promise<ReadonlyArray<EditedInstructions>> => {
   const edited: Array<EditedInstructions> = [];
   for (const record of applied) {
     const surface = parseSurfaceResourceId(record.resource);
     if (surface === undefined || surface.harness === resourcesOwner || surface.surface !== "instructions") continue;
     if (record.ownership !== "WholeFile" && record.ownership !== "SourceSection") continue;
     try {
-      if (!(await lstat(record.target)).isFile()) continue;
+      const status = await lstat(record.target);
+      if (!status.isFile()) continue;
       const content = await readFile(record.target);
       const composition = record.ownership === "SourceSection" ? parseTextComposition(content) : undefined;
       if (composition?.kind === "unmanaged") continue;
       const found = composition === undefined ? decoder.decode(content) : composition.source;
-      if (sha256BytesHex(encoder.encode(found)) !== record.digest) edited.push({ record: record.resource, found, recorded: record.digest });
+      if (sha256BytesHex(encoder.encode(found)) !== record.digest) {
+        edited.push({ record: record.resource, found, recorded: record.digest, executable: platform === "windows" ? undefined : (status.mode & 0o100) !== 0 });
+      }
     } catch {
       // Missing, damaged or not text: the planner reports what to do.
     }
@@ -264,13 +272,9 @@ export const captureLocalChanges = async (input: CaptureInput): Promise<LocalCha
   const disk = diskSource(input.folder);
   const priorChanges = new Map(input.previous.changes.map((change) => [change.item, change.state]));
 
-  /** Current files at an authoring path, so the write refuses if anything changes them meanwhile. */
-  const write = async (path: string, files: ItemFiles) => {
-    const file = path === instructionsFile;
-    const target = join(input.folder, "local", ...path.split("/"));
-    const single = file ? await disk.file(target) : undefined;
-    const before = !file ? await readItemFiles(disk, target) : new Map(single === undefined ? [] : [[path, single]]);
-    const named = (from: ItemFiles) => new Map([...from].map(([name, entry]) => [file ? name : `${path}/${name}`, entry]));
+  /** `before` is what `files` was worked out from, so the write refuses if the folder has changed since that read. */
+  const write = (path: string, before: ItemFiles, files: ItemFiles) => {
+    const named = (from: ItemFiles) => new Map([...from].map(([name, entry]) => [path === instructionsFile ? name : `${path}/${name}`, entry]));
     changes.push({ path, expectedDigest: itemFrom(path, named(before)).digest, files: [...named(files)].map(([name, entry]) => ({ ...entry, path: name })) });
   };
   const priorOf = async (item: string) => {
@@ -281,11 +285,10 @@ export const captureLocalChanges = async (input: CaptureInput): Promise<LocalCha
     ? new Map([...input.mirror].filter(([path]) => path === instructionsFile))
     : new Map([...input.mirror].flatMap(([path, file]) => path.startsWith(`${item}/`) ? [[path.slice(item.length + 1), file] as const] : []));
   /** Store `edited`, or remove a change that no longer does anything. */
-  const store = async (item: string, base: ItemFiles, edited: ItemFiles, existed: boolean, loads: (files: ItemFiles) => boolean): Promise<void> => {
-    const landed = mergeChange({ base, edited }, publishedNow(item), loads).state === "landed";
-    if (landed && !existed) return;
-    const tree = (name: string, files: ItemFiles) => [...files].map(([path, file]) => [`${name}/${path}`, file] as const);
-    await write(`changes/${item}`, new Map(landed ? [] : [...tree("base", base), ...tree("edited", edited)]));
+  const store = (item: string, prior: LocalChange | undefined, change: LocalChange): void => {
+    const landed = mergeChange(change, publishedNow(item), loadsFor(item)).state === "landed";
+    if (landed && prior === undefined) return;
+    write(`changes/${item}`, storedFiles(prior), landed ? new Map() : storedFiles(change));
   };
 
   const copies = new Map<string, Array<EditedSkill & { readonly proven: boolean }>>();
@@ -316,32 +319,31 @@ export const captureLocalChanges = async (input: CaptureInput): Promise<LocalCha
     if (!sameFiles(files, effective)) {
       if (await disk.holdsEntries(join(input.folder, "local", ...item.split("/")))) {
         if (!proven) continue;
-        await write(item, files);
+        write(item, effective, files);
       } else {
         const prior = await priorOf(item);
         const published = await readItemFiles(disk, join(input.folder, "skills", name));
-        await store(item, baseFor(proven, published, prior), files, prior !== undefined, loads);
+        store(item, prior?.change, { base: baseFor(proven, published, prior), edited: files });
       }
       items.push(item);
     }
     for (const copy of edited) {
       const known = stored.get(copy.record);
-      stored.set(copy.record, { kind: "skills", skills: new Map([...known?.kind === "skills" ? known.skills : [], [copy.key, digestsOf(copy.files)]]) });
+      stored.set(copy.record, { kind: "skills", skills: new Map([...known?.kind === "skills" ? known.skills : [], [copy.key, new Map([...copy.files].map(([path, file]) =>
+        [path, { digest: sha256BytesHex(file.content), executable: input.platform === "windows" ? undefined : file.executable }]))]]) });
     }
   }
 
   // Instructions: each harness renders them with text of its own around them.
   if (input.instructions.length > 0) {
-    const text = async (path: string) => {
-      const file = await disk.file(path);
-      return file === undefined ? undefined : decoder.decode(file.content);
-    };
     const prior = await priorOf("instructions");
-    const publishedText = await text(join(input.folder, instructionsFile));
+    const publishedFile = await disk.file(join(input.folder, instructionsFile));
+    const publishedText = publishedFile === undefined ? undefined : decoder.decode(publishedFile.content);
     const published = instructionsOf(publishedText);
     const effective = prior === undefined ? publishedText
       : decoder.decode(mergeChange(prior.change, published, () => true).files.get(instructionsFile)?.content ?? new Uint8Array());
-    const local = await text(join(input.folder, "local", instructionsFile));
+    const localFile = await disk.file(join(input.folder, "local", instructionsFile));
+    const local = localFile === undefined ? undefined : decoder.decode(localFile.content);
     const edits = input.instructions.flatMap((target) => {
       const bytes = input.rendered.get(target.record);
       if (bytes === undefined) return [];
@@ -374,11 +376,13 @@ export const captureLocalChanges = async (input: CaptureInput): Promise<LocalCha
         own = `${before}${block.endsWith("\n") ? block : `${block}\n`}`;
       }
       if (nextPublished.text !== effective) {
-        await store("instructions", baseFor(edits.every((edit) => edit.proven), published, prior), instructionsOf(nextPublished.text), prior !== undefined, () => true);
+        store("instructions", prior?.change, {
+          base: baseFor(edits.every((edit) => edit.proven), published, prior), edited: instructionsOf(nextPublished.text),
+        });
       }
-      if (own !== local) await write(instructionsFile, instructionsOf(own));
+      if (own !== local) write(instructionsFile, new Map(localFile === undefined ? [] : [[instructionsFile, localFile]]), instructionsOf(own));
       if (nextPublished.text !== effective || own !== local) items.push("instructions");
-      for (const { record, found } of edits) stored.set(record, { kind: "file", digest: sha256BytesHex(encoder.encode(found)) });
+      for (const { record, found, executable } of edits) stored.set(record, { kind: "file", digest: sha256BytesHex(encoder.encode(found)), executable });
     }
   }
 
@@ -387,42 +391,48 @@ export const captureLocalChanges = async (input: CaptureInput): Promise<LocalCha
     if (state === "shadowed" || changes.some((change) => change.path === `changes/${item}`)) continue;
     const prior = await priorOf(item);
     if (prior === undefined) continue;
-    if (mergeChange(prior.change, publishedNow(item), loadsFor(item)).state === "landed") await write(`changes/${item}`, new Map());
+    if (mergeChange(prior.change, publishedNow(item), loadsFor(item)).state === "landed") write(`changes/${item}`, storedFiles(prior.change), new Map());
   }
 
   const digest = changes.length === 0 && stored.size === 0 ? undefined : sha256Hex(canonicalJson(asJson({
     changes: changes.map((change) => [change.path, change.files.map((file) => [file.path, sha256BytesHex(file.content), file.executable])]),
-    stored: [...stored].map(([resource, edit]) => [resource, edit.kind === "file" ? edit.digest : [...edit.skills].map(([name, files]) => [name, [...files]])]),
+    stored: [...stored].map(([resource, edit]) => [resource, edit.kind === "file" ? edit.digest : [...edit.skills].map(([name, files]) => [name, [...files].map(([path, file]) => [path, file.digest, file.executable ?? null])])]),
   })));
   return { digest, changes, stored, items };
 };
 
+const sameRead = (read: ReadFile | undefined, observed: { readonly digest: string; readonly executable?: boolean | undefined }): boolean =>
+  read !== undefined && read.digest === observed.digest && (read.executable === undefined || read.executable === (observed.executable ?? false));
+
 /**
  * The applied record as it stands once an edit is stored: what is on disk is
- * known, so writing the merged version over it loses nothing. A file changed
- * again since it was read keeps the old record, which leaves it as drift.
+ * known, so writing the merged version over it loses nothing. Undefined when
+ * the target no longer holds exactly what was read. The run must then stop
+ * before it stores anything, even if the target is back at what Canonfig last
+ * wrote: the stored edit would undo that.
  */
 export const acknowledgeStored = (
   record: AppliedResourceRecord,
   observed: ObservedResourceState,
   stored: StoredEdits,
-): AppliedResourceRecord => {
+): AppliedResourceRecord | undefined => {
   const edit = stored.get(record.resource);
   if (edit === undefined) return record;
   if (edit.kind === "file") {
-    if (observed.state !== "present" || observed.objectKind !== "regular") return record;
+    if (observed.state !== "present" || observed.objectKind !== "regular") return undefined;
+    if (record.ownership !== "WholeFile" && record.ownership !== "SourceSection") return undefined;
     const digest = record.ownership === "SourceSection" && observed.textComposition?.kind === "managed" ? observed.textComposition.sourceDigest : observed.digest;
-    if (digest !== edit.digest || (record.ownership !== "WholeFile" && record.ownership !== "SourceSection")) return record;
+    if (!sameRead(edit, { digest, executable: observed.executable })) return undefined;
     return { ...record, digest: Schema.decodeUnknownSync(ContentDigest)(digest), executable: observed.executable, mode: observed.mode ?? record.mode };
   }
-  if (observed.state !== "directory" || record.ownership !== "DirectoryEntries") return record;
+  if (observed.state !== "directory" || record.ownership !== "DirectoryEntries") return undefined;
   const belongs = (path: string, name: string) => name === "" || path === name || path.startsWith(`${name}/`);
   let owned = record.ownedFiles;
-  for (const [name, digests] of edit.skills) {
+  for (const [name, read] of edit.skills) {
     const present = observed.files.flatMap((file) => "digest" in file && belongs(file.path, name) ? [file] : []);
-    const regular = present.filter((file) => file.objectKind === "regular");
-    const read = new Map(regular.map((file) => [name === "" ? file.path : file.path.slice(name.length + 1), file.digest]));
-    if (!sameDigests(read, digests) || present.some((file) => file.objectKind !== "regular" && file.objectKind !== "directory")) continue;
+    const files = present.filter((file) => file.objectKind !== "directory");
+    if (files.length !== read.size || !files.every((file) =>
+      file.objectKind === "regular" && sameRead(read.get(name === "" ? file.path : file.path.slice(name.length + 1)), file))) return undefined;
     owned = [
       ...owned.filter((file) => !belongs(file.path, name)),
       ...present.map((file) => ({
@@ -434,5 +444,5 @@ export const acknowledgeStored = (
       })),
     ];
   }
-  return owned === record.ownedFiles ? record : { ...record, ownedFiles: owned, digest: directoryEntriesDigest(owned) };
+  return { ...record, ownedFiles: owned, digest: directoryEntriesDigest(owned) };
 };

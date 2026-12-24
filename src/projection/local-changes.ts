@@ -18,6 +18,12 @@ export interface LocalChange {
   readonly edited: ItemFiles;
 }
 
+/** A change as its folder in `local/changes/` holds it. */
+export const storedFiles = (change: LocalChange | undefined): ItemFiles => new Map(change === undefined ? [] : [
+  ...[...change.base].map(([path, file]) => [`base/${path}`, file] as const),
+  ...[...change.edited].map(([path, file]) => [`edited/${path}`, file] as const),
+]);
+
 export type MergedChange =
   /** `landed`: the published version already contains the whole change. */
   | { readonly state: "merged" | "landed"; readonly files: ItemFiles }
@@ -50,7 +56,8 @@ export const mergeText = (base: Uint8Array, edited: Uint8Array, published: Uint8
   const merged: Array<string> = [];
   for (const region of diff3Merge(ours, from, theirs, { excludeFalseConflicts: true })) {
     if (region.ok === undefined) return undefined;
-    merged.push(...region.ok);
+    // Not spread as arguments: one region can hold more lines than a call may take.
+    for (const line of region.ok) merged.push(line);
   }
   return new TextEncoder().encode(merged.join(""));
 };
@@ -95,8 +102,8 @@ export const describeDifference = (published: ItemFiles, current: ItemFiles): st
       continue;
     }
     for (const { buffer1, buffer2 } of diffIndices(before, after)) {
-      output.push(...before.slice(buffer1[0], buffer1[0] + buffer1[1]).map((line) => `-${line}`));
-      output.push(...after.slice(buffer2[0], buffer2[0] + buffer2[1]).map((line) => `+${line}`));
+      for (const line of before.slice(buffer1[0], buffer1[0] + buffer1[1])) output.push(`-${line}`);
+      for (const line of after.slice(buffer2[0], buffer2[0] + buffer2[1])) output.push(`+${line}`);
     }
   }
   return output.join("\n");

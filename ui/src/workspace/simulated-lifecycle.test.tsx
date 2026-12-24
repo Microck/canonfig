@@ -91,6 +91,17 @@ it("keeps Source and Follower onboarding choices ahead of demo defaults", async 
   }
 });
 
+it("moves a detached change into this machine's own skills", async () => {
+  const close = await fixture("follower");
+  try {
+    const change = ws.shield.data?.changes.find(({ item }) => item === "skills/code-review");
+    assert.ok(change);
+    await act(async () => { await ws.shield.run({ action: "decide-change", decision: "detach", item: change.item, digest: change.digest }); });
+    assert.equal(ws.shield.data?.changes.some(({ item }) => item === change.item), false);
+    assert.ok(ws.local.some(({ id }) => id === "skills/code-review"));
+  } finally { await close(); }
+});
+
 it("blocks a Source backup restore while local apply is running", async () => {
   const close = await fixture("source");
   try {

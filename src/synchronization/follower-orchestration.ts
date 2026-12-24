@@ -47,6 +47,7 @@ import {
 import type { RootContext } from "../projection/harness.ts";
 import { mirrorItem, renderMirrorConfig, type MirrorEntry } from "../projection/mirror.ts";
 import {
+  activeHarnessRecords,
   buildProjection,
   fileResource,
   planBuilt,
@@ -363,8 +364,8 @@ const captureEdits = Effect.fn("FollowerOrchestration.captureEdits")(function*(
 ) {
   const records = releaseExcludedSkillRecords(applied, loaded.local.excludeSkills);
   // Stored changes outlive a disabled Shield, and so does removing the ones the Source has published.
-  const edited = loaded.local.shield?.enabled ? records : [];
-  const [skills, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(edited, context.platform), editedInstructions(edited)]));
+  const edited = loaded.local.shield?.enabled ? activeHarnessRecords(records, loaded.model, context, installed) : [];
+  const [skills, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(edited, context.platform), editedInstructions(edited, context.platform)]));
   // Most syncs end here, before the folder is read a second time.
   if (skills.length === 0 && instructions.length === 0 && loaded.changes.length === 0) return undefined;
   // Before the first sync there is no folder, and nothing projected from it to edit.

@@ -43,6 +43,7 @@ import {
   removedResourceVerification,
 } from "../synchronization/observation.ts";
 import { planSynchronization } from "../synchronization/planner.ts";
+import { SynchronizationPlanChangedError } from "../synchronization/synchronization.errors.ts";
 import { planResource, relativePathAncestors } from "../synchronization/resource-plans.ts";
 import { assertAuthoredTargetPath } from "../synchronization/resource-executors.ts";
 import type {
@@ -721,7 +722,9 @@ export const planBuilt = (input: PlanBuiltInput) =>
         observations.push({ resource: resource.id, resolvedTarget, observed: effective });
         const record = appliedById.get(resource.id);
         if (record !== undefined && input.storedEdits !== undefined) {
-          acknowledged.set(resource.id, acknowledgeStored(record, effective, input.storedEdits));
+          const known = acknowledgeStored(record, observed, input.storedEdits);
+          if (known === undefined) return yield* new SynchronizationPlanChangedError({});
+          acknowledged.set(resource.id, known);
         }
       });
     for (const item of input.built) {
@@ -791,6 +794,23 @@ export interface FolderPlan extends LocalRevisionPlan {
   /** The harnesses this run projects, with their layouts. */
   readonly harnesses: ReadonlyArray<HarnessPlan>;
 }
+
+/**
+ * The records of harnesses this run writes, and of the shared skills if one of them reads those. An edit in a held
+ * harness stays there: it must not reach the others.
+ */
+export const activeHarnessRecords = (
+  records: ReadonlyArray<AppliedResourceRecord>,
+  model: LoadedFolder["model"],
+  context: RootContext,
+  installed: ReadonlySet<TargetId>,
+): ReadonlyArray<AppliedResourceRecord> => {
+  // The model already leaves out harnesses excluded on this machine.
+  const active = model.harnesses.filter((harness) => installed.has(harness));
+  const owners = new Set<string>(active);
+  if (active.some((harness) => adapterFor(harness).layout(context, model).sharedSkills)) owners.add(sharedSkillsOwner);
+  return records.filter((record) => owners.has(parseSurfaceResourceId(record.resource)?.harness ?? ""));
+};
 
 /**
  * Whether an applied resource belongs to a held harness: locally excluded or

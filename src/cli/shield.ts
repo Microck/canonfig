@@ -36,7 +36,7 @@ export type ShieldInput =
   | { readonly action: "include"; readonly id: string }
   /** `canonfig local changes`: edits this machine keeps on top of published items. They outlive a disabled Shield. */
   | { readonly action: "changes" }
-  | { readonly action: "decide-change"; readonly decision: LocalChangeAction; readonly item: string }
+  | { readonly action: "decide-change"; readonly decision: LocalChangeAction; readonly item: string; readonly digest?: string | undefined }
   | { readonly action: "add-plugin"; readonly directory: string; readonly harness: typeof NATIVE_PLUGIN_HARNESSES[number]; readonly entry?: string | undefined };
 
 /** Read-only status works before setup and does not mistake policy selection for active enforcement. */
@@ -93,9 +93,10 @@ export const runShield = Effect.fn("Shield.command")(function*(statePath: string
   const target: AuthoringTarget = { folder, statePath, scope: status.scope };
   const local: AuthoringTarget = { ...target, scope: "local" };
   if (input.action === "changes") return { changes: yield* Effect.tryPromise({
-    try: () => listLocalChanges(folder), catch: (error) => error instanceof CanonicalFolderError ? error : new CanonicalFolderError({ path: folder, message: String(error) }),
+    // Only the browser sends the digest back with a decision.
+    try: async () => (await listLocalChanges(folder)).map(({ digest: _, ...change }) => change), catch: (error) => error instanceof CanonicalFolderError ? error : new CanonicalFolderError({ path: folder, message: String(error) }),
   }) };
-  if (input.action === "decide-change") return yield* decideLocalChange(local, input.decision, input.item);
+  if (input.action === "decide-change") return yield* decideLocalChange(local, input.decision, input.item, input.digest);
   const machine = yield* MachineState;
   const repository = yield* StateRepository;
   const context = yield* rootContext((name) => process.env[name]);

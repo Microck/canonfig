@@ -500,6 +500,34 @@ describe("production follower orchestration", () => {
       expect(read(claudeSkill)).toBe(next);
     });
 
+    it("leaves an edit in an excluded harness where it is", async () => {
+      const { follower, converge, claudeSkill, sharedSkill, claude, codex, stored } = await start("excluded");
+      write(join(follower.folder, "local", "local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { harnesses: ["claude-code"] } }));
+      const mine = skill("Read the diff twice.", ...lines.slice(1));
+      write(claudeSkill, mine);
+      write(claude, `${read(claude)}\nOnly for Claude.\n`);
+      await converge();
+      expect(read(claudeSkill)).toBe(mine);
+      expect(read(sharedSkill)).toBe(skill(...lines));
+      expect(read(codex)).not.toContain("Only for Claude.");
+      expect(existsSync(stored)).toBe(false);
+    });
+
+    it("refuses a decision made on an older version", async () => {
+      const { follower, converge, claudeSkill } = await start("stale");
+      const target = { folder: follower.folder, statePath: follower.state, scope: "local" as const };
+      const drop = (digest: string) => Effect.runPromise(decideLocalChange(target, "drop", "skills/review", digest).pipe(Effect.provide(follower.application)));
+      write(claudeSkill, skill("Read the diff twice.", ...lines.slice(1)));
+      await converge();
+      const [seen] = await listLocalChanges(follower.folder);
+      write(claudeSkill, skill("Read the diff three times.", ...lines.slice(1)));
+      await converge();
+      await expect(drop(seen!.digest)).rejects.toThrow("changed since you opened it");
+      const [current] = await listLocalChanges(follower.folder);
+      await drop(current!.digest);
+      expect(await listLocalChanges(follower.folder)).toEqual([]);
+    });
+
     it("keeps an edited skill that the Source stopped publishing", async () => {
       const { source, converge, decide, claudeSkill, sharedSkill } = await start("removed");
       const mine = skill("Read the diff twice.", ...lines.slice(1));

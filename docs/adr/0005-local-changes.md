@@ -32,7 +32,7 @@ An edit to instructions is moved back to the text it came from. Text added after
 
 Edits to several harness copies are merged. Copies whose edits touch the same lines are a conflict between two local versions, so they stay Follower Drift for a person to settle.
 
-The capture is part of the reviewed plan. Its digest covers the captured bytes, and the change is stored before any projected file is written. The planner then treats exactly those bytes as known. A file edited again in between is Follower Drift for that run.
+The capture is part of the reviewed plan. Its digest covers the captured bytes, and the change is stored before any projected file is written. The planner then treats exactly those bytes as known. If a file no longer holds them, the run stops before it stores anything, and the next one starts from the new text. Edits in a harness this machine excludes, or that is not installed, are left alone.
 
 `canonfig local changes keep <item>` settles a conflict by making the current published version the base.
 

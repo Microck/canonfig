@@ -38,6 +38,10 @@ export const GuiLocalChange = Schema.Struct({
   conflicts: Schema.Array(Schema.String),
   /** Published lines this machine leaves out (`-`) and lines it has instead (`+`). */
   difference: Schema.String,
+  /** False once the Source has removed the item. */
+  published: Schema.Boolean,
+  /** Sent back with a decision, which is refused if either version changed since this listing. */
+  digest: Schema.String,
 });
 export type GuiLocalChange = typeof GuiLocalChange.Type;
 
@@ -63,6 +67,7 @@ export const GuiShieldRequest = Schema.Union([
     action: Schema.Literal("decide-change"),
     decision: Schema.Literals(["drop", "keep", "detach"]),
     item: Schema.String.check(Schema.isPattern(/^(?:instructions|skills\/[A-Za-z0-9][A-Za-z0-9_-]*)$/u)),
+    digest: Schema.String,
   }),
 ]);
 export type GuiShieldRequest = typeof GuiShieldRequest.Type;

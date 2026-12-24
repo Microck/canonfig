@@ -9,9 +9,9 @@ const NOTE = "Hooks apply after sync and client reload. Hard protection applies 
 
 /** Only a Follower keeps changes to what a Source publishes. */
 const CHANGES: ReadonlyArray<GuiLocalChange> = [
-  { item: "skills/code-review", state: "conflict", conflicts: ["SKILL.md"],
+  { item: "skills/code-review", state: "conflict", conflicts: ["SKILL.md"], published: true, digest: "1",
     difference: "SKILL.md\n-Read the whole diff before you comment.\n+Read the diff and the files around it before you comment." },
-  { item: "instructions", state: "merged", conflicts: [], difference: "AGENTS.md\n-Ask before a release.\n+Ask before a release, except on this machine." },
+  { item: "instructions", state: "merged", conflicts: [], published: true, digest: "2", difference: "AGENTS.md\n-Ask before a release.\n+Ask before a release, except on this machine." },
 ];
 
 /** Times count back from when the demo opened, so the entries always read as today, yesterday and this week. */
@@ -69,13 +69,16 @@ function apply(shield: GuiShield, request: GuiShieldRequest): GuiShield {
 }
 
 /** The demo provider is keyed by role (simulated-app.tsx), so each role starts from its own seed. */
-export function useSimulatedShield(role: "source" | "follower", folder: string, setWatch?: (enabled: boolean) => Promise<boolean>): ShieldSlice {
+export function useSimulatedShield(role: "source" | "follower", folder: string, addLocalSkill: (name: string, body: string) => void, setWatch?: (enabled: boolean) => Promise<boolean>): ShieldSlice {
   const [shield, setShield] = useState(() => seed(role, folder));
   return {
     data: { ...shield, plugins: shield.plugins.filter(({ id }) => !shield.status.excludedPlugins.includes(id)) }, state: READY, action: READY,
     run: async (request) => {
       if (role === "follower" && (request.action === "enable" || request.action === "disable")) {
         await setWatch?.(request.action === "enable");
+      }
+      if (request.action === "decide-change" && request.decision === "detach") {
+        addLocalSkill(request.item.slice("skills/".length), "Read the diff and the files around it before you comment.");
       }
       setShield((current) => apply(current, request));
       return true;

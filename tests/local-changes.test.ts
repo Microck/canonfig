@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { instructionEdit } from "../src/projection/local-change-capture.ts";
-import { type ItemFiles, mergeChange, mergeText } from "../src/projection/local-changes.ts";
+import { ContentDigest, ResourceId } from "../src/domain/brand.ts";
+import type { AppliedResourceRecord } from "../src/domain/synchronization.ts";
+import { acknowledgeStored, instructionEdit } from "../src/projection/local-change-capture.ts";
+import { describeDifference, type ItemFiles, mergeChange, mergeText } from "../src/projection/local-changes.ts";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 const text = (content: Uint8Array | undefined) => content === undefined ? undefined : new TextDecoder().decode(content);
@@ -26,6 +28,14 @@ describe("merging a local change with the published version", () => {
       const merged = mergeChange({ base: from, edited }, files({ "SKILL.md": base, [theirs]: "theirs" }), loads);
       expect(merged).toMatchObject({ state: "conflict", files: edited });
     }
+  });
+
+  it("merges a file with more lines than a call takes arguments", () => {
+    const long = `start\n${"x\n".repeat(250_000)}end\n`;
+    const merged = text(mergeText(bytes(long), bytes(long.replace("start", "mine")), bytes(long.replace("end", "theirs"))));
+    expect(merged === long.replace("start", "mine").replace("end", "theirs")).toBe(true);
+    const added = files({ "big.txt": long });
+    expect(describeDifference(new Map(), added).length).toBeGreaterThan(long.length);
   });
 
   it("refuses the same line changed twice, and accepts the same change made twice", () => {
@@ -101,5 +111,40 @@ describe("moving an edit of rendered instructions back to the text it came from"
   it("does not touch this machine's text when the starting point is unknown", () => {
     expect(edit("Mine.", "Older.", false)).toBeUndefined();
     expect(edit("Be brief.", "Be very brief.", false)).toMatchObject({ published: "\n# Rules\n\nBe very brief.\n\n" });
+  });
+});
+
+describe("writing over an edit that was stored", () => {
+  const digest = (character: string) => ContentDigest.make(character.repeat(64));
+  const id = ResourceId.make("harness:claude-code:instructions");
+  const record: AppliedResourceRecord = {
+    resource: id, revision: "r1", digest: digest("a"), appliedAt: "2026-11-03T00:00:00Z", target: "/home/x/.claude/CLAUDE.md",
+    kind: "file", policy: "replace-if-unmodified", ownership: "WholeFile", executable: false, mode: 0o600,
+  };
+  const skills = ResourceId.make("harness:claude-code:skills");
+  const entry = (character: string, executable = false) =>
+    ({ path: "review/SKILL.md", digest: digest(character), executable, mode: executable ? 0o700 : 0o600, objectKind: "regular" as const });
+  const directory: AppliedResourceRecord = {
+    resource: skills, revision: "r1", digest: digest("d"), appliedAt: "2026-11-03T00:00:00Z", target: "/home/x/.claude/skills",
+    kind: "directory", policy: "replace-if-unmodified", ownership: "DirectoryEntries", mode: 0o700, ownedFiles: [entry("a")],
+  };
+  // The edit read was "b"; Canonfig last wrote "a".
+  const stored = new Map([
+    [id, { kind: "file" as const, digest: digest("b"), executable: false }],
+    [skills, { kind: "skills" as const, skills: new Map([["review", new Map([["SKILL.md", { digest: digest("b"), executable: false }]])]]) }],
+  ]);
+  const file = (character: string, executable = false) => acknowledgeStored(record, {
+    state: "present", digest: digest(character), executable, mode: 0o600, objectKind: "regular", textComposition: { kind: "unmanaged" },
+  }, stored);
+  const tree = (...entries: ReadonlyArray<ReturnType<typeof entry>>) =>
+    acknowledgeStored(directory, { state: "directory", objectKind: "directory", mode: 0o700, files: entries }, stored);
+
+  it("knows exactly the bytes that were read", () => {
+    expect(file("b")).toMatchObject({ digest: digest("b") });
+    expect(tree(entry("b"))).toMatchObject({ ownedFiles: [entry("b")] });
+  });
+
+  it("stops when the file changed since, even back to what Canonfig last wrote", () => {
+    for (const result of [file("a"), file("c"), file("b", true), tree(entry("a")), tree(entry("b", true)), tree()]) expect(result).toBeUndefined();
   });
 });
