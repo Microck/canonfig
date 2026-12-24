@@ -19,7 +19,7 @@ import {
   cleanupAbandonedStagingEntries,
   defaultSynchronizationExecutionLimits,
 } from "../synchronization/executor.ts";
-import { withRunLock } from "../synchronization/run-lock.ts";
+import { withRunLock, type RunLockWait } from "../synchronization/run-lock.ts";
 import { synchronizationReviewDigest } from "../synchronization/planner.ts";
 import { SynchronizationPlanChangedError } from "../synchronization/synchronization.errors.ts";
 import { runSynchronization } from "../synchronization/synchronization.ts";
@@ -71,6 +71,8 @@ export interface LocalSyncOptions {
   /** With `--plan`: write private adoption reviews for append-local first adoptions. */
   readonly reviewLocal?: boolean | undefined;
   readonly expectedPlanDigest?: string | undefined;
+  /** With `--apply`: wait for another process's run to finish. */
+  readonly wait?: RunLockWait | undefined;
   /** Environment variables harness roots are resolved from. */
   readonly environment: (name: string) => string | undefined;
 }
@@ -529,7 +531,7 @@ export const applyLocalProjection = Effect.fn("LocalProjection.synchronize")(fun
 
 export const synchronizeLocal = (statePath: string, mode: "plan" | "apply", options: LocalSyncOptions) => {
   const projection = applyLocalProjection(statePath, mode, options);
-  return mode === "plan" ? projection : withRunLock(statePath, "sync --apply", projection);
+  return mode === "plan" ? projection : withRunLock(statePath, "sync --apply", projection, options.wait);
 };
 
 /**

@@ -38,6 +38,8 @@ export interface SynchronizeInput {
   readonly reviewLocal?: boolean | undefined;
   /** GUI Apply must match the plan the person reviewed. CLI apply plans immediately. */
   readonly expectedPlanDigest?: string | undefined;
+  /** With `--apply`: wait for another process's run instead of failing. The watcher and the GUI retry in their own way. */
+  readonly waitForLock?: boolean | undefined;
 }
 
 export interface WatchInput {

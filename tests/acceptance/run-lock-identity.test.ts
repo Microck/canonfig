@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -74,6 +75,32 @@ it.skipIf(process.platform === "win32")("rejects symlinks and non-regular files 
     expect(directoryFailure).toBeInstanceOf(MachineFilesystemError);
     expect(directoryFailure.message).toContain("not a regular file");
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("waits for another process to release the lock, and still fails when the wait runs out", async () => {
+  const root = await mkdtemp(join(tmpdir(), "canonfig-run-lock-wait-"));
+  const statePath = join(root, "state.sqlite");
+  const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  try {
+    const held = JSON.stringify({ pid: other.pid, operation: "sync --apply", since: new Date().toISOString(), token: "other" });
+    await writeFile(runLockPath(statePath), held);
+    const waits: Array<number | undefined> = [];
+    const wait = { milliseconds: 30_000, onWait: (error: { readonly pid?: number | undefined }) => waits.push(error.pid) };
+    const expired = await Effect.runPromise(Effect.flip(withRunLock(statePath, "sync", Effect.succeed("ran"), { milliseconds: 100 })));
+    expect(expired).toMatchObject({ _tag: "RunLockHeldError", pid: other.pid });
+    const waiting = Effect.runPromise(withRunLock(statePath, "sync", Effect.succeed("ran"), wait));
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(await readFile(runLockPath(statePath), "utf8")).toBe(held);
+    await rm(runLockPath(statePath));
+    expect(await waiting).toBe("ran");
+    expect(waits).toEqual([other.pid]);
+    // A run that already holds the lock would otherwise wait for itself.
+    const nested = withRunLock(statePath, "outer", Effect.flip(withRunLock(statePath, "inner", Effect.succeed("ran"), wait)));
+    expect(await Effect.runPromise(nested)).toMatchObject({ _tag: "RunLockHeldError", pid: process.pid });
+  } finally {
+    other.kill();
     await rm(root, { recursive: true, force: true });
   }
 });

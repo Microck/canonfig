@@ -1018,9 +1018,29 @@ export const validateResourcePathConflicts = (
     left.fragment !== undefined && right.fragment !== undefined && left.filePath === right.filePath
       ? left.fragment === right.fragment
       : pathsOverlap(left.filePath, right.filePath);
+  // Paths overlap only when they are equal or one is an ancestor of the other, so each claim looks up its own path and
+  // its ancestors. Comparing every pair took about half of a plan's CPU time on a folder with thousands of files.
+  const byPath = new Map<string, Array<number>>();
+  claims.forEach(({ filePath }, index) => {
+    const same = byPath.get(filePath);
+    if (same === undefined) byPath.set(filePath, [index]);
+    else same.push(index);
+  });
+  const candidates: Array<Array<number>> = claims.map(() => []);
+  claims.forEach(({ filePath }, index) => {
+    for (let end = filePath.length; end > 0; end = filePath.lastIndexOf("/", end - 1)) {
+      for (const match of byPath.get(filePath.slice(0, end)) ?? []) {
+        // Equal paths find each other from both sides, so keep that pair once.
+        if (match !== index && (end < filePath.length || match > index)) {
+          candidates[Math.min(index, match)]!.push(Math.max(index, match));
+        }
+      }
+    }
+  });
   for (let index = 0; index < claims.length; index += 1) {
     const claim = claims[index]!;
-    for (let otherIndex = index + 1; otherIndex < claims.length; otherIndex += 1) {
+    // The order of the reported errors follows the order of the claims.
+    for (const otherIndex of candidates[index]!.sort((left, right) => left - right)) {
       const other = claims[otherIndex]!;
       if (
         claim.namespace !== other.namespace

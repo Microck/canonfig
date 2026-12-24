@@ -68,7 +68,7 @@ import {
   FollowerConfigurationFields,
   type FollowerSynchronizationConfiguration,
 } from "../synchronization/follower-sync-config.ts";
-import { runLockHolder, withRunLock } from "../synchronization/run-lock.ts";
+import { runLockHolder, syncLockWaitMilliseconds, withRunLock } from "../synchronization/run-lock.ts";
 import { followerConvergence } from "../synchronization/run-status.ts";
 import { runCancellablePromise } from "./cancellable-promise.ts";
 import {
@@ -96,6 +96,13 @@ import { readFollowerFleet } from "./follower-fleet-update.ts";
 import { currentScheduleFires, describeUnattendedRuns } from "./readiness.ts";
 import { loadSourceSigner, publishFolder } from "./source-commands.ts";
 import { readWatchPass, recordWatchPass, watchFolder, watchService } from "./watch.ts";
+
+/** Explain the pause to a person at a terminal. Services and scripts read only the result. */
+const reportLockWait = (held: { readonly operation?: string | undefined; readonly pid?: number | undefined }): void => {
+  if (process.stderr.isTTY) {
+    process.stderr.write(`Waiting for another Canonfig process to finish '${held.operation ?? "a run"}'${held.pid === undefined ? "" : ` (PID ${held.pid})`}. Press Ctrl+C to stop waiting.\n`);
+  }
+};
 
 /**
  * Agent policy belongs to an enrolled Follower Machine: only follower runs
@@ -775,6 +782,7 @@ export const makeFollowerCommands = (
           noBackup: input.noBackup === true,
           reviewLocal: input.reviewLocal === true,
           expectedPlanDigest: input.expectedPlanDigest,
+          wait: input.waitForLock === true ? { milliseconds: syncLockWaitMilliseconds, onWait: reportLockWait } : undefined,
           environment: (name: string) => process.env[name],
         };
         const followerWithEndpoint = (endpointOverride?: string): Effect.Effect<CliPayload, CliCommandFailure> =>

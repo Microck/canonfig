@@ -17,6 +17,11 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - A Codex or Claude Code marketplace plugin that differs from its copy in the Canonical Folder no longer stops `canonfig sync`; Canonfig leaves both copies as they are, warns you with the two ways to settle it, and syncs everything else.
 - `canonfig sync --plan` and the browser now show Shield's warnings on a Source or standalone machine, which only the output of `--apply` showed before.
 
+### Sync while the watcher runs
+
+- `canonfig sync --apply` now waits up to 15 minutes for another Canonfig sync, such as one `canonfig watch` started, instead of failing with exit 4 right away; in a terminal it says which process it is waiting for.
+- Planning a sync needs less CPU time in folders with thousands of files, because the check for overlapping paths no longer compares every file with every other.
+
 ### Version history
 
 - `canonfig history enable` keeps a local Git commit of the Canonical Folder for each revision a Source publishes and each converged `sync --apply` that changed the folder on an unenrolled machine; it is off until you turn it on.

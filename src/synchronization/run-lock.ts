@@ -220,18 +220,44 @@ export const acquireRunLockScoped = (
     (record) => Effect.promise(() => release(path, record.token))).pipe(Effect.asVoid);
 };
 
+/** Wait for another process to release the lock instead of failing at once. */
+export interface RunLockWait {
+  readonly milliseconds: number;
+  /** Called once, when the wait starts. */
+  readonly onWait?: ((held: RunLockHeldError) => void) | undefined;
+}
+
+/** The slowest syncs seen on real machines took about nine minutes. */
+export const syncLockWaitMilliseconds = 15 * 60 * 1_000;
+const lockPollMilliseconds = 500;
+
+const acquireWaiting = Effect.fn("RunLock.wait")(function*(path: string, operation: string, wait: RunLockWait) {
+  const deadline = Date.now() + wait.milliseconds;
+  for (let told = false;; told = true) {
+    const attempt = yield* Effect.result(acquireEffect(path, operation));
+    if (attempt._tag === "Success") return attempt.success;
+    const error = attempt.failure;
+    // This process may hold the lock further up the call, and would then wait for itself.
+    if (!(error instanceof RunLockHeldError) || error.pid === process.pid || Date.now() >= deadline) return yield* Effect.fail(error);
+    if (!told) wait.onWait?.(error);
+    yield* Effect.sleep(lockPollMilliseconds);
+  }
+});
+
 /**
  * Run `effect` while holding the follower's run lock. Fails with
- * `RunLockHeldError`, before `effect` starts, when a live process holds it.
+ * `RunLockHeldError`, before `effect` starts, when a live process holds it,
+ * at once or after `wait`.
  */
 export const withRunLock = <A, E, R>(
   stateLocation: string,
   operation: string,
   effect: Effect.Effect<A, E, R>,
+  wait?: RunLockWait,
 ): Effect.Effect<A, E | RunLockHeldError | MachineFilesystemError, R> => {
   const path = runLockPath(stateLocation);
   return Effect.acquireUseRelease(
-    acquireEffect(path, operation),
+    wait === undefined ? acquireEffect(path, operation) : acquireWaiting(path, operation, wait),
     () => effect,
     (record) => Effect.promise(() => release(path, record.token)),
   );
