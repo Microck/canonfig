@@ -91,11 +91,13 @@ settings under the harness’s control. Other items can still sync. The
 Canonfig for review, use `canonfig shield add-plugin <directory> --harness <id>`
 and remove the extra copies through the harness.
 
-If a harness updates a plugin that is already in the Canonical Folder, Shield
+If Codex or Claude Code updates a marketplace plugin that is already in the
+Canonical Folder, Shield
 leaves both copies alone, warns about the difference and syncs everything else.
 To keep the harness's copy on this machine, run `canonfig shield exclude <id>`.
 To move to the new version, update the plugin in the Canonical Folder and review
-it. Sync still stops if it would delete the changed plugin.
+it. Sync still stops for a changed plugin outside a marketplace cache, such as a
+Qwen extension, because projecting the reviewed copy could replace it.
 
 A module that imports sibling files needs its complete package directory.
 Use `canonfig shield add-plugin` with that directory to keep the files together.

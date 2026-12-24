@@ -110,8 +110,6 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   }> = [];
   const packageSkills = new Set<string>();
   const excludedInstalls: string[] = [];
-  // Installs that differ from their canonical copy. Canonfig changes neither, so one stale plugin can't stop a sync.
-  const changedInstalls: Array<{ readonly path: string; readonly target: string }> = [];
   for (const install of native.installs) {
     if (!input.installer && loaded.model.surfaces[install.harness]?.includes("plugins") === false) continue;
     // An excluded plugin is the machine's own, like an excluded skill: leave the native install in place rather than
@@ -146,9 +144,10 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
         }, catch: (error) => failure(install.path, String(error)),
       });
       if (priorDigest !== admission.digest) {
-        // Someone ran this installer to get its result, so a plugin it can't admit is an error.
-        if (input.installer) return yield* failure(install.path, `${admission.change.path} has different canonical code; review a deliberate update, nothing was replaced`);
-        changedInstalls.push({ path: install.path, target: admission.change.path });
+        // Projection never replaces a marketplace cache, so one stale plugin there can't stop a sync. Any other install
+        // may sit where its reviewed copy projects to, and an installer was run to get this result: both still refuse.
+        if (input.installer || install.disable === undefined) return yield* failure(install.path, `${admission.change.path} has different canonical code; review a deliberate update, nothing was replaced`);
+        warnings.push(`${admission.change.path} has different canonical code; both copies stay as they are. Exclude ${basename(admission.change.path)} in Shield to keep the installed one, or update ${admission.change.path} and review it. Installed copy: ${install.path}`);
         continue;
       }
     } else changes.set(admission.change.path, admission.change);
@@ -183,14 +182,9 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   // An excluded package is never copied into the folder, so a projection that replaces its parent directory, such
   // as Claude's skills folder at takeover, would delete the only copy. Refuse only when this run projects: a plain
   // `shield ingest` replaces nothing.
-  const wouldBeReplaced = (path: string) => input.projection !== undefined
-    && [...replacedDirectories].some((root) => path.startsWith(root + sep));
-  const doomed = excludedInstalls.find(wouldBeReplaced);
+  const doomed = input.projection === undefined ? undefined
+    : excludedInstalls.find((path) => [...replacedDirectories].some((root) => path.startsWith(root + sep)));
   if (doomed !== undefined) return yield* failure(doomed, "Move this excluded plugin outside the managed directory before syncing. Canonfig does not keep a copy, so the projection would remove it.");
-  for (const { path, target: canonical } of changedInstalls) {
-    if (wouldBeReplaced(path)) return yield* failure(path, `${canonical} has different canonical code; review a deliberate update, nothing was replaced`);
-    warnings.push(`${canonical} has different canonical code; both copies stay as they are. Run canonfig shield exclude ${basename(canonical)} to keep the installed one, or update ${canonical} and review it. Installed copy: ${path}`);
-  }
   // A skill linked into a package must stay behind the package's review gate.
   if (native.roots.length) {
     const admitted = new Set(candidates.map(candidate => candidate.path));

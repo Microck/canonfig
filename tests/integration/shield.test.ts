@@ -594,7 +594,7 @@ describe("Shield admission and projection", () => {
     write(join(f.folder, "local", "skills", "sample", "SKILL.md"), skill);
 
     const plan = await f.sync("plan");
-    expect(plan.diagnostics).toContainEqual(expect.objectContaining({ message: expect.stringContaining("canonfig shield exclude codex-browser") }));
+    expect(plan.diagnostics).toContainEqual(expect.objectContaining({ message: expect.stringContaining("Exclude codex-browser in Shield") }));
     const applied = await f.sync();
     expect(applied.planDigest).toBe(plan.planDigest);
     expect(applied.outcome).toMatchObject({ outcome: "Converged" });
@@ -610,6 +610,23 @@ describe("Shield admission and projection", () => {
     const manifest = join(f.home, ".claude", "skills", "example", ".claude-plugin", "plugin.json");
     write(manifest, JSON.stringify({ name: "example", version: "1.0.0" }));
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    write(manifest, JSON.stringify({ name: "example", version: "2.0.0" }));
+    await expect(f.sync()).rejects.toThrow("has different canonical code");
+    expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBe("2.0.0");
+  });
+
+  it("refuses a changed Qwen extension at the path its reviewed copy projects to", async () => {
+    const f = fixture();
+    write(join(f.home, "bin", "qwen"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(f.home, "bin", "qwen"), 0o755);
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["qwen"] }));
+    const manifest = join(f.home, ".qwen", "extensions", "example", "qwen-extension.json");
+    write(manifest, JSON.stringify({ name: "example", version: "1.0.0" }));
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    const [plugin] = (await loadCanonicalFolder(f.folder)).model.plugins;
+    const declaration = join(f.folder, "plugins", "qwen-example", "plugin.jsonc");
+    write(declaration, JSON.stringify({ ...JSON.parse(readFileSync(declaration, "utf8")), review: { digest: plugin!.digest, reviewer: "Test" } }));
+    // Qwen reinstalls the extension before the reviewed copy is first projected.
     write(manifest, JSON.stringify({ name: "example", version: "2.0.0" }));
     await expect(f.sync()).rejects.toThrow("has different canonical code");
     expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBe("2.0.0");
