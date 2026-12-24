@@ -57,6 +57,7 @@ function logRows(shield: GuiShield): Row[] {
   return shield.log.flatMap((entry, index): Row[] => {
     const at = new Date(entry.at);
     if (entry.kind === "blocked") return [{ key: `${index}`, at, what: entry.path !== undefined ? blockedLabel(entry.path) : entry.installer ?? "install", who: harnessName(entry.harness), where: entry.path }];
+    if (entry.kind === "failed") return [{ key: `${index}`, at, what: "Check failed", who: `${harnessName(entry.harness)}, command not stopped`, where: entry.reason }];
     if (entry.kind === "installed") return entry.items.map((item) => ({ key: `${index}-${item}`, at, what: itemLabel(item), who: INSTALLER_LABEL[entry.installer], pluginId: pluginIdOf(item) }));
     return [{ key: `${index}`, at, what: itemLabel(entry.item), who: "found at sync", where: entry.path, pluginId: pluginIdOf(entry.item) }];
   });

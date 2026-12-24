@@ -325,7 +325,7 @@ const executeCommand = <Requirements = never>(
     FollowerUnenroll: () => follower.unenroll(),
     Synchronize: ({ mode, expectedPlanDigest, noInput, scheduled, noBackup, reviewLocal }) =>
       follower.synchronize(
-        { mode, expectedPlanDigest, noInput, scheduled, noBackup, reviewLocal },
+        { mode, expectedPlanDigest, noInput, scheduled, noBackup, reviewLocal, waitForLock: mode === "apply" },
         executeSynchronization,
       ),
     Watch: () => follower.watch({ report: () => undefined }),
