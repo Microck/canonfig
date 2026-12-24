@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { connect as tlsConnect } from "node:tls";
 
 import { Effect, Option, Redacted, Schema } from "effect";
-import { resolveSourceEndpoint } from "./tailnet.ts";
+import { limitSourceSocket, resolveSourceEndpoint, sourceTimeoutMessage } from "./tailnet.ts";
 
 import {
   BlobId,
@@ -134,9 +134,13 @@ const checkedEndpoint = (
     }),
   });
 
+const sourceTimedOut = (operation: string, answerMilliseconds: number) =>
+  new EnrollmentTransportError({ operation, message: sourceTimeoutMessage(answerMilliseconds) });
+
 const inspectCertificate = (
   endpoint: URL,
   timeoutMilliseconds = defaultTimeoutMilliseconds,
+  answerTimeoutMilliseconds = timeoutMilliseconds,
 ): Effect.Effect<PinnedCertificate, EnrollmentTransportError> =>
   Effect.tryPromise({
     try: () =>
@@ -147,7 +151,7 @@ const inspectCertificate = (
           rejectUnauthorized: false,
           minVersion: "TLSv1.2",
         });
-        socket.setTimeout(timeoutMilliseconds);
+        limitSourceSocket(socket, timeoutMilliseconds, answerTimeoutMilliseconds);
         socket.once("secureConnect", () => {
           const peer = socket.getPeerCertificate();
           if (peer.raw === undefined) {
@@ -164,11 +168,14 @@ const inspectCertificate = (
           resolveCertificate({ pem, fingerprint });
         });
         socket.once("timeout", () => {
-          socket.destroy(new Error("TLS connection timed out"));
+          socket.destroy(socket.connecting
+            ? new Error("TLS connection timed out")
+            : sourceTimedOut("inspect source certificate", answerTimeoutMilliseconds));
         });
         socket.once("error", rejectCertificate);
       }),
     catch: (cause) => {
+      if (cause instanceof EnrollmentTransportError) return cause;
       // A refused or reset connection means nothing answered at the endpoint
       // (a stopped Source, or a tunnel that is down), not a certificate
       // problem; say which so the operator looks at the right component.
@@ -257,13 +264,13 @@ const requestJson = (
           });
         });
         request.setTimeout(timeoutMilliseconds, () => {
-          request.destroy(new Error("source request timed out"));
+          request.destroy(sourceTimedOut("request source enrollment endpoint", timeoutMilliseconds));
         });
         request.once("error", rejectResponse);
         request.end(encoded);
       }),
     catch: (cause) =>
-      cause instanceof SourceVersionMismatchError
+      cause instanceof SourceVersionMismatchError || cause instanceof EnrollmentTransportError
         ? cause
         : new EnrollmentTransportError({
           operation: "request source enrollment endpoint",
@@ -1007,9 +1014,7 @@ const transportRequest = (
         };
         signal?.addEventListener("abort", abort, { once: true });
         request.setTimeout(timeoutMilliseconds, () => {
-          request.destroy(new TransportInterruptedError({
-            operation: "request source transport endpoint",
-          }));
+          request.destroy(sourceTimedOut("request source transport endpoint", timeoutMilliseconds));
         });
         request.once("error", rejectOnce);
         request.once("close", () => signal?.removeEventListener("abort", abort));
@@ -1018,6 +1023,7 @@ const transportRequest = (
     catch: (cause) => {
       if (
         cause instanceof TransportInterruptedError
+        || cause instanceof EnrollmentTransportError
         || cause instanceof TransportMalformedResponseError
         || cause instanceof TransportSizeLimitError
         || cause instanceof SourceVersionMismatchError
@@ -1039,7 +1045,7 @@ const transportContext = (
   Effect.gen(function*() {
     const machine = yield* MachineState;
     const endpoint = yield* checkedEndpoint(input.endpoint, input.timeoutMilliseconds);
-    const certificate = yield* inspectCertificate(endpoint, input.timeoutMilliseconds);
+    const certificate = yield* inspectCertificate(endpoint, input.timeoutMilliseconds, input.answerTimeoutMilliseconds);
     if (certificate.fingerprint !== input.tlsFingerprint) {
       return yield* new EnrollmentFingerprintMismatchError({
         message: "the source TLS fingerprint does not match the pinned fingerprint",
@@ -1058,7 +1064,7 @@ export const requestFleetUpdate = (input: FollowerTransportInput, report?: Fleet
   const context = yield* transportContext(input);
   const response = yield* requestJson(report === undefined ? "GET" : "POST", context.endpoint,
     report === undefined ? "/v1/fleet-update" : "/v1/fleet-update/report", context.certificate,
-    report, context.credential, input.timeoutMilliseconds, "fleet");
+    report, context.credential, input.answerTimeoutMilliseconds ?? input.timeoutMilliseconds, "fleet");
   if (response.status !== 200) return yield* wireError(response);
   if (report !== undefined) return { directive: null };
   return yield* Schema.decodeUnknownEffect(FleetPoll, { onExcessProperty: "error" })(response.body).pipe(
@@ -1069,7 +1075,7 @@ export const requestFleetUpdate = (input: FollowerTransportInput, report?: Fleet
 export const reportMachineHealth = (input: FollowerTransportInput, report: MachineHealthReport) => Effect.gen(function*() {
   const context = yield* transportContext(input);
   const response = yield* requestJson("POST", context.endpoint, "/v1/machine-health/report", context.certificate,
-    report, context.credential, input.timeoutMilliseconds, "fleet");
+    report, context.credential, input.answerTimeoutMilliseconds ?? input.timeoutMilliseconds, "fleet");
   if (response.status !== 200) return yield* wireError(response);
 });
 
@@ -1163,7 +1169,7 @@ export const listRevisions = (
       context.certificate,
       context.credential,
       defaultMaximumMetadataBytes,
-      input.timeoutMilliseconds ?? defaultTimeoutMilliseconds,
+      input.answerTimeoutMilliseconds ?? input.timeoutMilliseconds ?? defaultTimeoutMilliseconds,
       input.signal,
     );
     if (response.status !== 200) return yield* transportFailure(response);
@@ -1199,7 +1205,7 @@ export const getRevisionBundle = (
       context.certificate,
       context.credential,
       maximumBundleBytes,
-      input.timeoutMilliseconds ?? defaultTimeoutMilliseconds,
+      input.answerTimeoutMilliseconds ?? input.timeoutMilliseconds ?? defaultTimeoutMilliseconds,
       input.signal,
     );
     if (response.status !== 200) return yield* transportFailure(response);

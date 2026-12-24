@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { lookup } from "node:dns/promises";
 import { access } from "node:fs/promises";
-import { BlockList, isIP } from "node:net";
+import { BlockList, isIP, type Socket } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { Config, Effect, Schema } from "effect";
@@ -170,3 +170,13 @@ export const resolveSourceEndpoint = async (
   url.hostname = selected.family === 6 ? `[${selected.address}]` : selected.address;
   return url;
 };
+
+/** Bound connecting by one limit and everything after it, starting with the TLS handshake a busy Source delays, by another. */
+export const limitSourceSocket = (socket: Socket, connectMilliseconds: number, answerMilliseconds: number): void => {
+  socket.setTimeout(connectMilliseconds);
+  socket.once("connect", () => socket.setTimeout(answerMilliseconds));
+};
+
+/** Say that the Source is slow, not gone, and how long this machine waited. */
+export const sourceTimeoutMessage = (answerMilliseconds: number): string =>
+  `The Source accepted the connection but did not answer within ${answerMilliseconds / 1_000} s. It may be busy; try again in a few minutes.`;

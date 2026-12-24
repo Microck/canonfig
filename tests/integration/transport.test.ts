@@ -1,3 +1,5 @@
+import { connect, createServer } from "node:net";
+import { defaultScheduledInvocation, sourceAnswerTimeout } from "../../src/synchronization/follower-sync-config.ts";
 import {
   createPrivateKey,
   createPublicKey,
@@ -729,6 +731,40 @@ describe("authenticated content-addressed transport", () => {
       listRevisions(input).pipe(Effect.provide(setup.followerMachine)),
     ));
     expect(revoked).toBeInstanceOf(RevokedFollowerCredentialError);
+  });
+
+  it("waits for a Source that answers slowly, and says so when it never does", async () => {
+    const setup = fixture();
+    await publishFixtureRevision(setup);
+    const server = await start(setup);
+    const enrolled = await enroll(setup, server);
+    // Accepts at once, as a busy Source's kernel does, and holds back every reply.
+    let delay = 300;
+    const slow = createServer((client) => {
+      const upstream = connect(Number(new URL(server.endpoint).port), "127.0.0.1");
+      client.pipe(upstream);
+      upstream.on("data", (chunk) => setTimeout(() => client.destroyed || client.write(chunk), delay));
+      for (const socket of [client, upstream]) socket.on("error", () => undefined).on("close", () => { client.destroy(); upstream.destroy(); });
+    });
+    await new Promise<void>((resolve) => slow.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = decode(Schema.Struct({ port: Schema.Number }))(slow.address());
+      const input = { ...transportInput(server, enrolled), endpoint: `https://127.0.0.1:${port}`, timeoutMilliseconds: 100 };
+      const answered = await runFollower(setup, listRevisions({ ...input, answerTimeoutMilliseconds: 10_000 }));
+      expect(answered.revisions).toHaveLength(1);
+      delay = 60_000;
+      await expect(runFollower(setup, listRevisions({ ...input, answerTimeoutMilliseconds: 500 })))
+        .rejects.toThrow("did not answer within 0.5 s");
+    } finally {
+      slow.close();
+    }
+  });
+
+  it("gives a Source at least a minute to answer, whatever limit enrollment saved", () => {
+    const answer = (timeoutMilliseconds: number) =>
+      sourceAnswerTimeout({ scheduledInvocation: { ...defaultScheduledInvocation, timeoutMilliseconds } });
+    expect(answer(defaultScheduledInvocation.timeoutMilliseconds)).toBe(60_000);
+    expect(answer(120_000)).toBe(120_000);
   });
 
   it("rejects tampered signatures, oversized metadata, and interrupted requests", async () => {
