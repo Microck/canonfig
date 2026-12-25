@@ -152,6 +152,16 @@ describe("typed CLI command boundary", () => {
     });
   });
 
+  it("names local changes by the item they change", () => {
+    expect(evaluateCli(["local", "changes"])).toMatchObject({ command: { _tag: "Shield", input: { action: "changes" } } });
+    expect(evaluateCli(["local", "changes", "keep", "skills/review"])).toMatchObject({
+      command: { _tag: "Shield", input: { action: "decide-change", decision: "keep", item: "skills/review" } },
+    });
+    for (const item of ["../escape", "skills/a/b", "rules/x"]) {
+      expect(evaluateCli(["local", "changes", "drop", item])).not.toMatchObject({ _tag: "Command" });
+    }
+  });
+
   it.each([
     [["source", "init"], "source.init"],
     [["source", "scan"], "source.scan"],

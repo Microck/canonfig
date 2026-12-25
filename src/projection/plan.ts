@@ -43,6 +43,7 @@ import {
   removedResourceVerification,
 } from "../synchronization/observation.ts";
 import { planSynchronization } from "../synchronization/planner.ts";
+import { SynchronizationPlanChangedError } from "../synchronization/synchronization.errors.ts";
 import { planResource, relativePathAncestors } from "../synchronization/resource-plans.ts";
 import { assertAuthoredTargetPath } from "../synchronization/resource-executors.ts";
 import type {
@@ -57,7 +58,8 @@ import { adapterFor } from "./adapters/index.ts";
 import { projectNativePlugins } from "./native-plugin.ts";
 import { type ShieldGuard, shieldModel } from "./shield.ts";
 import { commandSkill, groupProjectedSkillNames, skillDirectoryFiles } from "./adapters/shared-documents.ts";
-import { resourceTargetFor, CanonicalFolderError, itemResourceId, type LoadedFolder, mapStoredSecrets, storedSecretNames } from "./folder.ts";
+import { type AppliedLocalChange, resourceTargetFor, CanonicalFolderError, itemResourceId, type LoadedFolder, mapStoredSecrets, storedSecretNames } from "./folder.ts";
+import { acknowledgeStored, type StoredEdits } from "./local-change-capture.ts";
 import { diagnoseMcpConfiguration } from "./mcp-diagnostics.ts";
 import { mcpProxyBindingFile, projectWindowsNpmCommand, proxyMcpServer, readMcpProxyBinding } from "./mcp-launcher.ts";
 import { pathsFor, reservedResourcePaths, settingsSurfaceOf, supportedCategories, within } from "./layout-metadata.ts";
@@ -338,6 +340,7 @@ export const projectSurfaces = (
         code: "LOCAL_SHADOWS_PUBLISHED",
         message: entry.detail,
       })),
+      ...loaded.changes.map(localChangeDiagnostic),
       ...(yield* diagnoseMcpConfiguration(loaded.mcpDiagnostics, context)),
     ];
     // Append-local text keeps Canonfig's section between reserved markers, so
@@ -489,6 +492,16 @@ export const projectSurfaces = (
     }
     return { surfaces, harnesses, requiredMcpTools, requiredPluginTools, diagnostics, runtime, runtimeVersion };
   });
+
+const localChangeDiagnostic = (change: AppliedLocalChange): Diagnostic => {
+  const name = change.item === "instructions" ? "the global instructions" : change.item;
+  switch (change.state) {
+    case "merged": return { level: "info", code: "LOCAL_CHANGE", message: `This machine keeps its own change to ${name}. Published updates still arrive.` };
+    case "landed": return { level: "info", code: "LOCAL_CHANGE_PUBLISHED", message: `The Source now publishes this machine's change to ${name}, so the next sync removes the local one.` };
+    case "shadowed": return { level: "info", code: "LOCAL_CHANGE_UNUSED", message: `This machine has its own copy of ${name}, so its older change to it does nothing.` };
+    case "conflict": return { level: "warning", code: "LOCAL_CHANGE_CONFLICT", message: `A published update to ${name} touches the same text as this machine's change${change.conflicts.length === 0 ? "" : ` (${change.conflicts.join(", ")})`}. This machine keeps its own version until you choose one.` };
+  }
+};
 
 /** Units of takeover: whole files and directories, and single config keys. */
 const takeoverUnits = (projected: ProjectedSurface): ReadonlyArray<TakeoverUnit> => {
@@ -654,6 +667,8 @@ export interface PlanBuiltInput {
   readonly noReplace?: boolean | undefined;
   /** Native entries Shield will remove after approval, before projection runs. */
   readonly removedByShield?: ReadonlyArray<string> | undefined;
+  /** Edits this run stores as local changes before it writes over them. */
+  readonly storedEdits?: StoredEdits | undefined;
 }
 
 /**
@@ -665,6 +680,7 @@ export const planBuilt = (input: PlanBuiltInput) =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
     const appliedById = new Map(input.appliedResources.map((record) => [record.resource, record]));
+    const acknowledged = new Map(appliedById);
     const resources: Array<PublishedResource> = [];
     const desired: Array<DesiredResourceEntry> = [];
     const observations: Array<ObservedResourceEntry> = [];
@@ -704,6 +720,12 @@ export const planBuilt = (input: PlanBuiltInput) =>
           }
         }
         observations.push({ resource: resource.id, resolvedTarget, observed: effective });
+        const record = appliedById.get(resource.id);
+        if (record !== undefined && input.storedEdits !== undefined) {
+          const known = acknowledgeStored(record, observed, input.storedEdits);
+          if (known === undefined) return yield* new SynchronizationPlanChangedError({});
+          acknowledged.set(resource.id, known);
+        }
       });
     for (const item of input.built) {
       resources.push(item.resource);
@@ -759,7 +781,7 @@ export const planBuilt = (input: PlanBuiltInput) =>
         resources: observations,
         availableBlobs: [],
       },
-      appliedResources: input.appliedResources,
+      appliedResources: [...acknowledged.values()],
       noReplace: input.noReplace,
     });
     const artifacts = [...new Map(input.built.flatMap((item) => item.artifacts).map((artifact) => [artifact.digest, artifact])).values()];
@@ -772,6 +794,23 @@ export interface FolderPlan extends LocalRevisionPlan {
   /** The harnesses this run projects, with their layouts. */
   readonly harnesses: ReadonlyArray<HarnessPlan>;
 }
+
+/**
+ * The records of harnesses this run writes, and of the shared skills if one of them reads those. An edit in a held
+ * harness stays there: it must not reach the others.
+ */
+export const activeHarnessRecords = (
+  records: ReadonlyArray<AppliedResourceRecord>,
+  model: LoadedFolder["model"],
+  context: RootContext,
+  installed: ReadonlySet<TargetId>,
+): ReadonlyArray<AppliedResourceRecord> => {
+  // The model already leaves out harnesses excluded on this machine.
+  const active = model.harnesses.filter((harness) => installed.has(harness));
+  const owners = new Set<string>(active);
+  if (active.some((harness) => adapterFor(harness).layout(context, model).sharedSkills)) owners.add(sharedSkillsOwner);
+  return records.filter((record) => owners.has(parseSurfaceResourceId(record.resource)?.harness ?? ""));
+};
 
 /**
  * Whether an applied resource belongs to a held harness: locally excluded or

@@ -683,7 +683,10 @@ function SimulatedWorkspace({ route, navigate, setup, children }: {
   const workspace = useWorkspaceState(route, navigate, setup);
   const admin = useSimulatedAdministration(workspace);
   if (route.role === "unconfigured") throw new Error("The demo requires a Source or Follower workspace.");
-  const shield = useSimulatedShield(route.role, workspace.folderPath, workspace.demoWatch?.setWatch);
+  const shield = useSimulatedShield(route.role, workspace.folderPath, (name, body) => workspace.setLocal((items) => [
+    ...items.filter(({ id }) => id !== `skills/${name}`),
+    { id: `skills/${name}`, category: "skills", path: `skills/${name}/SKILL.md`, summary: "Kept from a published skill", detail: { Description: "Kept from a published skill", Body: body } },
+  ]), workspace.demoWatch?.setWatch);
   const backup = useSimulatedBackups(route.role, workspace.machineName);
   const { history, publish } = useSimulatedHistory(workspace);
   return <WorkspaceContext value={{ ...workspace, publish, admin, shield, backup, history }}><DemoScreenContext>{children}</DemoScreenContext></WorkspaceContext>;

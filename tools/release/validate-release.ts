@@ -174,6 +174,8 @@ const validatePackageMetadata = (metadataPath: string): void => {
     "age-encryption",
     "effect",
     "jsonc-parser",
+    // Merges local changes with published updates (docs/adr/0005-local-changes.md).
+    "node-diff3",
     "selfsigned",
     "smol-toml",
     "yaml",

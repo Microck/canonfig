@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Effect, Schema } from "effect";
 import { applyEdits, modify } from "jsonc-parser";
+import { authoringPathCollision } from "../domain/path-collision.ts";
 import { isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
@@ -58,17 +59,21 @@ const localKeys: Readonly<Record<string, true>> = Object.fromEntries(["mcp", "se
 const invalid = (path: string, message: string) => new AuthoringInvalid({ path, message });
 export const conflict = (path: string) => new AuthoringConflict({ path, message: `${path} changed since it was read. Reload it before saving; no authoring files were written.` });
 
-/** File items plus whole skill and plugin directories are write units, never arbitrary paths. */
+/** Whole directories written as one item. A local change holds its published base and this machine's version of it. */
+const treeItem = /^(?:(?:skills|plugins)\/[^/]+|changes\/(?:skills\/[^/]+|instructions))(?=\/|$)/u;
+
+/** File items plus whole skill, plugin and local change directories are write units, never arbitrary paths. */
 const itemPath = (path: string, scope: AuthoringTarget["scope"]): boolean => {
   if (!validPath(path)) return false;
   if (path === "AGENTS.md" || path === (scope === "canonical" ? "canonfig.jsonc" : "local.jsonc")) return true;
   if (/^(rules|agents|commands)\/[A-Za-z0-9][A-Za-z0-9_-]*\.md$/u.test(path)) return true;
   if (/^(skills|plugins)\/[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(path)) return true;
+  if (scope === "local" && /^changes\/(?:skills\/[A-Za-z0-9][A-Za-z0-9_-]*|instructions)$/u.test(path)) return true;
   return scope === "canonical" && /^(hooks|files)\/.+/u.test(path);
 };
 
-const itemFrom = (path: string, files: ReadonlyMap<string, FolderFile>): AuthoringItem => {
-  const tree = path.startsWith("skills/") || path.startsWith("plugins/");
+export const itemFrom = (path: string, files: ReadonlyMap<string, FolderFile>): AuthoringItem => {
+  const tree = treeItem.test(path);
   const selected = [...files].filter(([name]) => name === path || (tree && name.startsWith(`${path}/`)))
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([name, file]) => ({ ...file, path: name, digest: digest(file.content) }));
@@ -146,35 +151,6 @@ const scanAuthoringDirectory = async (
   return entries;
 };
 
-/** Detect exact, case-folded, and file/directory prefix collisions across candidate authoring paths. */
-const authoringPathCollision = (paths: ReadonlyArray<string>): { readonly path: string; readonly message: string } | undefined => {
-  const files = new Map<string, string>();
-  const directories = new Map<string, string>();
-  for (const path of paths) {
-    const folded = path.normalize("NFC").toLowerCase();
-    const existingFile = files.get(folded);
-    if (existingFile !== undefined) {
-      return { path, message: `Authoring path ${path} collides with ${existingFile}.` };
-    }
-    const existingDir = directories.get(folded);
-    if (existingDir !== undefined) {
-      return { path, message: `Authoring path ${path} collides with directory prefix of ${existingDir}.` };
-    }
-    files.set(folded, path);
-    let slash = folded.indexOf("/");
-    while (slash !== -1) {
-      const prefix = folded.slice(0, slash);
-      const blockingFile = files.get(prefix);
-      if (blockingFile !== undefined) {
-        return { path, message: `Authoring path ${path} collides with file ${blockingFile}.` };
-      }
-      if (!directories.has(prefix)) directories.set(prefix, path);
-      slash = folded.indexOf("/", slash + 1);
-    }
-  }
-  return undefined;
-};
-
 /** Reads only authoring entries, through MachineState's no-follow bounded reader. */
 const readFiles = Effect.fn("Authoring.readFiles")(function*(folder: string) {
   const machine = yield* MachineState;
@@ -228,7 +204,7 @@ const scopedFiles = (target: AuthoringTarget, files: ReadonlyMap<string, FolderF
 export const readAuthoringSnapshot = Effect.fn("Authoring.readSnapshot")(function*(target: AuthoringTarget) {
   const { files } = yield* readFiles(target.folder);
   const scoped = scopedFiles(target, files);
-  const paths = new Set([...scoped.keys()].map((path) => /^(skills|plugins)\//u.test(path) ? path.split("/").slice(0, 2).join("/") : path));
+  const paths = new Set([...scoped.keys()].map((path) => treeItem.exec(path)?.[0] ?? path));
   return { files, items: [...paths].sort().map((path) => itemFrom(path, scoped)) };
 });
 
@@ -256,7 +232,7 @@ const prepareChanges = (target: AuthoringTarget, files: ReadonlyMap<string, Fold
     for (const file of previous.files) candidate.delete(prefix + file.path);
     const seen = new Set<string>();
     for (const file of change.files) {
-      if (!validPath(file.path) || seen.has(file.path) || (/^(skills|plugins)\//u.test(change.path) ? !file.path.startsWith(`${change.path}/`) : file.path !== change.path)) {
+      if (!validPath(file.path) || seen.has(file.path) || (treeItem.test(change.path) ? !file.path.startsWith(`${change.path}/`) : file.path !== change.path)) {
         throw invalid(file.path, "A changed file must belong to its item exactly once.");
       }
       seen.add(file.path);

@@ -110,6 +110,12 @@ const forSync = (command: string, data: PayloadRecord | undefined, exitCode: Cli
     : [agent(`sync --apply ${review}${data?.noBackup === true ? " --no-backup" : ""}`, "Review the planned actions before applying them.", true)];
 };
 
+/** A conflict never stops a sync, so this follows whatever the run itself needs. */
+const forLocalChanges = (data: PayloadRecord | undefined): ReadonlyArray<NextStep> =>
+  recordsOf(data?.diagnostics).some(({ code }) => code === "LOCAL_CHANGE_CONFLICT")
+    ? [agent("local changes", "A published update and this machine's own change touch the same text. See both, then run 'canonfig local changes keep <item>' or 'canonfig local changes drop <item>'.")]
+    : [];
+
 const checkMachine = (why: string) => agent("doctor --no-input", why);
 const newInvitation = (why: string): NextStep => ({
   actor: "human",
@@ -132,6 +138,8 @@ const recoveries: ReadonlyMap<string, (message: string) => ReadonlyArray<NextSte
   // Without a folder the message offers both ways to start; otherwise it names the file to correct.
   ["CanonicalFolderError", (message) => message.includes("canonfig.jsonc: does not exist")
     ? human(message, "Only the owner can decide whether this machine is a Source or a Follower.")
+    : message.includes("canonfig local changes")
+    ? [agent("local changes", "See which published items this machine changed.")]
     : planSync(correctFile)],
   // The person's files are wrong, and the message names which one.
   ...[
@@ -221,7 +229,7 @@ const forCommand = (command: string, data: CliPayload | undefined, exitCode: Cli
   if (command === "status") return forStatus(objectOf(data));
   if (command.startsWith("setup.")) return forSetup(objectOf(data), exitCode);
   if (command.startsWith("sync.")) {
-    return forSync(command, objectOf(data), exitCode, code);
+    return [...forSync(command, objectOf(data), exitCode, code), ...forLocalChanges(objectOf(data))];
   }
   return undefined;
 };

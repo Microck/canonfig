@@ -503,6 +503,10 @@ commands. See [Keep version history](/docs/how-to/keep-version-history).
 ## Machine-local preservation
 
 ```bash
+canonfig local changes
+canonfig local changes drop instructions
+canonfig local changes keep skills/review
+canonfig local changes detach skills/review
 canonfig local skills list
 canonfig local skills add deploy
 canonfig local skills remove deploy
@@ -513,7 +517,14 @@ canonfig local mcp preserve --harness codex
 canonfig local mcp project --harness codex --harness claude-code
 ```
 
-These commands work on Sources and Followers and edit only
+`local changes` lists the edits a Follower keeps on top of published skills and
+instructions, with the lines that differ. `drop` goes back to the published
+version, `keep` settles a conflict with this machine's version, and `detach`
+turns a skill into this machine's own copy. Run `canonfig sync --apply`
+afterwards. See
+[Edit a published skill or instruction on one machine](/docs/how-to/keep-local-content#edit-a-published-skill-or-instruction-on-one-machine).
+
+The other commands work on Sources and Followers and edit only
 `~/.canonfig/local/local.jsonc`. Concurrent edits are refused; read the current
 settings before retrying. The list and status commands report `excludeSkills` (stored under `exclusions.skills` in `local/local.jsonc`),
 `preserveMcp` (true only when every harness is preserved), and

@@ -461,6 +461,7 @@ published and never replaced by a sync.
   plugins/<id>/plugin.jsonc
   agents/<id>.md
   commands/<id>.md
+  changes/                edits to published items, written by sync
   local.jsonc
 ```
 
@@ -481,6 +482,20 @@ key overrides overlapping published keys while leaving other published keys
 intact. Sync plans emit an informational `LOCAL_SHADOWS_PUBLISHED` diagnostic
 for every shadowed item or setting key. See
 [Add items only one machine uses](/docs/how-to/add-machine-local-items).
+
+`changes/skills/<name>/` and `changes/instructions/` each hold `base/`, the
+published version an edit was made against, and `edited/`, this machine's
+version. Canonfig merges them with the current published version whenever it
+reads the folder. A full copy in `local/skills/<name>/` wins over a change to
+the same skill. Sync plans report changes with these diagnostics:
+
+| Code | Meaning |
+| --- | --- |
+| `LOCAL_CHANGE_STORED` | This sync stores an edit it found. |
+| `LOCAL_CHANGE` | The item is this machine's change merged with the published version. |
+| `LOCAL_CHANGE_CONFLICT` | An update touches the same text. This machine keeps its own version until you choose. |
+| `LOCAL_CHANGE_PUBLISHED` | The Source now publishes the change, so the next sync removes the local one. |
+| `LOCAL_CHANGE_UNUSED` | A full local copy of the skill replaces the change. |
 
 ## Enrollment
 

@@ -93,6 +93,12 @@ changed.
   `skills`): `canonfig local skills list|add <name>|remove <name>`. Keep
   runtime artifacts (`__pycache__`, `*.pyc`, `.DS_Store`) and unmanaged skill
   folders out of managed skill directories.
+- With Shield on, a Follower keeps edits to published skills and instructions
+  and merges updates into them; `canonfig local changes` lists them. Use
+  `canonfig local changes detach skills/<name>` only for a skill that became
+  something else here: its updates stop. On `LOCAL_CHANGE_CONFLICT`, make this
+  machine's version cover the update, then run
+  `canonfig local changes keep <item>`. Ask the user before a `drop`.
 - Hand a harness back to its pre-Canonfig state: `canonfig restore [snapshot]`.
   Restore writes the Takeover Snapshot back and excludes those harnesses here.
   It refuses before writing if a surface was edited after Canonfig last applied

@@ -279,7 +279,10 @@ const staticCommandNames = {
 export const commandName = (value: CliCommand): string => {
   switch (value._tag) {
     case "Synchronize": return `sync.${value.mode}`;
-    case "Shield": return `shield.${value.input.action}`;
+    case "Shield":
+      if (value.input.action === "changes") return "local.changes";
+      if (value.input.action === "decide-change") return `local.changes.${value.input.decision}`;
+      return `shield.${value.input.action}`;
     case "History": return `history.${value.request.action}`;
     case "Backup": return `backup.${value.request.action}`;
     case "Import": return value.dryRun ? "import.dry-run" : "import";

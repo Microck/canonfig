@@ -25,6 +25,48 @@ are covered below.
 - A takeover snapshot is still taken before the first write, unless backups
   are off on that machine.
 
+## Edit a published skill or instruction on one machine
+
+With [Shield](/docs/how-to/keep-agent-installs-in-the-folder) on, you can edit
+a published skill or the global instructions where the harness reads them.
+Shield still stops an agent from making such an edit itself in a harness with
+hook support. The next sync on that Follower Machine:
+
+1. stores the change in `~/.canonfig/local/changes/`, next to the published
+   version it was made against;
+2. gives the edited version to every harness on that machine;
+3. merges later updates from the Source Machine into it.
+
+Text added after the published instructions goes to
+`~/.canonfig/local/AGENTS.md` instead. An edit to a skill in
+`~/.canonfig/local/skills/` goes into that skill.
+
+If an update changes the same text, Canonfig cannot merge it. The machine keeps
+its own version of that item, and everything else syncs. To see each change and
+settle it, open **Shield** in the browser, or run:
+
+```bash
+canonfig local changes
+canonfig local changes keep skills/review
+canonfig local changes drop instructions
+canonfig local changes detach skills/deploy
+canonfig sync --apply
+```
+
+| Choice | Result |
+| --- | --- |
+| `keep` | This machine's version stays. Later updates are merged into it. |
+| `drop` | The published version comes back. |
+| `detach` | The skill becomes this machine's own copy in `local/skills/<name>/`. It gets no more updates. |
+
+Keep a change when the skill is still the same skill. Detach it when you have
+made it into something else. When the Source Machine publishes the same change,
+sync removes the local one.
+
+Some edits still stop with Follower Drift: edits to text Canonfig generates,
+the same text edited differently in two harnesses, a skill whose `SKILL.md` no
+longer loads, and a skill folder with links or more than 1,000 files.
+
 ## Share instructions and skills with each machine (Source Machine)
 
 Add `appendLocal` to `local` in `~/.canonfig/canonfig.jsonc`. Add
@@ -119,15 +161,15 @@ Use fish, not bash.
 ```
 
 Edit only below the closing marker. Later syncs replace the section between
-the markers and keep your text byte for byte. Changing the section itself is
-Follower Drift: Canonfig keeps the file, reports it, and exits 4. Move the edit
+the markers and keep your text byte for byte. With Shield on, a change to the
+section itself becomes a local change. Without Shield it is Follower Drift: Canonfig keeps the file, reports it, and exits 4. Move the edit
 below the marker, or into `~/.canonfig/local/AGENTS.md`, then sync again.
 Damaged or repeated markers also stop the sync until you repair them; deleting
 the whole file lets Canonfig write it again.
 
 In a shared skills directory, skills Canonfig did not write stay where they
 are and are never reported as drift. A file you add inside one of Canonfig's
-skill directories is drift, as before. If a machine has a skill with the same
+skill directories becomes a local change with Shield on, and is drift without it. If a machine has a skill with the same
 name as a published one that Canonfig did not write, even with the same
 content, the sync stops with Follower Drift instead of taking it over, whether
 the skill was published before or after the machine's first sync. To keep your
@@ -231,4 +273,4 @@ section, such as one Canonfig created, is removed. See
 | "Cannot read append-local target: ..." (exit 3) | The instructions file is not valid UTF-8 text or its markers are damaged. | Repair the file, or delete it so Canonfig writes it again. |
 | "... changed after planning; run 'canonfig sync --plan --review-local' again" (exit 3) | The file changed between planning and writing the review. | Plan again. |
 | "... holds this machine's own text after the Canonfig section, and Canonfig no longer shares it (append-local is off)" (exit 3) | `appendLocal` was turned off while your text follows the closing marker. Canonfig has not changed the file. | Move that text into `~/.canonfig/local/AGENTS.md`, or delete it, then sync. |
-| Follower Drift on an instructions file (exit 4) | The section between the markers was edited. | Move your edit below the marker or into `local/AGENTS.md`, then sync. |
+| Follower Drift on an instructions file (exit 4) | The section between the markers was edited while Shield is off, or the edit is in text Canonfig generates. | Move your edit below the marker or into `local/AGENTS.md`, then sync. |
