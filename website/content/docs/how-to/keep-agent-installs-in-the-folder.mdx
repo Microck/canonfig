@@ -15,7 +15,7 @@ is set per machine.
 | Adds a skill, MCP server, agent, rule or command | It works at once. The next sync saves it and gives it to your other harnesses. |
 | Edits a synced skill or the global instructions | It works at once. The next sync saves the edit: on a Source as an unpublished change, on a Follower as a [change on that machine](/docs/how-to/keep-local-content#edit-a-published-skill-or-instruction-on-one-machine). |
 | Installs or changes plugin code | Shield stops it, and tells the agent to use `canonfig shield install`. The plugin stays off until you review it. |
-| Edits a file Canonfig generates from another one, such as a synced agent or `hooks.json` | Shield stops it and names the file to edit instead. |
+| Edits a file Canonfig generates from another one, such as a synced agent or `hooks.json`, or the hooks in Claude Code's `settings.json` | Shield stops it and names the file to edit instead. Other settings stay free to change. |
 
 Deleting a synced skill from a harness folder does not remove it: the next sync
 puts it back. On a Source, delete it from `~/.canonfig/skills/`.

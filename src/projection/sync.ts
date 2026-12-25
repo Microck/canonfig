@@ -33,7 +33,7 @@ import type {
 import { trustProjectedCodexHooks } from "./codex-hook-trust.ts";
 import { detectHarnesses, harnessReport } from "./detect.ts";
 import { adapterFor } from "./adapters/index.ts";
-import { CanonicalFolderError, holdsEntries, loadCanonicalFolder, readSelectedAuthoredFiles, type LoadedFolder } from "./folder.ts";
+import { CanonicalFolderError, holdsEntries, loadCanonicalFolder, readSelectedAuthoredFiles, type FolderFile, type LoadedFolder } from "./folder.ts";
 import { previewAuthoringItems, readAuthoringSnapshot, recordedAuthoringFiles, writeAuthoringItemsLocked, type AuthoringTarget } from "./authoring.ts";
 import type { RootContext } from "./harness.ts";
 import { captureSourceEdits, checkSkillLinks, editedInstructions, editedSkills, removeSkillLinks } from "./local-change-capture.ts";
@@ -449,6 +449,11 @@ export const writeAdoptionReviews = (
       );
   });
 
+interface FolderPreview {
+  readonly loaded: LoadedFolder;
+  readonly files: ReadonlyMap<string, FolderFile> | undefined;
+}
+
 /** Edits agents made to projected skills and instructions, to write back into the folder this machine owns. */
 const captureEdits = Effect.fn("LocalProjection.captureEdits")(function*(
   statePath: string,
@@ -473,10 +478,11 @@ const captureEdits = Effect.fn("LocalProjection.captureEdits")(function*(
   if (captured === undefined) return undefined;
   const canonical: AuthoringTarget = { folder, scope: "canonical", statePath };
   const local: AuthoringTarget = { ...canonical, scope: "local" };
-  const { files: before } = yield* readAuthoringSnapshot(canonical);
-  let preview = { loaded, files: before };
-  if (captured.changes.length > 0) preview = yield* previewAuthoringItems(canonical, preview.files, captured.changes);
-  if (captured.localChanges.length > 0) preview = yield* previewAuthoringItems(local, preview.files, captured.localChanges);
+  // Without a change to write, `loaded` stands and History keeps the files it was loaded from.
+  let preview: FolderPreview = { loaded, files: undefined };
+  for (const [target, changes] of [[canonical, captured.changes], [local, captured.localChanges]] as const) {
+    if (changes.length > 0) preview = yield* previewAuthoringItems(target, preview.files ?? (yield* readAuthoringSnapshot(target)).files, changes);
+  }
   const targets = new Map(applied.map((record) => [record.resource, record.target]));
   return {
     ...captured,

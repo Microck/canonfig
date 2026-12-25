@@ -17,7 +17,7 @@ Publication uses the existing signed Profile Revision and per-file digest verifi
 Shield should not be noticed in ordinary work. Sync brings new items, and edits to skills and instructions, back into the folder (ADR 0005), so a hook that refuses them only interrupts the agent. The hook refuses the two things sync cannot put right afterwards:
 
 - plugin code, because it runs before anyone can review it;
-- a file Canonfig translated from another one, such as an agent, a rule, a command or `hooks.json`, because the edit cannot be translated back and stops sync as drift. The refusal names the file to edit. The hook looks that file up when it runs, so a new item needs no new hook.
+- a file Canonfig translated from another one, such as an agent, a rule, a command or `hooks.json`, because the edit cannot be translated back and stops sync as drift. The same goes for the generated hooks inside a harness's JSON settings, whose other keys stay the user's. The refusal names the file to edit. The hook looks that file up when it runs, so a new item needs no new hook.
 
 Instructions guide agents but cannot enforce writes. Hooks do not intercept standalone processes or prove an arbitrary shell command safe. Sync-time ingestion recovers new foreign items before projection, plugins included, without treating changed managed items as newly installed content.
 

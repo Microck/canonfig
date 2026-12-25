@@ -28,6 +28,9 @@ const guardedPaths = (model: CanonicalModel, context: RootContext, keptSkills: R
   return {
     plugins: [...new Set(layouts.flatMap(({ harness, layout }) => pluginPaths(harness, layout, context)))],
     hooks: [...new Set(surfaces.flatMap((surface) => surface.id === "hooks" ? [surface.target] : []))],
+    // Harness settings with the generated hooks among them. The rest of such a file is the user's.
+    hookSettings: layouts.flatMap(({ harness, layout }) => layout.surfaces.flatMap((surface) =>
+      surface.kind === "config" && surface.format === "json" && surface.keys.includes("hooks") && (model.surfaces[harness]?.includes("hooks") ?? true) ? [surface.target] : [])),
     documents: surfaces.flatMap((surface) => {
       const category = documentSurfaces.get(surface.id);
       return category === undefined ? [] : [{ root: surface.target, category }];
@@ -194,7 +197,11 @@ const refusal = (absolute, ancestors, resolve) => {
   }
   for (const root of guarded.skills) {
     const name = entryIn(root);
-    if (!name.startsWith("command-") || guarded.keptSkills.includes(name) || sourceOf("skills", name)) continue;
+    if (!name || guarded.keptSkills.includes(name)) continue;
+    // Claude Code also loads whole plugins from its skills folder.
+    const manifest = path.join(resolve(root), name, ".claude-plugin");
+    if (within(absolute, manifest) || fs.existsSync(manifest)) return { kind: "plugin" };
+    if (!name.startsWith("command-") || sourceOf("skills", name)) continue;
     const command = commandFiles().find((file) => commandSkill(file.slice(0, -3)) === name);
     if (command) return { kind: "generated", source: sourceOf("commands", command) };
   }
@@ -203,6 +210,27 @@ const match = (value, ancestors = false, base = cwd) => {
   const absolute = path.resolve(base, expand(value));
   const found = refusal(physical(value, base), ancestors, physical) ?? refusal(absolute, ancestors, (root) => root);
   return found && { ...found, path: absolute };
+};
+/** Whether a write or edit tool would change the generated hooks in a harness's settings. Text that isn't JSON is let through. */
+const hookChange = () => {
+  const target = args?.file_path ?? args?.filePath ?? args?.path;
+  if (typeof target !== "string") return;
+  const actual = physical(target);
+  if (!guarded.hookSettings.some((file) => physical(file) === actual) || !fs.existsSync(actual)) return;
+  const before = fs.readFileSync(actual, "utf8");
+  let after = typeof args.content === "string" ? args.content : before;
+  if (after === before) {
+    for (const edit of Array.isArray(args.edits) ? args.edits : [args]) {
+      const [from, to] = [edit?.old_string ?? edit?.oldString, edit?.new_string ?? edit?.newString];
+      if (typeof from !== "string" || typeof to !== "string" || !from) continue;
+      after = edit.replace_all || edit.replaceAll ? after.split(from).join(to) : after.replace(from, () => to);
+    }
+  }
+  const hooksIn = (text) => JSON.stringify(JSON.parse(text).hooks);
+  try {
+    const generated = hooksIn(before);
+    if (generated !== undefined && generated !== hooksIn(after)) return { kind: "hooks", path: path.resolve(cwd, expand(target)) };
+  } catch {}
 };
 const writeTool = /(write|edit|patch|create|delete|move|replace)/i.test(tool);
 const shellTool = /(bash|shell|terminal|execute|exec|command)/i.test(tool);
@@ -213,6 +241,7 @@ if (writeTool) {
     else if (value && typeof value === "object") for (const [name, child] of Object.entries(value)) visit(child, name);
   };
   visit(args);
+  blocked ??= hookChange();
   // Codex sends patch text in command; OMP uses hashline headers in input.
   const patch = args?.patch ?? args?.input ?? args?.command ?? textInput;
   for (const entry of String(patch).matchAll(/^\\*\\*\\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)) blocked ??= match(entry[1]);
@@ -375,13 +404,26 @@ if (shellTool) {
       }
       const destination = directory ?? operands.pop();
       if (!destination) return;
+      // A folder is copied file by file, so only the files it would overwrite count. Bounded, to stay within the hook's time.
+      let remaining = 500;
+      const checkInside = (source, target, depth) => {
+        let entries;
+        try { entries = fs.readdirSync(source, { withFileTypes: true }); } catch { return; }
+        for (const entry of entries) {
+          if (blocked || remaining-- <= 0) return;
+          blocked = match(path.join(target, entry.name));
+          if (depth > 1 && entry.isDirectory()) checkInside(path.join(source, entry.name), path.join(target, entry.name), depth - 1);
+        }
+      };
       // A move removes each source tree. An existing destination directory only receives its named children.
       const resolvedDestination = physical(destination);
       const intoDirectory = !exact && (directory || fs.statSync(resolvedDestination, { throwIfNoEntry: false })?.isDirectory());
       if (!intoDirectory) blocked ??= match(destination, recursive);
       for (const source of operands) {
         if (moving) blocked ??= match(source, true);
-        if (intoDirectory) blocked ??= match(path.join(resolvedDestination, path.basename(source)), recursive);
+        const target = intoDirectory ? path.join(resolvedDestination, path.basename(source)) : destination;
+        if (intoDirectory) blocked ??= match(target, recursive);
+        if (recursive) checkInside(path.resolve(cwd, expand(source)), target, 3);
       }
     };
     for (const { name, args, directory } of commands) {
@@ -424,7 +466,7 @@ const reasonFor = ({ kind, source }) => {
   }
   const afterwards = " Then run canonfig sync --apply. Publish only when the user asks.";
   if (kind === "hooks") {
-    return "Canonfig Shield stopped this because Canonfig generates this file, so the change would be lost. " + (scope === "local"
+    return "Canonfig Shield stopped this because Canonfig generates these hooks, so the change would be lost. " + (scope === "local"
       ? "Its hooks come from the Source Machine. Ask the user to change them there."
       : "Change hooks in " + path.join(folder, "canonfig.jsonc") + " instead." + afterwards);
   }

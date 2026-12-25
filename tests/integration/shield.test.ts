@@ -985,6 +985,50 @@ describe("Shield admission and projection", () => {
     expect(existsSync(shieldLogPath(f.folder))).toBe(false);
   });
 
+  it("lets harness settings change except for the hooks Canonfig puts in them", async () => {
+    const f = fixture();
+    await f.sync();
+    const execute = guard(f, installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "canonical"));
+    const file_path = join(f.home, ".claude", "settings.json");
+    const settings = JSON.parse(readFileSync(file_path, "utf8"));
+    expect(execute("Write", { file_path, content: JSON.stringify({ ...settings, model: "opus" }) }).status).toBe(0);
+    expect(execute("Edit", { file_path, old_string: "{", new_string: '{ "model": "opus",' }).status).toBe(0);
+    for (const change of [
+      { content: JSON.stringify({ model: "opus" }) },
+      { content: JSON.stringify({ ...settings, hooks: { ...settings.hooks, Stop: [] } }) },
+      { old_string: '"hooks"', new_string: '"unused"' },
+    ]) {
+      const denied = execute("content" in change ? "Write" : "Edit", { file_path, ...change });
+      expect(denied.status).toBe(2);
+      expect(denied.reason).toContain(`Change hooks in ${join(f.folder, "canonfig.jsonc")} instead.`);
+    }
+  });
+
+  it("protects a Claude plugin inside the skills folder", () => {
+    const f = fixture();
+    const execute = guard(f, installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local"));
+    const skills = join(f.home, ".claude", "skills");
+    write(join(skills, "notes", ".claude-plugin", "plugin.json"), '{"name":"notes"}');
+    write(join(f.home, "new", ".claude-plugin", "plugin.json"), '{"name":"new"}');
+    expect(execute("Edit", { file_path: join(skills, "notes", "hooks", "start.sh") }).reason).toContain("needs the user's review");
+    expect(execute("Write", { file_path: join(skills, "fresh", ".claude-plugin", "plugin.json") }).status).toBe(2);
+    expect(execute("Bash", { command: `cp -r ~/new ${skills}` }).status).toBe(2);
+    expect(execute("Edit", { file_path: join(skills, "plain", "SKILL.md") }).status).toBe(0);
+  });
+
+  it("checks what a folder copy would overwrite", () => {
+    const f = fixture();
+    write(join(f.folder, "agents", "reviewer.md"), "Published.\n");
+    write(join(f.home, ".claude", "agents", "reviewer.md"), "Published.\n");
+    write(join(f.home, "other", "agents", "helper.md"), "New.\n");
+    write(join(f.home, "same", "agents", "reviewer.md"), "Changed.\n");
+    const execute = guard(f, installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "canonical"));
+    for (const command of ["cp -r ~/same/agents ~/.claude", "cp -r ~/same/agents/. ~/.claude/agents", "mv ~/same/agents ~/.claude"]) {
+      expect(execute("Bash", { command }).reason, command).toContain(join(f.folder, "agents", "reviewer.md"));
+    }
+    expect(execute("Bash", { command: "cp -r ~/other/agents ~/.claude" }).status).toBe(0);
+  });
+
   it.each(["canonical", "local"] as const)("names the file to edit instead of a generated one on a %s machine", (scope) => {
     const f = fixture();
     write(join(f.folder, "agents", "reviewer.md"), "Published.\n");

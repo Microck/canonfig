@@ -364,7 +364,7 @@ function shieldChapter(): TourChapter {
       {
         target: ["shield-log"],
         title: "What Shield caught",
-        body: "The last 30 days: what sync saved, and what Shield stopped. Plugins run code, so they stay off until you review them here.",
+        body: "The last 30 days: what sync added to your folder, and what Shield stopped. Plugins run code, so they stay off until you review them here.",
         route: { view: "shield" },
       },
       {

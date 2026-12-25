@@ -148,7 +148,8 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "shield exclude|include <id>",
     ],
     notes: [
-      "With Shield on, sync saves what agents and installers change in harness folders: in the Canonical Folder, or the Local folder on a Follower.",
+      "With Shield on, sync saves what agents and installers add or edit in harness folders: in the Canonical Folder, or the Local folder on a Follower.",
+      "Deleting a synced skill there does not remove it; delete it from the Canonical Folder on the Source.",
       "Only plugin code and files Canonfig generates from another file are stopped.",
       "Run sync --apply and reload clients after enabling or disabling Shield.",
       "install uses a private staging HOME and never copies live credentials or publishes changes.",

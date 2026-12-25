@@ -202,7 +202,7 @@ the CLI failure category, exit code, and message listed above.
 
 ## Shield
 
-With Shield on, `sync` saves what agents and installers change in harness folders
+With Shield on, `sync` saves what agents and installers add or edit in harness folders
 into the Canonical Folder on a Source Machine, or into `~/.canonfig/local/` on a
 Follower Machine. It never publishes changes. Enable it after setting up the folder:
 
@@ -216,8 +216,8 @@ Reload running harnesses after enabling or disabling Shield. Projected instructi
 and a `canonfig-shield` skill explain where changes go. Before-tool hooks let
 edits to skills, instructions and harness settings through, and installers of
 skills and MCP servers too. They deny two things and say what to do instead:
-writes and installers that add plugin code, and writes to files Canonfig
-generates from another file. Hook availability and trust settings belong to each harness. Hooks cannot
+writes and installers that add plugin code, and writes to files or hooks
+Canonfig generates. Hook availability and trust settings belong to each harness. Hooks cannot
 intercept standalone installers or reliably interpret arbitrary shell programs.
 
 | Command | Effect |
@@ -265,8 +265,9 @@ to the child command. `canonfig doctor` checks the same policy and projected
 registry.
 
 Each machine keeps 30 days of Shield history in `~/.canonfig/.shield/log.jsonl`:
-writes the hook refused, installers `shield install` ran, and items and edits
-`sync --apply` found in harness folders. Entries hold paths, item names and
+writes the hook refused, installers `shield install` ran, and items
+`sync --apply` found in harness folders. On a Source it also lists the edits
+sync saved; on a Follower, `canonfig local changes` lists those. Entries hold paths, item names and
 installer kinds, never file contents or installer arguments. The browser's
 **Shield** page shows that history, the plugins waiting for review, and which
 listed harnesses are protected; see
