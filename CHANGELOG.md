@@ -4,6 +4,13 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Shield
+
+- With Shield on, agents can edit synced skills and the global instructions where the harness reads them, and `npx skills add` and `claude mcp add` run normally; the next `canonfig sync --apply` saves what changed.
+- On a Source or standalone machine, `canonfig sync --apply` saves such an edit in `~/.canonfig` as an unpublished change and gives it to every harness; if the folder and the harness both changed the same file, sync stops with drift and changes neither.
+- Shield still stops plugin code until you review it, and edits to files Canonfig generates from another file, such as a synced agent, rule, command or `hooks.json`; the message now names the exact file to edit instead.
+- Updating a synced skill with `npx skills add`, which replaces the harness folder with a link, no longer stops sync.
+
 ### Local changes
 
 - With Shield on, a Follower now keeps an edit made to a published skill or to the global instructions instead of stopping with Follower Drift, and gives the edited version to every harness on that machine.

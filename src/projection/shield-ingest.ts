@@ -7,7 +7,7 @@ import { MachineState } from "../machine/machine-state.service.ts";
 import { asJson, canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
 import { adapterFor } from "./adapters/index.ts";
-import { previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked, type AuthoringChange, type AuthoringTarget } from "./authoring.ts";
+import { authoringItemsOf, previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked, type AuthoringChange, type AuthoringTarget } from "./authoring.ts";
 import { CanonicalFolderError, type FolderFile, type LoadedFolder } from "./folder.ts";
 import type { RootContext } from "./harness.ts";
 import { scanImports, readImportContent, type ImportCandidate } from "./import.ts";
@@ -51,8 +51,8 @@ interface ShieldInput {
   readonly projection?: "apply" | "inspect";
   /** Digests of MCP entries earlier installer runs admitted; their config stays in the staging home, so skip them. */
   readonly unchanged?: ReadonlySet<string>;
-  /** Local changes the same run writes first, so the preview must hold them too. */
-  readonly captured?: ReadonlyArray<AuthoringChange>;
+  /** The folder's files once the same run has stored this machine's edits, which it does first. Read from disk unless given. */
+  readonly files?: ReadonlyMap<string, FolderFile> | undefined;
 }
 
 const emptyAdmission = (warnings: string[] = []) => ({
@@ -105,7 +105,8 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     warnings.push(`${candidate.path}: left in place for manual import. ${candidate.notes.join(" ")}`);
   }
   if (input.projection === "inspect" || (candidates.length === 0 && native.installs.length === 0)) return emptyAdmission(warnings);
-  const { items, files: currentFiles } = yield* readAuthoringSnapshot(target);
+  const { items, files: currentFiles } = input.files === undefined ? yield* readAuthoringSnapshot(target)
+    : { items: authoringItemsOf(target, input.files), files: input.files };
   const changes = new Map<string, AuthoringChange>();
   const candidatesToAdmit: Array<ImportCandidate> = [];
   const plugins: Array<{
@@ -241,8 +242,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       const files = content.kind === "tree" ? content.files.map((file) => ({ ...file, path: `${candidate.target}/${file.path}` }))
         : [{ path: candidate.target, content: new TextEncoder().encode(content.content), executable: false }];
       const previous = items.find((item) => item.path === candidate.target);
-      const pending = changes.get(candidate.target) ?? input.captured?.find((change) => change.path === candidate.target);
-      const existing = pending?.files ?? previous?.files;
+      const existing = changes.get(candidate.target)?.files ?? previous?.files;
       if (existing !== undefined && (existing.length !== files.length || files.some((file) => {
         const prior = existing.find((entry) => entry.path === file.path);
         return prior === undefined || prior.executable !== file.executable || sha256BytesHex(prior.content) !== sha256BytesHex(file.content);
@@ -266,7 +266,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   const pending = [...sources.map(({ path, target, digest }) => ({ path, target, digest })), ...plugins.map(({ install, target, digest }) => ({ path: install.path, target, digest }))];
   const aliases = plugins.flatMap(plugin => [...plugin.aliases]);
   const preview = input.projection && changes.size > 0
-    ? yield* previewAuthoringItems(target, currentFiles, [...input.captured ?? [], ...changes.values()], input.mirror)
+    ? yield* previewAuthoringItems(target, currentFiles, [...changes.values()], input.mirror)
     : undefined;
   const removable = sources.filter(source => source.category !== "mcp" && !retained.has(source.path));
   const removed = [

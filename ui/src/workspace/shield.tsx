@@ -2,8 +2,8 @@
 // and which listed harnesses it protects. Live data comes from /api/shield (src/gui/routes/shield.ts); the demo
 // uses simulated-shield.ts with the same shape.
 //
-// Copy shows only what differs from "redirected", which is the page's job: a log row names the item, who tried to
-// install it and where, and only plugin rows carry an outcome. The harness list explains only harnesses that are
+// Copy shows only what the page's name doesn't say: a log row names the item, who added, changed or tried to
+// change it and where, and only plugin rows carry an outcome. The harness list explains only harnesses that are
 // not fully protected.
 //
 // Motion (an occasional page, so standard UI motion on --ease-snap, 120-200ms, transform and opacity only): rows
@@ -43,7 +43,7 @@ function itemLabel(item: string) {
   return noun === undefined || rest.length === 0 ? item : `${noun} ${rest.join("/")}`;
 }
 
-/** A refused write names the skill when the path says so (`.../skills/<name>/...`), otherwise the file. */
+/** A refused write names the skill when the path says so, otherwise the file. */
 function blockedLabel(path: string) {
   const skill = /[/\\]skills[/\\]([^/\\]+)/u.exec(path)?.[1];
   return skill !== undefined ? `skill ${skill}` : path.split(/[/\\]/u).pop() ?? path;
@@ -235,7 +235,7 @@ export function ShieldView() {
               <label className="flex cursor-pointer items-center justify-between gap-4">
                 <span className="grid gap-0.5">
                   <span className="text-base font-medium">Shield</span>
-                  <span className="text-sm text-muted-foreground">{status.enabled ? <>Installs go to <Mono className="text-foreground">{status.destination}</Mono> instead of harness folders.</> : "Off. Installs can land in harness folders."}</span>
+                  <span className="text-sm text-muted-foreground">{status.enabled ? <>What agents install or edit is saved in <Mono className="text-foreground">{status.destination}</Mono> at the next sync.</> : "Off. What agents install or edit stays in one harness."}</span>
                 </span>
                 <Switch checked={status.enabled} disabled={busy} aria-label="Shield" onCheckedChange={(on) => void ws.shield.run(on ? { action: "enable", hard: false } : { action: "disable" })} />
               </label>
@@ -316,7 +316,7 @@ export function ShieldView() {
               <ul className="grid">
                 {listed.map((harness) => {
                   const kind = protection(harness.id);
-                  const note = kind === "warn" ? "Protected after the next sync." : status.enabled && kind === "off" ? "No hook support. Sync moves strays." : null;
+                  const note = kind === "warn" ? "Protected after the next sync." : status.enabled && kind === "off" ? "No hook support. Sync catches new plugins." : null;
                   return (
                     <li key={harness.id} className="grid py-1.5">
                       <span className="flex items-center gap-2 text-base">

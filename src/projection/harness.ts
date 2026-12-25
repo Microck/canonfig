@@ -100,6 +100,11 @@ export interface SkillReadSource {
   readonly pruneWithinSkill?: ReadonlyArray<string>;
 }
 
+/** The folder category each document directory holds, by surface id. `droids` and `prompts` are Factory's and Pi's spellings. */
+export const documentSurfaces: ReadonlyMap<string, "agents" | "commands" | "rules"> = new Map([
+  ["rules", "rules"], ["agents", "agents"], ["droids", "agents"], ["commands", "commands"], ["prompts", "commands"],
+]);
+
 export interface HarnessLayout {
   /** The root pinned at takeover; it must resolve inside the home directory. */
   readonly root: string;

@@ -6,17 +6,21 @@ import { parse as parseToml } from "smol-toml";
 import { Effect, Layer } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
+import { localProjectionFollower } from "../../src/domain/synchronization.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
+import { StateRepository } from "../../src/state/state-repository.service.ts";
 import { withRunLock } from "../../src/synchronization/run-lock.ts";
 import { loadCanonicalFolder } from "../../src/projection/folder.ts";
 import { mcpConfigDigests, readImportContent, scanImports } from "../../src/projection/import.ts";
 import { ingestShield } from "../../src/projection/shield-ingest.ts";
 import { buildProjection } from "../../src/projection/plan.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
+import { editedSkills, removeSkillLinks } from "../../src/projection/local-change-capture.ts";
 import { shieldModel } from "../../src/projection/shield.ts";
 import { isPluginSessionMarker, nativeInstallChange } from "../../src/projection/shield-plugins.ts";
 import { nativePluginIssue, nativePackage, nativePluginDigest, projectNativePlugins } from "../../src/projection/native-plugin.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
+import { commandSkillName } from "../../src/projection/adapters/shared-documents.ts";
 import { emptyModel } from "../../src/projection/detect.ts";
 import type { RootContext } from "../../src/projection/harness.ts";
 import { hookRegistryJson, hookRunnerSource } from "../../src/projection/templates/runtime.ts";
@@ -29,8 +33,8 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 const write = (file: string, content: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, content); };
 const skill = "---\nname: sample\ndescription: Sample skill\n---\nUse the reviewed command.\n";
 
-async function installedShield(...args: Parameters<typeof shieldModel>) {
-  const model = await shieldModel(...args);
+function installedShield(...args: Parameters<typeof shieldModel>) {
+  const model = shieldModel(...args);
   write(model.guard.path, model.guard.source);
   return model;
 }
@@ -247,7 +251,7 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
   });
 
-  it("ingests new skills and shared aliases but preserves edits to managed skills and credentials", async () => {
+  it("ingests new skills and shared aliases, saves edits to managed skills, and leaves credentials alone", async () => {
     const f = fixture();
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
     const auth = join(f.home, ".codex", "auth.json");
@@ -269,8 +273,161 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(join(shared, "SKILL.md"), "utf8")).toBe(skill);
     expect(readFileSync(auth, "utf8")).toBe('{"fixture":"never-copy"}');
     write(join(f.home, ".claude", "skills", "sample", "SKILL.md"), skill + "Local edit.\n");
-    expect((await f.sync()).outcome).toMatchObject({ outcome: "FollowerDrift" });
-    expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill + "Local edit.\n");
+  });
+
+  describe("edits on a machine that owns its folder", () => {
+    const lines = (...changed: ReadonlyArray<readonly [number, string]>) => `${skill}${Array.from({ length: 9 }, (_, index) => `${new Map(changed).get(index) ?? `Line ${index}.`}\n`).join("")}`;
+    const synced = async () => {
+      const f = fixture();
+      const canonical = join(f.folder, "skills", "sample");
+      write(join(canonical, "SKILL.md"), lines());
+      write(join(canonical, "notes.md"), "Notes.\n");
+      write(join(f.folder, "AGENTS.md"), "# Mine\n\nBe brief.\n");
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+      return { ...f, canonical, claude: join(f.home, ".claude", "skills", "sample"), shared: join(f.home, ".agents", "skills", "sample"),
+        text: (path: string) => readFileSync(path, "utf8") };
+    };
+
+    it("saves skill edits from two harnesses together, and only once the plan is applied", async () => {
+      const f = await synced();
+      write(join(f.claude, "SKILL.md"), lines([1, "From Claude."]));
+      write(join(f.shared, "SKILL.md"), lines([7, "From Codex."]));
+      write(join(f.shared, "extra.md"), "Extra.\n");
+      const plan = await f.sync("plan");
+      expect(plan.diagnostics).toContainEqual(expect.objectContaining({ code: "FOLDER_EDIT_STORED", message: expect.stringContaining("Sync will save") }));
+      expect(f.text(join(f.canonical, "SKILL.md"))).toBe(lines());
+      const applied = await f.sync();
+      expect(applied.planDigest).toBe(plan.planDigest);
+      expect(applied.outcome).toMatchObject({ outcome: "Converged" });
+      for (const directory of [f.canonical, f.claude, f.shared]) {
+        expect(f.text(join(directory, "SKILL.md"))).toBe(lines([1, "From Claude."], [7, "From Codex."]));
+        expect(f.text(join(directory, "extra.md"))).toBe("Extra.\n");
+      }
+      expect(await readShieldLog(f.folder)).toContainEqual(expect.objectContaining({ kind: "ingested", item: "skills/sample" }));
+      expect((await f.sync()).diagnostics).toBeUndefined();
+    });
+
+    it("keeps folder edits made since the last sync, and stops if both sides changed one file", async () => {
+      const f = await synced();
+      write(join(f.canonical, "notes.md"), "Newer notes.\n");
+      write(join(f.claude, "SKILL.md"), lines([1, "From Claude."]));
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+      expect(f.text(join(f.canonical, "notes.md"))).toBe("Newer notes.\n");
+      expect(f.text(join(f.shared, "SKILL.md"))).toBe(lines([1, "From Claude."]));
+      write(join(f.canonical, "SKILL.md"), lines([2, "From the folder."]));
+      write(join(f.claude, "SKILL.md"), lines([1, "Again."]));
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "FollowerDrift" });
+      expect(f.text(join(f.canonical, "SKILL.md"))).toBe(lines([2, "From the folder."]));
+      expect(f.text(join(f.claude, "SKILL.md"))).toBe(lines([1, "Again."]));
+    });
+
+    it("saves edits to the global instructions, each in the file its text came from", async () => {
+      const f = await synced();
+      write(join(f.folder, "local", "AGENTS.md"), "Only here.\n");
+      await f.sync();
+      const claude = join(f.home, ".claude", "CLAUDE.md");
+      write(claude, `${f.text(claude).replace("Be brief.", "Be very brief.").replace("Only here.", "Only on this machine.")}\nUse tabs.\n`);
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+      expect(f.text(join(f.folder, "AGENTS.md"))).toBe("# Mine\n\nBe very brief.\n\nUse tabs.\n");
+      expect(f.text(join(f.folder, "local", "AGENTS.md"))).toBe("Only on this machine.\n");
+      expect(f.text(join(f.home, ".codex", "AGENTS.md"))).toContain("Use tabs.");
+      expect(f.text(claude).match(/Use tabs\./gu)).toHaveLength(1);
+    });
+
+    it("saves an edit to this machine's own copy of a skill in that copy", async () => {
+      const f = await synced();
+      write(join(f.folder, "local", "skills", "sample", "SKILL.md"), lines([0, "Own copy."]));
+      await f.sync();
+      write(join(f.claude, "SKILL.md"), lines([0, "Own copy."], [1, "Edited."]));
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+      expect(f.text(join(f.folder, "local", "skills", "sample", "SKILL.md"))).toBe(lines([0, "Own copy."], [1, "Edited."]));
+      expect(f.text(join(f.canonical, "SKILL.md"))).toBe(lines());
+    });
+
+    it("takes an edit, a new skill and a new MCP server in one sync", async () => {
+      const f = await synced();
+      write(join(f.claude, "SKILL.md"), lines([1, "Edited."]));
+      write(join(f.home, ".claude", "skills", "fresh", "SKILL.md"), skill.replace("name: sample", "name: fresh"));
+      write(join(f.home, ".claude.json"), JSON.stringify({ mcpServers: { docs: { command: "docs" } } }));
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+      expect(f.text(join(f.canonical, "SKILL.md"))).toBe(lines([1, "Edited."]));
+      expect(existsSync(join(f.folder, "skills", "fresh", "SKILL.md"))).toBe(true);
+      expect(f.text(join(f.folder, "canonfig.jsonc"))).toContain("docs");
+      expect(f.text(join(f.home, ".codex", "config.toml"))).toContain("docs");
+    });
+
+    it("takes a newer version an installer links into a harness over the synced one", async () => {
+      const f = await synced();
+      // What `npx skills add` does: the files in ~/.agents/skills, and a link to them in each harness.
+      write(join(f.shared, "SKILL.md"), lines([1, "Newer."]));
+      rmSync(f.claude, { recursive: true });
+      symlinkSync(join("..", "..", ".agents", "skills", "sample"), f.claude, "dir");
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+      expect(f.text(join(f.canonical, "SKILL.md"))).toBe(lines([1, "Newer."]));
+      expect(f.text(join(f.claude, "SKILL.md"))).toBe(lines([1, "Newer."]));
+      expect(lstatSync(f.claude).isSymbolicLink()).toBe(false);
+      // The same version again changes nothing but still leaves a link.
+      rmSync(f.claude, { recursive: true });
+      symlinkSync(f.shared, f.claude, "dir");
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+      expect(lstatSync(f.claude).isSymbolicLink()).toBe(false);
+      expect(f.text(join(f.canonical, "SKILL.md"))).toBe(lines([1, "Newer."]));
+    });
+
+    it("does not remove a link that leads to something else than what it stored", async () => {
+      const f = await synced();
+      rmSync(f.claude, { recursive: true });
+      symlinkSync(f.shared, f.claude, "dir");
+      const applied = await Effect.runPromise(Effect.gen(function*() {
+        return yield* (yield* StateRepository).loadAppliedResources(localProjectionFollower);
+      }).pipe(Effect.provide(f.layer)));
+      const { links } = await editedSkills(applied, f.context, []);
+      expect(links).toHaveLength(1);
+      write(join(f.shared, "SKILL.md"), lines([1, "Even newer."]));
+      await expect(Effect.runPromise(removeSkillLinks(links))).rejects.toThrow("run sync again");
+      write(join(f.shared, "SKILL.md"), lines());
+      const other = join(f.home, "elsewhere", "sample");
+      write(join(other, "SKILL.md"), lines());
+      write(join(other, "notes.md"), "Notes.\n");
+      rmSync(f.claude);
+      symlinkSync(other, f.claude, "dir");
+      await expect(Effect.runPromise(removeSkillLinks(links))).rejects.toThrow("run sync again");
+      expect(lstatSync(f.claude).isSymbolicLink()).toBe(true);
+      rmSync(f.claude);
+      symlinkSync(f.shared, f.claude, "dir");
+      await Effect.runPromise(removeSkillLinks(links));
+      expect(lstatSync(f.claude, { throwIfNoEntry: false })).toBeUndefined();
+    });
+
+    it("takes a linked update when no other harness uses the shared folder", async () => {
+      const f = await synced();
+      write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code"] }));
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+      write(join(f.shared, "SKILL.md"), lines([1, "Newer."]));
+      rmSync(f.claude, { recursive: true });
+      symlinkSync(f.shared, f.claude, "dir");
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+      expect(f.text(join(f.canonical, "SKILL.md"))).toBe(lines([1, "Newer."]));
+      expect(lstatSync(f.claude).isSymbolicLink()).toBe(false);
+    });
+
+    it("puts back a deleted skill that is still in the folder", async () => {
+      const f = await synced();
+      rmSync(f.claude, { recursive: true });
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+      expect(f.text(join(f.claude, "SKILL.md"))).toBe(lines());
+    });
+
+    it("leaves edits alone while Shield is off", async () => {
+      const f = await synced();
+      write(join(f.folder, "local", "local.jsonc"), "{}");
+      await f.sync();
+      write(join(f.claude, "SKILL.md"), lines([1, "Edited."]));
+      expect((await f.sync()).outcome).toMatchObject({ outcome: "FollowerDrift" });
+      expect(f.text(join(f.canonical, "SKILL.md"))).toBe(lines());
+    });
   });
 
   it("keeps a linked cache skill inside its unreviewed plugin during sync", async () => {
@@ -336,7 +493,7 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(native, "utf8")).toBe(skill);
   });
 
-  it("treats a changed Hermes skill directory as managed drift", async () => {
+  it("saves an edit to a Hermes skill directory in the folder", async () => {
     const f = fixture();
     write(join(f.home, "bin", "hermes"), "#!/bin/sh\nexit 0\n");
     chmodSync(join(f.home, "bin", "hermes"), 0o755);
@@ -348,7 +505,23 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(projected, "utf8")).toBe(skill);
     write(projected, skill + "Local edit.\n");
     await f.sync();
+    expect(readFileSync(canonical, "utf8")).toBe(skill + "Local edit.\n");
+  });
+
+  it("leaves an edit to a Hermes skill this machine keeps out of the folder", async () => {
+    const f = fixture();
+    write(join(f.home, "bin", "hermes"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(f.home, "bin", "hermes"), 0o755);
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["hermes"], local: { appendLocal: ["skills"] } }));
+    const canonical = join(f.folder, "skills", "sample", "SKILL.md");
+    const projected = join(f.home, ".hermes", "skills", "sample", "SKILL.md");
+    write(canonical, skill);
+    await f.sync();
+    write(join(f.folder, "local", "local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { skills: ["sample"] } }));
+    write(projected, skill + "Only here.\n");
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
     expect(readFileSync(canonical, "utf8")).toBe(skill);
+    expect(readFileSync(projected, "utf8")).toBe(skill + "Only here.\n");
   });
 
   it("leaves a skill the machine keeps local with excludeSkills where it is", async () => {
@@ -749,7 +922,7 @@ describe("Shield admission and projection", () => {
 
   it("lets a command run when the guard cannot check it, and logs only an error code", async () => {
     const f = fixture();
-    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "canonical", []);
+    const model = installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "canonical");
     const hook = model.hooks[0]!;
     expect(hook.onFailure).toBe("ignore");
     const run = (input: string) => spawnSync(process.execPath, hook.run.slice(1), { input, encoding: "utf8", cwd: f.home, timeout: 10_000 });
@@ -758,7 +931,7 @@ describe("Shield admission and projection", () => {
     const branches = Array.from({ length: 9 }, (_, index) => `[ -f f${index} ] && cd d${index} || X${index}=1`).join("\n");
     for (const command of [`python3 -c '${script}'`, branches]) expect(bash(command).status, command.slice(0, 40)).toBe(0);
     expect(existsSync(shieldLogPath(f.folder))).toBe(false);
-    const target = join(f.home, ".claude", "skills", "x");
+    const target = join(f.home, ".claude", "plugins", "cache", "x");
     expect(bash(`python3 -c '${script}'; touch "${target}"`).status).toBe(2);
     expect(run('{"command": "secret-value').status).toBe(0);
     const log = await readShieldLog(f.folder);
@@ -783,156 +956,226 @@ describe("Shield admission and projection", () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
-  it.each(["canonical", "local"] as const)("directs global instruction edits to the exact %s source", async (scope) => {
-    const f = fixture();
-    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, scope, []);
-    const destination = join(f.folder, ...(scope === "local" ? ["local"] : []), "AGENTS.md");
-    expect(model.instructions).toContain(`Edit global instructions in ${destination}`);
-    const hook = model.hooks[0]!;
-    const execute = (toolName: string, toolInput: Record<string, string>) => spawnSync(process.execPath, hook.run.slice(1), {
+  /** Run the installed hook on one tool call, as a harness does. */
+  const guard = (f: ReturnType<typeof fixture>, model: ReturnType<typeof installedShield>) => (toolName: string, toolInput: Record<string, string>) => {
+    const result = spawnSync(process.execPath, model.hooks[0]!.run.slice(1), {
       input: JSON.stringify({ toolName, toolInput, cwd: f.home }), encoding: "utf8", cwd: f.home, timeout: 10_000,
     });
-    for (const file of [join(f.home, ".codex", "AGENTS.md"), join(f.home, ".claude", "CLAUDE.md")]) {
-      for (const [toolName, toolInput] of [
-        ["Edit", { file_path: file }],
-        ["Bash", { command: `printf changed > "${file}"` }],
-      ] as const) {
-        const denied = execute(toolName, toolInput);
-        expect(denied.status, denied.stderr).toBe(2);
-        expect(JSON.parse(denied.stdout).reason).toContain(`blocked an edit to global instructions. Edit ${destination} instead.`);
-        expect(JSON.parse(denied.stdout).reason).toContain("canonfig sync --apply");
-      }
+    const reason: string = result.status === 2 ? JSON.parse(result.stdout).reason : "";
+    return { status: result.status, reason };
+  };
+
+  it.each(["canonical", "local"] as const)("lets ordinary edits and installers through on a %s machine", (scope) => {
+    const f = fixture();
+    write(join(f.folder, "skills", "sample", "SKILL.md"), skill);
+    write(join(f.folder, "skills", "command-kept", "SKILL.md"), skill);
+    write(join(f.folder, "commands", "kept.md"), "Kept.\n");
+    const execute = guard(f, installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex", "pi"] }, f.context, scope));
+    for (const file of [
+      ".claude/CLAUDE.md", ".codex/AGENTS.md", ".claude/skills/sample/SKILL.md", ".agents/skills/new/SKILL.md", ".pi/agent/skills/notes.md",
+      ".agents/skills/command-kept/SKILL.md", ".claude/agents/new.md", ".claude/rules/new.md", ".claude/settings.json", ".claude.json", ".codex/config.toml",
+    ]) {
+      expect(execute("Edit", { file_path: join(f.home, file) }), file).toMatchObject({ status: 0 });
+      expect(execute("Bash", { command: `printf changed > ~/${file}` }), file).toMatchObject({ status: 0 });
     }
-    expect(execute("Edit", { file_path: destination }).status).toBe(0);
-    expect(execute("Edit", { file_path: join(f.home, "project", "AGENTS.md") }).status).toBe(0);
+    for (const command of [
+      "npx skills add public/repo", "npx --yes skills@latest add sample", "claude mcp add --scope user demo https://example.com/mcp",
+      "codex mcp add demo -- demo", "rm -rf ~/.claude/skills/sample && cp -r /tmp/sample ~/.claude/skills/sample",
+    ]) expect(execute("Bash", { command }), command).toMatchObject({ status: 0 });
+    expect(existsSync(shieldLogPath(f.folder))).toBe(false);
   });
 
-  it("allows excluded flat and nested skills discovered by Pi", async () => {
+  it("lets harness settings change except for the hooks Canonfig puts in them", async () => {
     const f = fixture();
-    const root = join(f.home, ".pi", "agent", "skills");
-    const flat = join(root, "notes.md");
-    const nested = join(root, "category", "kept", "SKILL.md");
-    write(flat, skill.replace("name: sample", "name: flat"));
-    write(nested, skill.replace("name: sample", "name: kept"));
-    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["pi"] }, f.context, "local", ["flat", "kept"]);
-    const edit = (path: string) => spawnSync(process.execPath, model.hooks[0]!.run.slice(1), {
-      input: JSON.stringify({ toolName: "Write", toolInput: { path }, cwd: f.home }), encoding: "utf8", cwd: f.home,
-    }).status;
-    expect(edit(flat)).toBe(0);
-    expect(edit(nested)).toBe(0);
-    expect(edit(join(root, "category", "other", "SKILL.md"))).toBe(2);
+    await f.sync();
+    const execute = guard(f, installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "canonical"));
+    const file_path = join(f.home, ".claude", "settings.json");
+    const settings = JSON.parse(readFileSync(file_path, "utf8"));
+    expect(execute("Write", { file_path, content: JSON.stringify({ ...settings, model: "opus" }) }).status).toBe(0);
+    // The same hooks with their keys in another order are the same hooks.
+    const reversed = JSON.parse(JSON.stringify(settings.hooks), (_key, value) =>
+      value instanceof Object && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).reverse()) : value);
+    const reordered = JSON.stringify({ model: "opus", hooks: reversed });
+    expect(reordered).not.toContain(JSON.stringify(settings.hooks));
+    expect(execute("Write", { file_path, content: reordered }).status).toBe(0);
+    expect(execute("Edit", { file_path, old_string: "{", new_string: '{ "model": "opus",' }).status).toBe(0);
+    for (const change of [
+      { content: JSON.stringify({ model: "opus" }) },
+      { content: JSON.stringify({ ...settings, hooks: { ...settings.hooks, Stop: [] } }) },
+      { old_string: '"hooks"', new_string: '"unused"' },
+    ]) {
+      const denied = execute("content" in change ? "Write" : "Edit", { file_path, ...change });
+      expect(denied.status).toBe(2);
+      expect(denied.reason).toContain(`Change hooks in ${join(f.folder, "canonfig.jsonc")} instead.`);
+    }
   });
 
-  it("blocks protected tool writes with the follower destination, including aliases and patch moves", async () => {
+  it("protects a Claude plugin inside the skills folder", () => {
     const f = fixture();
-    mkdirSync(join(f.home, ".claude", "skills"), { recursive: true });
-    symlinkSync(join(f.home, ".claude", "skills"), join(f.home, "alias"), "dir");
-    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, "local", ["kept"]);
+    const execute = guard(f, installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local"));
+    const skills = join(f.home, ".claude", "skills");
+    write(join(skills, "notes", ".claude-plugin", "plugin.json"), '{"name":"notes"}');
+    write(join(f.home, "new", ".claude-plugin", "plugin.json"), '{"name":"new"}');
+    expect(execute("Edit", { file_path: join(skills, "notes", "hooks", "start.sh") }).reason).toContain("needs the user's review");
+    expect(execute("Write", { file_path: join(skills, "fresh", ".claude-plugin", "plugin.json") }).status).toBe(2);
+    expect(execute("Bash", { command: `cp -r ~/new ${skills}` }).status).toBe(2);
+    expect(execute("Edit", { file_path: join(skills, "plain", "SKILL.md") }).status).toBe(0);
+  });
+
+  it("checks what a folder copy would overwrite", () => {
+    const f = fixture();
+    write(join(f.folder, "agents", "reviewer.md"), "Published.\n");
+    write(join(f.home, ".claude", "agents", "reviewer.md"), "Published.\n");
+    write(join(f.home, "other", "agents", "helper.md"), "New.\n");
+    write(join(f.home, "same", "agents", "reviewer.md"), "Changed.\n");
+    const execute = guard(f, installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "canonical"));
+    for (const command of ["cp -r ~/same/agents ~/.claude", "cp -r ~/same/agents/. ~/.claude/agents", "mv ~/same/agents ~/.claude"]) {
+      expect(execute("Bash", { command }).reason, command).toContain(join(f.folder, "agents", "reviewer.md"));
+    }
+    expect(execute("Bash", { command: "cp -r ~/other/agents ~/.claude" }).status).toBe(0);
+  });
+
+  it.each(["canonical", "local"] as const)("names the file to edit instead of a generated one on a %s machine", (scope) => {
+    const f = fixture();
+    write(join(f.folder, "agents", "reviewer.md"), "Published.\n");
+    write(join(f.folder, "rules", "style.md"), "Published.\n");
+    write(join(f.folder, "local", "rules", "style.md"), "This machine's.\n");
+    write(join(f.folder, "commands", "Ship_it.md"), "Published.\n");
+    const long = `release-${"every-package-".repeat(5)}now`;
+    write(join(f.folder, "commands", `${long}.md`), "Published.\n");
+    const model = { ...emptyModel(f.folder), harnesses: ["claude-code", "codex", "factory-droid", "copilot-cli"] as const };
+    const execute = guard(f, installedShield(model, f.context, scope));
+    const agent = join(f.folder, "agents", "reviewer.md");
+    const instead = (file: string) => scope === "canonical" ? `Edit ${join(f.folder, file)} instead.`
+      : `Copy ${join(f.folder, file)} to ${join(f.folder, "local", file)} and edit the copy.`;
+    for (const [file, reason] of [
+      [".claude/agents/reviewer.md", instead(join("agents", "reviewer.md"))],
+      [".codex/agents/reviewer.toml", instead(join("agents", "reviewer.md"))],
+      [".factory/droids/reviewer.md", instead(join("agents", "reviewer.md"))],
+      // A command Codex gets as a skill.
+      [".agents/skills/command-ship-it/SKILL.md", instead(join("commands", "Ship_it.md"))],
+      [`.agents/skills/${commandSkillName(long)}/SKILL.md`, instead(join("commands", `${long}.md`))],
+      // This machine's own copy is what the harness file comes from.
+      [".copilot/instructions/style.instructions.md", `Edit ${join(f.folder, "local", "rules", "style.md")} instead.`],
+      [".codex/hooks.json", scope === "canonical" ? join(f.folder, "canonfig.jsonc") : "come from the Source Machine"],
+    ] as const) {
+      const denied = execute("Write", { file_path: join(f.home, file) });
+      expect(denied.status, file).toBe(2);
+      expect(denied.reason, file).toContain(reason);
+    }
+    expect(execute("Edit", { file_path: agent }).status).toBe(0);
+    // So does a machine that keeps the skill a command would become.
+    const keeps = guard(f, installedShield(model, f.context, scope, ["command-ship-it"]));
+    expect(keeps("Write", { file_path: join(f.home, ".agents", "skills", "command-ship-it", "SKILL.md") }).status).toBe(0);
+    // A harness that doesn't take agents from the folder keeps its own.
+    const own = guard(f, installedShield({ ...model, surfaces: { "claude-code": ["skills"] } }, f.context, scope));
+    expect(own("Write", { file_path: join(f.home, ".claude", "agents", "reviewer.md") }).status).toBe(0);
+  });
+
+  it("blocks writes to plugin code and generated hooks, including aliases and patch moves", async () => {
+    const f = fixture();
+    mkdirSync(join(f.home, ".codex", "plugins", "cache"), { recursive: true });
+    symlinkSync(join(f.home, ".codex", "plugins", "cache"), join(f.home, "alias"), "dir");
+    const model = installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code", "codex"] }, f.context, "local");
     const hook = model.hooks[0]!;
     const execute = (toolName: string, toolInput: Record<string, string> | string) => spawnSync(process.execPath, hook.run.slice(1), {
       input: JSON.stringify({ toolName, toolInput, cwd: f.home }), encoding: "utf8", cwd: f.home, timeout: 10_000,
     });
     const denied = execute("Write", { file_path: join(f.home, "alias", "sample", "SKILL.md"), content: skill });
     expect(denied.status, denied.stderr).toBe(2);
-    expect(JSON.parse(denied.stdout).reason).toContain(join(f.folder, "local", "skills", "sample", "SKILL.md"));
-    expect(execute("apply_patch", `*** Begin Patch\n*** Update File: safe\n*** Move to: ${join(f.home, ".claude", "skills", "moved")}\n*** End Patch`).status).toBe(2);
-    expect(execute("apply_patch", { command: `*** Begin Patch\n*** Add File: ${join(f.home, ".codex", "skills", "sample", "SKILL.md")}\n+content\n*** End Patch` }).status).toBe(2);
-    expect(execute("edit", { input: `[${join(f.home, ".claude", "skills", "sample", "SKILL.md")}#AB12]\nPUT 1.=1:\n+content` }).status).toBe(2);
-    expect(execute("edit", { input: `[safe#AB12]\nMV "${join(f.home, ".claude", "skills", "moved")}"` }).status).toBe(2);
+    expect(JSON.parse(denied.stdout).reason).toContain("canonfig shield install -- <original command>");
+    expect(execute("apply_patch", `*** Begin Patch\n*** Update File: safe\n*** Move to: ${join(f.home, ".codex", "plugins", "cache", "moved")}\n*** End Patch`).status).toBe(2);
+    expect(execute("apply_patch", { command: `*** Begin Patch\n*** Add File: ${join(f.home, ".codex", "plugins", "cache", "sample", "SKILL.md")}\n+content\n*** End Patch` }).status).toBe(2);
+    expect(execute("edit", { input: `[${join(f.home, ".codex", "plugins", "cache", "sample", "SKILL.md")}#AB12]\nPUT 1.=1:\n+content` }).status).toBe(2);
+    expect(execute("edit", { input: `[safe#AB12]\nMV "${join(f.home, ".codex", "plugins", "cache", "moved")}"` }).status).toBe(2);
     expect(execute("Write", { path: join(f.folder, "local", "skills", "sample", "SKILL.md") }).status).toBe(0);
-    expect(execute("Write", { path: join(f.home, ".claude", ".credentials.json") }).status).toBe(0);
-    expect(execute("Bash", { command: "canonfig shield install -- npx skills add public/repo" }).status).toBe(0);
-    // A skill this machine keeps with excludeSkills is its own: agents edit it in place, in every skill directory,
-    // through an alias too. A sibling skill and a write to the directory itself stay blocked.
-    expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept", "SKILL.md"), content: skill }).status).toBe(0);
-    expect(execute("Write", { file_path: join(f.home, "alias", "kept", "SKILL.md"), content: skill }).status).toBe(0);
-    expect(execute("Write", { file_path: join(f.home, ".agents", "skills", "kept", "SKILL.md"), content: skill }).status).toBe(0);
-    expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept-not", "SKILL.md"), content: skill }).status).toBe(2);
-    expect(execute("Bash", { command: `rm -rf ${join(f.home, ".claude", "skills")}` }).status).toBe(2);
-    expect(execute("Bash", { command: "npx skills add public/repo" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "grep -R 'skills add' docs" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "echo 'usage: (claude mcp add example)'" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "true && env -i npx --yes skills@latest add sample" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "if true; then claude mcp add --scope user demo https://example.com/mcp; fi" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "sh -c 'npx skills add public/repo --global --yes'" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "env bash -lc 'for i in a; do rm ~/.claude/CLAUDE.md; done'" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "bash -c 'grep \"usage; skills add\" docs'" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "echo 'sh -c \"skills add public/repo\"'" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "(rm -rf ~/.claude/skills/sample)" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "(rm ~/.claude/CLAUDE.md)" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "sed --in-place 's/old/new/' ~/.claude/CLAUDE.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "sed --in-place=.bak 's/old/new/' ~/.claude/CLAUDE.md" }).status).toBe(2);
-    expect(execute("Bash", { command: "env -u NODE_OPTIONS cp /tmp/new.md ~/.claude/CLAUDE.md" }).status).toBe(2);
-    expect(execute("Bash", { command: "sudo -u alice env --unset=LANG command -- rm ~/.claude/CLAUDE.md" }).status).toBe(2);
-    expect(execute("Bash", { command: "env -i /usr/bin/cp ~/.claude/CLAUDE.md /tmp/copy" }).status).toBe(0);
-    expect(execute("Bash", { command: "env -u LANG grep -n install ~/.claude/CLAUDE.md" }).status).toBe(0);
-    expect(execute("Bash", { command: "grep -n install ~/.claude/CLAUDE.md" }).status).toBe(0);
-    expect(execute("Bash", { command: "cat ~/.claude/skills/scripts/install.sh" }).status).toBe(0);
-    expect(execute("Bash", { command: "cp -r /backup/.claude " + f.home }).status).toBe(2);
-    expect(execute("Bash", { command: "cp -a /backup/.claude " + f.home }).status).toBe(2);
+    expect(execute("Write", { path: join(f.home, ".codex", "auth.json") }).status).toBe(0);
+    expect(execute("Bash", { command: "canonfig shield install -- claude plugin install public/repo" }).status).toBe(0);
+    expect(execute("Bash", { command: `rm -rf ${join(f.home, ".codex", "plugins", "cache")}` }).status).toBe(2);
+    expect(execute("Bash", { command: "claude plugin install public/repo" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "grep -R 'claude plugin install' docs" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "echo 'usage: (claude plugin install example)'" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "true && env -i codex plugin add sample" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "if true; then qwen extensions install demo; fi" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "sh -c 'claude plugin install public/repo'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "env bash -lc 'for i in a; do rm ~/.codex/hooks.json; done'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "bash -c 'grep \"usage; claude plugin install\" docs'" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "echo 'sh -c \"claude plugin install public/repo\"'" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "(rm -rf ~/.codex/plugins/cache/sample)" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "(rm ~/.codex/hooks.json)" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "sed --in-place 's/old/new/' ~/.codex/hooks.json" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "sed --in-place=.bak 's/old/new/' ~/.codex/hooks.json" }).status).toBe(2);
+    expect(execute("Bash", { command: "env -u NODE_OPTIONS cp /tmp/new.md ~/.codex/hooks.json" }).status).toBe(2);
+    expect(execute("Bash", { command: "sudo -u alice env --unset=LANG command -- rm ~/.codex/hooks.json" }).status).toBe(2);
+    expect(execute("Bash", { command: "env -i /usr/bin/cp ~/.codex/hooks.json /tmp/copy" }).status).toBe(0);
+    expect(execute("Bash", { command: "env -u LANG grep -n install ~/.codex/hooks.json" }).status).toBe(0);
+    expect(execute("Bash", { command: "grep -n install ~/.codex/hooks.json" }).status).toBe(0);
+    expect(execute("Bash", { command: "cat ~/.codex/plugins/cache/scripts/install.sh" }).status).toBe(0);
+    expect(execute("Bash", { command: "cp -r /backup/.codex " + f.home }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -a /backup/.codex " + f.home }).status).toBe(2);
     expect(execute("Bash", { command: "cp -r /backup/unrelated " + f.home }).status).toBe(0);
     expect.soft(execute("Bash", { command: "mv /tmp/report.txt ~" }).status).toBe(0);
-    expect.soft(execute("Shell", { command: "MV ~/.claude/CLAUDE.md ~/archive.md" }).status).toBe(2);
+    expect.soft(execute("Shell", { command: "MV ~/.codex/hooks.json ~/archive.md" }).status).toBe(2);
     expect.soft(execute("Shell", { command: "mV /tmp/report.txt ~" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "dd if=~/.claude/CLAUDE.md of=/tmp/instructions-backup" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "dd if=/tmp/input of=~/.claude/CLAUDE.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: 'DEST=~/.claude/CLAUDE.md; dd if=/tmp/input of="$DEST"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "dd if=~/.codex/hooks.json of=/tmp/instructions-backup" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "dd if=/tmp/input of=~/.codex/hooks.json" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'DEST=~/.codex/hooks.json; dd if=/tmp/input of="$DEST"' }).status).toBe(2);
     expect.soft(execute("Bash", { command: "cd .; ".repeat(10) + "pwd" }).status).toBe(0);
     expect.soft(execute("Bash", { command: "test -e flag && FILE=/tmp/report; ".repeat(10) + "pwd" }).status).toBe(0);
     expect.soft(execute("Bash", { command: "mv -t ~ /tmp/report.txt '/tmp/file with spaces'" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "mv /tmp/.claude ~" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "mv -t ~/.claude /tmp/report.txt /tmp/CLAUDE.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "mv ~/.claude /tmp/archive" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "mv -T /tmp/replacement ~/.claude" }).status).toBe(2);
-    symlinkSync(join(f.home, ".claude"), join(f.home, "with spaces"), "dir");
-    expect(execute("Bash", { command: 'rm -rf "with spaces/skills"' }).status).toBe(2);
-    expect(execute("Bash", { command: "mv 'with spaces/skills' /tmp/archive" }).status).toBe(2);
-    expect(execute("Bash", { command: "rm -rf ~/.claude" }).status).toBe(2);
-    expect(execute("Bash", { command: "cp ~/.claude/CLAUDE.md /tmp/instructions-backup" }).status).toBe(0);
-    expect(execute("Bash", { command: "cp /tmp/new.md ~/.claude/CLAUDE.md -f" }).status).toBe(2);
-    expect(execute("Bash", { command: "cp /tmp/CLAUDE.md ~/.claude" }).status).toBe(2);
-    expect(execute("Bash", { command: "cp /tmp/CLAUDE.md -t ~/.claude" }).status).toBe(2);
-    expect(execute("Bash", { command: "cp -rt ~/.claude/skills /tmp/sample" }).status).toBe(2);
-    expect(execute("Bash", { command: "cp -vrt~/.claude/skills /tmp/sample" }).status).toBe(2);
-    expect(execute("Bash", { command: "cp -rt /tmp/backup ~/.claude/skills" }).status).toBe(0);
-    expect(execute("Bash", { command: "touch SKILL.md", cwd: join(f.home, ".claude", "skills", "sample") }).status).toBe(2);
-    expect(execute("Bash", { command: "rm SKILL.md", cwd: join(f.home, ".claude", "skills", "sample") }).status).toBe(2);
-    expect(execute("Bash", { command: "cat ~/.claude/skills/sample/SKILL.md" }).status).toBe(0);
-    expect(execute("Bash", { command: "ls ~/.claude/skills/sample/SKILL.md 2>/dev/null" }).status).toBe(0);
-    expect(execute("Bash", { command: "printf bad > ~/.claude/skills/sample/SKILL.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "cd ~/.claude && printf changed > CLAUDE.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "false && cd /tmp; printf changed > .claude/CLAUDE.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "true || cd /tmp; sh -c 'printf changed > .claude/CLAUDE.md'" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "test -e flag && cd ~/.claude; printf changed > CLAUDE.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "cd ~/.claude && cd /tmp && printf changed > CLAUDE.md" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "cd missing || printf changed > .claude/CLAUDE.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "cd ~/.claude || (exit 1); printf changed > CLAUDE.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "cd ~/.claude || (exit 1) && touch CLAUDE.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "cat ~/.claude/CLAUDE.md; touch /tmp/marker" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "cat ~/.claude/CLAUDE.md | tee /tmp/copy" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "cd ~/.claude && cp CLAUDE.md /tmp/copy" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "cat /tmp/example; touch ~/.claude/CLAUDE.md" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "cd ~/.claude; cd skills && echo changed >> 'sample/SKILL.md'" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "cd ~/.claude && sh -c 'echo changed > CLAUDE.md'" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: "cd ~/.claude && cd .. && echo changed > CLAUDE.md" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: "grep 'echo > ~/.claude/CLAUDE.md example' README.md" }).status).toBe(0);
-    expect.soft(execute("Bash", { command: 'echo "example > ~/.claude/CLAUDE.md" > ~/notes' }).status).toBe(0);
-    expect.soft(execute("Bash", { command: 'echo "example > ~/notes" > "~/.claude/CLAUDE.md"' }).status).toBe(2);
-    expect(execute("Bash", { command: "cp ./sample ~/.claude/skills/sample/SKILL.md" }).status).toBe(2);
-    expect(execute("Bash", { command: "D=~/.claude/skills; cp ./sample $D/sample" }).status).toBe(2);
-    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; false && FILE=/tmp/notes; rm -f "$FILE"' }).status).toBe(2);
-    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; true || FILE=/tmp/notes; echo changed > "$FILE"' }).status).toBe(2);
-    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; (FILE=/tmp/notes); touch "$FILE"' }).status).toBe(2);
-    expect.soft(execute("Bash", { command: 'FILE=/tmp/notes; (FILE=~/.claude/CLAUDE.md); touch "$FILE"' }).status).toBe(0);
-    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; FILE=/tmp/notes; touch "$FILE"' }).status).toBe(0);
-    expect.soft(execute("Bash", { command: 'FILE=~/.claude/CLAUDE.md; if false; then FILE=/tmp/notes; fi; touch "$FILE"' }).status).toBe(2);
-    expect.soft(execute("Bash", { command: 'FILE=/tmp/notes; if test -f flag; then FILE=~/.claude/CLAUDE.md; else FILE=/tmp/other; fi; touch "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "mv /tmp/.codex ~" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "mv -t ~/.codex /tmp/report.txt /tmp/hooks.json" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "mv ~/.codex /tmp/archive" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "mv -T /tmp/replacement ~/.codex" }).status).toBe(2);
+    symlinkSync(join(f.home, ".codex"), join(f.home, "with spaces"), "dir");
+    expect(execute("Bash", { command: 'rm -rf "with spaces/plugins/cache"' }).status).toBe(2);
+    expect(execute("Bash", { command: "mv 'with spaces/plugins/cache' /tmp/archive" }).status).toBe(2);
+    expect(execute("Bash", { command: "rm -rf ~/.codex" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp ~/.codex/hooks.json /tmp/instructions-backup" }).status).toBe(0);
+    expect(execute("Bash", { command: "cp /tmp/new.md ~/.codex/hooks.json -f" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp /tmp/hooks.json ~/.codex" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp /tmp/hooks.json -t ~/.codex" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -rt ~/.codex/plugins/cache /tmp/sample" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -vrt~/.codex/plugins/cache /tmp/sample" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp -rt /tmp/backup ~/.codex/plugins/cache" }).status).toBe(0);
+    expect(execute("Bash", { command: "touch SKILL.md", cwd: join(f.home, ".codex", "plugins", "cache", "sample") }).status).toBe(2);
+    expect(execute("Bash", { command: "rm SKILL.md", cwd: join(f.home, ".codex", "plugins", "cache", "sample") }).status).toBe(2);
+    expect(execute("Bash", { command: "cat ~/.codex/plugins/cache/sample/SKILL.md" }).status).toBe(0);
+    expect(execute("Bash", { command: "ls ~/.codex/plugins/cache/sample/SKILL.md 2>/dev/null" }).status).toBe(0);
+    expect(execute("Bash", { command: "printf bad > ~/.codex/plugins/cache/sample/SKILL.md" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.codex && printf changed > hooks.json" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "false && cd /tmp; printf changed > .codex/hooks.json" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "true || cd /tmp; sh -c 'printf changed > .codex/hooks.json'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "test -e flag && cd ~/.codex; printf changed > hooks.json" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.codex && cd /tmp && printf changed > hooks.json" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cd missing || printf changed > .codex/hooks.json" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.codex || (exit 1); printf changed > hooks.json" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.codex || (exit 1) && touch hooks.json" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cat ~/.codex/hooks.json; touch /tmp/marker" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cat ~/.codex/hooks.json | tee /tmp/copy" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cd ~/.codex && cp hooks.json /tmp/copy" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "cat /tmp/example; touch ~/.codex/hooks.json" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.codex; cd plugins/cache && echo changed >> 'sample/SKILL.md'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.codex && sh -c 'echo changed > hooks.json'" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: "cd ~/.codex && cd .. && echo changed > hooks.json" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: "grep 'echo > ~/.codex/hooks.json example' README.md" }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'echo "example > ~/.codex/hooks.json" > ~/notes' }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'echo "example > ~/notes" > "~/.codex/hooks.json"' }).status).toBe(2);
+    expect(execute("Bash", { command: "cp ./sample ~/.codex/plugins/cache/sample/SKILL.md" }).status).toBe(2);
+    expect(execute("Bash", { command: "D=~/.codex/plugins/cache; cp ./sample $D/sample" }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=~/.codex/hooks.json; false && FILE=/tmp/notes; rm -f "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=~/.codex/hooks.json; true || FILE=/tmp/notes; echo changed > "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=~/.codex/hooks.json; (FILE=/tmp/notes); touch "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=/tmp/notes; (FILE=~/.codex/hooks.json); touch "$FILE"' }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'FILE=~/.codex/hooks.json; FILE=/tmp/notes; touch "$FILE"' }).status).toBe(0);
+    expect.soft(execute("Bash", { command: 'FILE=~/.codex/hooks.json; if false; then FILE=/tmp/notes; fi; touch "$FILE"' }).status).toBe(2);
+    expect.soft(execute("Bash", { command: 'FILE=/tmp/notes; if test -f flag; then FILE=~/.codex/hooks.json; else FILE=/tmp/other; fi; touch "$FILE"' }).status).toBe(2);
     // Every block left one log line with a home-relative path or the bare installer phrase, never the content.
     const log = readFileSync(shieldLogPath(f.folder), "utf8");
     expect(log).not.toContain("content");
     expect(log).not.toContain("public/repo");
     expect(JSON.parse(log.split("\n")[0]!)).toMatchObject({ kind: "blocked", path: "~/alias/sample/SKILL.md" });
-    expect(log).toContain('"installer":"skills add"');
+    expect(log).toContain('"installer":"claude plugin install"');
   });
 
   it("keeps 30 days of log entries and skips torn lines", async () => {
@@ -949,9 +1192,9 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(shieldLogPath(f.folder), "utf8")).not.toContain("skills/old");
   });
 
-  it("returns native denial envelopes and redirects Antigravity file and command writes", async () => {
+  it("returns native denial envelopes and stops Antigravity file and command writes", async () => {
     const f = fixture();
-    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local", []);
+    const model = installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local");
     const hook = model.hooks[0]!;
     const runner = join(f.folder, ".runtime", "hook-runner.mjs");
     write(runner, hookRunnerSource("hooks.json"));
@@ -960,17 +1203,17 @@ describe("Shield admission and projection", () => {
       [runner, "--hook", hook.id, "--target", target, "--event", "before_tool"], {
         input: JSON.stringify(payload), encoding: "utf8", cwd: f.home, timeout: 10_000,
       });
-    const protectedFile = join(f.home, ".claude", "skills", "sample", "SKILL.md");
+    const protectedFile = join(f.home, ".claude", "plugins", "cache", "sample", "SKILL.md");
     const antigravity = execute("antigravity", { toolCall: { name: "write_to_file", args: { TargetFile: protectedFile } } });
     expect(antigravity.status, antigravity.stderr).toBe(0);
-    expect(JSON.parse(antigravity.stdout)).toMatchObject({ decision: "deny", reason: expect.stringContaining(join(f.folder, "local", "skills", "sample", "SKILL.md")) });
+    expect(JSON.parse(antigravity.stdout)).toMatchObject({ decision: "deny", reason: expect.stringContaining("canonfig shield add-plugin") });
     const shell = execute("antigravity", { toolCall: { name: "run_command", args: { CommandLine: "printf bad > SKILL.md", Cwd: dirname(protectedFile) } } });
     expect(JSON.parse(shell.stdout).decision).toBe("deny");
     const allowed = execute("antigravity", { toolCall: { name: "write_to_file", args: { TargetFile: join(f.folder, "local", "skills", "sample", "SKILL.md") } } });
     expect(JSON.parse(allowed.stdout)).toEqual({ decision: "allow" });
     const cursor = execute("cursor", { tool_name: "Write", tool_input: { file_path: protectedFile } });
     expect(cursor.status, cursor.stderr).toBe(0);
-    expect(JSON.parse(cursor.stdout)).toMatchObject({ permission: "deny", agent_message: expect.stringContaining(join(f.folder, "local", "skills", "sample", "SKILL.md")) });
+    expect(JSON.parse(cursor.stdout)).toMatchObject({ permission: "deny", agent_message: expect.stringContaining("canonfig shield add-plugin") });
   });
 
   it("finds the Node entrypoint of an npm Windows command shim and refuses shims that need a shell", () => {
@@ -1041,19 +1284,19 @@ describe("Shield admission and projection", () => {
 
   it("blocks writes through dangling symlinks and <symlink>/.. traversals into protected paths", async () => {
     const f = fixture();
-    mkdirSync(join(f.home, ".claude", "skills", "kept"), { recursive: true });
+    mkdirSync(join(f.home, ".codex", "plugins", "kept"), { recursive: true });
     mkdirSync(join(f.home, "outside", "sub"), { recursive: true });
     symlinkSync(join(f.home, "outside", "sub"), join(f.home, "outside-link"), "dir");
-    symlinkSync(join(f.home, ".claude", "skills"), join(f.home, "skills-link"), "dir");
-    symlinkSync(join(f.home, ".claude", "skills", "new-skill", "SKILL.md"), join(f.home, "dangling-skill"));
-    symlinkSync(join(f.home, ".claude", "CLAUDE.md"), join(f.home, "dangling-instructions"));
+    symlinkSync(join(f.home, ".codex", "plugins"), join(f.home, "skills-link"), "dir");
+    symlinkSync(join(f.home, ".codex", "plugins", "cache", "new-skill", "SKILL.md"), join(f.home, "dangling-skill"));
+    symlinkSync(join(f.home, ".codex", "hooks.json"), join(f.home, "dangling-instructions"));
     symlinkSync(join(f.home, "dangling-skill"), join(f.home, "chained-dangling"));
-    symlinkSync(join(f.home, ".claude", "skills", "nonexistent"), join(f.home, "dangling-dir"));
-    symlinkSync(join(f.home, ".claude", "CLAUDE.md"), join(f.home, ".claude", "skills", "kept", "escape-link"));
+    symlinkSync(join(f.home, ".codex", "plugins", "nonexistent"), join(f.home, "dangling-dir"));
+    symlinkSync(join(f.home, ".codex", "hooks.json"), join(f.home, ".codex", "plugins", "kept", "escape-link"));
     symlinkSync(join(f.home, "loop-b"), join(f.home, "loop-a"));
     symlinkSync(join(f.home, "loop-a"), join(f.home, "loop-b"));
 
-    const model = await installedShield({ ...emptyModel(f.folder), harnesses: ["claude-code"] }, f.context, "local", ["kept"]);
+    const model = installedShield({ ...emptyModel(f.folder), harnesses: ["codex"] }, f.context, "local");
     const hook = model.hooks[0]!;
     const execute = (toolName: string, toolInput: Record<string, string>) => spawnSync(process.execPath, hook.run.slice(1), {
       input: JSON.stringify({ toolName, toolInput, cwd: f.home }), encoding: "utf8", cwd: f.home, timeout: 10_000,
@@ -1067,17 +1310,17 @@ describe("Shield admission and projection", () => {
     expect(execute("Bash", { command: "touch dangling-skill" }).status).toBe(2);
 
     // <symlink>/.. traversal bypassing lexical path.resolve (MIC-80)
-    expect(execute("Write", { file_path: `${join(f.home, "skills-link")}/../CLAUDE.md`, content: "bad" }).status).toBe(2);
-    expect(execute("Edit", { file_path: "skills-link/../CLAUDE.md" }).status).toBe(2);
-    expect(execute("Bash", { command: "printf bad > skills-link/../CLAUDE.md" }).status).toBe(2);
-    expect(execute("Bash", { command: "touch skills-link/../CLAUDE.md" }).status).toBe(2);
-    expect(execute("Bash", { command: "cd skills-link/.. && printf bad > CLAUDE.md" }).status).toBe(2);
-    expect(execute("Bash", { command: "cd outside-link/.. && printf bad > .claude/CLAUDE.md" }).status).toBe(2);
-    expect(execute("Bash", { command: "cp /tmp/CLAUDE.md skills-link/.." }).status).toBe(2);
+    expect(execute("Write", { file_path: `${join(f.home, "skills-link")}/../hooks.json`, content: "bad" }).status).toBe(2);
+    expect(execute("Edit", { file_path: "skills-link/../hooks.json" }).status).toBe(2);
+    expect(execute("Bash", { command: "printf bad > skills-link/../hooks.json" }).status).toBe(2);
+    expect(execute("Bash", { command: "touch skills-link/../hooks.json" }).status).toBe(2);
+    expect(execute("Bash", { command: "cd skills-link/.. && printf bad > hooks.json" }).status).toBe(2);
+    expect(execute("Bash", { command: "cd outside-link/.. && printf bad > .codex/hooks.json" }).status).toBe(2);
+    expect(execute("Bash", { command: "cp /tmp/hooks.json skills-link/.." }).status).toBe(2);
 
-    // Combined dangling symlink + .. traversal and symlink inside exempt skill
-    expect(execute("Write", { file_path: "dangling-dir/../../CLAUDE.md", content: "bad" }).status).toBe(2);
-    expect(execute("Write", { file_path: join(f.home, ".claude", "skills", "kept", "escape-link"), content: "bad" }).status).toBe(2);
+    // Combined dangling symlink + .. traversal and a symlink inside an open folder
+    expect(execute("Write", { file_path: "dangling-dir/../../hooks.json", content: "bad" }).status).toBe(2);
+    expect(execute("Write", { file_path: join(f.home, ".codex", "plugins", "kept", "escape-link"), content: "bad" }).status).toBe(2);
 
     // The guard cannot resolve a symlink loop, and its own failure never stops a tool. Nothing can be written through one.
     expect(execute("Write", { file_path: join(f.home, "loop-a"), content: "bad" }).status).toBe(0);

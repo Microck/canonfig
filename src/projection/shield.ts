@@ -1,10 +1,45 @@
 import { sha256Hex } from "../profile/profile-codec.ts";
 import { adapterFor } from "./adapters/index.ts";
-import type { RootContext } from "./harness.ts";
-import type { CanonicalModel } from "./model.ts";
+import { documentSurfaces, type HarnessLayout, type RootContext } from "./harness.ts";
+import type { CanonicalModel, TargetId } from "./model.ts";
 import { shieldLogSegments } from "./shield-log.types.ts";
 
 export const shieldHookId = "canonfig-shield";
+
+/** Where a harness loads plugin code from. It runs as soon as it is there, so a person reviews it first. */
+const pluginPaths = (harness: TargetId, layout: HarnessLayout, context: RootContext): ReadonlyArray<string> => [
+  context.join(layout.root, ".canonfig-plugins"),
+  ...(["claude-code", "codex"].includes(harness) ? [context.join(layout.root, "plugins", "cache")] : []),
+  ...layout.surfaces.filter((surface) => surface.id === "plugin" || surface.id === "extension").map((surface) => context.join(surface.target, "..")),
+  ...(harness === "qwen" ? [context.join(layout.root, "extensions")] : []),
+];
+
+/**
+ * What the hook still refuses. Sync brings every other edit back to the folder: skills, instructions, MCP servers and
+ * new files. It cannot do that for a file Canonfig translated from another one, and changing such a file stops sync.
+ */
+const guardedPaths = (model: CanonicalModel, context: RootContext, keptSkills: ReadonlyArray<string>) => {
+  const layouts = model.harnesses.map((harness) => ({ harness, layout: adapterFor(harness).layout(context, model) }));
+  // A category this harness doesn't take from the folder holds the machine's own files.
+  const surfaces = layouts.flatMap(({ harness, layout }) => layout.surfaces.filter((surface) => {
+    const category = documentSurfaces.get(surface.id) ?? (surface.id === "hooks" ? "hooks" : undefined);
+    return category !== undefined && (model.surfaces[harness]?.includes(category) ?? true);
+  }));
+  return {
+    plugins: [...new Set(layouts.flatMap(({ harness, layout }) => pluginPaths(harness, layout, context)))],
+    hooks: [...new Set(surfaces.flatMap((surface) => surface.id === "hooks" ? [surface.target] : []))],
+    // Harness settings with the generated hooks among them. The rest of such a file is the user's.
+    hookSettings: layouts.flatMap(({ harness, layout }) => layout.surfaces.flatMap((surface) =>
+      surface.kind === "config" && surface.format === "json" && surface.keys.includes("hooks") && (model.surfaces[harness]?.includes("hooks") ?? true) ? [surface.target] : [])),
+    documents: surfaces.flatMap((surface) => {
+      const category = documentSurfaces.get(surface.id);
+      return category === undefined ? [] : [{ root: surface.target, category }];
+    }),
+    // A harness without commands of its own gets each one as a skill named by commandSkillName.
+    skills: [...new Set([...layouts.flatMap(({ layout }) => layout.skillSources.map((source) => source.path)), context.join(context.home, ".agents", "skills")])],
+    keptSkills,
+  };
+};
 
 /** Only configuration surfaces and skill readers, never whole homes or credentials. */
 export const shieldPaths = (model: CanonicalModel, context: RootContext) => {
@@ -13,10 +48,7 @@ export const shieldPaths = (model: CanonicalModel, context: RootContext) => {
     return [
       ...layout.surfaces.flatMap((surface) => [surface.target, ...(surface.kind === "config" ? surface.alternatives ?? [] : [])]),
       ...layout.skillSources.map((source) => source.path),
-      context.join(layout.root, ".canonfig-plugins"),
-      ...(["claude-code", "codex"].includes(harness) ? [context.join(layout.root, "plugins", "cache")] : []),
-      ...layout.surfaces.filter((surface) => surface.id === "plugin" || surface.id === "extension").map((surface) => context.join(surface.target, "..")),
-      ...(harness === "qwen" ? [context.join(layout.root, "extensions")] : []),
+      ...pluginPaths(harness, layout, context),
     ];
   });
   return [...new Set([...paths, context.join(context.home, ".agents", "skills")])];
@@ -41,14 +73,15 @@ export const shieldExemptPaths = async (model: CanonicalModel, context: RootCont
 };
 
 /** Generated, dependency-free guard. Shell inspection is advisory, not a shell parser or sandbox. */
-const guardSource = (paths: ReadonlyArray<string>, exempt: ReadonlyArray<string>, instructionPaths: ReadonlyArray<string>, home: string, destination: string, logFile: string) => `
+const guardSource = (guarded: ReturnType<typeof guardedPaths>, folder: string, scope: "canonical" | "local", home: string, logFile: string) => `
 import fs from "node:fs";
 import path from "node:path";
-const protectedPaths = ${JSON.stringify(paths)};
-const exemptPaths = ${JSON.stringify(exempt)};
-const instructionPaths = ${JSON.stringify(instructionPaths)};
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+const guarded = ${JSON.stringify(guarded)};
+const folder = ${JSON.stringify(folder)};
+const scope = ${JSON.stringify(scope)};
 const home = ${JSON.stringify(home)};
-const destination = ${JSON.stringify(destination)};
 const logFile = ${JSON.stringify(logFile)};
 // The log is history for the Shield page (see shield-log.ts). It holds the refused path or installer phrase, never
 // content or arguments. A failed append must not stop the command, so its error is dropped.
@@ -141,22 +174,64 @@ const physical = (value, base = cwd) => {
   return tail.length > 0 ? path.join(real, ...tail) : real;
 };
 const within = (value, root) => { if (process.platform !== "linux") { value = value.toLowerCase(); root = root.toLowerCase(); } return value === root || value.startsWith(root + path.sep); };
-let blockedRelative = "";
-let blockedPath = "";
-let blockedInstaller = "";
+/** The folder file a harness file is made from, this machine's own copy first, or undefined for one Canonfig never wrote. */
+const sourceOf = (category, id) => [path.join("local", category, id), path.join(category, id)].find((candidate) => fs.existsSync(path.join(folder, candidate)));
+const commandFiles = () => ["local/commands", "commands"].flatMap((directory) => {
+  try { return fs.readdirSync(path.join(folder, directory)).filter((name) => name.endsWith(".md")); } catch { return []; }
+});
+/** The same name as commandSkillName in adapters/shared-documents.ts. */
+const commandSkill = (id) => {
+  const name = "command-" + id.toLowerCase().replace(/[-_]+/g, "-").replace(/-$/, "");
+  return name.length <= 64 ? name : name.slice(0, 51).replace(/-$/, "") + "-" + createHash("sha256").update(id).digest("hex").slice(0, 12);
+};
+/** Why a write to this absolute path is refused, with paths already resolved by "resolve". */
+const refusal = (absolute, ancestors, resolve) => {
+  const covers = (root) => within(absolute, resolve(root)) || (ancestors && within(resolve(root), absolute));
+  if (guarded.plugins.some(covers)) return { kind: "plugin" };
+  if (guarded.hooks.some(covers)) return { kind: "hooks" };
+  const entryIn = (root) => within(absolute, resolve(root)) ? path.relative(resolve(root), absolute).split(path.sep)[0] : "";
+  for (const { root, category } of guarded.documents) {
+    // One document can be review.md, review.toml or review.instructions.md, depending on the harness.
+    const id = entryIn(root).split(".")[0];
+    const source = id && sourceOf(category, id + ".md");
+    if (source) return { kind: "generated", source };
+  }
+  for (const root of guarded.skills) {
+    const name = entryIn(root);
+    if (!name || guarded.keptSkills.includes(name)) continue;
+    // Claude Code also loads whole plugins from its skills folder.
+    const manifest = path.join(resolve(root), name, ".claude-plugin");
+    if (within(absolute, manifest) || fs.existsSync(manifest)) return { kind: "plugin" };
+    if (!name.startsWith("command-") || sourceOf("skills", name)) continue;
+    const command = commandFiles().find((file) => commandSkill(file.slice(0, -3)) === name);
+    if (command) return { kind: "generated", source: sourceOf("commands", command) };
+  }
+};
 const match = (value, ancestors = false, base = cwd) => {
   const absolute = path.resolve(base, expand(value));
-  const actual = physical(value, base);
-  const absoluteExempt = exemptPaths.some((root) => within(absolute, root));
-  const actualExempt = exemptPaths.some((root) => within(actual, physical(root)));
-  const actualProtected = actualExempt ? undefined : protectedPaths.find((root) => within(actual, physical(root)) || (ancestors && within(physical(root), actual)));
-  const absoluteProtected = absoluteExempt ? undefined : protectedPaths.find((root) => within(absolute, root) || (ancestors && within(root, absolute)));
-  const root = actualProtected ?? absoluteProtected;
-  if (root) {
-    blockedRelative = actualProtected ? path.relative(physical(root), actual) : path.relative(root, absolute);
-    blockedPath = absolute;
+  const found = refusal(physical(value, base), ancestors, physical) ?? refusal(absolute, ancestors, (root) => root);
+  return found && { ...found, path: absolute };
+};
+/** Whether a write or edit tool would change the generated hooks in a harness's settings. Text that isn't JSON is let through. */
+const hookChange = () => {
+  const target = args?.file_path ?? args?.filePath ?? args?.path;
+  if (typeof target !== "string") return;
+  const actual = physical(target);
+  if (!guarded.hookSettings.some((file) => physical(file) === actual) || !fs.existsSync(actual)) return;
+  const before = fs.readFileSync(actual, "utf8");
+  let after = typeof args.content === "string" ? args.content : before;
+  if (after === before) {
+    for (const edit of Array.isArray(args.edits) ? args.edits : [args]) {
+      const [from, to] = [edit?.old_string ?? edit?.oldString, edit?.new_string ?? edit?.newString];
+      if (typeof from !== "string" || typeof to !== "string" || !from) continue;
+      after = edit.replace_all || edit.replaceAll ? after.split(from).join(to) : after.replace(from, () => to);
+    }
   }
-  return root;
+  const hooksIn = (text) => JSON.parse(text).hooks;
+  try {
+    const generated = hooksIn(before);
+    if (generated !== undefined && !isDeepStrictEqual(generated, hooksIn(after))) return { kind: "hooks", path: path.resolve(cwd, expand(target)) };
+  } catch {}
 };
 const writeTool = /(write|edit|patch|create|delete|move|replace)/i.test(tool);
 const shellTool = /(bash|shell|terminal|execute|exec|command)/i.test(tool);
@@ -167,6 +242,7 @@ if (writeTool) {
     else if (value && typeof value === "object") for (const [name, child] of Object.entries(value)) visit(child, name);
   };
   visit(args);
+  blocked ??= hookChange();
   // Codex sends patch text in command; OMP uses hashline headers in input.
   const patch = args?.patch ?? args?.input ?? args?.command ?? textInput;
   for (const entry of String(patch).matchAll(/^\\*\\*\\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)) blocked ??= match(entry[1]);
@@ -329,13 +405,26 @@ if (shellTool) {
       }
       const destination = directory ?? operands.pop();
       if (!destination) return;
+      // A folder is copied file by file, so only the files it would overwrite count. Bounded, to stay within the hook's time.
+      let remaining = 500;
+      const checkInside = (source, target, depth) => {
+        let entries;
+        try { entries = fs.readdirSync(source, { withFileTypes: true }); } catch { return; }
+        for (const entry of entries) {
+          if (blocked || remaining-- <= 0) return;
+          blocked = match(path.join(target, entry.name));
+          if (depth > 1 && entry.isDirectory()) checkInside(path.join(source, entry.name), path.join(target, entry.name), depth - 1);
+        }
+      };
       // A move removes each source tree. An existing destination directory only receives its named children.
       const resolvedDestination = physical(destination);
       const intoDirectory = !exact && (directory || fs.statSync(resolvedDestination, { throwIfNoEntry: false })?.isDirectory());
       if (!intoDirectory) blocked ??= match(destination, recursive);
       for (const source of operands) {
         if (moving) blocked ??= match(source, true);
-        if (intoDirectory) blocked ??= match(path.join(resolvedDestination, path.basename(source)), recursive);
+        const target = intoDirectory ? path.join(resolvedDestination, path.basename(source)) : destination;
+        if (intoDirectory) blocked ??= match(target, recursive);
+        if (recursive) checkInside(path.resolve(cwd, expand(source)), target, 3);
       }
     };
     for (const { name, args, directory } of commands) {
@@ -365,52 +454,60 @@ if (shellTool) {
       }
       const argv = program === "npx" || program === "bunx" ? args.filter(arg => arg !== "--yes" && arg !== "-y") : [program, ...args];
       const phrase = argv.slice(0, 4).join(" ");
-      const installer = phrase.match(/^(?:skills(?:@[a-zA-Z0-9.^~+-]+)? (?:add|install)|(?:claude|codex|gemini|qwen) (?:mcp add|plugins? (?:install|add|marketplace add)|extensions (?:install|link)))(?: |$)/);
+      const installer = phrase.match(/^(?:claude|codex|gemini|qwen) (?:plugins? (?:install|add|marketplace add)|extensions (?:install|link))(?: |$)/);
       if (installer) {
-        blocked ??= "installer";
-        blockedInstaller ||= installer[0].trim().replace(/^skills@\\S+ /, "skills ");
+        blocked ??= { kind: "plugin", installer: installer[0].trim() };
       }
     }
   }
 }
+const reasonFor = ({ kind, source }) => {
+  if (kind === "plugin") {
+    return "Canonfig Shield stopped this because plugin code needs the user's review before it runs. Run canonfig shield install -- <original command>, or bring in a plugin folder with canonfig shield add-plugin <directory> --harness <id>. Then run canonfig sync --apply and ask the user to approve the plugin on the Shield page of canonfig ui.";
+  }
+  const afterwards = " Then run canonfig sync --apply. Publish only when the user asks.";
+  if (kind === "hooks") {
+    return "Canonfig Shield stopped this because Canonfig generates these hooks, so the change would be lost. " + (scope === "local"
+      ? "Its hooks come from the Source Machine. Ask the user to change them there."
+      : "Change hooks in " + path.join(folder, "canonfig.jsonc") + " instead." + afterwards);
+  }
+  const published = scope === "local" && !source.startsWith("local" + path.sep);
+  return "Canonfig Shield stopped this because Canonfig generates this file from another one, so the change would be lost. " + (published
+    ? "Copy " + path.join(folder, source) + " to " + path.join(folder, "local", source) + " and edit the copy. It replaces the published one on this machine."
+    : "Edit " + path.join(folder, source) + " instead.") + afterwards;
+};
 if (blocked) {
   const entry = { kind: "blocked", harness };
-  if (blockedPath) entry.path = within(blockedPath, home) ? "~" + blockedPath.slice(home.length) : blockedPath;
-  else if (blockedInstaller) entry.installer = blockedInstaller;
+  if (blocked.path) entry.path = within(blocked.path, home) ? "~" + blocked.path.slice(home.length) : blocked.path;
+  else entry.installer = blocked.installer;
   record(entry);
-  const category = protectedPaths.includes(blocked) && /[/\\\\]skills$/.test(blocked) ? "skills/" + blockedRelative : "";
-  const reason = instructionPaths.includes(blocked)
-    ? "Canonfig Shield blocked an edit to global instructions. Edit " + path.join(destination, "AGENTS.md") + " instead. Run canonfig sync --apply afterward. Never publish automatically."
-    : "Canonfig Shield blocked a harness installation. Write authored content to " + path.join(destination, category) + "; for installers run canonfig shield install -- <original command>. Run canonfig sync --apply afterward. Native plugins need canonfig shield review before activation. Never publish automatically.";
-  console.log(JSON.stringify({ decision: "deny", reason }));
+  console.log(JSON.stringify({ decision: "deny", reason: reasonFor(blocked) }));
   process.exit(2);
 }
 `;
 
 export interface ShieldGuard { readonly digest: string; readonly path: string; readonly source: string }
 
-export const shieldModel = async (model: CanonicalModel, context: RootContext, scope: "canonical" | "local", keptSkills: ReadonlyArray<string>): Promise<CanonicalModel & { readonly guard: ShieldGuard }> => {
+export const shieldModel = (model: CanonicalModel, context: RootContext, scope: "canonical" | "local", keptSkills: ReadonlyArray<string> = []): CanonicalModel & { readonly guard: ShieldGuard } => {
   if (model.hooks.some((hook) => hook.id === shieldHookId) || model.skills.some((skill) => skill.name === shieldHookId)) {
     throw new Error(`${shieldHookId} is reserved while Shield is enabled`);
   }
-  const destination = scope === "local" ? context.join(model.folder, "local") : model.folder;
-  const instructionPaths = model.harnesses.flatMap((harness) => adapterFor(harness).layout(context, model).surfaces
-    .filter((surface) => surface.id === "instructions").map((surface) => surface.target));
-  const instructions = `## Canonfig Shield\n\nInstall skills, MCP servers and native plugins through \`canonfig shield install -- <original command>\`. Never install into harness configuration folders or ~/.agents. Edit global instructions in ${context.join(destination, "AGENTS.md")}. Author skills under ${destination}/skills/, documents in the matching category, and MCP entries in ${destination}/${scope === "local" ? "local.jsonc" : "canonfig.jsonc"}. Run \`canonfig sync --apply\` after changes. Review native plugin bytes with \`canonfig shield review <id> --digest <sha256> --reviewer <name>\` before activation. Redirected changes are not permission to publish.\n`;
-  const source = guardSource(
-    shieldPaths(model, context), await shieldExemptPaths(model, context, keptSkills),
-    instructionPaths, context.home, destination, context.join(model.folder, ...shieldLogSegments),
-  );
+  const kept = scope === "local"
+    ? `keeps them on this machine, in ${context.join(model.folder, "local")}, and updates from the Source still arrive. To give a skill its own copy that no longer updates, run \`canonfig local changes detach skills/<name>\` after that sync.`
+    : `saves them in ${model.folder} as unpublished changes. To remove a skill, delete it from ${context.join(model.folder, "skills")}.`;
+  const instructions = `## Canonfig Shield\n\nCanonfig syncs this machine's agent setup. Edit these instructions and skills where they are, and add skills, agents, rules, commands and MCP servers the usual way. The next \`canonfig sync --apply\` ${kept}\n\nPlugin code needs the user's review first: install it with \`canonfig shield install -- <original command>\`, sync, then ask the user to approve it on the Shield page of \`canonfig ui\`. Publish only when the user asks.\n`;
+  const source = guardSource(guardedPaths(model, context, keptSkills), model.folder, scope, context.home, context.join(model.folder, ...shieldLogSegments));
   const digest = sha256Hex(source);
   const guard = { source, digest, path: context.join(model.folder, ".runtime", `shield.${digest}.mjs`) };
+  const description = "How to change skills, instructions, MCP servers and plugins on a machine Canonfig syncs.";
   return {
     ...model,
     guard,
     instructions: `${model.instructions === undefined ? "" : model.instructions + "\n"}${instructions}`,
-    skills: [...model.skills, { name: shieldHookId, description: "Install agent configuration through Canonfig without contaminating harness folders.",
-      files: [{ path: "SKILL.md", executable: false, content: new TextEncoder().encode(`---\nname: ${shieldHookId}\ndescription: Install skills, MCP servers and native plugins through Canonfig.\n---\n\n${instructions}`) }] }],
+    skills: [...model.skills, { name: shieldHookId, description,
+      files: [{ path: "SKILL.md", executable: false, content: new TextEncoder().encode(`---\nname: ${shieldHookId}\ndescription: ${description}\n---\n\n${instructions}`) }] }],
     hooks: [{ id: shieldHookId, event: "before_tool", matcher: { capabilities: [], tools: [] },
-      // A slow or broken check must not hold up or stop the agent: sync imports whatever it misses.
+      // A slow or broken check must not hold up or stop the agent: sync still catches what it misses.
       run: ["node", guard.path], timeoutMs: 2000, onFailure: "ignore" }, ...model.hooks],
   };
 };

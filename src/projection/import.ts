@@ -20,7 +20,7 @@ import { emptyModel } from "./detect.ts";
 import type { FolderSkillNames } from "./folder.ts";
 import { type MarkdownDocument, markdownWithFrontmatter, markdownWithoutFrontmatter, parseMarkdownDocument } from "./frontmatter.ts";
 import { maxImportContentBytes, SkillReader, type ImportReadLimit } from "./import-skills.ts";
-import type { HarnessLayout, OwnedSurface, RootContext, SkillReadSource } from "./harness.ts";
+import { documentSurfaces, type HarnessLayout, type OwnedSurface, type RootContext, type SkillReadSource } from "./harness.ts";
 import { TARGET_IDS, type SurfaceCategory, type TargetId } from "./model.ts";
 
 /**
@@ -823,16 +823,8 @@ class ScanCollector {
   }
 }
 
-// Surface ids name what a surface holds; `droids` and `prompts` are Factory's and Pi's spellings.
-const SURFACE_CATEGORIES = new Map<string, DocumentCategory>([
-  ["instructions", "instructions"],
-  ["rules", "rules"],
-  // Skills come exclusively from adapter skillSources, never from OwnedSurface.
-  ["agents", "agents"],
-  ["droids", "agents"],
-  ["commands", "commands"],
-  ["prompts", "commands"],
-]);
+// Skills come exclusively from adapter skillSources, never from OwnedSurface.
+const SURFACE_CATEGORIES = new Map<string, DocumentCategory>([["instructions", "instructions"], ...documentSurfaces]);
 
 /** Every item of a rules, agents or commands directory. */
 const scanDirectory = async (

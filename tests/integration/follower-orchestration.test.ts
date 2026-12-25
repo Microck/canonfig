@@ -1,5 +1,5 @@
 import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -435,6 +435,20 @@ describe("production follower orchestration", () => {
       await update("skills/review/extra.md", "Mine\n");
       await converge();
       expect(existsSync(join(stored, "skills", "review", "edited", "SKILL.md"))).toBe(false);
+    });
+
+    it("keeps a newer version an installer links into a harness over the published one", async () => {
+      const { converge, update, claudeSkill, sharedSkill } = await start("linked");
+      const newer = skill("Read the diff twice.", ...lines.slice(1));
+      write(sharedSkill, newer);
+      rmSync(dirname(claudeSkill), { recursive: true });
+      symlinkSync(dirname(sharedSkill), dirname(claudeSkill), "dir");
+      expect(await converge()).toEqual(["LOCAL_CHANGE", "LOCAL_CHANGE_STORED"]);
+      expect(lstatSync(dirname(claudeSkill)).isSymbolicLink()).toBe(false);
+      expect(read(claudeSkill)).toBe(newer);
+      await update("skills/review/SKILL.md", skill(...lines.slice(0, 4), "Write a short summary."));
+      await converge();
+      expect(read(claudeSkill)).toBe(skill("Read the diff twice.", ...lines.slice(1, 4), "Write a short summary."));
     });
 
     it("merges an update that arrives together with the edit", async () => {

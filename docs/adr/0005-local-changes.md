@@ -36,7 +36,11 @@ The capture is part of the reviewed plan. Its digest covers the captured bytes, 
 
 `canonfig local changes keep <item>` settles a conflict by making the current published version the base.
 
-On a Source, an edit belongs to the Canonical Folder itself and becomes an unpublished change there.
+An installer such as `npx skills add` can replace a projected skill with a link to its copy in `~/.agents/skills`. Sync reads the skill through that one kind of link, removes the link and writes a normal folder again.
+
+## On a Source
+
+An edit belongs to the Canonical Folder itself and becomes an unpublished change there. The folder can have changed since the last sync too, and only digests of that sync are left. So each file takes the side that changed, and a file both sides changed is drift, with neither side written. Instructions are captured only when the folder still renders what the edit was made on. Text added after the instructions goes to the folder's `AGENTS.md`. An edit to a skill or instructions in `local/` goes there.
 
 ## A full copy
 

@@ -1,8 +1,8 @@
-# Shield redirects into the Canonical Folder
+# Shield brings changes into the Canonical Folder
 
 Status: accepted.
 
-Shield routes Source installations into the Canonical Folder as unpublished changes, and Follower installations into the Local folder. Local items shadow published items with the same name. It does not edit a Follower's mirror, publish a revision, or add a resident daemon.
+Shield brings Source installations and edits into the Canonical Folder as unpublished changes, and Follower installations into the Local folder. Local items shadow published items with the same name. It does not edit a Follower's mirror, publish a revision, or add a resident daemon.
 
 ## Native plugins
 
@@ -14,7 +14,12 @@ Publication uses the existing signed Profile Revision and per-file digest verifi
 
 ## Defense boundaries
 
-Instructions guide agents but cannot enforce writes. Synchronous harness hooks can deny a matching tool call and name its canonical destination; they do not intercept standalone processes or prove an arbitrary shell command safe. Installer interception is explicit and scoped to supported installer invocations. Sync-time ingestion recovers new foreign items before projection, without treating changed managed items as newly installed content.
+Shield should not be noticed in ordinary work. Sync brings new items, and edits to skills and instructions, back into the folder (ADR 0005), so a hook that refuses them only interrupts the agent. The hook refuses the two things sync cannot put right afterwards:
+
+- plugin code, because it runs before anyone can review it;
+- a file Canonfig translated from another one, such as an agent, a rule, a command or `hooks.json`, because the edit cannot be translated back and stops sync as drift. The same goes for the generated hooks inside a harness's JSON settings, whose other keys stay the user's. The refusal names the file to edit. The hook looks that file up when it runs, so a new item needs no new hook.
+
+Instructions guide agents but cannot enforce writes. Hooks do not intercept standalone processes or prove an arbitrary shell command safe. Sync-time ingestion recovers new foreign items before projection, plugins included, without treating changed managed items as newly installed content.
 
 Shield ingests complete native packages before ordinary skill discovery, so plugin hooks and package dependencies are not flattened into skills. Original cache registrations are disabled before their payload is removed. A package becomes active only after digest review and projection. Identical staged packages are idempotent; changed code needs a deliberate update and another review.
 
@@ -24,6 +29,7 @@ Optional hard protection is process-scoped. It must not freeze whole harness hom
 
 ## Rejected alternatives
 
+- Refusing every write to a harness folder and naming the folder path to use: agents lost time on edits sync could have kept, and installers had to be run through a wrapper.
 - Blanket immutable flags and ACLs on harness homes: break login refresh, sessions and native updates; same-user processes can also undo owner permissions.
 - Symlinking harness configuration roots to the Canonical Folder: mixes secrets with authored content and bypasses Follower mirror ownership.
 - Inert quarantine as successful plugin installation: preserves bytes but does not install the requested capabilities.

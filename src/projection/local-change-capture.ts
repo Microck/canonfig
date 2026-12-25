@@ -1,7 +1,7 @@
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { diffIndices } from "node-diff3";
 
 import { ContentDigest, parseSurfaceResourceId, resourcesOwner, type ResourceId } from "../domain/brand.ts";
@@ -10,13 +10,20 @@ import type { AppliedResourceRecord, ObservedResourceState } from "../domain/syn
 import { parseTextComposition } from "../domain/text-composition.ts";
 import { asJson, canonicalJson, directoryEntriesDigest, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { itemFrom, type AuthoringChange } from "./authoring.ts";
-import { diskSource, loadsFor, readItemFiles, readLocalChange, type FolderFile, type LoadedFolder } from "./folder.ts";
+import { CanonicalFolderError, diskSource, loadsFor, readItemFiles, readLocalChange, type FolderFile, type FolderSource, type LoadedFolder } from "./folder.ts";
+import type { RootContext } from "./harness.ts";
 import { mergeChange, mergeText, sameFiles, storedFiles, type ItemFiles, type LocalChange } from "./local-changes.ts";
 
 /**
- * Turns edits found in projected skills and instructions into local changes
- * during a Follower's sync. docs/adr/0005-local-changes.md holds the rules.
+ * Brings edits found in projected skills and instructions back during sync: as
+ * local changes on a Follower, and into the Canonical Folder itself on a
+ * Source. docs/adr/0005-local-changes.md holds the rules.
  */
+
+interface RecordedFile {
+  readonly digest: string;
+  readonly executable: boolean;
+}
 
 interface ReadFile {
   readonly digest: string;
@@ -30,6 +37,13 @@ type StoredEdit =
   /** Skills by directory name, or "" for a surface that is one skill, with the files read. */
   | { readonly kind: "skills"; readonly skills: ReadonlyMap<string, ReadonlyMap<string, ReadFile>> };
 
+/** A link an installer put in place of a projected skill, with what it led to when sync read the skill through it. */
+export interface SkillLink {
+  readonly path: string;
+  readonly target: string;
+  readonly digest: string;
+}
+
 /** Text and files this sync has read and stored, so the planner may write over them. */
 export type StoredEdits = ReadonlyMap<ResourceId, StoredEdit>;
 
@@ -41,6 +55,8 @@ export interface LocalChangeCapture {
   readonly stored: StoredEdits;
   /** Items whose edits this sync keeps, for the report. */
   readonly items: ReadonlyArray<string>;
+  /** Links to remove before the run writes the skills back in their place. */
+  readonly links: ReadonlyArray<SkillLink>;
 }
 
 /** An installer run inside a skill can leave a huge tree there. That is not an edit to keep, so it stays drift. */
@@ -50,6 +66,11 @@ const maximumEditedFiles = 1000;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
 const instructionsFile = "AGENTS.md";
+/** One of the folder's two instruction files, as an item's files and as text. */
+const readInstructions = async (disk: FolderSource, path: string) => {
+  const file = await disk.file(path);
+  return { files: new Map(file === undefined ? [] : [[instructionsFile, file]]), text: file === undefined ? undefined : decoder.decode(file.content) };
+};
 const instructionsOf = (text: string | undefined): ItemFiles =>
   new Map(text === undefined ? [] : [[instructionsFile, { content: encoder.encode(text), executable: false }]]);
 
@@ -85,18 +106,18 @@ const readProjectedSkill = async (directory: string): Promise<ItemFiles | undefi
 const digestsOf = (files: ItemFiles): ReadonlyMap<string, string> =>
   new Map([...files].map(([path, file]) => [path, sha256BytesHex(file.content)]));
 
-const sameDigests = (left: ReadonlyMap<string, string>, right: ReadonlyMap<string, string>): boolean =>
-  left.size === right.size && [...left].every(([path, digest]) => right.get(path) === digest);
+const sameDigests = (left: ReadonlyMap<string, string>, right: ReadonlyMap<string, RecordedFile>): boolean =>
+  left.size === right.size && [...left].every(([path, digest]) => right.get(path)?.digest === digest);
 
 /** The regular files a directory record owns, by skill. */
 const recordedSkills = (record: Extract<AppliedResourceRecord, { readonly ownership: "DirectoryEntries" }>, wholeSurface: boolean) => {
-  const skills = new Map<string, Map<string, { readonly digest: string; readonly executable: boolean }>>();
+  const skills = new Map<string, Map<string, RecordedFile>>();
   for (const file of record.ownedFiles) {
     if (file.objectKind !== "regular") continue;
     const slash = wholeSurface ? -1 : file.path.indexOf("/");
     if (!wholeSurface && slash < 0) continue;
     const name = wholeSurface ? "" : file.path.slice(0, slash);
-    const files = skills.get(name) ?? new Map<string, { readonly digest: string; readonly executable: boolean }>();
+    const files = skills.get(name) ?? new Map<string, RecordedFile>();
     files.set(file.path.slice(slash + 1), file);
     skills.set(name, files);
   }
@@ -189,6 +210,8 @@ export interface CaptureInput {
   /** The published files this sync brings. */
   readonly mirror: ReadonlyMap<string, FolderFile>;
   readonly skills: ReadonlyArray<EditedSkill>;
+  /** Links whose skill holds nothing new. */
+  readonly links: ReadonlyArray<SkillLink>;
   readonly instructions: ReadonlyArray<EditedInstructions>;
   /** The bytes `previous` renders for each surface in `instructions`. */
   readonly rendered: ReadonlyMap<ResourceId, Uint8Array>;
@@ -210,13 +233,54 @@ export interface EditedSkill {
   /** Its directory in the surface, or "" when the surface is the skill. */
   readonly key: string;
   readonly files: ItemFiles;
-  /** The digests Canonfig last wrote. */
-  readonly recorded: ReadonlyMap<string, string>;
+  /** What Canonfig last wrote. */
+  readonly recorded: ReadonlyMap<string, RecordedFile>;
+  /** Set when an installer put a link here. The files are the ones it leads to. */
+  readonly link: SkillLink | undefined;
 }
 
-/** Skills are byte for byte the folder's in every harness, so their files compare with the record directly. */
-export const editedSkills = async (applied: ReadonlyArray<AppliedResourceRecord>, platform: CaptureInput["platform"]): Promise<ReadonlyArray<EditedSkill>> => {
+/**
+ * An installer such as `npx skills add` can replace a projected skill with a link to its copy in `~/.agents/skills`.
+ * This is that copy, or undefined for anything else.
+ */
+const linkedCopy = async (directory: string, name: string, context: RootContext): Promise<string | undefined> => {
+  try {
+    if (!(await lstat(directory)).isSymbolicLink()) return undefined;
+    const target = await realpath(directory);
+    return target === join(await realpath(join(context.home, ".agents", "skills")), name) ? target : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const filesDigest = (files: ItemFiles): string =>
+  sha256Hex(canonicalJson(asJson([...files].map(([path, file]) => [path, sha256BytesHex(file.content), file.executable]).sort())));
+
+/** Refuse if an installer has changed a link, or what it leads to, since the capture read it. */
+export const checkSkillLinks = (links: ReadonlyArray<SkillLink>) => Effect.forEach(links, (link) => Effect.tryPromise({
+  try: async () => {
+    const isLink = (await lstat(link.path)).isSymbolicLink() && await realpath(link.path) === link.target;
+    const files = isLink ? await readProjectedSkill(link.target) : undefined;
+    if (files === undefined || filesDigest(files) !== link.digest) throw new Error("it no longer holds what sync read");
+  },
+  catch: (error) => new CanonicalFolderError({ path: link.path, message: `changed while sync was running; run sync again (${String(error)})` }),
+}), { discard: true });
+
+/** Remove the links a capture found, now that what they lead to is stored. */
+export const removeSkillLinks = (links: ReadonlyArray<SkillLink>) => checkSkillLinks(links).pipe(
+  Effect.andThen(Effect.tryPromise({
+    try: () => Promise.all(links.map((link) => rm(link.path))),
+    catch: (error) => new CanonicalFolderError({ path: links[0]!.path, message: `the link could not be removed: ${String(error)}` }),
+  })),
+);
+
+/**
+ * Skills are byte for byte the folder's in every harness, so their files compare with the record directly. `kept`
+ * names the skills this machine keeps to itself with `exclusions.skills`; their edits stay where they are.
+ */
+export const editedSkills = async (applied: ReadonlyArray<AppliedResourceRecord>, context: RootContext, kept: ReadonlyArray<string>): Promise<Pick<CaptureInput, "skills" | "links">> => {
   const edited: Array<EditedSkill> = [];
+  const links: Array<SkillLink> = [];
   for (const record of applied) {
     const surface = parseSurfaceResourceId(record.resource);
     if (surface === undefined || surface.harness === resourcesOwner || record.ownership !== "DirectoryEntries") continue;
@@ -225,19 +289,26 @@ export const editedSkills = async (applied: ReadonlyArray<AppliedResourceRecord>
     const skills = [...recordedSkills(record, wholeSurface)];
     // A few at a time: quick for hundreds of skills, without holding them all open or in memory.
     for (let start = 0; start < skills.length; start += 8) {
-      const found = await Promise.all(skills.slice(start, start + 8).map(async ([key, owned]): Promise<EditedSkill | undefined> => {
-        const files = await readProjectedSkill(join(record.target, key));
+      const found = await Promise.all(skills.slice(start, start + 8).map(async ([key, recorded]): Promise<EditedSkill | undefined> => {
+        const directory = join(record.target, key);
+        const name = wholeSurface ? surface.surface.slice("skill.".length) : key;
+        if (kept.includes(name)) return undefined;
+        const target = await linkedCopy(directory, name, context);
+        const files = await readProjectedSkill(target ?? directory);
         // A skill that is gone entirely is put back by the planner.
         if (files === undefined || files.size === 0) return undefined;
-        const recorded = new Map([...owned].map(([path, file]) => [path, file.digest]));
-        const sameBits = platform === "windows" || [...files].every(([path, file]) => file.executable === owned.get(path)?.executable);
-        if (sameBits && sameDigests(digestsOf(files), recorded)) return undefined;
-        return { record: record.resource, name: wholeSurface ? surface.surface.slice("skill.".length) : key, key, files, recorded };
+        const link = target === undefined ? undefined : { path: directory, target, digest: filesDigest(files) };
+        const sameBits = context.platform === "windows" || [...files].every(([path, file]) => file.executable === recorded.get(path)?.executable);
+        if (sameBits && sameDigests(digestsOf(files), recorded)) {
+          if (link !== undefined) links.push(link);
+          return undefined;
+        }
+        return { record: record.resource, name, key, files, recorded, link };
       }));
       edited.push(...found.filter((copy) => copy !== undefined));
     }
   }
-  return edited;
+  return { skills: edited, links };
 };
 
 /** The projected instruction files that no longer hold what Canonfig wrote. */
@@ -264,18 +335,108 @@ export const editedInstructions = async (applied: ReadonlyArray<AppliedResourceR
   return edited;
 };
 
+/** Several harness copies of one skill, each changed from `base`, as one version. Undefined when they disagree. */
+const mergeCopies = (base: ItemFiles, versions: ReadonlyArray<ItemFiles>, loads: (files: ItemFiles) => boolean): ItemFiles | undefined => {
+  let files = versions[0]!;
+  for (const version of versions.slice(1)) {
+    if (sameFiles(files, version)) continue;
+    const merged = mergeChange({ base, edited: files }, version, loads);
+    if (merged.state === "conflict") return undefined;
+    files = merged.files;
+  }
+  return loads(files) ? files : undefined;
+};
+
+/**
+ * Mark one harness copy of a skill as read, so the planner may write over exactly these files. A link is removed
+ * instead, and the planner puts the skill back like any other that is missing.
+ */
+const markStored = (stored: Map<ResourceId, StoredEdit>, links: Array<SkillLink>, copy: EditedSkill, platform: CaptureInput["platform"]): void => {
+  if (copy.link !== undefined) {
+    links.push(copy.link);
+    return;
+  }
+  const known = stored.get(copy.record);
+  stored.set(copy.record, { kind: "skills", skills: new Map([...known?.kind === "skills" ? known.skills : [], [copy.key, new Map([...copy.files].map(([path, file]) =>
+    [path, { digest: sha256BytesHex(file.content), executable: platform === "windows" ? undefined : file.executable }]))]]) });
+};
+
+const itemChange = (path: string, before: ItemFiles, files: ItemFiles): AuthoringChange => {
+  const named = (from: ItemFiles) => new Map([...from].map(([name, entry]) => [path === instructionsFile ? name : `${path}/${name}`, entry]));
+  return { path, expectedDigest: itemFrom(path, named(before)).digest, files: [...named(files)].map(([name, entry]) => ({ ...entry, path: name })) };
+};
+
+const captureDigest = (changes: ReadonlyArray<AuthoringChange>, stored: StoredEdits, links: ReadonlyArray<SkillLink>): string | undefined =>
+  changes.length === 0 && stored.size === 0 && links.length === 0 ? undefined : sha256Hex(canonicalJson(asJson({
+    links: links.map((link) => [link.path, link.target, link.digest]).sort(),
+    changes: changes.map((change) => [change.path, change.files.map((file) => [file.path, sha256BytesHex(file.content), file.executable])]),
+    stored: [...stored].map(([resource, edit]) => [resource, edit.kind === "file" ? edit.digest : [...edit.skills].map(([name, files]) => [name, [...files].map(([path, file]) => [path, file.digest, file.executable ?? null])])]),
+  })));
+
+/** Edits several harness copies made to one text, together; undefined when they disagree. */
+const combineTexts = (base: string | undefined, versions: ReadonlyArray<string | undefined>): { readonly text: string | undefined } | undefined => {
+  let result = base;
+  for (const version of versions) {
+    if (version === result || version === base || version === undefined) continue;
+    if (result === base) {
+      result = version;
+      continue;
+    }
+    const merged = mergeText(encoder.encode(base ?? ""), encoder.encode(result ?? ""), encoder.encode(version));
+    if (merged === undefined) return undefined;
+    result = decoder.decode(merged);
+  }
+  return { text: result };
+};
+
+/** What the edited instruction files say together, by the text each edit belongs to. */
+const combineInstructions = (
+  targets: ReadonlyArray<EditedInstructions>,
+  rendered: ReadonlyMap<ResourceId, Uint8Array>,
+  texts: InstructionTexts,
+  onlyProven: boolean,
+) => {
+  const edits = targets.flatMap((target) => {
+    const bytes = rendered.get(target.record);
+    if (bytes === undefined) return [];
+    const proven = sha256BytesHex(bytes) === target.recorded;
+    if (onlyProven && !proven) return [];
+    const edit = instructionEdit(decoder.decode(bytes), target.found, texts, proven);
+    return edit === undefined ? [] : [{ ...target, edit, proven }];
+  });
+  const published = combineTexts(texts.published, edits.map(({ edit }) => edit.published));
+  const local = combineTexts(texts.local, edits.map(({ edit }) => edit.local));
+  if (edits.length === 0 || published === undefined || local === undefined) return undefined;
+  return {
+    published: published.text,
+    local: local.text,
+    added: [...new Set(edits.flatMap(({ edit }) => edit.added))],
+    proven: edits.every((edit) => edit.proven),
+    stored: edits.map(({ record, found, executable }) => [record, { kind: "file" as const, digest: sha256BytesHex(encoder.encode(found)), executable }] as const),
+  };
+};
+
+const appendBlocks = (text: string | undefined, blocks: ReadonlyArray<string>): string | undefined => {
+  let result = text;
+  for (const block of blocks) {
+    const before = result === undefined || result.trim() === "" ? "" : `${result.trimEnd()}\n\n`;
+    result = `${before}${block.endsWith("\n") ? block : `${block}\n`}`;
+  }
+  return result;
+};
+
 /** Find the edits. Nothing is written here. */
 export const captureLocalChanges = async (input: CaptureInput): Promise<LocalChangeCapture> => {
   const changes: Array<AuthoringChange> = [];
   const items: Array<string> = [];
+  const links = [...input.links];
   const stored = new Map<ResourceId, StoredEdit>();
   const disk = diskSource(input.folder);
   const priorChanges = new Map(input.previous.changes.map((change) => [change.item, change.state]));
 
   /** `before` is what `files` was worked out from, so the write refuses if the folder has changed since that read. */
   const write = (path: string, before: ItemFiles, files: ItemFiles) => {
-    const named = (from: ItemFiles) => new Map([...from].map(([name, entry]) => [path === instructionsFile ? name : `${path}/${name}`, entry]));
-    changes.push({ path, expectedDigest: itemFrom(path, named(before)).digest, files: [...named(files)].map(([name, entry]) => ({ ...entry, path: name })) });
+    changes.push(itemChange(path, before, files));
   };
   const priorOf = async (item: string) => {
     const change = await readLocalChange(disk, item);
@@ -304,17 +465,10 @@ export const captureLocalChanges = async (input: CaptureInput): Promise<LocalCha
   }
   for (const [name, edited] of copies) {
     const item = `skills/${name}`;
-    const loads = loadsFor(item);
     const effective: ItemFiles = new Map(input.previous.model.skills.find((skill) => skill.name === name)?.files.map((file) => [file.path, file]));
     const proven = edited.every((copy) => copy.proven);
-    let files: ItemFiles | undefined = edited[0]!.files;
-    for (const copy of edited.slice(1)) {
-      if (sameFiles(files, copy.files)) continue;
-      const merged = mergeChange({ base: proven ? effective : new Map(), edited: files }, copy.files, loads);
-      files = merged.state === "conflict" ? undefined : merged.files;
-      if (files === undefined) break;
-    }
-    if (files === undefined || !loads(files)) continue;
+    const files = mergeCopies(proven ? effective : new Map(), edited.map((copy) => copy.files), loadsFor(item));
+    if (files === undefined) continue;
     // An earlier sync may have stored this edit and then failed before writing the harness folders.
     if (!sameFiles(files, effective)) {
       if (await disk.holdsEntries(join(input.folder, "local", ...item.split("/")))) {
@@ -327,62 +481,26 @@ export const captureLocalChanges = async (input: CaptureInput): Promise<LocalCha
       }
       items.push(item);
     }
-    for (const copy of edited) {
-      const known = stored.get(copy.record);
-      stored.set(copy.record, { kind: "skills", skills: new Map([...known?.kind === "skills" ? known.skills : [], [copy.key, new Map([...copy.files].map(([path, file]) =>
-        [path, { digest: sha256BytesHex(file.content), executable: input.platform === "windows" ? undefined : file.executable }]))]]) });
-    }
+    for (const copy of edited) markStored(stored, links, copy, input.platform);
   }
 
   // Instructions: each harness renders them with text of its own around them.
   if (input.instructions.length > 0) {
     const prior = await priorOf("instructions");
-    const publishedFile = await disk.file(join(input.folder, instructionsFile));
-    const publishedText = publishedFile === undefined ? undefined : decoder.decode(publishedFile.content);
+    const { text: publishedText } = await readInstructions(disk, join(input.folder, instructionsFile));
     const published = instructionsOf(publishedText);
     const effective = prior === undefined ? publishedText
       : decoder.decode(mergeChange(prior.change, published, () => true).files.get(instructionsFile)?.content ?? new Uint8Array());
-    const localFile = await disk.file(join(input.folder, "local", instructionsFile));
-    const local = localFile === undefined ? undefined : decoder.decode(localFile.content);
-    const edits = input.instructions.flatMap((target) => {
-      const bytes = input.rendered.get(target.record);
-      if (bytes === undefined) return [];
-      const proven = sha256BytesHex(bytes) === target.recorded;
-      const edit = instructionEdit(decoder.decode(bytes), target.found, { published: effective, local }, proven);
-      return edit === undefined ? [] : [{ ...target, edit, proven }];
-    });
-    /** Edits several harness copies made to one text, together; undefined when they disagree. */
-    const combined = (base: string | undefined, versions: ReadonlyArray<string | undefined>): { readonly text: string | undefined } | undefined => {
-      let result = base;
-      for (const version of versions) {
-        if (version === result || version === base || version === undefined) continue;
-        if (result === base) {
-          result = version;
-          continue;
-        }
-        const merged = mergeText(encoder.encode(base ?? ""), encoder.encode(result ?? ""), encoder.encode(version));
-        if (merged === undefined) return undefined;
-        result = decoder.decode(merged);
+    const local = await readInstructions(disk, join(input.folder, "local", instructionsFile));
+    const combined = combineInstructions(input.instructions, input.rendered, { published: effective, local: local.text }, false);
+    if (combined !== undefined) {
+      const own = appendBlocks(combined.local, combined.added);
+      if (combined.published !== effective) {
+        store("instructions", prior?.change, { base: baseFor(combined.proven, published, prior), edited: instructionsOf(combined.published) });
       }
-      return { text: result };
-    };
-    const nextPublished = combined(effective, edits.map(({ edit }) => edit.published));
-    const nextLocal = combined(local, edits.map(({ edit }) => edit.local));
-    if (edits.length > 0 && nextPublished !== undefined && nextLocal !== undefined) {
-      const added = [...new Set(edits.flatMap(({ edit }) => edit.added))];
-      let own = nextLocal.text;
-      for (const block of added) {
-        const before = own === undefined || own.trim() === "" ? "" : `${own.trimEnd()}\n\n`;
-        own = `${before}${block.endsWith("\n") ? block : `${block}\n`}`;
-      }
-      if (nextPublished.text !== effective) {
-        store("instructions", prior?.change, {
-          base: baseFor(edits.every((edit) => edit.proven), published, prior), edited: instructionsOf(nextPublished.text),
-        });
-      }
-      if (own !== local) write(instructionsFile, new Map(localFile === undefined ? [] : [[instructionsFile, localFile]]), instructionsOf(own));
-      if (nextPublished.text !== effective || own !== local) items.push("instructions");
-      for (const { record, found, executable } of edits) stored.set(record, { kind: "file", digest: sha256BytesHex(encoder.encode(found)), executable });
+      if (own !== local.text) write(instructionsFile, local.files, instructionsOf(own));
+      if (combined.published !== effective || own !== local.text) items.push("instructions");
+      for (const [record, edit] of combined.stored) stored.set(record, edit);
     }
   }
 
@@ -394,11 +512,87 @@ export const captureLocalChanges = async (input: CaptureInput): Promise<LocalCha
     if (mergeChange(prior.change, publishedNow(item), loadsFor(item)).state === "landed") write(`changes/${item}`, storedFiles(prior.change), new Map());
   }
 
-  const digest = changes.length === 0 && stored.size === 0 ? undefined : sha256Hex(canonicalJson(asJson({
-    changes: changes.map((change) => [change.path, change.files.map((file) => [file.path, sha256BytesHex(file.content), file.executable])]),
-    stored: [...stored].map(([resource, edit]) => [resource, edit.kind === "file" ? edit.digest : [...edit.skills].map(([name, files]) => [name, [...files].map(([path, file]) => [path, file.digest, file.executable ?? null])])]),
-  })));
-  return { digest, changes, stored, items };
+  return { digest: captureDigest(changes, stored, links), changes, stored, items, links };
+};
+
+export interface SourceEditCapture {
+  /** Covers every captured byte, for the reviewed plan. */
+  readonly digest: string;
+  /** Writes to the Canonical Folder. */
+  readonly changes: ReadonlyArray<AuthoringChange>;
+  /** Writes to `local/`, for text this machine added on top of its own folder. */
+  readonly localChanges: ReadonlyArray<AuthoringChange>;
+  readonly stored: StoredEdits;
+  readonly links: ReadonlyArray<SkillLink>;
+  /** What was edited, and the harness surfaces it was found in. */
+  readonly items: ReadonlyArray<{ readonly item: string; readonly records: ReadonlyArray<ResourceId> }>;
+}
+
+/**
+ * One harness copy's edit, on top of the folder's skill as it is now. The folder can have changed since the last sync
+ * too, and only digests of that sync are left, so each file must have changed on one side only.
+ */
+const ontoFolder = (copy: EditedSkill, folder: ItemFiles, windows: boolean): ItemFiles | undefined => {
+  const version = (digest: string, executable: boolean) => windows ? digest : `${digest} ${executable}`;
+  const versionOf = (file: FolderFile | undefined) => file && version(sha256BytesHex(file.content), file.executable);
+  const files = new Map<string, FolderFile>();
+  for (const path of new Set([...copy.recorded.keys(), ...copy.files.keys(), ...folder.keys()])) {
+    const recorded = copy.recorded.get(path);
+    const before = recorded && version(recorded.digest, recorded.executable);
+    const found = versionOf(copy.files.get(path));
+    const current = versionOf(folder.get(path));
+    if (found !== before && current !== before && found !== current) return undefined;
+    const file = (found === before ? folder : copy.files).get(path);
+    // Windows has no executable bit, so an edit there cannot have changed one.
+    if (file !== undefined) files.set(path, windows ? { ...file, executable: folder.get(path)?.executable ?? false } : file);
+  }
+  return files;
+};
+
+/** Find the edits on a machine that owns its folder: there they are ordinary unpublished changes. Nothing is written here. */
+export const captureSourceEdits = async (input: Omit<CaptureInput, "previous" | "mirror"> & { readonly loaded: LoadedFolder }): Promise<SourceEditCapture | undefined> => {
+  const changes: Array<AuthoringChange> = [];
+  const localChanges: Array<AuthoringChange> = [];
+  const items: Array<SourceEditCapture["items"][number]> = [];
+  const links = [...input.links];
+  const stored = new Map<ResourceId, StoredEdit>();
+  const disk = diskSource(input.folder);
+  // What a former Follower still has in `local/changes` is merged into the loaded items, so it must not be written back.
+  const changed = new Set(input.loaded.changes.map((change) => change.item));
+
+  for (const name of new Set(input.skills.map((copy) => copy.name))) {
+    const item = `skills/${name}`;
+    const skill = input.loaded.model.skills.find((candidate) => candidate.name === name);
+    // Generated skills, such as a translated command, have no folder of their own to change.
+    if (skill === undefined || changed.has(item)) continue;
+    const folder: ItemFiles = new Map(skill.files.map((file) => [file.path, file]));
+    const copies = input.skills.filter((copy) => copy.name === name);
+    const versions = copies.map((copy) => ontoFolder(copy, folder, input.platform === "windows"));
+    const files = versions.every((version) => version !== undefined) ? mergeCopies(folder, versions, loadsFor(item)) : undefined;
+    if (files === undefined) continue;
+    if (!sameFiles(files, folder)) {
+      const local = await disk.holdsEntries(join(input.folder, "local", "skills", name));
+      (local ? localChanges : changes).push(itemChange(item, folder, files));
+      items.push({ item, records: copies.map((copy) => copy.record) });
+    }
+    for (const copy of copies) markStored(stored, links, copy, input.platform);
+  }
+
+  if (input.instructions.length > 0 && !changed.has("instructions")) {
+    const published = await readInstructions(disk, join(input.folder, instructionsFile));
+    const local = await readInstructions(disk, join(input.folder, "local", instructionsFile));
+    // Unless the rendered text is what the edit was made on, folder changes since then would look like part of it.
+    const combined = combineInstructions(input.instructions, input.rendered, { published: published.text, local: local.text }, true);
+    if (combined !== undefined) {
+      const text = appendBlocks(combined.published, combined.added);
+      if (text !== published.text) changes.push(itemChange(instructionsFile, published.files, instructionsOf(text)));
+      if (combined.local !== local.text) localChanges.push(itemChange(instructionsFile, local.files, instructionsOf(combined.local)));
+      if (text !== published.text || combined.local !== local.text) items.push({ item: "instructions", records: combined.stored.map(([record]) => record) });
+      for (const [record, edit] of combined.stored) stored.set(record, edit);
+    }
+  }
+  const digest = captureDigest([...changes, ...localChanges], stored, links);
+  return digest === undefined ? undefined : { digest, changes, localChanges, stored, items, links };
 };
 
 const sameRead = (read: ReadFile | undefined, observed: { readonly digest: string; readonly executable?: boolean | undefined }): boolean =>

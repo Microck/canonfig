@@ -9,11 +9,12 @@ import { Effect, Schema } from "effect";
 
 import { parseSurfaceResourceId, resourcesOwner, RunId, surfaceResourceId } from "../domain/brand.ts";
 import type { FollowerId, ResourceId, RunId as RunIdType } from "../domain/brand.ts";
-import { checkTextWriteTransition, localProjectionFollower, type SynchronizationOutcome } from "../domain/synchronization.ts";
+import { checkTextWriteTransition, localProjectionFollower, type AppliedResourceRecord, type SynchronizationOutcome } from "../domain/synchronization.ts";
 import { composeTextFile, parseTextComposition } from "../domain/text-composition.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import { sha256BytesHex } from "../profile/profile-codec.ts";
+import { sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
+import type { HarnessTakeover } from "../state/state-repository.types.ts";
 import { editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
 import {
   cleanupAbandonedStagingEntries,
@@ -32,14 +33,20 @@ import type {
 import { trustProjectedCodexHooks } from "./codex-hook-trust.ts";
 import { detectHarnesses, harnessReport } from "./detect.ts";
 import { adapterFor } from "./adapters/index.ts";
-import { CanonicalFolderError, holdsEntries, loadCanonicalFolder, readSelectedAuthoredFiles } from "./folder.ts";
-import { recordedAuthoringFiles } from "./authoring.ts";
+import { CanonicalFolderError, holdsEntries, loadCanonicalFolder, readSelectedAuthoredFiles, type FolderFile, type LoadedFolder } from "./folder.ts";
+import { previewAuthoringItems, readAuthoringSnapshot, recordedAuthoringFiles, writeAuthoringItemsLocked, type AuthoringTarget } from "./authoring.ts";
+import type { RootContext } from "./harness.ts";
+import { captureSourceEdits, checkSkillLinks, editedInstructions, editedSkills, removeSkillLinks } from "./local-change-capture.ts";
 import type { TargetId } from "./model.ts";
 import { prepareShield } from "./shield-ingest.ts";
+import { homeRelative, recordShieldLog } from "./shield-log.ts";
 import {
+  activeHarnessRecords,
   planFolder,
   planRestore,
   ProjectionHumanActionError,
+  releaseExcludedSkillRecords,
+  renderedFiles,
   rootContext,
   sharedSkillsOwner,
   takeoverSummary,
@@ -442,6 +449,59 @@ export const writeAdoptionReviews = (
       );
   });
 
+interface FolderPreview {
+  readonly loaded: LoadedFolder;
+  readonly files: ReadonlyMap<string, FolderFile> | undefined;
+}
+
+/** Edits agents made to projected skills and instructions, to write back into the folder this machine owns. */
+const captureEdits = Effect.fn("LocalProjection.captureEdits")(function*(
+  statePath: string,
+  loaded: LoadedFolder,
+  context: RootContext,
+  takeovers: ReadonlyArray<HarnessTakeover>,
+  applied: ReadonlyArray<AppliedResourceRecord>,
+  installed: ReadonlySet<TargetId>,
+) {
+  if (!loaded.local.shield?.enabled) return undefined;
+  const folder = loaded.model.folder;
+  const records = releaseExcludedSkillRecords(applied, loaded.local.excludeSkills);
+  const active = activeHarnessRecords(records, loaded.model, context, installed);
+  const [{ skills, links }, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(active, context, loaded.local.excludeSkills), editedInstructions(active, context.platform)]));
+  if (skills.length === 0 && links.length === 0 && instructions.length === 0) return undefined;
+  const rendered = instructions.length === 0 ? new Map<ResourceId, Uint8Array>()
+    : yield* renderedFiles(loaded, context, takeovers, records, installed, "canonical");
+  const captured = yield* Effect.tryPromise({
+    try: () => captureSourceEdits({ folder, platform: context.platform, loaded, skills, links, instructions, rendered }),
+    catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }),
+  });
+  if (captured === undefined) return undefined;
+  const canonical: AuthoringTarget = { folder, scope: "canonical", statePath };
+  const local: AuthoringTarget = { ...canonical, scope: "local" };
+  // Without a change to write, `loaded` stands and History keeps the files it was loaded from.
+  let preview: FolderPreview = { loaded, files: undefined };
+  for (const [target, changes] of [[canonical, captured.changes], [local, captured.localChanges]] as const) {
+    if (changes.length > 0) preview = yield* previewAuthoringItems(target, preview.files ?? (yield* readAuthoringSnapshot(target)).files, changes);
+  }
+  const targets = new Map(applied.map((record) => [record.resource, record.target]));
+  return {
+    ...captured,
+    ...preview,
+    /** Writes the edits. The caller holds the run lock and has checked the plan digest. */
+    apply: Effect.gen(function*() {
+      yield* checkSkillLinks(captured.links);
+      if (captured.changes.length > 0) yield* writeAuthoringItemsLocked(canonical, captured.changes);
+      if (captured.localChanges.length > 0) yield* writeAuthoringItemsLocked(local, captured.localChanges);
+      yield* removeSkillLinks(captured.links);
+      const at = new Date().toISOString();
+      yield* recordShieldLog(folder, captured.items.map(({ item, records }) => ({
+        at, kind: "ingested" as const, item: item === "instructions" ? "AGENTS.md" : item,
+        path: homeRelative(targets.get(records[0]!) ?? folder, context.home),
+      })));
+    }),
+  };
+});
+
 /**
  * `canonfig sync --plan|--apply` for the local folder. A listed harness
  * projects only once installed; until then it is reported and its earlier
@@ -475,21 +535,28 @@ export const applyLocalProjection = Effect.fn("LocalProjection.synchronize")(fun
   const installed = new Set((yield* detectHarnesses(context, loaded.model.folder))
     .filter((entry) => entry.installed)
     .map((entry) => entry.harness));
+  const captured = yield* captureEdits(statePath, loaded, context, takeovers, applied, installed);
+  loaded = captured?.loaded ?? loaded;
   const admission = yield* prepareShield({
-    target: { folder: loaded.model.folder, scope: "canonical", statePath }, context, loaded, applied, installed, projection: "apply",
+    target: { folder: loaded.model.folder, scope: "canonical", statePath }, files: captured?.files,
+    context, loaded, applied, installed, projection: "apply",
   });
   loaded = admission.preview ?? loaded;
   const notInstalled = loaded.model.harnesses.filter((harness) => !installed.has(harness));
-  const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled, admission.removed);
+  const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled, [...admission.removed, ...(captured?.links ?? []).map((link) => link.path)], captured?.stored);
   const backup = !options.noBackup && loaded.local.backups;
-  const planDigest = synchronizationReviewDigest(planned.plan, backup, undefined, admission.digest);
+  const planDigest = synchronizationReviewDigest(planned.plan, backup, undefined,
+    captured === undefined ? admission.digest : sha256Hex(`${captured.digest}\0${admission.digest ?? ""}`));
   if (mode === "apply" && options.expectedPlanDigest !== undefined && options.expectedPlanDigest !== planDigest) {
     return yield* new SynchronizationPlanChangedError({});
   }
+  if (mode === "apply" && captured !== undefined) yield* captured.apply;
   const shield = mode === "apply" ? yield* admission.apply : undefined;
   // The GUI reads only diagnostics, and a plan has no `shield` result to carry these. A Follower reports them here too.
   const diagnostics = [
     ...planned.diagnostics,
+    ...(captured?.items ?? []).map(({ item }) => ({ code: "FOLDER_EDIT_STORED", level: "info" as const,
+      message: `${mode === "plan" ? "Sync will save" : "Saved"} this machine's edit to ${item === "instructions" ? "the global instructions" : item} in ${folder}` })),
     ...admission.warnings.map((message) => ({ code: "SHIELD_WARNING", level: "warning" as const, message })),
   ];
   const base = {
@@ -522,7 +589,7 @@ export const applyLocalProjection = Effect.fn("LocalProjection.synchronize")(fun
   ]);
   // Shield may have moved native items into the folder. Record the folder this run projected, not the one it first read.
   const recorded = history !== undefined && authored !== undefined && result.outcome.outcome === "Converged"
-    ? yield* captureApply(folder, history, recordedAuthoringFiles(admission.files ?? authored.files, declared))
+    ? yield* captureApply(folder, history, recordedAuthoringFiles(admission.files ?? captured?.files ?? authored.files, declared))
     : undefined;
   return { ...base, snapshot: result.snapshot, outcome: result.outcome, warnings: result.warnings, history: recorded };
 });

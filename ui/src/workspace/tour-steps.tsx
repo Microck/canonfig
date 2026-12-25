@@ -353,24 +353,24 @@ function shieldChapter(): TourChapter {
   return {
     id: "shield",
     title: "Shield",
-    summary: "Where agent installs go, and the plugins waiting for review.",
+    summary: "What agents changed, and the plugins waiting for review.",
     steps: [
       {
         target: ["shield-switch"],
         title: "Shield",
-        body: "When an agent or installer adds a skill, MCP server or plugin, Shield sends it to your Canonfig folder instead of a harness folder. Anything that gets past it, like an installer started by its full path, moves there at the next sync.",
+        body: "Agents and installers work as usual. When one adds a skill or MCP server, or edits a skill or the instructions, the next sync saves it in your Canonfig folder and gives it to your other harnesses.",
         route: { view: "shield" },
       },
       {
         target: ["shield-log"],
         title: "What Shield caught",
-        body: "Every redirect from the last 30 days. Plugins run code, so they stay off until you review them here.",
+        body: "The last 30 days: what sync added to your folder, and what Shield stopped. Plugins run code, so they stay off until you review them here.",
         route: { view: "shield" },
       },
       {
         target: ["shield-harnesses"],
         title: "Harnesses",
-        body: "A harness without hook support can't be stopped mid-install. Sync moves what it added instead.",
+        body: "A harness without hook support can't be stopped before it installs a plugin. Sync moves the plugin here for review instead.",
         route: { view: "shield" },
       },
     ],
