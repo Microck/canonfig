@@ -813,6 +813,24 @@ export const activeHarnessRecords = (
 };
 
 /**
+ * The bytes the folder projects for each single-file surface, to tell an edit from the text Canonfig generates around
+ * the instructions. Empty for a folder that no longer projects, which leaves such an edit as drift.
+ */
+export const renderedFiles = Effect.fn("Projection.renderedFiles")(function*(
+  loaded: LoadedFolder,
+  context: RootContext,
+  takeovers: ReadonlyArray<HarnessTakeover>,
+  records: ReadonlyArray<AppliedResourceRecord>,
+  installed: ReadonlySet<TargetId>,
+  scope: "canonical" | "local",
+) {
+  const held = loaded.model.harnesses.filter((harness) => !installed.has(harness));
+  const projection = yield* buildProjection(loaded, context, takeovers, records, held, scope).pipe(Effect.option);
+  return new Map<ResourceIdType, Uint8Array>(projection._tag === "None" ? []
+    : projection.value.built.flatMap(({ resource, artifacts }) => artifacts.length === 1 ? [[resource.id, artifacts[0]!.content] as const] : []));
+});
+
+/**
  * Whether an applied resource belongs to a held harness: locally excluded or
  * listed but not installed on this run. Keep its outputs and ownership so
  * exclusion after a partial restore cannot retire other snapshots' surfaces,
@@ -885,8 +903,8 @@ export const buildProjection = (
   Effect.gen(function*() {
     let guard: ShieldGuard | undefined;
     if (loaded.local.shield?.enabled) {
-      const model = yield* Effect.tryPromise({
-        try: () => shieldModel(loaded.model, context, redirectScope, loaded.local.excludeSkills),
+      const model = yield* Effect.try({
+        try: () => shieldModel(loaded.model, context, redirectScope),
         catch: (error) => new CanonicalFolderError({ path: loaded.model.folder, message: String(error) }),
       });
       guard = model.guard;
@@ -1072,6 +1090,7 @@ export const planFolder = (
   appliedResources: ReadonlyArray<AppliedResourceRecord>,
   held: ReadonlyArray<TargetId> = [],
   removedByShield?: ReadonlyArray<string>,
+  storedEdits?: StoredEdits,
 ) =>
   Effect.gen(function*() {
     const projectionApplied = releaseExcludedSkillRecords(appliedResources, loaded.local.excludeSkills);
@@ -1082,6 +1101,7 @@ export const planFolder = (
       origin: "folder",
       originDigest: loaded.digest,
       removedByShield,
+      storedEdits,
       built: projection.built,
       retired: projectionApplied.filter((record) => !current.has(record.resource) && !projection.isHeld(record)),
       appliedResources: projectionApplied,

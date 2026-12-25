@@ -36,7 +36,7 @@ import type {
 import { MachineState } from "../machine/machine-state.service.ts";
 import { previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked } from "../projection/authoring.ts";
 import { detectHarnesses } from "../projection/detect.ts";
-import { captureLocalChanges, editedInstructions, editedSkills } from "../projection/local-change-capture.ts";
+import { captureLocalChanges, editedInstructions, editedSkills, removeSkillLinks } from "../projection/local-change-capture.ts";
 import { prepareShield } from "../projection/shield-ingest.ts";
 import {
   CanonicalFolderError,
@@ -52,6 +52,7 @@ import {
   fileResource,
   planBuilt,
   releaseExcludedSkillRecords,
+  renderedFiles,
   rootContext,
   takeoverSummary,
   type BuiltResource,
@@ -365,25 +366,16 @@ const captureEdits = Effect.fn("FollowerOrchestration.captureEdits")(function*(
   const records = releaseExcludedSkillRecords(applied, loaded.local.excludeSkills);
   // Stored changes outlive a disabled Shield, and so does removing the ones the Source has published.
   const edited = loaded.local.shield?.enabled ? activeHarnessRecords(records, loaded.model, context, installed) : [];
-  const [skills, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(edited, context.platform), editedInstructions(edited, context.platform)]));
+  const [{ skills, links }, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(edited, context), editedInstructions(edited, context.platform)]));
   // Most syncs end here, before the folder is read a second time.
-  if (skills.length === 0 && instructions.length === 0 && loaded.changes.length === 0) return undefined;
+  if (skills.length === 0 && links.length === 0 && instructions.length === 0 && loaded.changes.length === 0) return undefined;
   // Before the first sync there is no folder, and nothing projected from it to edit.
   const previous = yield* Effect.tryPromise({ try: () => loadCanonicalFolder(folder), catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }) }).pipe(Effect.option);
   if (previous._tag === "None") return undefined;
-  const rendered = new Map<ResourceId, Uint8Array>();
-  if (instructions.length > 0) {
-    // Only the generated text around the instructions is needed, so a folder that no longer projects leaves the edit as drift.
-    const held = previous.value.model.harnesses.filter((harness) => !installed.has(harness));
-    const projection = yield* buildProjection(previous.value, context, takeovers, records, held, "local").pipe(Effect.option);
-    if (projection._tag === "Some") {
-      for (const { resource, artifacts } of projection.value.built) {
-        if (artifacts.length === 1) rendered.set(resource.id, artifacts[0]!.content);
-      }
-    }
-  }
+  const rendered = instructions.length === 0 ? new Map<ResourceId, Uint8Array>()
+    : yield* renderedFiles(previous.value, context, takeovers, records, installed, "local");
   return yield* Effect.tryPromise({
-    try: () => captureLocalChanges({ folder, platform: context.platform, skills, previous: previous.value, mirror, instructions, rendered }),
+    try: () => captureLocalChanges({ folder, platform: context.platform, skills, links, previous: previous.value, mirror, instructions, rendered }),
     catch: (error) => new CanonicalFolderError({ path: folder, message: String(error) }),
   });
 });
@@ -507,12 +499,13 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   const authoringTarget = { folder, scope: "local" as const, statePath: configuration.stateLocation };
   // Edits to projected skills and instructions become local changes before anything is written over them.
   const captured = yield* captureEdits(folder, context, takeovers, appliedResources, loaded, installed, mirrorFiles);
+  let editedFiles: ReadonlyMap<string, FolderFile> | undefined;
   if (captured !== undefined && captured.changes.length > 0) {
     const { files } = yield* readAuthoringSnapshot(authoringTarget);
-    loaded = (yield* previewAuthoringItems(authoringTarget, files, captured.changes, mirrorFiles)).loaded;
+    ({ loaded, files: editedFiles } = yield* previewAuthoringItems(authoringTarget, files, captured.changes, mirrorFiles));
   }
   const admission = loaded.local.shield?.enabled ? yield* prepareShield({
-    target: authoringTarget, captured: captured?.changes,
+    target: authoringTarget, files: editedFiles,
     context, loaded, installed, mirror: mirrorFiles, applied: appliedResources, projection: policyCurrent ? "apply" : "inspect",
   }) : undefined;
   loaded = admission?.preview ?? loaded;
@@ -548,7 +541,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     follower: configuration.follower.id,
     origin: "revision",
     originDigest: fetched.metadata.metadataDigest,
-    removedByShield: admission?.removed,
+    removedByShield: [...admission?.removed ?? [], ...captured?.links ?? []],
     storedEdits: captured?.stored,
     sourceRevision: Schema.decodeUnknownSync(ProfileRevisionId)(fetched.metadata.id),
     built,
@@ -581,6 +574,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     /** Everything Shield keeps from this machine, stored before the run writes over any of it. */
     admit: Effect.gen(function*() {
       if (captured !== undefined && captured.changes.length > 0) yield* writeAuthoringItemsLocked(authoringTarget, captured.changes);
+      if (captured !== undefined) yield* removeSkillLinks(captured.links);
       if (admission !== undefined) yield* admission.apply;
     }),
     home: context.home,

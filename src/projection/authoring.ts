@@ -201,11 +201,15 @@ const scopedFiles = (target: AuthoringTarget, files: ReadonlyMap<string, FolderF
     .map(([path, file]) => [target.scope === "local" ? path.slice(6) : path, file]),
 );
 
-export const readAuthoringSnapshot = Effect.fn("Authoring.readSnapshot")(function*(target: AuthoringTarget) {
-  const { files } = yield* readFiles(target.folder);
+export const authoringItemsOf = (target: AuthoringTarget, files: ReadonlyMap<string, FolderFile>): ReadonlyArray<AuthoringItem> => {
   const scoped = scopedFiles(target, files);
   const paths = new Set([...scoped.keys()].map((path) => treeItem.exec(path)?.[0] ?? path));
-  return { files, items: [...paths].sort().map((path) => itemFrom(path, scoped)) };
+  return [...paths].sort().map((path) => itemFrom(path, scoped));
+};
+
+export const readAuthoringSnapshot = Effect.fn("Authoring.readSnapshot")(function*(target: AuthoringTarget) {
+  const { files } = yield* readFiles(target.folder);
+  return { files, items: authoringItemsOf(target, files) };
 });
 
 export const readAuthoringItems = (target: AuthoringTarget) =>

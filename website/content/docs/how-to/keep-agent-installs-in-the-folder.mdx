@@ -1,15 +1,31 @@
 ---
 title: Keep agent installs in the folder
-description: Turn on Shield so skills, MCP servers and plugins that agents and installers add land in the Canonical Folder, then review native plugins before they run.
+description: Turn on Shield so what agents and installers change in harness folders is saved in the Canonical Folder at the next sync, then review native plugins before they run.
 ---
 
 Agents and installers like `npx skills add` or `claude mcp add` write straight
 into harness folders, where Canonfig doesn't manage them and other machines
-never get them. **Shield** sends those additions to your Canonical Folder
-instead: `~/.canonfig` on a Source Machine, `~/.canonfig/local` on a Follower
-Machine. It never publishes anything. Shield is set per machine.
+never get them. With **Shield** on, agents and installers work as usual, and the
+next sync saves what they changed: in `~/.canonfig` on a Source Machine, in
+`~/.canonfig/local` on a Follower Machine. It never publishes anything. Shield
+is set per machine.
 
-If Shield's own check fails or takes longer than two seconds, the command runs anyway. Sync imports whatever the check missed.
+| What an agent or installer does | What happens |
+| --- | --- |
+| Adds a skill, MCP server, agent, rule or command | It works at once. The next sync saves it and gives it to your other harnesses. |
+| Edits a synced skill or the global instructions | It works at once. The next sync saves the edit: on a Source as an unpublished change, on a Follower as a [change on that machine](/docs/how-to/keep-local-content#edit-a-published-skill-or-instruction-on-one-machine). |
+| Installs or changes plugin code | Shield stops it, and tells the agent to use `canonfig shield install`. The plugin stays off until you review it. |
+| Edits a file Canonfig generates from another one, such as a synced agent or `hooks.json` | Shield stops it and names the file to edit instead. |
+
+Deleting a synced skill from a harness folder does not remove it: the next sync
+puts it back. On a Source, delete it from `~/.canonfig/skills/`.
+
+On a Source, sync also keeps what changed in the folder itself since the last
+sync. If the same file changed in both places, sync stops with drift and changes
+neither one. Copy the text you want into `~/.canonfig`, then put the harness
+file back as it was or move it away, and sync again.
+
+If Shield's own check fails or takes longer than two seconds, the command runs anyway. Sync moves a plugin the check missed into the folder, where it stays off until you review it.
 
 ## Turn Shield on
 
@@ -64,10 +80,11 @@ skills there. On a Follower, new skills go to `~/.canonfig/local/skills/`.
 
 The Shield page lists the last 30 days, newest first:
 
-- a write a harness hook refused, with the harness and the path it tried;
+- a write to plugin code or a generated file that a harness hook refused, with
+  the harness and the path it tried;
 - an installer that ran through `canonfig shield install`, with what it added;
-- an item `sync --apply` found in a harness folder and moved, marked
-  **found at sync**;
+- an item `sync --apply` found in a harness folder and saved, or an edit it
+  saved on a Source, marked **found at sync**;
 - a check that failed, so the command was not stopped, with an error code.
 
 Shield leaves what an app manages by itself: the skills Claude Code syncs from
@@ -76,12 +93,11 @@ syncs from your account. They would only come back. To bring one of those
 plugins into Canonfig, use `canonfig shield add-plugin <directory> --harness codex`.
 
 The **Harnesses** list shows which listed harnesses are protected. A harness
-without hook support can't be stopped mid-install, so sync moves what it
-added instead.
+without hook support can't be stopped before it installs a plugin, so sync moves
+the plugin into the folder for review instead.
 
 Skills this machine keeps with `exclusions.skills` in `local/local.jsonc` stay
-outside Shield. Agents can edit them where they are, and sync never moves
-them. Shield still protects every other skill in the same folders.
+outside Shield. Sync never saves or moves them.
 
 If converting a native file would drop settings such as agent permissions,
 Shield stops before sync can replace the original. Check those settings,

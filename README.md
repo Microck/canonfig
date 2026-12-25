@@ -174,8 +174,8 @@ see [choose harnesses](https://canonfig.micr.dev/docs/how-to/choose-harnesses/)
 and the [harness reference](https://canonfig.micr.dev/docs/reference/harnesses/).
 
 [Shield](https://canonfig.micr.dev/docs/how-to/keep-agent-installs-in-the-folder/)
-can redirect supported installs to the Canonical Folder on a Source or the
-local folder on a Follower. you can review native plugins before they run.
+saves what agents and installers change in harness folders to the Canonical Folder
+on a Source or the local folder on a Follower. you can review native plugins before they run.
 On a Follower, enabling Shield starts a watcher that syncs new native installs
 into `~/.canonfig/local/`. If Shield was already on, run `canonfig watch enable` once.
 if private Codex skills conflict or cached plugins contain symlinks inside `node_modules/`,

@@ -148,7 +148,8 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "shield exclude|include <id>",
     ],
     notes: [
-      "Redirect installations into the Canonical Folder, or the Local folder on a Follower.",
+      "With Shield on, sync saves what agents and installers change in harness folders: in the Canonical Folder, or the Local folder on a Follower.",
+      "Only plugin code and files Canonfig generates from another file are stopped.",
       "Run sync --apply and reload clients after enabling or disabling Shield.",
       "install uses a private staging HOME and never copies live credentials or publishes changes.",
       "Native plugins require an explicit digest review before activation or publication.",
