@@ -77,6 +77,7 @@ const guardSource = (guarded: ReturnType<typeof guardedPaths>, folder: string, s
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 const guarded = ${JSON.stringify(guarded)};
 const folder = ${JSON.stringify(folder)};
 const scope = ${JSON.stringify(scope)};
@@ -226,10 +227,10 @@ const hookChange = () => {
       after = edit.replace_all || edit.replaceAll ? after.split(from).join(to) : after.replace(from, () => to);
     }
   }
-  const hooksIn = (text) => JSON.stringify(JSON.parse(text).hooks);
+  const hooksIn = (text) => JSON.parse(text).hooks;
   try {
     const generated = hooksIn(before);
-    if (generated !== undefined && generated !== hooksIn(after)) return { kind: "hooks", path: path.resolve(cwd, expand(target)) };
+    if (generated !== undefined && !isDeepStrictEqual(generated, hooksIn(after))) return { kind: "hooks", path: path.resolve(cwd, expand(target)) };
   } catch {}
 };
 const writeTool = /(write|edit|patch|create|delete|move|replace)/i.test(tool);

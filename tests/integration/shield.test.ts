@@ -992,6 +992,12 @@ describe("Shield admission and projection", () => {
     const file_path = join(f.home, ".claude", "settings.json");
     const settings = JSON.parse(readFileSync(file_path, "utf8"));
     expect(execute("Write", { file_path, content: JSON.stringify({ ...settings, model: "opus" }) }).status).toBe(0);
+    // The same hooks with their keys in another order are the same hooks.
+    const reversed = JSON.parse(JSON.stringify(settings.hooks), (_key, value) =>
+      value instanceof Object && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).reverse()) : value);
+    const reordered = JSON.stringify({ model: "opus", hooks: reversed });
+    expect(reordered).not.toContain(JSON.stringify(settings.hooks));
+    expect(execute("Write", { file_path, content: reordered }).status).toBe(0);
     expect(execute("Edit", { file_path, old_string: "{", new_string: '{ "model": "opus",' }).status).toBe(0);
     for (const change of [
       { content: JSON.stringify({ model: "opus" }) },
