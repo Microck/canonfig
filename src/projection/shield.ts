@@ -18,7 +18,7 @@ const pluginPaths = (harness: TargetId, layout: HarnessLayout, context: RootCont
  * What the hook still refuses. Sync brings every other edit back to the folder: skills, instructions, MCP servers and
  * new files. It cannot do that for a file Canonfig translated from another one, and changing such a file stops sync.
  */
-const guardedPaths = (model: CanonicalModel, context: RootContext) => {
+const guardedPaths = (model: CanonicalModel, context: RootContext, keptSkills: ReadonlyArray<string>) => {
   const layouts = model.harnesses.map((harness) => ({ harness, layout: adapterFor(harness).layout(context, model) }));
   // A category this harness doesn't take from the folder holds the machine's own files.
   const surfaces = layouts.flatMap(({ harness, layout }) => layout.surfaces.filter((surface) => {
@@ -34,6 +34,7 @@ const guardedPaths = (model: CanonicalModel, context: RootContext) => {
     }),
     // A harness without commands of its own gets each one as a skill named by commandSkillName.
     skills: [...new Set([...layouts.flatMap(({ layout }) => layout.skillSources.map((source) => source.path)), context.join(context.home, ".agents", "skills")])],
+    keptSkills,
   };
 };
 
@@ -193,7 +194,7 @@ const refusal = (absolute, ancestors, resolve) => {
   }
   for (const root of guarded.skills) {
     const name = entryIn(root);
-    if (!name.startsWith("command-") || sourceOf("skills", name)) continue;
+    if (!name.startsWith("command-") || guarded.keptSkills.includes(name) || sourceOf("skills", name)) continue;
     const command = commandFiles().find((file) => commandSkill(file.slice(0, -3)) === name);
     if (command) return { kind: "generated", source: sourceOf("commands", command) };
   }
@@ -444,7 +445,7 @@ if (blocked) {
 
 export interface ShieldGuard { readonly digest: string; readonly path: string; readonly source: string }
 
-export const shieldModel = (model: CanonicalModel, context: RootContext, scope: "canonical" | "local"): CanonicalModel & { readonly guard: ShieldGuard } => {
+export const shieldModel = (model: CanonicalModel, context: RootContext, scope: "canonical" | "local", keptSkills: ReadonlyArray<string> = []): CanonicalModel & { readonly guard: ShieldGuard } => {
   if (model.hooks.some((hook) => hook.id === shieldHookId) || model.skills.some((skill) => skill.name === shieldHookId)) {
     throw new Error(`${shieldHookId} is reserved while Shield is enabled`);
   }
@@ -452,7 +453,7 @@ export const shieldModel = (model: CanonicalModel, context: RootContext, scope: 
     ? `keeps them on this machine, in ${context.join(model.folder, "local")}, and updates from the Source still arrive. To give a skill its own copy that no longer updates, run \`canonfig local changes detach skills/<name>\` after that sync.`
     : `saves them in ${model.folder} as unpublished changes. To remove a skill, delete it from ${context.join(model.folder, "skills")}.`;
   const instructions = `## Canonfig Shield\n\nCanonfig syncs this machine's agent setup. Edit these instructions and skills where they are, and add skills, agents, rules, commands and MCP servers the usual way. The next \`canonfig sync --apply\` ${kept}\n\nPlugin code needs the user's review first: install it with \`canonfig shield install -- <original command>\`, sync, then ask the user to approve it on the Shield page of \`canonfig ui\`. Publish only when the user asks.\n`;
-  const source = guardSource(guardedPaths(model, context), model.folder, scope, context.home, context.join(model.folder, ...shieldLogSegments));
+  const source = guardSource(guardedPaths(model, context, keptSkills), model.folder, scope, context.home, context.join(model.folder, ...shieldLogSegments));
   const digest = sha256Hex(source);
   const guard = { source, digest, path: context.join(model.folder, ".runtime", `shield.${digest}.mjs`) };
   const description = "How to change skills, instructions, MCP servers and plugins on a machine Canonfig syncs.";

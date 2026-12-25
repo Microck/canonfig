@@ -904,7 +904,7 @@ export const buildProjection = (
     let guard: ShieldGuard | undefined;
     if (loaded.local.shield?.enabled) {
       const model = yield* Effect.try({
-        try: () => shieldModel(loaded.model, context, redirectScope),
+        try: () => shieldModel(loaded.model, context, redirectScope, loaded.local.excludeSkills),
         catch: (error) => new CanonicalFolderError({ path: loaded.model.folder, message: String(error) }),
       });
       guard = model.guard;

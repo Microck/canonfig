@@ -36,7 +36,7 @@ import { adapterFor } from "./adapters/index.ts";
 import { CanonicalFolderError, holdsEntries, loadCanonicalFolder, readSelectedAuthoredFiles, type LoadedFolder } from "./folder.ts";
 import { previewAuthoringItems, readAuthoringSnapshot, recordedAuthoringFiles, writeAuthoringItemsLocked, type AuthoringTarget } from "./authoring.ts";
 import type { RootContext } from "./harness.ts";
-import { captureSourceEdits, editedInstructions, editedSkills, removeSkillLinks } from "./local-change-capture.ts";
+import { captureSourceEdits, checkSkillLinks, editedInstructions, editedSkills, removeSkillLinks } from "./local-change-capture.ts";
 import type { TargetId } from "./model.ts";
 import { prepareShield } from "./shield-ingest.ts";
 import { homeRelative, recordShieldLog } from "./shield-log.ts";
@@ -462,7 +462,7 @@ const captureEdits = Effect.fn("LocalProjection.captureEdits")(function*(
   const folder = loaded.model.folder;
   const records = releaseExcludedSkillRecords(applied, loaded.local.excludeSkills);
   const active = activeHarnessRecords(records, loaded.model, context, installed);
-  const [{ skills, links }, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(active, context), editedInstructions(active, context.platform)]));
+  const [{ skills, links }, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(active, context, loaded.local.excludeSkills), editedInstructions(active, context.platform)]));
   if (skills.length === 0 && links.length === 0 && instructions.length === 0) return undefined;
   const rendered = instructions.length === 0 ? new Map<ResourceId, Uint8Array>()
     : yield* renderedFiles(loaded, context, takeovers, records, installed, "canonical");
@@ -483,6 +483,7 @@ const captureEdits = Effect.fn("LocalProjection.captureEdits")(function*(
     ...preview,
     /** Writes the edits. The caller holds the run lock and has checked the plan digest. */
     apply: Effect.gen(function*() {
+      yield* checkSkillLinks(captured.links);
       if (captured.changes.length > 0) yield* writeAuthoringItemsLocked(canonical, captured.changes);
       if (captured.localChanges.length > 0) yield* writeAuthoringItemsLocked(local, captured.localChanges);
       yield* removeSkillLinks(captured.links);
@@ -536,7 +537,7 @@ export const applyLocalProjection = Effect.fn("LocalProjection.synchronize")(fun
   });
   loaded = admission.preview ?? loaded;
   const notInstalled = loaded.model.harnesses.filter((harness) => !installed.has(harness));
-  const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled, [...admission.removed, ...captured?.links ?? []], captured?.stored);
+  const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled, [...admission.removed, ...(captured?.links ?? []).map((link) => link.path)], captured?.stored);
   const backup = !options.noBackup && loaded.local.backups;
   const planDigest = synchronizationReviewDigest(planned.plan, backup, undefined,
     captured === undefined ? admission.digest : sha256Hex(`${captured.digest}\0${admission.digest ?? ""}`));

@@ -36,7 +36,7 @@ import type {
 import { MachineState } from "../machine/machine-state.service.ts";
 import { previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked } from "../projection/authoring.ts";
 import { detectHarnesses } from "../projection/detect.ts";
-import { captureLocalChanges, editedInstructions, editedSkills, removeSkillLinks } from "../projection/local-change-capture.ts";
+import { captureLocalChanges, checkSkillLinks, editedInstructions, editedSkills, removeSkillLinks } from "../projection/local-change-capture.ts";
 import { prepareShield } from "../projection/shield-ingest.ts";
 import {
   CanonicalFolderError,
@@ -366,7 +366,7 @@ const captureEdits = Effect.fn("FollowerOrchestration.captureEdits")(function*(
   const records = releaseExcludedSkillRecords(applied, loaded.local.excludeSkills);
   // Stored changes outlive a disabled Shield, and so does removing the ones the Source has published.
   const edited = loaded.local.shield?.enabled ? activeHarnessRecords(records, loaded.model, context, installed) : [];
-  const [{ skills, links }, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(edited, context), editedInstructions(edited, context.platform)]));
+  const [{ skills, links }, instructions] = yield* Effect.promise(() => Promise.all([editedSkills(edited, context, loaded.local.excludeSkills), editedInstructions(edited, context.platform)]));
   // Most syncs end here, before the folder is read a second time.
   if (skills.length === 0 && links.length === 0 && instructions.length === 0 && loaded.changes.length === 0) return undefined;
   // Before the first sync there is no folder, and nothing projected from it to edit.
@@ -541,7 +541,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     follower: configuration.follower.id,
     origin: "revision",
     originDigest: fetched.metadata.metadataDigest,
-    removedByShield: [...admission?.removed ?? [], ...captured?.links ?? []],
+    removedByShield: [...admission?.removed ?? [], ...(captured?.links ?? []).map((link) => link.path)],
     storedEdits: captured?.stored,
     sourceRevision: Schema.decodeUnknownSync(ProfileRevisionId)(fetched.metadata.id),
     built,
@@ -573,6 +573,7 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     admissionDigest: captured?.digest === undefined ? admission?.digest : sha256Hex(`${captured.digest}\0${admission?.digest ?? ""}`),
     /** Everything Shield keeps from this machine, stored before the run writes over any of it. */
     admit: Effect.gen(function*() {
+      if (captured !== undefined) yield* checkSkillLinks(captured.links);
       if (captured !== undefined && captured.changes.length > 0) yield* writeAuthoringItemsLocked(authoringTarget, captured.changes);
       if (captured !== undefined) yield* removeSkillLinks(captured.links);
       if (admission !== undefined) yield* admission.apply;

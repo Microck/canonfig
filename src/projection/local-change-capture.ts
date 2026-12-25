@@ -37,6 +37,13 @@ type StoredEdit =
   /** Skills by directory name, or "" for a surface that is one skill, with the files read. */
   | { readonly kind: "skills"; readonly skills: ReadonlyMap<string, ReadonlyMap<string, ReadFile>> };
 
+/** A link an installer put in place of a projected skill, with what it led to when sync read the skill through it. */
+export interface SkillLink {
+  readonly path: string;
+  readonly target: string;
+  readonly digest: string;
+}
+
 /** Text and files this sync has read and stored, so the planner may write over them. */
 export type StoredEdits = ReadonlyMap<ResourceId, StoredEdit>;
 
@@ -49,7 +56,7 @@ export interface LocalChangeCapture {
   /** Items whose edits this sync keeps, for the report. */
   readonly items: ReadonlyArray<string>;
   /** Links to remove before the run writes the skills back in their place. */
-  readonly links: ReadonlyArray<string>;
+  readonly links: ReadonlyArray<SkillLink>;
 }
 
 /** An installer run inside a skill can leave a huge tree there. That is not an edit to keep, so it stays drift. */
@@ -204,7 +211,7 @@ export interface CaptureInput {
   readonly mirror: ReadonlyMap<string, FolderFile>;
   readonly skills: ReadonlyArray<EditedSkill>;
   /** Links whose skill holds nothing new. */
-  readonly links: ReadonlyArray<string>;
+  readonly links: ReadonlyArray<SkillLink>;
   readonly instructions: ReadonlyArray<EditedInstructions>;
   /** The bytes `previous` renders for each surface in `instructions`. */
   readonly rendered: ReadonlyMap<ResourceId, Uint8Array>;
@@ -229,7 +236,7 @@ export interface EditedSkill {
   /** What Canonfig last wrote. */
   readonly recorded: ReadonlyMap<string, RecordedFile>;
   /** Set when an installer put a link here. The files are the ones it leads to. */
-  readonly link: string | undefined;
+  readonly link: SkillLink | undefined;
 }
 
 /**
@@ -246,19 +253,34 @@ const linkedCopy = async (directory: string, name: string, context: RootContext)
   }
 };
 
-/** Remove the links a capture found, now that what they lead to is stored. */
-export const removeSkillLinks = (links: ReadonlyArray<string>) => Effect.forEach(links, (link) => Effect.tryPromise({
+const filesDigest = (files: ItemFiles): string =>
+  sha256Hex(canonicalJson(asJson([...files].map(([path, file]) => [path, sha256BytesHex(file.content), file.executable]).sort())));
+
+/** Refuse if an installer has changed a link, or what it leads to, since the capture read it. */
+export const checkSkillLinks = (links: ReadonlyArray<SkillLink>) => Effect.forEach(links, (link) => Effect.tryPromise({
   try: async () => {
-    if (!(await lstat(link)).isSymbolicLink()) throw new Error("it is no longer a link");
-    await rm(link);
+    const isLink = (await lstat(link.path)).isSymbolicLink() && await realpath(link.path) === link.target;
+    const files = isLink ? await readProjectedSkill(link.target) : undefined;
+    if (files === undefined || filesDigest(files) !== link.digest) throw new Error("it no longer holds what sync read");
   },
-  catch: (error) => new CanonicalFolderError({ path: link, message: `changed while sync was running; run sync again (${String(error)})` }),
+  catch: (error) => new CanonicalFolderError({ path: link.path, message: `changed while sync was running; run sync again (${String(error)})` }),
 }), { discard: true });
 
-/** Skills are byte for byte the folder's in every harness, so their files compare with the record directly. */
-export const editedSkills = async (applied: ReadonlyArray<AppliedResourceRecord>, context: RootContext): Promise<Pick<CaptureInput, "skills" | "links">> => {
+/** Remove the links a capture found, now that what they lead to is stored. */
+export const removeSkillLinks = (links: ReadonlyArray<SkillLink>) => checkSkillLinks(links).pipe(
+  Effect.andThen(Effect.tryPromise({
+    try: () => Promise.all(links.map((link) => rm(link.path))),
+    catch: (error) => new CanonicalFolderError({ path: links[0]!.path, message: `the link could not be removed: ${String(error)}` }),
+  })),
+);
+
+/**
+ * Skills are byte for byte the folder's in every harness, so their files compare with the record directly. `kept`
+ * names the skills this machine keeps to itself with `exclusions.skills`; their edits stay where they are.
+ */
+export const editedSkills = async (applied: ReadonlyArray<AppliedResourceRecord>, context: RootContext, kept: ReadonlyArray<string>): Promise<Pick<CaptureInput, "skills" | "links">> => {
   const edited: Array<EditedSkill> = [];
-  const links: Array<string> = [];
+  const links: Array<SkillLink> = [];
   for (const record of applied) {
     const surface = parseSurfaceResourceId(record.resource);
     if (surface === undefined || surface.harness === resourcesOwner || record.ownership !== "DirectoryEntries") continue;
@@ -270,11 +292,12 @@ export const editedSkills = async (applied: ReadonlyArray<AppliedResourceRecord>
       const found = await Promise.all(skills.slice(start, start + 8).map(async ([key, recorded]): Promise<EditedSkill | undefined> => {
         const directory = join(record.target, key);
         const name = wholeSurface ? surface.surface.slice("skill.".length) : key;
-        const copy = await linkedCopy(directory, name, context);
-        const link = copy === undefined ? undefined : directory;
-        const files = await readProjectedSkill(copy ?? directory);
+        if (kept.includes(name)) return undefined;
+        const target = await linkedCopy(directory, name, context);
+        const files = await readProjectedSkill(target ?? directory);
         // A skill that is gone entirely is put back by the planner.
         if (files === undefined || files.size === 0) return undefined;
+        const link = target === undefined ? undefined : { path: directory, target, digest: filesDigest(files) };
         const sameBits = context.platform === "windows" || [...files].every(([path, file]) => file.executable === recorded.get(path)?.executable);
         if (sameBits && sameDigests(digestsOf(files), recorded)) {
           if (link !== undefined) links.push(link);
@@ -328,7 +351,7 @@ const mergeCopies = (base: ItemFiles, versions: ReadonlyArray<ItemFiles>, loads:
  * Mark one harness copy of a skill as read, so the planner may write over exactly these files. A link is removed
  * instead, and the planner puts the skill back like any other that is missing.
  */
-const markStored = (stored: Map<ResourceId, StoredEdit>, links: Array<string>, copy: EditedSkill, platform: CaptureInput["platform"]): void => {
+const markStored = (stored: Map<ResourceId, StoredEdit>, links: Array<SkillLink>, copy: EditedSkill, platform: CaptureInput["platform"]): void => {
   if (copy.link !== undefined) {
     links.push(copy.link);
     return;
@@ -343,9 +366,9 @@ const itemChange = (path: string, before: ItemFiles, files: ItemFiles): Authorin
   return { path, expectedDigest: itemFrom(path, named(before)).digest, files: [...named(files)].map(([name, entry]) => ({ ...entry, path: name })) };
 };
 
-const captureDigest = (changes: ReadonlyArray<AuthoringChange>, stored: StoredEdits, links: ReadonlyArray<string>): string | undefined =>
+const captureDigest = (changes: ReadonlyArray<AuthoringChange>, stored: StoredEdits, links: ReadonlyArray<SkillLink>): string | undefined =>
   changes.length === 0 && stored.size === 0 && links.length === 0 ? undefined : sha256Hex(canonicalJson(asJson({
-    links: [...links].sort(),
+    links: links.map((link) => [link.path, link.target, link.digest]).sort(),
     changes: changes.map((change) => [change.path, change.files.map((file) => [file.path, sha256BytesHex(file.content), file.executable])]),
     stored: [...stored].map(([resource, edit]) => [resource, edit.kind === "file" ? edit.digest : [...edit.skills].map(([name, files]) => [name, [...files].map(([path, file]) => [path, file.digest, file.executable ?? null])])]),
   })));
@@ -500,7 +523,7 @@ export interface SourceEditCapture {
   /** Writes to `local/`, for text this machine added on top of its own folder. */
   readonly localChanges: ReadonlyArray<AuthoringChange>;
   readonly stored: StoredEdits;
-  readonly links: ReadonlyArray<string>;
+  readonly links: ReadonlyArray<SkillLink>;
   /** What was edited, and the harness surfaces it was found in. */
   readonly items: ReadonlyArray<{ readonly item: string; readonly records: ReadonlyArray<ResourceId> }>;
 }

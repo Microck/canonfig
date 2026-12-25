@@ -6,13 +6,16 @@ import { parse as parseToml } from "smol-toml";
 import { Effect, Layer } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
+import { localProjectionFollower } from "../../src/domain/synchronization.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
+import { StateRepository } from "../../src/state/state-repository.service.ts";
 import { withRunLock } from "../../src/synchronization/run-lock.ts";
 import { loadCanonicalFolder } from "../../src/projection/folder.ts";
 import { mcpConfigDigests, readImportContent, scanImports } from "../../src/projection/import.ts";
 import { ingestShield } from "../../src/projection/shield-ingest.ts";
 import { buildProjection } from "../../src/projection/plan.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
+import { editedSkills, removeSkillLinks } from "../../src/projection/local-change-capture.ts";
 import { shieldModel } from "../../src/projection/shield.ts";
 import { isPluginSessionMarker, nativeInstallChange } from "../../src/projection/shield-plugins.ts";
 import { nativePluginIssue, nativePackage, nativePluginDigest, projectNativePlugins } from "../../src/projection/native-plugin.ts";
@@ -373,6 +376,31 @@ describe("Shield admission and projection", () => {
       expect(f.text(join(f.canonical, "SKILL.md"))).toBe(lines([1, "Newer."]));
     });
 
+    it("does not remove a link that leads to something else than what it stored", async () => {
+      const f = await synced();
+      rmSync(f.claude, { recursive: true });
+      symlinkSync(f.shared, f.claude, "dir");
+      const applied = await Effect.runPromise(Effect.gen(function*() {
+        return yield* (yield* StateRepository).loadAppliedResources(localProjectionFollower);
+      }).pipe(Effect.provide(f.layer)));
+      const { links } = await editedSkills(applied, f.context, []);
+      expect(links).toHaveLength(1);
+      write(join(f.shared, "SKILL.md"), lines([1, "Even newer."]));
+      await expect(Effect.runPromise(removeSkillLinks(links))).rejects.toThrow("run sync again");
+      write(join(f.shared, "SKILL.md"), lines());
+      const other = join(f.home, "elsewhere", "sample");
+      write(join(other, "SKILL.md"), lines());
+      write(join(other, "notes.md"), "Notes.\n");
+      rmSync(f.claude);
+      symlinkSync(other, f.claude, "dir");
+      await expect(Effect.runPromise(removeSkillLinks(links))).rejects.toThrow("run sync again");
+      expect(lstatSync(f.claude).isSymbolicLink()).toBe(true);
+      rmSync(f.claude);
+      symlinkSync(f.shared, f.claude, "dir");
+      await Effect.runPromise(removeSkillLinks(links));
+      expect(lstatSync(f.claude, { throwIfNoEntry: false })).toBeUndefined();
+    });
+
     it("takes a linked update when no other harness uses the shared folder", async () => {
       const f = await synced();
       write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["claude-code"] }));
@@ -478,6 +506,22 @@ describe("Shield admission and projection", () => {
     write(projected, skill + "Local edit.\n");
     await f.sync();
     expect(readFileSync(canonical, "utf8")).toBe(skill + "Local edit.\n");
+  });
+
+  it("leaves an edit to a Hermes skill this machine keeps out of the folder", async () => {
+    const f = fixture();
+    write(join(f.home, "bin", "hermes"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(f.home, "bin", "hermes"), 0o755);
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["hermes"], local: { appendLocal: ["skills"] } }));
+    const canonical = join(f.folder, "skills", "sample", "SKILL.md");
+    const projected = join(f.home, ".hermes", "skills", "sample", "SKILL.md");
+    write(canonical, skill);
+    await f.sync();
+    write(join(f.folder, "local", "local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { skills: ["sample"] } }));
+    write(projected, skill + "Only here.\n");
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(canonical, "utf8")).toBe(skill);
+    expect(readFileSync(projected, "utf8")).toBe(skill + "Only here.\n");
   });
 
   it("leaves a skill the machine keeps local with excludeSkills where it is", async () => {
@@ -970,6 +1014,9 @@ describe("Shield admission and projection", () => {
       expect(denied.reason, file).toContain(reason);
     }
     expect(execute("Edit", { file_path: agent }).status).toBe(0);
+    // So does a machine that keeps the skill a command would become.
+    const keeps = guard(f, installedShield(model, f.context, scope, ["command-ship-it"]));
+    expect(keeps("Write", { file_path: join(f.home, ".agents", "skills", "command-ship-it", "SKILL.md") }).status).toBe(0);
     // A harness that doesn't take agents from the folder keeps its own.
     const own = guard(f, installedShield({ ...model, surfaces: { "claude-code": ["skills"] } }, f.context, scope));
     expect(own("Write", { file_path: join(f.home, ".claude", "agents", "reviewer.md") }).status).toBe(0);

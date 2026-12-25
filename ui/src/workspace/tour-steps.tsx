@@ -358,7 +358,7 @@ function shieldChapter(): TourChapter {
       {
         target: ["shield-switch"],
         title: "Shield",
-        body: "Agents and installers work as usual. When one adds or edits a skill, MCP server or the instructions, the next sync saves it in your Canonfig folder and gives it to your other harnesses.",
+        body: "Agents and installers work as usual. When one adds a skill or MCP server, or edits a skill or the instructions, the next sync saves it in your Canonfig folder and gives it to your other harnesses.",
         route: { view: "shield" },
       },
       {
