@@ -610,8 +610,7 @@ const buildPlan = (
   const normalize = (path: string) => normalizedTargetPath(path, input.observedState.platform);
   const activeResources = orderedResources.filter((resource) => !removedResources.has(resource.id));
   const removedPaths = new Set<string>();
-  const retirementActions: Array<ActionId> = [];
-  const heldRetirements: Array<{ readonly action: ActionId; readonly target: string }> = [];
+  const retirements: Array<{ readonly action: ActionId; readonly target: string }> = [];
   for (const resource of orderedResources) {
     const desired = indexed.desired.get(resource.id);
     const observed = indexed.observed.get(resource.id);
@@ -660,10 +659,10 @@ const buildPlan = (
         } }];
       }
     }
-    const resourcePrerequisites: Array<ActionId> = retired ? [] : [
-      ...retirementActions,
-      ...heldRetirements.flatMap((retirement) => isFilesystemResource(resource) && targetPathsOverlap(target, retirement.target) ? [retirement.action] : []),
-    ];
+    // A path handed from one resource to another is removed before it is written. Other removals are independent: one
+    // that a person has to settle holds up nothing else.
+    const resourcePrerequisites: Array<ActionId> = retired || !isFilesystemResource(resource) ? []
+      : retirements.flatMap((retirement) => targetPathsOverlap(target, retirement.target) ? [retirement.action] : []);
     for (const dependency of sortedUnique(resource.dependsOn)) {
       const terminal = terminalByResource.get(dependency);
       if (terminal !== undefined) resourcePrerequisites.push(terminal);
@@ -689,11 +688,7 @@ const buildPlan = (
     }
     if (previous !== undefined) {
       terminalByResource.set(resource.id, previous);
-      // Replacements wait for removals. A removal that is held for a person, or waits for one, makes only what overlaps it wait.
-      const held = settleFirst !== undefined || drafts.at(-1)?.kind === "drift-conflict"
-        || resourcePrerequisites.some((id) => heldRetirements.some(({ action }) => action === id));
-      if (retired && held) heldRetirements.push({ action: previous, target });
-      else if (retired) retirementActions.push(previous);
+      if (retired && isFilesystemResource(resource)) retirements.push({ action: previous, target });
     }
     if (retired) for (const draft of drafts) {
       if (draft.detail.kind !== "remove-resource") continue;

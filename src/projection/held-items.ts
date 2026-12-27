@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { cp, lstat, readFile, rename, rm } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { cp, lstat, readdir, readFile, rename, rm } from "node:fs/promises";
+import { basename, join, sep } from "node:path";
 
 import { Effect, Schema } from "effect";
 
 import { ContentDigest } from "../domain/brand.ts";
 import { localProjectionFollower, type AppliedResourceRecord, type SynchronizationOutcome } from "../domain/synchronization.ts";
+import { isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
+import { parseTextComposition } from "../domain/text-composition.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import { sha256Hex } from "../profile/profile-codec.ts";
+import { sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
 import { managedNativeConfig, nativeConfigKeysDigest, parseNativeConfigDocument } from "../synchronization/config-codec.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
@@ -42,11 +44,45 @@ type ConfigRecord = Extract<AppliedResourceRecord, { readonly ownership: "Config
 const ownedKeysDigest = (record: ConfigRecord, text: string): string | undefined =>
   nativeConfigKeysDigest(record.configFormat, managedNativeConfig(record.resource, parseNativeConfigDocument(record.configFormat, text), record), record.ownedKeys);
 
+/** Whether an item holds exactly what Canonfig last wrote again, so there is nothing left to settle. */
+const putBack = async (absolute: string, record: AppliedResourceRecord): Promise<boolean> => {
+  const holds = async (path: string, digest: string, executable: boolean) => {
+    const [status, content] = await Promise.all([lstat(path), readFile(path)]);
+    return status.isFile() && sha256BytesHex(content) === digest && (process.platform === "win32" || ((status.mode & 0o100) !== 0) === executable);
+  };
+  if (record.ownership === "WholeFile") return holds(absolute, record.digest, record.executable);
+  if (record.ownership === "SourceSection") {
+    const composition = parseTextComposition(await readFile(absolute));
+    return composition.kind === "managed" && sha256BytesHex(new TextEncoder().encode(composition.source)) === record.digest;
+  }
+  if (record.ownership !== "DirectoryEntries") return false;
+  const recorded = record.ownedFiles.filter(({ path, objectKind }) => {
+    const owned = join(record.target, path);
+    return objectKind !== "directory" && (owned === absolute || owned.startsWith(absolute + sep));
+  });
+  const present: Array<string> = [];
+  const list = async (directory: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const kind = entry.isDirectory() ? "directory" : entry.isFile() ? "regular" : "special";
+      if (isRuntimeArtifact(entry.name, kind)) continue;
+      if (kind === "directory") await list(join(directory, entry.name));
+      else present.push(join(directory, entry.name));
+    }
+  };
+  if ((await lstat(absolute)).isDirectory()) await list(absolute);
+  else present.push(absolute);
+  return recorded.length > 0 && present.length === recorded.length
+    && (await Promise.all(recorded.map((file) => holds(join(record.target, file.path), file.digest, file.executable)))).every(Boolean);
+};
+
 /** The entry as it stands now. One that was moved away, fixed or dropped since the last sync no longer waits, though its outcome still names it. */
 const current = async (entry: HeldEntry): Promise<ReadonlyArray<HeldEntry>> => {
   try {
     const status = await lstat(entry.absolute);
-    if (entry.record?.ownership !== "ConfigKeys") return [entry];
+    if (entry.record?.ownership !== "ConfigKeys") {
+      // One that cannot be compared, such as one with a file missing, was not put back.
+      return entry.record !== undefined && await putBack(entry.absolute, entry.record).catch(() => false) ? [] : [entry];
+    }
     if (!status.isFile()) return [{ ...entry, droppable: false, reason: "It is not a regular file. Put a regular file here, or remove it." }];
   } catch (error) {
     if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")) return [];

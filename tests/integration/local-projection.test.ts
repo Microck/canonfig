@@ -1194,6 +1194,15 @@ describe("local projection", () => {
     const held = await run(listHeldItems);
     expect(held.map(({ path }) => path).sort()).toEqual([...edits.keys(), "~/.codex/config.toml"].sort());
     expect(held.every(({ droppable }) => droppable)).toBe(true);
+    // Putting an item back by hand settles it before any sync.
+    for (const [item, file] of edits) {
+      const mine = readFileSync(file, "utf8");
+      writeFileSync(file, synced.get(item)!);
+      expect((await run(listHeldItems)).map(({ path }) => path), item).not.toContain(item);
+      await expect(drop(item)).rejects.toThrow("not held");
+      writeFileSync(file, mine);
+    }
+    expect(await run(listHeldItems)).toHaveLength(edits.size + 1);
 
     for (const [item, file] of edits) {
       const { backup } = await drop(item);
@@ -1313,6 +1322,9 @@ describe("local projection", () => {
     const run = <A, E>(effect: Effect.Effect<A, E, StateRepository | MachineState>) => Effect.runPromise(effect.pipe(Effect.provide(layer(value))));
     expect(await run(listHeldItems)).toMatchObject([{ path: "~/.claude/CLAUDE.md", droppable: false }]);
     await expect(run(dropHeldItem({ folder: value.folder, statePath: value.statePath, scope: "local" }, file))).rejects.toThrow("no synced version to go back to");
+    write(file, edited.replace("Prefer big diffs.", "Prefer small diffs."));
+    expect(await run(listHeldItems)).toEqual([]);
+    write(file, edited);
     expect(readFileSync(file, "utf8")).toBe(edited);
   });
 
