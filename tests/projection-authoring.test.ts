@@ -7,7 +7,7 @@ import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { windowsMachineStateLayer } from "../src/machine/windows.layer.ts";
 import { MachineFilesystemError } from "../src/machine/machine-state.errors.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
-import { maximumAuthoringBytes, readAuthoringItem, readAuthoringItems, readSkillCopies, writeAuthoringItems, editAuthoringConfig, localPreservation, type AuthoringTarget } from "../src/projection/authoring.ts";
+import { authoringItemsOf, itemFrom, maximumAuthoringBytes, readAuthoringItem, readAuthoringItems, readSkillCopies, writeAuthoringItems, editAuthoringConfig, localPreservation, type AuthoringTarget } from "../src/projection/authoring.ts";
 import { decodeFolderConfig, loadAuthoredFolder, loadCanonicalFiles } from "../src/projection/folder.ts";
 import { harnessesLocal } from "../src/projection/sync.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
@@ -50,6 +50,30 @@ describe("shared folder authoring", () => {
     for (const copy of [copies.local, copies.mirror]) {
       expect(copy.files.find(({ path }) => path === "skills/review/run.sh")?.executable).toBe(true);
     }
+  });
+
+  it("groups a snapshot into the same ordered files and digests as individual item reads", () => {
+    const { target } = fixture();
+    const shared = new Map([
+      ["skills/run-long/SKILL.md", file("skills/run-long/SKILL.md", "other")],
+      ["skills/run/scripts/go", { ...file("skills/run/scripts/go", "go"), executable: true }],
+      ["plugins/pack/manifest.json", file("plugins/pack/manifest.json", "{}")],
+      ["skills/run/SKILL.md", file("skills/run/SKILL.md", "shared")],
+      ["hooks/check", file("hooks/check", "check")],
+    ]);
+    const local = new Map([
+      ["skills/run/SKILL.md", file("skills/run/SKILL.md", "local")],
+      ["changes/skills/run/mine/guide", file("changes/skills/run/mine/guide", "local guide")],
+      ["changes/skills/run/base/guide", file("changes/skills/run/base/guide", "shared guide")],
+    ]);
+    const files = new Map(shared);
+    for (const [path, entry] of local) files.set(`local/${path}`, entry);
+    expect(authoringItemsOf(target, files)).toEqual(
+      ["hooks/check", "plugins/pack", "skills/run", "skills/run-long"].map((path) => itemFrom(path, shared)),
+    );
+    expect(authoringItemsOf({ ...target, scope: "local" }, files)).toEqual(
+      ["changes/skills/run", "skills/run"].map((path) => itemFrom(path, local)),
+    );
   });
 
   it("validates candidate-local items in memory without consulting the disk", async () => {
@@ -490,6 +514,16 @@ describe("shared folder authoring", () => {
         expect(results[3]!.value.some((item) => item.path.includes(".cf-"))).toBe(false);
       }
     }
+  });
+
+  it("reports the first link in directory order even when nested below a sibling", async () => {
+    const { target, layer } = fixture();
+    const first = join(target.folder, "skills", "alpha", "docs");
+    mkdirSync(first, { recursive: true });
+    symlinkSync(target.folder, join(first, "link"));
+    symlinkSync(target.folder, join(target.folder, "skills", "beta"));
+    const error = await Effect.runPromise(readAuthoringItems(target).pipe(Effect.flip, Effect.provide(layer)));
+    expect(error).toMatchObject({ _tag: "AuthoringInvalid", path: join(first, "link") });
   });
 
   it("refuses traversal and symlinks without reading or changing the target", async () => {

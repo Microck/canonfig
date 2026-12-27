@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { Effect, Schema } from "effect";
+import { Array as EffectArray, Effect, Iterable, Record as EffectRecord, Schema } from "effect";
 import { applyEdits, modify } from "jsonc-parser";
 import { authoringPathCollision } from "../domain/path-collision.ts";
 import { isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
@@ -72,9 +72,8 @@ const itemPath = (path: string, scope: AuthoringTarget["scope"]): boolean => {
   return scope === "canonical" && /^(hooks|files)\/.+/u.test(path);
 };
 
-export const itemFrom = (path: string, files: ReadonlyMap<string, FolderFile>): AuthoringItem => {
-  const tree = treeItem.test(path);
-  const selected = [...files].filter(([name]) => name === path || (tree && name.startsWith(`${path}/`)))
+const authoringItem = (path: string, entries: Array<[string, FolderFile]>): AuthoringItem => {
+  const selected = entries
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([name, file]) => ({ ...file, path: name, digest: digest(file.content) }));
   return {
@@ -82,6 +81,14 @@ export const itemFrom = (path: string, files: ReadonlyMap<string, FolderFile>): 
     digest: selected.length === 0 ? null : digest(Buffer.from(JSON.stringify(selected.map(({ path, digest, executable }) => [path, digest, executable])))),
     files: selected,
   };
+};
+
+export const itemFrom = (path: string, files: ReadonlyMap<string, FolderFile>): AuthoringItem => {
+  if (treeItem.test(path)) {
+    return authoringItem(path, [...files].filter(([name]) => name === path || name.startsWith(`${path}/`)));
+  }
+  const file = files.get(path);
+  return authoringItem(path, file === undefined ? [] : [[path, file]]);
 };
 
 const stagingArtifactPattern = /^\.cf-[0-9a-f]+\.(?:tmp|guard)$/iu;
@@ -115,7 +122,8 @@ const scanAuthoringDirectory = async (
   realRoot: string,
   relativeDirectory: string,
   include?: (path: string) => boolean,
-): Promise<string[]> => {
+  concurrency = 8,
+): Promise<Array<string>> => {
   const directory = join(realRoot, ...relativeDirectory.split("/"));
   const rootStat = await lstatOptional(directory);
   if (rootStat === undefined) return [];
@@ -126,45 +134,51 @@ const scanAuthoringDirectory = async (
   const insidePlugin = relativeDirectory.startsWith("plugins/") || relativeDirectory.startsWith("local/plugins/");
   const listed = (await readdir(directory, { withFileTypes: true }))
     .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
-  const entries: string[] = [];
-  for (const entry of listed) {
+  const included = include ? listed.filter((entry) => include(`${relativeDirectory}/${entry.name}`)) : listed;
+  const inspect = async (entry: typeof listed[number], slots: number): Promise<Array<string>> => {
     const relativePath = `${relativeDirectory}/${entry.name}`;
-    if (include && !include(relativePath)) continue;
     const childPath = join(directory, entry.name);
     if (entry.isSymbolicLink()) throw invalid(childPath, "is a link; links are not authoring input");
     const kind = entry.isDirectory() ? "directory" : entry.isFile() ? "regular" : "special";
     if (kind === "special") throw invalid(childPath, "is not a regular file; links and special files are not authoring input");
-    if (!insidePlugin && isIgnoredArtifact(entry.name, kind)) continue;
-    if (kind === "directory") {
-      entries.push(...await scanAuthoringDirectory(realRoot, relativePath, include));
-      continue;
-    }
+    if (!insidePlugin && isIgnoredArtifact(entry.name, kind)) return [];
+    if (kind === "directory") return scanAuthoringDirectory(realRoot, relativePath, include, slots);
     const stat = await lstatOptional(childPath);
-    if (stat === undefined) continue;
+    if (stat === undefined) return [];
     if (!stat.isFile()) throw invalid(childPath, "is not a regular file; links and special files are not authoring input");
     try {
       await assertInsideRoot(realRoot, childPath);
     } catch (error) {
-      if (error instanceof Error && isMissingError(error) && isTransientStagingName(entry.name)) continue;
+      if (error instanceof Error && isMissingError(error) && isTransientStagingName(entry.name)) return [];
       throw error;
     }
-    entries.push(relativePath);
+    return [relativePath];
+  };
+  // Split the same limit across sibling subtrees at every depth. Preserve
+  // traversal order for both errors and the shared byte budget below.
+  const entries: Array<string> = [];
+  for (const group of Iterable.chunksOf(included, concurrency)) {
+    const slots = Math.floor(concurrency / group.length);
+    const batch = await Promise.allSettled(EffectArray.map(group, (entry) => inspect(entry, slots)));
+    for (const child of batch) {
+      if (child.status === "rejected") throw child.reason;
+      entries.push(...child.value);
+    }
   }
   return entries;
 };
 
 const scanFiles = Effect.fn("Authoring.scanFiles")(function*(folder: string, include?: (path: string) => boolean) {
   const root = yield* Effect.tryPromise({ try: () => realpath(folder), catch: (error) => invalid(folder, String(error)) });
-  const names = yield* Effect.tryPromise({
-    try: async () => {
-      const entries: string[] = [];
-      for (const directory of [...AUTHORING_ENTRIES.filter((entry) => !entry.includes(".")), "local"]) {
-        if (!include || include(directory)) entries.push(...await scanAuthoringDirectory(root, directory, include));
-      }
-      return entries;
-    },
-    catch: (error) => error instanceof AuthoringInvalid ? error : invalid(folder, String(error)),
-  });
+  const names: Array<string> = [];
+  for (const directory of [...AUTHORING_ENTRIES.filter((entry) => !entry.includes(".")), "local"]) {
+    if (include && !include(directory)) continue;
+    const entries = yield* Effect.tryPromise({
+      try: () => scanAuthoringDirectory(root, directory, include),
+      catch: (error) => error instanceof AuthoringInvalid ? error : invalid(folder, String(error)),
+    });
+    names.push(...entries);
+  }
   for (const path of ["canonfig.jsonc", "AGENTS.md"]) {
     if (include && !include(path)) continue;
     const observed = yield* Effect.tryPromise({
@@ -226,9 +240,8 @@ export const readSkillCopies = Effect.fn("Authoring.readSkillCopies")(function*(
 });
 
 export const authoringItemsOf = (target: AuthoringTarget, files: ReadonlyMap<string, FolderFile>): ReadonlyArray<AuthoringItem> => {
-  const scoped = scopedFiles(target, files);
-  const paths = new Set([...scoped.keys()].map((path) => treeItem.exec(path)?.[0] ?? path));
-  return [...paths].sort().map((path) => itemFrom(path, scoped));
+  const groups = EffectArray.groupBy(scopedFiles(target, files), ([path]) => treeItem.exec(path)?.[0] ?? path);
+  return EffectRecord.keys(groups).sort().map((path) => authoringItem(path, groups[path]!));
 };
 
 export const readAuthoringSnapshot = Effect.fn("Authoring.readSnapshot")(function*(target: AuthoringTarget) {
