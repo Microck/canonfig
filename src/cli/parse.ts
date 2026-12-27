@@ -518,9 +518,21 @@ const evaluateShieldCommand = ({ action, rest, format }: AreaContext): CliOutcom
     return command({ _tag: "Shield", input: { action, argv: [executable, ...args] } }, format);
   }
   const options = parseOptions(rest, new Set(action === "review" ? ["--digest", "--reviewer"] : action === "add-plugin" ? ["--harness", "--entry"] : []), new Set(action === "enable" ? ["--hard"] : []));
-  if (action === "status" || action === "disable" || action === "ingest" || action === "enable") {
+  if (action === "status" || action === "disable" || action === "ingest" || action === "enable" || action === "duplicates") {
     if (options.positionals.length !== 0) return invalid(`shield ${action} accepts no positional arguments`);
     return command({ _tag: "Shield", input: action === "enable" ? { action, hard: options.switches.has("--hard") } : { action } }, format);
+  }
+  if (action === "archive") {
+    const selected = [];
+    for (const pair of options.positionals) {
+      const [name, digest, extra] = pair.split("=");
+      if (!name || !keptLocalSkillName.test(name) || !digest || !/^[a-f0-9]{64}$/u.test(digest) || extra !== undefined) {
+        return invalid("Use the name=digest pairs shown by canonfig shield duplicates.");
+      }
+      selected.push({ name, digest });
+    }
+    if (!selected.length) return invalid("Select at least one private Codex skill from canonfig shield duplicates.");
+    return command({ _tag: "Shield", input: { action, selected } }, format);
   }
   const [id] = options.positionals;
   if (options.positionals.length !== 1 || id === undefined) return invalid("Use canonfig shield --help for commands and required arguments");

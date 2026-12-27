@@ -9,7 +9,8 @@ import { RunId } from "../../domain/brand.ts";
 import { MachineState } from "../../machine/machine-state.service.ts";
 import { sha256BytesHex } from "../../profile/profile-codec.ts";
 import { MAXIMUM_ARCHIVE_BYTES } from "../../projection/archive.ts";
-import { readAuthoringItem, readAuthoringItems, writeAuthoringItems, editAuthoringConfig, type AuthoringItem } from "../../projection/authoring.ts";
+import { itemFrom, writeAuthoringItems, editAuthoringConfig, type AuthoringItem } from "../../projection/authoring.ts";
+import { readLocalReview } from "../../projection/local-delivery.ts";
 import { decodeFolderConfig, decodeLocalConfig } from "../../projection/folder.ts";
 import { emptyModel } from "../../projection/detect.ts";
 import { projectionSettingsFiles } from "../../projection/layout-metadata.ts";
@@ -69,8 +70,8 @@ export const synchronizationRoutes = ({ follower: commands, queries, operations 
   })));
   const localItems = () => localTarget.pipe(
     Effect.flatMap((target) => Effect.gen(function*() {
-      const items = yield* readAuthoringItems(target);
-      const canonical = yield* readAuthoringItem({ ...target, scope: "canonical" }, "canonfig.jsonc");
+      const { items, files, delivery } = yield* readLocalReview(target);
+      const canonical = itemFrom("canonfig.jsonc", files);
       const config = (item: AuthoringItem | undefined) => item?.files[0] === undefined ? {} :
         (item.path === "local.jsonc" ? decodeLocalConfig : decodeFolderConfig)(item.path, new TextDecoder("utf-8", { fatal: true }).decode(item.files[0].content));
       const decoded = yield* Effect.try({
@@ -79,9 +80,10 @@ export const synchronizationRoutes = ({ follower: commands, queries, operations 
       });
       const context = yield* rootContext((name) => process.env[name]);
       const settingsFiles = projectionSettingsFiles(context, emptyModel(target.folder));
-      return { items: items.map(itemResponse), ...decoded, settingsFiles };
+      return { items: items.map(itemResponse), ...decoded, settingsFiles, delivery };
     })),
     Effect.provideService(MachineState, machine),
+    Effect.provideService(StateRepository, repository),
     Effect.mapError(commandFailure),
   );
 

@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Schema } from "effect";
 import { afterEach, expect, it } from "vitest";
+import { GuiShield } from "../../src/gui/contract/shield.ts";
 import { GuiArchiveDownload, GuiArchiveImportResult, GuiBackups, GuiLocalItems, GuiOperation, GuiOperationTicket, GuiScheduleStatus, GuiSyncApplyRequest } from "../../src/gui/contract.ts";
 
 const project = resolve(import.meta.dirname, "../..");
@@ -153,6 +154,62 @@ afterEach(async () => {
   children.clear();
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true, maxRetries: 5 });
 });
+
+it("keeps a readable invalid local skill available for digest-checked repair", async () => {
+  const machine = fixture("repair-skill");
+  success(machine.invoke(["source", "init"]));
+  write(join(machine.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["codex"] }));
+  const path = "skills/repair";
+  const manifest = join(path, "SKILL.md");
+  const invalid = "---\nname: repair\n---\nNeeds a description.\n";
+  write(join(machine.folder, "local", manifest), invalid);
+  const api = await gui(machine);
+  const snapshot = await api.call("/api/local/items");
+  expect(snapshot.status).toBe(200);
+  const { items, delivery } = Schema.decodeUnknownSync(GuiLocalItems)(snapshot.payload);
+  expect(delivery).toMatchObject([{ item: path, state: "pending", reason: expect.stringContaining("description") }]);
+  const item = items.find(entry => entry.path === path)!;
+  expect(Buffer.from(item.files[0]!.base64, "base64").toString()).toBe(invalid);
+  const save = (text: string) => api.call("/api/local/items", "PUT", { changes: [{
+    path, expectedDigest: item.digest, files: [{ path: manifest, executable: false, base64: Buffer.from(text).toString("base64") }],
+  }] });
+  expect((await save(invalid + "Another invalid edit.")).status).not.toBe(200);
+  const repaired = "---\nname: repair\ndescription: Check repairs\n---\nCheck the files.\n";
+  expect((await save(repaired)).status).toBe(200);
+  expect(readFileSync(join(machine.folder, "local", manifest), "utf8")).toBe(repaired);
+}, 120_000);
+
+it("reviews private copies on the CLI and in Shield and reports delivery for local instructions", async () => {
+  const machine = fixture("private-codex");
+  success(machine.invoke(["source", "init"]));
+  write(join(machine.bin, "codex"), "", 0o755);
+  write(join(machine.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["codex"] }));
+  const privatePath = join(machine.home, ".codex/skills/first");
+  const sharedPath = join(machine.home, ".agents/skills/first");
+  const skill = "---\nname: first\ndescription: First skill\n---\n";
+  write(join(machine.folder, "skills/first/SKILL.md"), skill + "Shared");
+  write(join(privatePath, "SKILL.md"), skill + "Private");
+  write(join(machine.folder, "local/AGENTS.md"), "Use this laptop.\n");
+  const api = await gui(machine);
+  const local = async () => Schema.decodeUnknownSync(GuiLocalItems)((await api.call("/api/local/items")).payload);
+  expect((await local()).delivery).toMatchObject([{ item: "AGENTS.md", state: "pending" }]);
+  const plan = await api.operation("/api/sync/plan");
+  expect((await api.operation("/api/sync/apply", Schema.decodeUnknownSync(GuiSyncApplyRequest)(plan.result))).state).toBe("succeeded");
+  expect((await local()).delivery).toEqual([{ item: "AGENTS.md", state: "delivered" }]);
+  const list = async () => Schema.decodeUnknownSync(GuiShield)((await api.call("/api/shield")).payload).duplicates;
+  const copies = await list();
+  expect(copies).toMatchObject([{ name: "first", privatePath, sharedPath, replacement: "verified", differs: true }]);
+  expect(JSON.parse(success(machine.invoke(["shield", "duplicates"])).stdout).data.duplicates).toEqual(copies);
+  const digest = copies[0]!.digest!;
+  write(join(privatePath, "notes.txt"), "A later edit");
+  expect(machine.invoke(["shield", "archive", `first=${digest}`]).status).not.toBe(0);
+  expect(existsSync(privatePath)).toBe(true);
+  const selected = [{ name: "first", digest: (await list())[0]!.digest! }];
+  const moved = await api.call("/api/shield", "POST", { action: "archive", selected });
+  const { directory } = Schema.decodeUnknownSync(Schema.Struct({ directory: Schema.String }))(moved.payload);
+  expect(readFileSync(join(directory, "first/notes.txt"), "utf8")).toBe("A later edit");
+  expect(await list()).toEqual([]);
+}, 120_000);
 
 it("serves real role-gated secrets and a verified Source archive without leaking secret input", async () => {
   const machine = fixture("source");

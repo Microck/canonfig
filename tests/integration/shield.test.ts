@@ -3,8 +3,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
+import { GuiCodexDuplicate } from "../../src/gui/contract/shield.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { localProjectionFollower } from "../../src/domain/synchronization.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
@@ -27,7 +28,7 @@ import type { RootContext } from "../../src/projection/harness.ts";
 import { hookRegistryJson, hookRunnerSource } from "../../src/projection/templates/runtime.ts";
 import { appendShieldLog, readShieldLog, shieldLogPath } from "../../src/projection/shield-log.ts";
 import { npmShimEntrypoint } from "../../src/projection/shield-install.ts";
-import { shieldStatus } from "../../src/cli/shield.ts";
+import { runShield, shieldStatus, type ShieldInput } from "../../src/cli/shield.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -230,6 +231,100 @@ describe("Shield admission and projection", () => {
     expect(result.warnings).toContainEqual(expect.stringContaining(`${dirname(privateSkill)}: skills/sample has different canonical content`));
     expect(readFileSync(privateSkill, "utf8")).toBe(skill + "Private edit.");
     expect(readFileSync(local, "utf8")).toBe(skill);
+  });
+
+  const privateCopies = () => {
+    const f = fixture();
+    const command = (input: ShieldInput) => Effect.runPromise(runShield(join(f.folder, "state.sqlite"), input).pipe(Effect.provide(f.layer)));
+    const list = async () => Schema.decodeUnknownSync(Schema.Struct({ duplicates: Schema.Array(GuiCodexDuplicate) }))(await command({ action: "duplicates" })).duplicates;
+    const native = (name: string) => join(f.home, ".codex/skills", name);
+    const shared = (name: string) => join(f.home, ".agents/skills", name);
+    write(join(f.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["codex"], local: { appendLocal: ["skills"] } }));
+    write(join(f.folder, "local/local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { skills: ["private"] } }));
+    return { f, command, list, native, shared };
+  };
+
+  it("archives nested same-name copies together and keeps their original relative paths", async () => {
+    const { f, command, list, native, shared } = privateCopies();
+    write(join(f.folder, "skills/sample/SKILL.md"), skill);
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    const paths = ["package-a/sample", "package-b/sample"];
+    for (const path of paths) write(join(native(path), "SKILL.md"), skill + path);
+    const selected = (await list()).map(({ name, digest }) => ({ name, digest: digest! }));
+    expect(selected.map(row => row.name)).toEqual(["sample", "sample"]);
+    await expect(command({ action: "archive", selected: [selected[0]!, selected[0]!] })).rejects.toThrow("Review");
+    const { directory, archived } = Schema.decodeUnknownSync(Schema.Struct({
+      directory: Schema.String, archived: Schema.Array(Schema.Struct({ privatePath: Schema.String, archivedPath: Schema.String })),
+    }))(await command({ action: "archive", selected }));
+    expect(lstatSync(directory).mode & 0o777).toBe(0o700);
+    for (const path of paths) {
+      expect(archived).toContainEqual({ privatePath: native(path), archivedPath: join(directory, path) });
+      expect(readFileSync(join(directory, path, "SKILL.md"), "utf8")).toBe(skill + path);
+      expect(existsSync(native(path))).toBe(false);
+    }
+    expect(readFileSync(join(shared("sample"), "SKILL.md"), "utf8")).toBe(skill);
+    expect(await list()).toEqual([]);
+  });
+
+  it("refuses a linked Codex archive parent before moving a private copy", async () => {
+    const { f, command, list, native } = privateCopies();
+    write(join(f.folder, "skills/sample/SKILL.md"), skill);
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    write(join(native("sample"), "SKILL.md"), skill + "Private.");
+    const review = await list();
+    const selected = review.map(({ name, digest }) => ({ name, digest: digest! }));
+    expect(selected).toHaveLength(1);
+    mkdirSync(join(f.folder, ".backups"), { recursive: true });
+    symlinkSync(native(""), join(f.folder, ".backups/codex-skills"), "junction");
+    await expect(command({ action: "archive", selected })).rejects.toThrow("directory");
+    expect(readdirSync(native(""))).toEqual(["sample"]);
+    expect(await list()).toEqual(review);
+  });
+
+  it("archives just the reviewed private Codex copies after rechecking the whole batch", async () => {
+    const { f, command, list, native, shared } = privateCopies();
+    for (const name of ["first", "second", "keep", "private"]) {
+      const manifest = skill.replace("sample", name);
+      write(join(f.folder, "skills", name, "SKILL.md"), manifest);
+      write(join(native(name), "SKILL.md"), manifest);
+      write(join(native(name), "notes.txt"), "Private copy");
+    }
+    const before = await list();
+    expect(before).toHaveLength(3);
+    expect(before.every(row => row.replacement === "missing" && !row.digest)).toBe(true);
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    write(join(native("unrelated"), "SKILL.md"), skill.replace("sample", "unrelated"));
+    const review = await list();
+    expect(review.map(row => row.name)).toEqual(["first", "keep", "second"]);
+    expect(review.every(row => row.replacement === "verified" && row.differs && row.digest)).toBe(true);
+    const selected = review.filter(row => row.name !== "keep").map(row => ({ name: row.name, digest: row.digest! }));
+    const archive = () => command({ action: "archive", selected });
+    const notes = join(native("second"), "notes.txt");
+    write(notes, "Later edit");
+    await expect(archive()).rejects.toThrow("Review");
+    expect(existsSync(native("first"))).toBe(true);
+    write(notes, "Private copy");
+    const replacement = join(shared("second"), "SKILL.md");
+    const body = readFileSync(replacement, "utf8");
+    write(replacement, body + "Changed");
+    await expect(archive()).rejects.toThrow("Review");
+    rmSync(replacement);
+    await expect(archive()).rejects.toThrow("Review");
+    expect(existsSync(native("first"))).toBe(true);
+    write(replacement, body);
+    chmodSync(replacement, 0o600);
+    const { directory } = Schema.decodeUnknownSync(Schema.Struct({ directory: Schema.String }))(await archive());
+    for (const { name } of selected) {
+      expect(existsSync(native(name))).toBe(false);
+      expect(readFileSync(join(directory, name, "notes.txt"), "utf8")).toBe("Private copy");
+      expect(existsSync(shared(name))).toBe(true);
+    }
+    expect(existsSync(native("unrelated"))).toBe(true);
+    expect(readFileSync(join(native("private"), "notes.txt"), "utf8")).toBe("Private copy");
+    expect((await list()).map(row => row.name)).toEqual(["keep"]);
+    const warnings = (await f.sync()).shield?.warnings ?? [];
+    expect(warnings).toContainEqual(expect.stringContaining(native("keep")));
+    expect(warnings.some(warning => selected.some(row => warning.includes(native(row.name))))).toBe(false);
   });
 
   it("imports a shared skill once when another skills directory points to it", async () => {

@@ -56,7 +56,18 @@ export const GuiHeldItem = Schema.Struct({
 });
 export type GuiHeldItem = typeof GuiHeldItem.Type;
 
+export const GuiCodexDuplicate = Schema.Struct({
+  name: Schema.String,
+  privatePath: Schema.String,
+  sharedPath: Schema.String,
+  replacement: Schema.Literals(["missing", "unverified", "verified"]),
+  differs: Schema.NullOr(Schema.Boolean),
+  digest: Schema.optionalKey(Schema.String),
+});
+export type GuiCodexDuplicate = typeof GuiCodexDuplicate.Type;
+
 export const GuiShield = Schema.Struct({
+  duplicates: Schema.Array(GuiCodexDuplicate),
   hookHarnesses: Schema.Array(Schema.String),
   status: GuiShieldStatus,
   /** The last 30 days, newest first. */
@@ -72,6 +83,13 @@ export type GuiShield = typeof GuiShield.Type;
 export const GuiShieldRequest = Schema.Union([
   Schema.Struct({ action: Schema.Literal("enable"), hard: Schema.Boolean }),
   Schema.Struct({ action: Schema.Literal("disable") }),
+  Schema.Struct({
+    action: Schema.Literal("archive"),
+    selected: Schema.NonEmptyArray(Schema.Struct({
+      name: Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]*$/u)),
+      digest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u)),
+    })),
+  }),
   /** The digest the person saw; the command refuses it if the plugin's files changed since. */
   Schema.Struct({ action: Schema.Literal("review"), id: Schema.String, digest: Schema.String }),
   Schema.Struct({ action: Schema.Literals(["exclude", "include"]), id: Schema.String }),

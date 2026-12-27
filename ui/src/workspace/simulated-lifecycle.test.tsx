@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { act, useLayoutEffect } from "react";
+import { act, useLayoutEffect, type ReactNode } from "react";
 import type { Setup } from "@/onboarding/onboarding";
 import type { Workspace } from "./workspace-types";
 GlobalRegistrator.register({ url: "http://localhost/follower/sync" });
@@ -19,10 +19,10 @@ function Probe() {
   useLayoutEffect(() => { ws = current; }, [current]);
   return null;
 }
-async function fixture(role: "source" | "follower", setup: Setup | null = null) {
+async function fixture(role: "source" | "follower", setup: Setup | null = null, page?: ReactNode) {
   const container = document.createElement("div"); document.body.append(container);
   const root = createRoot(container);
-  await act(async () => root.render(<SimulatedWorkspaceProvider route={{ kind: "workspace", role, view: role === "source" ? "profile" : "sync", focus: null, profileTab: "items", machinesMode: "map" }} navigate={() => {}} setup={setup}><Probe /></SimulatedWorkspaceProvider>));
+  await act(async () => root.render(<SimulatedWorkspaceProvider route={{ kind: "workspace", role, view: role === "source" ? "profile" : "sync", focus: null, profileTab: "items", machinesMode: "map" }} navigate={() => {}} setup={setup}><Probe />{page}</SimulatedWorkspaceProvider>));
   return async () => { await act(async () => root.unmount()); container.remove(); };
 }
 async function wait(ms: number) { await act(async () => { await delay(ms); }); }
@@ -104,6 +104,28 @@ it("moves a detached change into this machine's own skills", async () => {
   } finally { await close(); }
 });
 
+it("reviews exactly the selected private copies and leaves a missing replacement alone", async () => {
+  const { ShieldView } = await import("./shield");
+  const { TooltipProvider } = await import("../components/ui/tooltip");
+  const close = await fixture("source", null, <TooltipProvider><ShieldView /></TooltipProvider>);
+  const click = async (label: string) => {
+    const button = [...document.querySelectorAll("button")].find(entry => entry.textContent === label || entry.getAttribute("aria-label") === label);
+    assert.ok(button, label);
+    await act(async () => button.click());
+  };
+  try {
+    assert.equal(document.querySelector<HTMLButtonElement>('[aria-label="Select notes"]')?.disabled, true);
+    await click("Select review-pr");
+    await click("Review archive (1)");
+    const review = document.querySelector('[role="dialog"]');
+    assert.match(review?.textContent ?? "", /skills\/review-pr/u);
+    assert.doesNotMatch(review?.textContent ?? "", /release-check/u);
+    await click("Archive selected");
+    assert.deepEqual(ws.shield.data?.duplicates.map(copy => copy.name), ["release-check", "notes"]);
+    assert.ok(ws.shield.archiveDirectory?.includes(".backups/codex-skills"));
+  } finally { await close(); }
+});
+
 it("goes back to the synced version of a held item", async () => {
   for (const role of ["source", "follower"] as const) {
     const close = await fixture(role);
@@ -129,13 +151,105 @@ it("blocks a Source backup restore while local apply is running", async () => {
   } finally { await close(); }
 });
 
-it("held plan entries never become pending, running or done", async () => {
+for (const role of ["source", "follower"] as const) {
+  it("offers another apply for local edits after the " + role + " demo finishes syncing", async () => {
+    const { LocalView, SyncView } = await import("./follower");
+    const { TooltipProvider } = await import("../components/ui/tooltip");
+    const close = await fixture(role, null, <TooltipProvider><LocalView /><SyncView /></TooltipProvider>);
+    const apply = async () => {
+      const button = document.querySelector<HTMLButtonElement>('[data-tour="sync-apply"]');
+      assert.ok(button && !button.disabled, "Apply changes is available");
+      await act(async () => button.click());
+      await wait(3700);
+    };
+    const amp = "~/.config/amp/AGENTS.md";
+    const ampRows = () => [...document.querySelectorAll('[data-tour="local-kept"] > *')].filter(row => row.textContent?.includes(amp)).length;
+    try {
+      const retained = ws.plan.find(step => step.target === amp)?.adoption?.retained;
+      await apply();
+      assert.equal(ws.phase, "done");
+      if (role === "follower") assert.equal(ampRows(), 1, "Amp is shown once after adoption");
+      await act(async () => ws.setLocal(items => items.map(item => item.category === "instructions" || item.category === "skills"
+        ? { ...item, detail: { ...item.detail, Body: "Edit after sync" } } : item)));
+      const states = () => ws.localDelivery.map(({ item, state }) => [item, state]);
+      assert.deepEqual(states(), [["AGENTS.md", "pending"], ["skills/pdf-tools", "pending"]]);
+      assert.ok(document.body.textContent?.includes(role === "source" ? "Open Local sync" : "Open Sync"));
+      assert.equal(ws.phase, "plan");
+      assert.deepEqual(ws.plan.filter(step => step.action !== "skip-drift").map(step => step.resource), ["instructions", "skills/pdf-tools"]);
+      if (role === "follower") {
+        assert.equal(ampRows(), 1, "Amp is still shown once while planning a retry");
+        assert.ok(retained);
+        assert.deepEqual(ws.kept.filter(entry => entry.target === amp), [{ category: "instructions", target: amp, text: retained }]);
+      }
+      await apply();
+      assert.equal(ws.phase, "done");
+      assert.deepEqual(states(), [["AGENTS.md", "delivered"], ["skills/pdf-tools", "delivered"]]);
+      if (role === "follower") assert.equal(ampRows(), 1, "Amp is shown once after retry");
+    } finally { await close(); }
+  });
+}
+
+it("plans local delivery for a newly enabled harness and surfaces added during apply", async () => {
+  const close = await fixture("source");
+  const states = () => ws.localDelivery.map(({ item, state }) => [item, state]);
+  try {
+    await act(async () => ws.setSurfaces({ "oh-my-pi": ["skills"] }));
+    await act(async () => { ws.applyPlan(); });
+    await wait(3700);
+    assert.equal(ws.phase, "done");
+    await act(async () => ws.setExcluded([]));
+    assert.deepEqual(states(), [["AGENTS.md", "delivered"], ["skills/pdf-tools", "pending"]]);
+    assert.deepEqual(ws.plan.map(step => [step.resource, step.target]), [["skills/pdf-tools", "Oh My Pi"]]);
+    await act(async () => { ws.applyPlan(); });
+    await act(async () => ws.setSurfaces({ "oh-my-pi": ["skills", "instructions"] }));
+    await wait(3700);
+    assert.equal(ws.phase, "plan");
+    assert.deepEqual(states(), [["AGENTS.md", "pending"], ["skills/pdf-tools", "delivered"]]);
+    assert.deepEqual(ws.plan.map(step => [step.resource, step.target]), [["instructions", "Oh My Pi"]]);
+    await act(async () => ws.setExcluded(["oh-my-pi"]));
+    assert.equal(ws.phase, "done");
+    assert.deepEqual(states(), [["AGENTS.md", "delivered"], ["skills/pdf-tools", "delivered"]]);
+  } finally { await close(); }
+});
+
+it("plans local delivery again only for the harnesses restored on the Source", async () => {
+  const close = await fixture("source");
+  try {
+    const snapshot = ws.snapshots.find(entry => entry.harnesses.includes("claude-code"));
+    assert.ok(snapshot);
+    await act(async () => { ws.applyPlan(); });
+    await wait(3700);
+    assert.equal(ws.phase, "done");
+    await act(async () => { ws.restore(snapshot.id); });
+    assert.ok(ws.excluded.includes("claude-code"));
+    assert.ok(ws.localDelivery.every(entry => entry.state === "delivered"));
+    await act(async () => ws.setExcluded(ids => ids.filter(id => id !== "claude-code")));
+    assert.deepEqual(ws.localDelivery.map(({ state }) => state), ["pending", "pending"]);
+    assert.deepEqual(ws.plan.filter(step => step.category === "skills" || step.category === "instructions")
+      .map(step => [step.resource, step.target]), [["instructions", "Claude Code"], ["skills/pdf-tools", "Claude Code"]]);
+    await act(async () => { ws.applyPlan(); });
+    await wait(3700);
+    assert.ok(ws.localDelivery.every(entry => entry.state === "delivered"));
+  } finally { await close(); }
+});
+
+it("keeps local delivery beside the revision's adoption and leaves held entries untouched", async () => {
   const close = await fixture("follower");
   try {
+    await act(async () => { ws.setLocal(items => items.map(item => item.id === "instructions" ? { ...item, detail: { Body: "New text" } } : item)); });
+    const delivery = () => ws.localDelivery.find(entry => entry.item === "AGENTS.md");
+    assert.equal(delivery()?.state, "pending");
+    assert.ok(ws.plan.find(step => step.resource === "instructions")?.adoption);
+    const local = ws.plan.find(step => step.resource === "local/instructions");
+    assert.ok(local);
+    assert.match(local.target, /OpenAI Codex/u);
+    assert.match(local.target, /Claude Code/u);
     await act(async () => { ws.applyPlan(); });
     assert.equal(ws.plan.find((item) => item.action === "skip-drift")?.status, undefined);
     await wait(3700);
     assert.equal(ws.phase, "done");
+    assert.equal(delivery()?.state, "delivered");
+    assert.equal(ws.plan.find(step => step.resource === local.resource)?.status, "done");
     assert.equal(ws.plan.find((item) => item.action === "skip-drift")?.status, undefined);
     assert.equal(ws.plan.find((item) => item.action === "skip-drift")?.appliedRevision, 7, "Held evidence must retain its own older revision");
     assert.ok(ws.plan.filter((item) => item.action !== "skip-drift").every((item) => item.status === "done"));

@@ -225,6 +225,8 @@ intercept standalone installers or reliably interpret arbitrary shell programs.
 | `shield enable [--hard]` | Enable this machine's policy. `--hard` requires Linux and bubblewrap. Sync and reload clients to apply hooks. |
 | `shield disable` | Disable the policy. Sync and reload clients to remove hooks and instructions. Imported items remain in the folder. |
 | `shield status` | Show the policy, destination, projected hook registry and excluded plugins. It does not claim that a running client has reloaded. |
+| `shield duplicates` | Compare conflicting private Codex skills with their shared replacements. A verified replacement has a review digest for the pair. |
+| `shield archive <name>=<digest> ...` | Recheck every selected pair and move only the reviewed private folders to `~/.canonfig/.backups/codex-skills/`. The result lists their new paths. |
 | `shield install -- <command> [arguments...]` | Run a supported installer in a private staging home, then admit its output. Live harness config and credential files are not copied. |
 | `shield run -- <command> [arguments...]` | Run a command with process-local installer interception. With hard mode enabled, dedicated harness paths are read-only inside that process tree. |
 | `shield ingest` | Admit recognized foreign items without projecting them. `sync --apply` also ingests before projection. `sync` without `--apply` does not ingest. |
@@ -556,6 +558,11 @@ canonfig local mcp project
 canonfig local mcp preserve --harness codex
 canonfig local mcp project --harness codex --harness claude-code
 ```
+
+The `delivery` list in `local changes --json` reports `pending` or `delivered` for
+`AGENTS.md` and each skill in the local folder. A Follower's `sync --apply`
+also reports delivery when another item is held. Check the sync error for a
+connection, authorization or release problem, then retry with `sync --apply`.
 
 `local changes` lists the edits a Follower keeps on top of published skills and
 instructions, with the lines that differ. `drop` goes back to the published

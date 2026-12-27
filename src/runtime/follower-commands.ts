@@ -1,3 +1,4 @@
+import { readLocalReview } from "../projection/local-delivery.ts";
 import { followerShieldWatch, runShield, shieldStatus } from "../cli/shield.ts";
 import { historyCommand } from "../history/history.ts";
 import { backupCommand } from "../backup/backup.ts";
@@ -878,7 +879,18 @@ export const makeFollowerCommands = (
                 failureCategory: error.category,
                 deferredFleetCheck: error.deferredFleetCheck,
               })) : Effect.void;
-              return failed.pipe(Effect.andThen(Effect.fail(error)));
+              // A transport or authorization refusal happens before a run exists. Keep its exact diagnostic and
+              // exit code, and report which saved edits still wait. A failed inspection must never mask the refusal.
+              if (error.details !== undefined || input.mode !== "apply") return failed.pipe(Effect.andThen(Effect.fail(error)));
+              return failed.pipe(Effect.andThen(Effect.gen(function*() {
+                const delivery = yield* readLocalReview({ folder: dirname(statePath), statePath, scope: "local" }, error.message).pipe(
+                  Effect.map(review => review.delivery),
+                  Effect.provideService(StateRepository, repository),
+                  Effect.provideService(MachineState, machine),
+                  Effect.catch(() => Effect.succeed([])),
+                );
+                return yield* (delivery.length ? new CliCommandFailure({ ...error, message: error.message, details: { delivery } }) : error);
+              })));
             }));
             // A null result means a Fleet Update activated and this run continues in a
             // replacement process; mark the handoff so `schedule run` follows that process.

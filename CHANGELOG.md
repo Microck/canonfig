@@ -24,6 +24,15 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - You can export one local skill, review and import it as an unpublished Source change, then compare the shared copy on the Follower after sync.
 - Skill transfers preserve executable flags on Windows, and `canonfig local skills compare` and the browser warn when removing a matching copy would reactivate an older edit.
 
+### Local delivery and private Codex skills
+
+- `canonfig local changes` and the local settings page show whether each local skill and instruction file reached the harnesses selected to receive it.
+- If sync stops while updating one skill, the other skills in the same folder still show their own delivery status.
+- The demo keeps local edits in the sync plan when the same item changes in a revision and schedules them again when you re-enable a restored harness.
+- A Follower reports delivery for each local skill and instruction file when you retry `canonfig sync --apply`.
+- Use `canonfig shield duplicates` and `canonfig shield archive` or the Shield page to review conflicting private Codex skills and move selected originals into `~/.canonfig/.backups/codex-skills/` after verifying their synced replacements.
+- You can archive private Codex skills with the same name together and restore each copy from its original folder path inside the archive.
+
 ## v9.5.1 - 2026-12-27
 
 ### Sync

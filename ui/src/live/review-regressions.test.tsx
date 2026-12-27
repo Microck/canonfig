@@ -401,7 +401,7 @@ async function fill(selector: string, value: string) {
 
 for (const category of ["mcp", "settings"]) {
   it(`local ${category} reload resets its draft and saves against the refreshed local.jsonc digest`, async () => {
-    const snapshot = (digest: string, command: string) => ({ items: [{ path: "local.jsonc", digest, files: [] }], config: { [category]: { example: { command } } }, settingsFiles: {}, canonicalConfig: {} });
+    const snapshot = (digest: string, command: string) => ({ items: [{ path: "local.jsonc", digest, files: [] }], config: { [category]: { example: { command } } }, delivery: [], settingsFiles: {}, canonicalConfig: {} });
     const responses: Record<string, unknown> = {
       "/api/status": { machineRole: { role: "follower" }, lifecycle: {}, tunnel: null, shield: { enabled: false, hard: false, scope: "local", destination: "/tmp/review-fixture/local", projected: [], excludedPlugins: [], note: "" } },
       "/api/harnesses": { folder: "/tmp/review-fixture", configured: true, listed: [], excluded: [], detected: [], notInstalled: [], snapshots: 0, harnesses: [] },
@@ -430,7 +430,7 @@ it("warns before removing a matching local skill that hides an older change", as
   const app = await fixture(`/follower/local-settings?focus=${path}`, {
     "/api/status": { ...sourceResponses()["/api/status"], machineRole: { role: "follower" } },
     "/api/harnesses": { folder: "/tmp/review-fixture", configured: true, listed: [], excluded: [], detected: [], notInstalled: [], snapshots: 0, harnesses: [] },
-    "/api/local/items": { items: [{ path, digest: "skill", files: [
+    "/api/local/items": { delivery: [], items: [{ path, digest: "skill", files: [
       { path: `${path}/SKILL.md`, base64: btoa("Read the diff."), executable: false, digest: "manifest" },
     ] }], config: {}, settingsFiles: {}, canonicalConfig: {} },
     "/api/local/skills/transfer": { path, comparison: "shadowed", revision: "desk:shared", scope: "Local" },

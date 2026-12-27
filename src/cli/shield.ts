@@ -18,6 +18,8 @@ import { NativePluginManifest, NATIVE_PLUGIN_HARNESSES, nativePluginDigest } fro
 import { parseSurfaceResourceId } from "../domain/brand.ts";
 import { rootContext } from "../projection/plan.ts";
 import { decideLocalChange, listLocalChanges, type LocalChangeAction } from "../projection/local-change-actions.ts";
+import { archiveCodexDuplicates, reviewCodexDuplicates, type CodexSelection } from "../projection/codex-duplicates.ts";
+import { readLocalReview } from "../projection/local-delivery.ts";
 import { dropHeldItem, listHeldItems } from "../projection/held-items.ts";
 import { TARGET_IDS } from "../projection/model.ts";
 import { ingestShield, prepareShield } from "../projection/shield-ingest.ts";
@@ -27,6 +29,8 @@ import { shieldExemptPaths, shieldPaths } from "../projection/shield.ts";
 
 export type ShieldInput =
   | { readonly action: "status" }
+  | { readonly action: "duplicates" }
+  | { readonly action: "archive"; readonly selected: ReadonlyArray<CodexSelection> }
   | { readonly action: "disable" }
   | { readonly action: "ingest" }
   | { readonly action: "enable"; readonly hard: boolean }
@@ -91,18 +95,29 @@ export const shieldStatus = Effect.fn("Shield.status")(function*(statePath: stri
 });
 
 export const runShield = Effect.fn("Shield.command")(function*(statePath: string, input: ShieldInput) {
-  const status = yield* shieldStatus(statePath);
-  if (input.action === "status") return status;
   const folder = dirname(statePath);
-  const target: AuthoringTarget = { folder, statePath, scope: status.scope };
-  const local: AuthoringTarget = { ...target, scope: "local" };
+  const local: AuthoringTarget = { folder, statePath, scope: "local" };
+  if (input.action === "duplicates") return { duplicates: yield* reviewCodexDuplicates(folder) };
+  if (input.action === "archive") return yield* archiveCodexDuplicates(local, input.selected);
   if (input.action === "held") return { held: yield* listHeldItems };
   if (input.action === "drop-held") return yield* dropHeldItem(local, input.path, input.digest);
-  if (input.action === "changes") return { held: (yield* listHeldItems).map(({ digest: _, ...item }) => item), changes: yield* Effect.tryPromise({
-    // Only the browser sends the digest back with a decision.
-    try: async () => (await listLocalChanges(folder)).map(({ digest: _, ...change }) => change), catch: (error) => error instanceof CanonicalFolderError ? error : new CanonicalFolderError({ path: folder, message: String(error) }),
-  }) };
   if (input.action === "decide-change") return yield* decideLocalChange(local, input.decision, input.item, input.digest);
+  if (input.action === "changes") {
+    const { loaded, delivery } = yield* readLocalReview(local);
+    if (loaded?._tag === "Failure") return yield* loaded.failure;
+    return {
+      held: (yield* listHeldItems).map(({ digest: _, ...item }) => item),
+      delivery,
+      changes: !loaded ? [] : yield* Effect.tryPromise({
+        // Only the browser sends the digest back with a decision.
+        try: async () => (await listLocalChanges(folder, loaded.success)).map(({ digest: _, ...change }) => change),
+        catch: (error) => error instanceof CanonicalFolderError ? error : new CanonicalFolderError({ path: folder, message: String(error) }),
+      }),
+    };
+  }
+  const status = yield* shieldStatus(statePath);
+  if (input.action === "status") return status;
+  const target: AuthoringTarget = { ...local, scope: status.scope };
   const machine = yield* MachineState;
   const repository = yield* StateRepository;
   const context = yield* rootContext((name) => process.env[name]);

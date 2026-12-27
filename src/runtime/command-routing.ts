@@ -202,7 +202,7 @@ const operations = new Set<string>([
   "secrets.set", "secrets.list", "secrets.remove", "secrets.sync",
   "skills.track", "skills.list", "skills.check", "skills.update", "skills.auto",
   "shield.status", "shield.enable", "shield.disable", "shield.ingest", "shield.install", "shield.run",
-  "shield.add-plugin", "shield.review", "shield.include", "shield.exclude",
+  "shield.add-plugin", "shield.review", "shield.include", "shield.exclude", "shield.duplicates", "shield.archive",
   "history", "history.enable", "history.disable", "history.push", "history.diff", "history.restore",
   "backup.status", "backup.configure", "backup.check", "backup.password", "backup.run", "backup.owners",
   "backup.list", "backup.verify", "backup.drill", "backup.restore", "backup.prune", "backup.disable",

@@ -5,7 +5,7 @@ import { Effect } from "effect";
 import { sha256Hex } from "../profile/profile-codec.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { itemFrom, writeAuthoringItemsLocked, type AuthoringChange, type AuthoringTarget } from "./authoring.ts";
-import { CanonicalFolderError, diskSource, loadCanonicalFolder, loadsFor, readItemFiles, readLocalChange, type AppliedLocalChange } from "./folder.ts";
+import { CanonicalFolderError, diskSource, loadCanonicalFolder, loadsFor, readItemFiles, readLocalChange, type AppliedLocalChange, type LoadedFolder } from "./folder.ts";
 import { describeDifference, mergeChange, storedFiles, type ItemFiles } from "./local-changes.ts";
 
 /** What a person or agent can decide about a local change. docs/adr/0005-local-changes.md explains each. */
@@ -23,8 +23,8 @@ export interface LocalChangeEntry extends AppliedLocalChange {
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message });
 
 /** `canonfig local changes`: every change on this machine, with how it differs from what the Source publishes. */
-export const listLocalChanges = async (folder: string): Promise<ReadonlyArray<LocalChangeEntry>> => {
-  const { changes } = await loadCanonicalFolder(folder);
+export const listLocalChanges = async (folder: string, loaded?: LoadedFolder): Promise<ReadonlyArray<LocalChangeEntry>> => {
+  const { changes } = loaded ?? await loadCanonicalFolder(folder);
   return Promise.all(changes.map(async (entry) => {
     const { published, current, digest } = await versionsOf(folder, entry.item);
     return { ...entry, difference: describeDifference(published, current), published: published.size > 0, digest };

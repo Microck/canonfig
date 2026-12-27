@@ -222,6 +222,7 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
     snapshots: (backups.data?.snapshots ?? []).map((id) => ({ id, harnesses: [] })),
     restore: (snapshot) => start("/api/backups/restore", "restore", "Restore backup", { snapshot }),
     local: items,
+    localDelivery: local.data?.delivery ?? [],
     setLocal: (update) => { const next = typeof update === "function" ? update(items) : update; void run(async (signal) => {
       const removed = items.filter((item) => !next.some((entry) => entry.id === item.id));
       const changes = removed.flatMap((item) => { const file = local.data?.items.find((entry) => entry.path === item.path); return file ? [{ path: file.path, expectedDigest: file.digest, files: [] }] : []; });

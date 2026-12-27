@@ -1,8 +1,8 @@
-import type { Resource, Revision } from "../shared/metadata";
+import type { KeptSurface, Resource, Revision } from "../shared/metadata";
 import { TransitionError } from "../lib/state-machine";
 import type { PendingChange, PlanItem, ProfileEdit, Run } from "./workspace-types";
 
-interface FollowerEvidence { appliedRevision: number; humanAction: boolean; runs: Run[] }
+interface FollowerEvidence { appliedRevision: number; humanAction: boolean; runs: Run[]; kept: KeptSurface[] }
 export type SimulatedRun =
   | { kind: "planned"; plan: PlanItem[] }
   | { kind: "applying"; id: number; plan: PlanItem[]; progress: number; target: number }
@@ -27,8 +27,15 @@ export function transitionSimulatedFollower(state: SimulatedFollowerState, event
       if (event.progress < 100) return { ...state, run: { ...run, progress: event.progress } };
       const held = run.plan.filter((item) => item.action === "skip-drift").length;
       const humanAction = evidence.humanAction || run.plan.some((item) => item.resource === "tools/gh" && item.action === "install");
-      return { kind: "enrolled", run: { kind: "applied", revision: run.target, held, plan: run.plan }, evidence: {
-        appliedRevision: run.target, humanAction,
+      const kept = new Map(evidence.kept.map(entry => [entry.target, entry]));
+      const plan = run.plan.map(step => {
+        if (!step.adoption || step.action === "skip-drift") return step;
+        const { adoption, ...applied } = step;
+        kept.set(step.target, { category: "instructions", target: step.target, text: adoption.retained });
+        return applied;
+      });
+      return { kind: "enrolled", run: { kind: "applied", revision: run.target, held, plan }, evidence: {
+        appliedRevision: run.target, humanAction, kept: [...kept.values()],
         runs: [{ n: run.id, what: `Applied revision ${run.target}${held ? `, ${held} ${held === 1 ? "item" : "items"} held` : ""}`, when: "Just now", tone: "ok" }, ...evidence.runs],
       } };
     }

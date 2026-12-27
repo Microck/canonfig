@@ -199,13 +199,13 @@ export const runGui = Effect.fn("Gui.run")(function*(options: GuiOptions, io: Cl
   // Area registration is complete here. Area owners only fill their own modules.
   const routes = [
     ...sessionRoutes(deps),
-    ...shieldRoutes(deps),
     ...backupRoutes(deps),
     ...historyRoutes(deps),
     ...(yield* Effect.all([
       profileRoutes(deps),
       enrollmentRoutes(deps),
       synchronizationRoutes(deps),
+      shieldRoutes(deps),
       administrationRoutes(
         deps,
         () => {

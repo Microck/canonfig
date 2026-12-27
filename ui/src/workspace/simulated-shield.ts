@@ -19,6 +19,11 @@ function seed(role: "source" | "follower", folder: string): GuiShield {
   const now = Date.now();
   const ago = (hours: number) => new Date(now - hours * 3_600_000).toISOString();
   return {
+    duplicates: ["review-pr", "release-check", "notes"].map((name, index) => ({
+      name, privatePath: `~/.codex/skills/${name}`, sharedPath: `~/.agents/skills/${name}`,
+      ...(index === 2 ? { replacement: "missing" as const, differs: null }
+        : { replacement: "verified" as const, differs: true, digest: String(index).repeat(64) }),
+    })),
     hookHarnesses: ["amp", "claude-code", "codex", "copilot-cli", "opencode"],
     status: { enabled: true, hard: false, scope: role === "source" ? "canonical" : "local", destination: role === "source" ? folder : `${folder}/local`,
       projected: ["amp", "claude-code", "codex", "copilot-cli", "opencode"], excludedPlugins: ["scrape-everything"], note: NOTE },
@@ -49,6 +54,7 @@ function seed(role: "source" | "follower", folder: string): GuiShield {
 function apply(shield: GuiShield, request: GuiShieldRequest): GuiShield {
   const { status } = shield;
   switch (request.action) {
+    case "archive": return { ...shield, duplicates: shield.duplicates.filter(copy => !request.selected.some(item => item.digest === copy.digest)) };
     case "enable": return { ...shield, status: { ...status, enabled: true, hard: request.hard } };
     case "disable": return { ...shield, status: { ...status, enabled: false, hard: false } };
     case "review": return { ...shield, plugins: shield.plugins.map((plugin) => plugin.id === request.id ? { ...plugin, reviewed: true } : plugin) };
@@ -71,13 +77,18 @@ function apply(shield: GuiShield, request: GuiShieldRequest): GuiShield {
 
 /** The demo provider is keyed by role (simulated-app.tsx), so each role starts from its own seed. */
 export function useSimulatedShield(role: "source" | "follower", { folderPath, local, setLocal, demoWatch }: Pick<Workspace, "folderPath" | "local" | "setLocal" | "demoWatch">): ShieldSlice {
+  const [archiveDirectory, setArchiveDirectory] = useState<string | null>(null);
   const [shield, setShield] = useState(() => seed(role, folderPath));
   const changes = shield.changes.map((change): GuiLocalChange =>
     local.some((item) => item.category === "skills" && item.id === change.item)
       ? { ...change, state: "shadowed", conflicts: [] } : change);
   return {
-    data: { ...shield, changes, plugins: shield.plugins.filter(({ id }) => !shield.status.excludedPlugins.includes(id)) }, state: READY, action: READY,
+    archiveDirectory, data: { ...shield, changes, plugins: shield.plugins.filter(({ id }) => !shield.status.excludedPlugins.includes(id)) }, state: READY, action: READY,
     run: async (request) => {
+      if (request.action === "archive") {
+        if (!request.selected.every(item => shield.duplicates.some(copy => copy.name === item.name && copy.digest === item.digest))) return false;
+        setArchiveDirectory(`${folderPath}/.backups/codex-skills/demo`);
+      }
       if (role === "follower" && (request.action === "enable" || request.action === "disable")) {
         await demoWatch?.setWatch(request.action === "enable");
       }
