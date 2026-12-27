@@ -15,7 +15,9 @@ import {
   hookScript,
   type FolderResourceInput,
   type FolderTool,
+  loadCanonicalFiles,
   loadCanonicalFolder,
+  readSelectedAuthoredFiles,
 } from "../src/projection/folder.ts";
 import { nativeTools } from "../src/projection/adapters/tools.ts";
 import type { RootContext } from "../src/projection/harness.ts";
@@ -246,6 +248,36 @@ describe("Canonical Folder loader", () => {
       ["SKILL.md", false],
       ["bin/go.sh", true],
     ]);
+  });
+
+  it("reports the first skill error in folder order even when a later error needs no disk read", async () => {
+    const root = folder({
+      "canonfig.jsonc": minimal,
+      "skills/first/SKILL.md": "---\nname: wrong\ndescription: First\n---\n",
+      "skills/second": "not a directory",
+    });
+    await expect(loadCanonicalFolder(root)).rejects.toThrow("names the skill wrong, but its directory is first");
+  });
+
+  it("loads the same ordered skill trees from disk and from a mirror with implicit parents", async () => {
+    const root = folder({
+      "canonfig.jsonc": minimal,
+      "skills/run/SKILL.md": "---\nname: run\ndescription: Runs\n---\nRun.\n",
+      "skills/run/scripts/bin/go.sh": "#!/bin/sh\n",
+      "skills/run/scripts/guide.md": "Notes\n",
+      "skills/run/scripts-old/guide.md": "Older notes\n",
+    });
+    chmodSync(join(root, "skills/run/scripts/bin/go.sh"), 0o755);
+    const disk = await loadCanonicalFolder(root);
+    const { files, directories } = await readSelectedAuthoredFiles(root);
+    const reversed = new Map([...files].reverse());
+    expect(await loadCanonicalFiles(root, reversed)).toEqual(disk);
+
+    // A standalone snapshot must also retain empty skill directories for validation.
+    mkdirSync(join(root, "skills/unfinished"));
+    const snapshot = await readSelectedAuthoredFiles(root);
+    expect(snapshot.directories.size).toBe(directories.size + 1);
+    await expect(loadCanonicalFolder(root, snapshot.files, snapshot.directories)).rejects.toThrow("has no SKILL.md");
   });
 });
 

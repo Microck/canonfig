@@ -2,7 +2,7 @@ import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, posix, relative, sep } from "node:path";
 
 import { parse as parseJsonc, type ParseError, printParseErrorCode } from "jsonc-parser";
-import { Predicate, Schema } from "effect";
+import { Array as EffectArray, Iterable, Predicate, Schema } from "effect";
 import { BackupPolicies } from "../backup/backup.types.ts";
 
 import { type ContentDigest, ProfileId } from "../domain/brand.ts";
@@ -340,6 +340,7 @@ export interface FolderSource {
 }
 
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message });
+const nonRegularFile = (path: string) => failure(path, "is not a regular file; links and special files are not authoring input");
 
 /** Decode authored frontmatter; unknown fields are errors, so typos surface. */
 const decodeFrontmatter = <S extends Schema.Decoder<unknown>>(
@@ -387,7 +388,7 @@ export const diskSource = (folder: string): FolderSource => {
   const executable = async (path: string) => {
     const found = await status(path);
     if (found === undefined) return undefined;
-    if (!found.isFile()) throw failure(path, "is not a regular file; links and special files are not authoring input");
+    if (!found.isFile()) throw nonRegularFile(path);
     await insideFolder(path);
     const mode = process.platform === "win32" ? await readWindowsMode(path, 0o600) : found.mode;
     return (mode & 0o100) !== 0;
@@ -425,33 +426,47 @@ const mirrorSource = (folder: string, files: ReadonlyMap<string, FolderFile>, in
   const disk = diskSource(folder);
   const key = (path: string) => relative(folder, path).split(sep).join("/");
   const local = (relativePath: string) => !includeLocal && (relativePath === "local" || relativePath.startsWith("local/"));
-  const paths = [...files.keys(), ...directories];
+  // A mirror can omit parent paths, while snapshots also name empty directories.
+  // Index both once instead of scanning the whole mirror for each listing.
+  type Kind = "directory" | "regular";
+  const children = new Map<string, Map<string, Kind>>();
+  const index = (path: string, kind: Kind) => {
+    let parent = posix.dirname(path);
+    while (parent !== ".") {
+      const name = posix.basename(path);
+      const siblings = children.get(parent);
+      if (siblings !== undefined) {
+        if (siblings.get(name) !== "directory") siblings.set(name, kind);
+        break;
+      }
+      children.set(parent, new Map([[name, kind]]));
+      path = parent;
+      kind = "directory";
+      parent = posix.dirname(path);
+    }
+  };
+  for (const path of files.keys()) index(path, "regular");
+  for (const path of directories) index(path, "directory");
   return {
     folder,
     holdsEntries: (path) => {
       const relativePath = key(path);
       return local(relativePath) ? disk.holdsEntries(path)
-        : Promise.resolve(files.has(relativePath) || paths.some((name) => name.startsWith(`${relativePath}/`)));
+        : Promise.resolve(files.has(relativePath) || children.has(relativePath));
     },
-    file: (path) => local(key(path)) ? disk.file(path) : Promise.resolve(files.get(key(path))),
-    executable: (path) => local(key(path)) ? disk.executable(path) : Promise.resolve(files.get(key(path))?.executable),
+    file: (path) => {
+      const relativePath = key(path);
+      return local(relativePath) ? disk.file(path) : Promise.resolve(files.get(relativePath));
+    },
+    executable: (path) => {
+      const relativePath = key(path);
+      return local(relativePath) ? disk.executable(path) : Promise.resolve(files.get(relativePath)?.executable);
+    },
     entries: (directory) => {
       const directoryKey = key(directory);
       if (local(directoryKey)) return disk.entries(directory);
-      const prefix = `${directoryKey}/`;
-      const children = new Map<string, boolean>();
-      // Empty directories still count as children. For example, each
-      // directory under skills/ must contain a SKILL.md.
-      for (const path of paths) {
-        if (!path.startsWith(prefix)) continue;
-        const relativePath = path.slice(prefix.length);
-        const slash = relativePath.indexOf("/");
-        const name = slash === -1 ? relativePath : relativePath.slice(0, slash);
-        children.set(name, slash !== -1 || directories.has(path) || children.get(name) === true);
-      }
-      return Promise.resolve([...children].map(([name, directory]) => ({
-        name, kind: directory ? "directory" as const : "regular" as const,
-      })).sort(byName));
+      const listed = children.get(directoryKey);
+      return Promise.resolve(listed === undefined ? [] : [...listed].map(([name, kind]) => ({ name, kind })).sort(byName));
     },
   };
 };
@@ -502,16 +517,34 @@ const documentId = (path: string, name: string): string => {
   return id;
 };
 
+// Bound open files and report the first error in folder order, even when a
+// later read fails sooner.
+const readInBatches = async <Entry, Value>(
+  entries: ReadonlyArray<Entry>,
+  read: (entry: Entry) => Promise<Value>,
+): Promise<Array<Value>> => {
+  const values: Array<Value> = [];
+  for (const group of Iterable.chunksOf(entries, 8)) {
+    const batch = await Promise.allSettled(EffectArray.map(group, read));
+    for (const value of batch) {
+      if (value.status === "rejected") throw value.reason;
+      values.push(value.value);
+    }
+  }
+  return values;
+};
+
 /** Every `<id>.md` in a document directory, as frontmatter plus body. */
-const loadDocuments = async <S extends Schema.Decoder<unknown>>(
+const loadDocuments = async <S extends Schema.Decoder<unknown>, Document>(
   source: FolderSource,
   directory: string,
   schema: S,
+  project: (document: { readonly id: string; readonly path: string; readonly data: S["Type"]; readonly content: string }) => Document,
   ignoreArtifacts = false,
 ) => {
-  const documents: Array<{ readonly id: string; readonly path: string; readonly data: S["Type"]; readonly content: string }> = [];
-  for (const entry of await source.entries(directory)) {
-    if (ignoreArtifacts && isRuntimeArtifact(entry.name, entry.kind)) continue;
+  const entries = await source.entries(directory);
+  const documents = ignoreArtifacts ? EffectArray.filter(entries, (entry) => !isRuntimeArtifact(entry.name, entry.kind)) : entries;
+  return readInBatches(documents, async (entry) => {
     const path = join(directory, entry.name);
     if (entry.kind === "directory" || !entry.name.endsWith(".md")) throw failure(path, "only <id>.md documents belong here");
     const id = documentId(path, entry.name);
@@ -522,13 +555,12 @@ const loadDocuments = async <S extends Schema.Decoder<unknown>>(
     } catch (error) {
       throw failure(path, `has invalid frontmatter: ${error instanceof Error ? error.message : String(error)}`);
     }
-    documents.push({ id, path, data: decodeFrontmatter(schema, parsed.data, path), content: parsed.content });
-  }
-  return documents;
+    return project({ id, path, data: decodeFrontmatter(schema, parsed.data, path), content: parsed.content });
+  });
 };
 
-const loadRules = async (source: FolderSource, directory: string): Promise<ReadonlyArray<RuleDocument>> =>
-  (await loadDocuments(source, directory, RuleFrontmatter)).map((document) => ({
+const loadRules = (source: FolderSource, directory: string): Promise<ReadonlyArray<RuleDocument>> =>
+  loadDocuments(source, directory, RuleFrontmatter, (document) => ({
     id: document.id,
     description: document.data.description,
     paths: document.data.paths ?? [],
@@ -537,63 +569,83 @@ const loadRules = async (source: FolderSource, directory: string): Promise<Reado
     source: document.path,
   }));
 
-const loadAgents = async (source: FolderSource, directory: string): Promise<ReadonlyArray<AgentDocument>> =>
-  (await loadDocuments(source, directory, AgentFrontmatter, true)).map((document) => ({
+const loadAgents = (source: FolderSource, directory: string): Promise<ReadonlyArray<AgentDocument>> =>
+  loadDocuments(source, directory, AgentFrontmatter, (document) => ({
     id: document.id,
     description: document.data.description,
     model: document.data.model ?? "inherit",
     tools: document.data.tools ?? ["read", "search"],
     writable: document.data.writable ?? false,
     content: document.content,
-  }));
+  }), true);
 
-const loadCommands = async (source: FolderSource, directory: string): Promise<ReadonlyArray<CommandDocument>> =>
-  (await loadDocuments(source, directory, CommandFrontmatter)).map((document) => ({
+const loadCommands = (source: FolderSource, directory: string): Promise<ReadonlyArray<CommandDocument>> =>
+  loadDocuments(source, directory, CommandFrontmatter, (document) => ({
     id: document.id,
     description: document.data.description,
     argumentHint: document.data.argumentHint,
     content: document.content,
   }));
 
-/** Regular files beneath a directory, relative with forward slashes, unread. */
-const listFiles = async (source: FolderSource, directory: string, ignoreArtifacts: boolean, prefix = "", directories?: Set<string>): Promise<Array<ListedFile>> => {
-  const files: Array<ListedFile> = [];
+/** Visit in name order. Each reader checks the file and its containment once. */
+async function* filePaths(
+  source: FolderSource,
+  directory: string,
+  ignoreArtifacts: boolean,
+  prefix = "",
+  directories?: Set<string>,
+): AsyncGenerator<{ path: string; relativePath: string }> {
   for (const entry of await source.entries(directory)) {
     if (ignoreArtifacts && isRuntimeArtifact(entry.name, entry.kind)) continue;
     const path = join(directory, entry.name);
+    if (entry.kind === "special") throw nonRegularFile(path);
     const relativePath = `${prefix}${entry.name}`;
     if (entry.kind === "directory") {
       directories?.add(relativePath);
-      files.push(...await listFiles(source, path, ignoreArtifacts, `${relativePath}/`, directories));
-      continue;
+      yield* filePaths(source, path, ignoreArtifacts, `${relativePath}/`, directories);
+    } else {
+      yield { path, relativePath };
     }
-    const executable = await source.executable(path);
-    if (executable !== undefined) files.push({ path: relativePath, executable });
+  }
+}
+
+/** Publication needs paths and modes. Projection also needs the file bytes. */
+type FileReader<File> = (source: FolderSource, path: string, relativePath?: string) => Promise<File | undefined>;
+
+const listFile: FileReader<ListedFile> = async (source, path, relativePath = basename(path)) => {
+  const executable = await source.executable(path);
+  return executable === undefined ? undefined : { path: relativePath, executable };
+};
+
+const loadFile: FileReader<SkillFile> = async (source, path, relativePath = basename(path)) => {
+  const file = await source.file(path);
+  return file === undefined ? undefined : { path: relativePath, content: file.content, executable: file.executable };
+};
+
+const readTree = async <File>(
+  source: FolderSource,
+  directory: string,
+  read: FileReader<File>,
+  ignoreArtifacts = true,
+): Promise<Array<File>> => {
+  const files: Array<File> = [];
+  for await (const { path, relativePath } of filePaths(source, directory, ignoreArtifacts)) {
+    const file = await read(source, path, relativePath);
+    if (file !== undefined) files.push(file);
   }
   return files;
 };
 
-/** Regular files beneath a directory with their bytes, for projection. */
-const loadFiles = async (source: FolderSource, directory: string, ignoreArtifacts = true): Promise<Array<SkillFile>> => {
-  const files: Array<SkillFile> = [];
-  for (const listed of await listFiles(source, directory, ignoreArtifacts)) {
-    const file = await source.file(join(directory, ...listed.path.split("/")));
-    if (file !== undefined) files.push({ path: listed.path, content: file.content, executable: file.executable });
-  }
-  return files;
-};
-
-/** A skill directory checked against its SKILL.md, with its files as `files` loads them. */
+/** A skill directory checked against its SKILL.md. */
 type LoadedSkill<File> = Omit<SkillTree, "files"> & { readonly files: ReadonlyArray<File> };
 
 const loadSkills = async <File>(
   source: FolderSource,
   directory: string,
-  files: (source: FolderSource, directory: string) => Promise<ReadonlyArray<File>>,
+  read?: FileReader<File>,
 ): Promise<ReadonlyArray<LoadedSkill<File>>> => {
-  const skills: Array<LoadedSkill<File>> = [];
-  for (const entry of await source.entries(directory)) {
-    if (isRuntimeArtifact(entry.name, entry.kind)) continue;
+  const entries = EffectArray.filter(await source.entries(directory), (entry) => !isRuntimeArtifact(entry.name, entry.kind));
+  return readInBatches(entries, async (entry) => {
     const path = join(directory, entry.name);
     if (entry.kind !== "directory") throw failure(path, "every entry of skills/ is a skill directory");
     if (!/^[a-z0-9][a-z0-9-]*$/u.test(entry.name)) {
@@ -618,13 +670,12 @@ const loadSkills = async <File>(
     if (frontmatter.name !== entry.name) {
       throw failure(join(path, "SKILL.md"), `names the skill ${frontmatter.name}, but its directory is ${entry.name}`);
     }
-    skills.push({
+    return {
       name: entry.name,
       description: frontmatter.description,
-      files: await files(source, path),
-    });
-  }
-  return skills;
+      files: read === undefined ? [] : await readTree(source, path, read),
+    };
+  });
 };
 
 const loadPlugins = async (source: FolderSource, directory: string): Promise<ReadonlyArray<NativePlugin>> => {
@@ -639,7 +690,7 @@ const loadPlugins = async (source: FolderSource, directory: string): Promise<Rea
     const manifest = await readJsonc(source, manifestPath, NativePluginManifest);
     if (manifest === undefined) throw failure(path, "has no plugin.jsonc");
     // Review covers every packaged byte, including metadata ignored in skill trees.
-    const files = await loadFiles(source, path, false);
+    const files = await readTree(source, path, loadFile, false);
     try {
       const issue = nativePluginIssue(manifest, files);
       if (issue !== undefined) throw failure(manifestPath, issue);
@@ -978,7 +1029,7 @@ export const decodeLocalConfig = (path: string, text: string): typeof LocalJsonc
 
 /** Every regular file under one of the folder's directories, relative to it, `/`-separated, unread. */
 export const listFolderFiles = (folder: string, directory: string, files?: ReadonlyMap<string, FolderFile>, ignoreArtifacts = false): Promise<ReadonlyArray<ListedFile>> =>
-  listFiles(files === undefined ? diskSource(folder) : mirrorSource(folder, files, true), join(folder, directory), ignoreArtifacts);
+  readTree(files === undefined ? diskSource(folder) : mirrorSource(folder, files, true), join(folder, directory), listFile, ignoreArtifacts);
 
 /** The authoring allowlist: the only top-level entries of `~/.canonfig/` that are published or mirrored. */
 export const AUTHORING_ENTRIES = ["canonfig.jsonc", "AGENTS.md", "rules", "skills", "plugins", "agents", "commands", "hooks", "files"] as const;
@@ -999,11 +1050,14 @@ export const readSelectedAuthoredFiles = async (folder: string) => {
       if (file !== undefined) files.set(entry, file);
       continue;
     }
-    for (const { path } of await listFiles(source, location, false, `${entry}/`, directories)) {
-      const file = await source.file(join(folder, ...path.split("/")));
-      if (file === undefined) throw failure(path, "disappeared while reading the Canonical Folder");
-      files.set(path, file);
-    }
+    const paths = [];
+    for await (const file of filePaths(source, location, false, `${entry}/`, directories)) paths.push(file);
+    const contents = await readInBatches(paths, async ({ path, relativePath }) => {
+      const file = await source.file(path);
+      if (file === undefined) throw failure(relativePath, "disappeared while reading the Canonical Folder");
+      return [relativePath, file] as const;
+    });
+    for (const [path, file] of contents) files.set(path, file);
   }
   return { files, directories };
 };
@@ -1061,28 +1115,6 @@ export interface AuthoredFolder<File = SkillFile> {
   readonly resources: ReadonlyArray<FolderResource<File>>;
 }
 
-/** How a loader reads authored files: listed only, or with their bytes. */
-interface FileReader<File> {
-  readonly tree: (source: FolderSource, directory: string) => Promise<ReadonlyArray<File>>;
-  readonly file: (source: FolderSource, path: string) => Promise<File | undefined>;
-}
-
-const listing: FileReader<ListedFile> = {
-  tree: (source, directory) => listFiles(source, directory, true),
-  file: async (source, path) => {
-    const executable = await source.executable(path);
-    return executable === undefined ? undefined : { path: basename(path), executable };
-  },
-};
-
-const loading: FileReader<SkillFile> = {
-  tree: loadFiles,
-  file: async (source, path) => {
-    const file = await source.file(path);
-    return file === undefined ? undefined : { path: basename(path), content: file.content, executable: file.executable };
-  },
-};
-
 const dotSegment = (segment: string) => segment === "." || segment === "..";
 
 /**
@@ -1139,7 +1171,7 @@ const loadResources = async <File extends { readonly executable: boolean }>(
     const location = join(source.folder, ...input.source.split("/"));
     const policy = input.policy ?? "replace";
     if (input.kind === "file") {
-      const file = await reader.file(source, location);
+      const file = await reader(source, location);
       if (file === undefined) throw failure(path, `${label}.source ${input.source} does not exist`);
       if (policy === "append-local" && file.executable) {
         throw failure(path, `${label} uses append-local, which needs a text file that is not executable`);
@@ -1147,7 +1179,7 @@ const loadResources = async <File extends { readonly executable: boolean }>(
       resources.push({ id, kind: "file", target: input.target, policy, source: input.source, file });
       continue;
     }
-    const files = await reader.tree(source, location);
+    const files = await readTree(source, location, reader);
     if (files.length === 0) throw failure(path, `${label}.source ${input.source} is not a directory holding files`);
     resources.push({ id, kind: "directory", target: input.target, policy, source: input.source, files });
   }
@@ -1175,7 +1207,7 @@ const loadAuthored = async <File extends { readonly executable: boolean }>(
     configFile,
     instructions: await readText(source, join(folder, "AGENTS.md")),
     rules: await loadRules(source, join(folder, "rules")),
-    skills: await loadSkills(source, join(folder, "skills"), reader.tree),
+    skills: await loadSkills(source, join(folder, "skills"), reader),
     plugins: await loadPlugins(source, join(folder, "plugins")),
     agents: await loadAgents(source, join(folder, "agents")),
     commands: await loadCommands(source, join(folder, "commands")),
@@ -1187,7 +1219,7 @@ const loadAuthored = async <File extends { readonly executable: boolean }>(
 
 /** Load and check the folder's authored items, ignoring `local/`, with skill and resource files listed but unread. */
 export const loadAuthoredFolder = (folder: string, files?: ReadonlyMap<string, FolderFile>): Promise<AuthoredFolder<ListedFile>> =>
-  loadAuthored(files === undefined ? diskSource(folder) : mirrorSource(folder, files, true), listing);
+  loadAuthored(files === undefined ? diskSource(folder) : mirrorSource(folder, files, true), listFile);
 
 /** One edit this machine keeps on top of a published item. See local-changes.ts. */
 export interface AppliedLocalChange {
@@ -1202,9 +1234,9 @@ export interface AppliedLocalChange {
 /** Every file below a directory, keyed by its path relative to it. */
 export const readItemFiles = async (source: FolderSource, directory: string): Promise<ReadonlyMap<string, FolderFile>> => {
   const files = new Map<string, FolderFile>();
-  for (const { path } of await listFiles(source, directory, true)) {
-    const file = await source.file(join(directory, ...path.split("/")));
-    if (file !== undefined) files.set(path, file);
+  for await (const { path, relativePath } of filePaths(source, directory, true)) {
+    const file = await source.file(path);
+    if (file !== undefined) files.set(relativePath, file);
   }
   return files;
 };
@@ -1412,7 +1444,7 @@ export interface FolderSkillNames {
 export const readFolderSkillNames = async (folder: string): Promise<FolderSkillNames> => {
   const source = diskSource(folder);
   const { mergeItems, localConfig } = await loadLocalFolder(source);
-  const skills = (directory: string) => loadSkills(source, directory, async () => []);
+  const skills = (directory: string) => loadSkills(source, directory);
   const commands = (directory: string) => loadCommands(source, directory);
   const { effective: effectiveSkills, local: localSkills } =
     await mergeItems("skills", "skill", await skills(join(folder, "skills")), (skill) => skill.name, skills);
@@ -1438,7 +1470,7 @@ export const readFolderSkillNames = async (folder: string): Promise<FolderSkillN
 const loadFolderSource = async (published: FolderSource): Promise<LoadedFolder> => {
   const { source, changes } = await withLocalChanges(published);
   const folder = source.folder;
-  const authored = await loadAuthored(source, loading);
+  const authored = await loadAuthored(source, loadFile);
   const config = authored.config;
   const localFolder = await loadLocalFolder(source);
   const { localPath, localDirectory, localConfig, shadowed, mergeItems } = localFolder;
@@ -1446,7 +1478,7 @@ const loadFolderSource = async (published: FolderSource): Promise<LoadedFolder> 
   const { effective: rules } =
     await mergeItems("rules", "rule", authored.rules, (rule) => rule.id, (directory) => loadRules(source, directory));
   const { effective: skills } =
-    await mergeItems("skills", "skill", authored.skills, (skill) => skill.name, (directory) => loadSkills(source, directory, loadFiles));
+    await mergeItems("skills", "skill", authored.skills, (skill) => skill.name, (directory) => loadSkills(source, directory, loadFile));
   const { effective: agents } =
     await mergeItems("agents", "agent", authored.agents, (agent) => agent.id, (directory) => loadAgents(source, directory));
   const { effective: commands } =
