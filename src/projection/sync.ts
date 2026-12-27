@@ -349,6 +349,7 @@ export const runProjection = (input: ProjectionRunInput) =>
       revision: planned.revision,
       appliedResources: planned.appliedResources,
       artifacts: planned.artifacts,
+      held: planned.held,
       agent: input.agent,
       agentResolution: input.agentResolution,
       limits: input.limits,
@@ -543,7 +544,7 @@ export const applyLocalProjection = Effect.fn("LocalProjection.synchronize")(fun
   });
   loaded = admission.preview ?? loaded;
   const notInstalled = loaded.model.harnesses.filter((harness) => !installed.has(harness));
-  const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled, [...admission.removed, ...(captured?.links ?? []).map((link) => link.path)], captured?.stored);
+  const planned = yield* planFolder(loaded, context, takeovers, applied, notInstalled, [...admission.removed, ...(captured?.links ?? []).map((link) => link.path)], captured?.stored, admission.held);
   const backup = !options.noBackup && loaded.local.backups;
   const planDigest = synchronizationReviewDigest(planned.plan, backup, undefined,
     captured === undefined ? admission.digest : sha256Hex(`${captured.digest}\0${admission.digest ?? ""}`));

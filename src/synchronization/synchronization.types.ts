@@ -11,8 +11,11 @@ import type { AgentPolicy } from "../domain/identity.ts";
 import type { ProfileRevision, PublishedResource } from "../domain/profile.ts";
 import type { VerificationInput } from "../domain/profile.ts";
 import type {
+  AppliedDirectoryEntry,
   AppliedResourceRecord,
+  DriftConflict,
   ExecutableAuthorization,
+  HumanAction,
   ObservedResourceState,
   PlannedAction,
   SynchronizationPlan,
@@ -273,6 +276,25 @@ export interface SynchronizationAgentConfiguration {
   readonly signal?: AbortSignal | undefined;
 }
 
+/** The items of a shared directory a run leaves as they are, with what Canonfig last wrote there. */
+export interface HeldDirectoryItems {
+  /** Top-level entries, such as one skill's directory. */
+  readonly names: ReadonlySet<string>;
+  readonly recorded: ReadonlyArray<AppliedDirectoryEntry>;
+}
+
+/** What planning set aside for a person, while the rest of the run goes on. */
+export interface HeldBack {
+  readonly conflicts: ReadonlyArray<DriftConflict>;
+  readonly actions: ReadonlyArray<HumanAction>;
+  readonly items: ReadonlyMap<ResourceId, HeldDirectoryItems>;
+  /**
+   * Resources whose drift stops nothing else: a Follower's own mirror. What is projected comes from the published
+   * revision, not from the mirror's files.
+   */
+  readonly blocksNothing: ReadonlySet<ResourceId>;
+}
+
 export interface SynchronizationRunInput {
   readonly id: RunId;
   readonly plan: PlannedSynchronization;
@@ -287,6 +309,7 @@ export interface SynchronizationRunInput {
    */
   readonly agent?: SynchronizationAgentConfiguration | undefined;
   readonly agentResolution?: AgentResolver | undefined;
+  readonly held?: HeldBack | undefined;
   /** Called immediately before an action begins mutating disk for a resource. */
   readonly onMutationStarted?: ((resource: ResourceId) => void) | undefined;
 }

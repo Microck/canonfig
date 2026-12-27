@@ -320,12 +320,13 @@ describe("what a follower keeps of its own", () => {
     expect(stopped.status, stopped.output).toBe(4);
     expect(stopped.output).toContain("FollowerDrift");
     expect(read(mine)).toBe(published);
-    // Nothing claims the machine's copy, so a second run stops the same way.
+    // Only that skill is held.
+    expect(read(join(own.home, ".codex", "AGENTS.md"))).toContain("# Rules");
+    // Nothing claims the machine's copy, so a second run holds it the same way, and a restore leaves it.
     expect(own.run(["sync", "--apply"]).status).toBe(4);
-    // Every run stopped before takeover, so there is no snapshot to restore.
     const restored = own.run(["restore"]);
-    expect(restored.status, restored.output).toBe(2);
-    expect(restored.output).toContain("there are no takeover snapshots");
+    expect(restored.status, restored.output).toBe(0);
+    expect(existsSync(join(own.home, ".codex", "AGENTS.md"))).toBe(false);
     expect(read(mine)).toBe(published);
   }, 120_000);
 

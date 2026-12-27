@@ -62,9 +62,13 @@ Keep a change when the skill is still the same skill. Detach it when you have
 made it into something else. When the Source Machine publishes the same change,
 sync removes the local one.
 
-Some edits still stop with Follower Drift: edits to text Canonfig generates,
-the same text edited differently in two harnesses, a skill whose `SKILL.md` no
-longer loads, and a skill folder with links or more than 1,000 files.
+Some edits cannot be saved: edits to text Canonfig generates, the same text
+edited differently in two harnesses, a skill whose `SKILL.md` no longer loads,
+and a skill folder with links or more than 1,000 files. Sync leaves that one
+item as it is, syncs everything else, and exits 4. `canonfig local changes`
+lists it by path. To go back to the synced version, run
+`canonfig local changes drop <path>`; your version moves to
+`~/.canonfig/.backups/held/`.
 
 ## Share instructions and skills with each machine (Source Machine)
 
@@ -163,14 +167,14 @@ Edit only below the closing marker. Later syncs replace the section between
 the markers and keep your text byte for byte. With Shield on, a change to the
 section itself becomes a local change. Without Shield it is Follower Drift: Canonfig keeps the file, reports it, and exits 4. Move the edit
 below the marker, or into `~/.canonfig/local/AGENTS.md`, then sync again.
-Damaged or repeated markers also stop the sync until you repair them; deleting
+Damaged or repeated markers also hold the file until you repair them; deleting
 the whole file lets Canonfig write it again.
 
 In a shared skills directory, skills Canonfig did not write stay where they
 are and are never reported as drift. A file you add inside one of Canonfig's
 skill directories becomes a local change with Shield on, and is drift without it. If a machine has a skill with the same
 name as a published one that Canonfig did not write, even with the same
-content, the sync stops with Follower Drift instead of taking it over, whether
+content, the sync reports Follower Drift and leaves it instead of taking it over, whether
 the skill was published before or after the machine's first sync. To keep your
 copy without syncing the Source version, exclude that name as described below.
 Otherwise rename or remove your copy before syncing.
@@ -254,7 +258,7 @@ instructions. See [Add items to one machine only](/docs/how-to/add-machine-local
 Removing an entry from `appendLocal` makes Canonfig own the whole file or
 directory again. An instructions file with nothing after the closing marker is
 rewritten without the markers. If your own text follows the marker, the next
-sync stops with Human Action Required (exit 3) and leaves the file as it is;
+sync reports Human Action Required (exit 3) and leaves the file as it is;
 in a skills directory, your own skills are reported as Follower Drift (exit 4).
 Move that content into `~/.canonfig/local/` (or delete it), then sync.
 

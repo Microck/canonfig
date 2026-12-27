@@ -52,7 +52,10 @@ const forOutcome = (outcome: PayloadRecord | undefined): ReadonlyArray<NextStep>
     return recordsOf(outcome.actions).flatMap(({ instructions, reason }) => human(instructions, reason));
   }
   if (outcome?.outcome === "FollowerDrift") {
-    return planSync("Follower Drift needs review before applying changes.");
+    return [
+      agent("local changes", "Some items were changed here in a way sync cannot save, so it left them alone. See each one, move what you want to keep into the file it comes from, then run 'canonfig local changes drop <path>' and sync again."),
+      ...recordsOf(outcome.actions).flatMap(({ instructions, reason }) => human(instructions, reason)),
+    ];
   }
   return [];
 };
@@ -100,9 +103,6 @@ const forSync = (command: string, data: PayloadRecord | undefined, exitCode: Cli
     return action?.kind === "human-action" ? human(action.instructions, action.reason) : [];
   });
   if (humanSteps.length > 0) return humanSteps;
-  if (actions.some(({ kind }) => kind === "drift-conflict")) {
-    return human("Review the conflicts and decide where to keep each local edit.", "Follower Drift blocks application.");
-  }
   if (actions.some(({ kind }) => kind === "agent-task")) return [];
   const review = expectPlan(data?.planDigest);
   return actions.length === 0 || review === undefined

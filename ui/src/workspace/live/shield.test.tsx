@@ -30,7 +30,7 @@ it("reads the page again after a refused decision, so the next one is made on th
     request: async (_path, schema, _signal, init) => {
       if (init?.method !== "POST") {
         const change = { item: "skills/review", state: "merged", conflicts: [], difference: "", published: true, digest };
-        return Schema.decodeUnknownSync(schema)({ hookHarnesses: [], status, log: [], plugins: [], changes: [change] });
+        return Schema.decodeUnknownSync(schema)({ hookHarnesses: [], status, log: [], plugins: [], changes: [change], held: [] });
       }
       throw new GuiRequestError({ category: "usage-or-configuration", exitCode: 2, message: "skills/review changed since you opened it." });
     },

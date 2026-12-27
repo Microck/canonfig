@@ -42,10 +42,10 @@ first takeover.
 - **Human Action Required (exit 3) does not stop unrelated resources.** The
   blocked resource is unchanged, resources that depend on it wait, and every
   other resource is applied. The run lists each resource that needs you.
-- **Follower Drift (exit 4) stops at the drifted resource.** Resources
-  applied before the conflict stay applied, the drifted resource is unchanged,
-  and later resources are skipped. `canonfig sync --plan` lists blocked
-  resources as `human-action` or `drift-conflict`.
+- **Follower Drift (exit 4) holds only the changed item.** The item is
+  unchanged, resources that depend on it wait, and everything else is applied.
+  In a folder of skills, agents, rules or commands, one entry is one item.
+  `canonfig sync --plan` lists held items as `ITEM_HELD` in `diagnostics`.
 - **Tool installs stay in place.** A package an installer installed stays
   installed, and the next run finds it in place.
 
@@ -71,23 +71,24 @@ To return a newly taken-over harness to its pre-Canonfig files instead, run
 
 ## Resolve Follower Drift
 
-`status` or `sync --plan` shows a resource as `drift-conflict`, and the sync
-exits 4. A file Canonfig manages changed on this machine since Canonfig last
-applied it:
+The sync exits 4 after it applied everything else. A file Canonfig manages
+changed on this machine since Canonfig last applied it, in a way it could not
+save:
 
 - **A mirror file on a Follower Machine**, such as `~/.canonfig/AGENTS.md` or
-  a skill under `~/.canonfig/skills/`. That item's projections stay as last
-  applied.
+  a skill under `~/.canonfig/skills/`. The harnesses still get the published
+  version.
 - **A harness file Canonfig manages**, such as `~/.claude/CLAUDE.md`, or an
   entry someone added to a directory Canonfig owns, such as a skill copied
   into `~/.claude/skills/`.
 
-Canonfig keeps the local content and never merges or overwrites it. Decide
-which version to keep:
+Canonfig keeps the local content and never merges or overwrites it. To see each
+held item and why, open **Shield > Needs review** in the browser or run
+`canonfig local changes`. Then decide which version to keep:
 
-- **The Source Machine's version:** move the local copy out of the folder or
-  harness directory, then run `canonfig sync --apply`. Canonfig writes the
-  missing target again.
+- **The synced version:** choose **Use synced version**, or run
+  `canonfig local changes drop <path>`. Your version moves to
+  `~/.canonfig/.backups/held/`, and the next sync writes its own.
 - **Your local change, on every machine:** copy it into `~/.canonfig/` on the
   Source Machine, publish there, then run `canonfig sync --apply`.
 - **Your local change, on this machine only:** move it into
@@ -151,7 +152,7 @@ The sync exits 3 and the message names the step only you can take:
 | Message | Cause | Fix |
 | --- | --- | --- |
 | "another canonfig process (PID 48211) has been running 'sync --apply' for this follower since `<time>`; wait for it to finish, then retry. If PID 48211 is not a canonfig process, delete `<lock path>` and retry" | `sync --apply`, `restore`, `harnesses include`, and `harnesses exclude` run one at a time. Canonfig takes over a lock whose process has exited. | Wait for the other run to finish, for example a scheduled run. See the warning below before you delete the lock. |
-| A resource shows `drift-conflict` | Follower Drift. | [Resolve Follower Drift](#resolve-follower-drift). |
+| "some items were changed on this machine and are held" | Follower Drift. | [Resolve Follower Drift](#resolve-follower-drift). |
 
 <Callout title="Check the PID before you delete the lock" type="warning">
   Delete the lock file only if that PID is not a Canonfig process. Removing the

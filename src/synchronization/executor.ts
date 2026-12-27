@@ -28,13 +28,14 @@ import {
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { MachinePath } from "../machine/machine-state.types.ts";
 import { mutationPathLengths, type PathMutationKind } from "../machine/temporary-entries.ts";
-import { canonicalJson, sha256Hex } from "../profile/profile-codec.ts";
+import { canonicalJson, directoryEntriesDigest, sha256Hex } from "../profile/profile-codec.ts";
 import { redactKnownValues } from "../cli/redaction.ts";
 import { nativeMcpKeys } from "../domain/config-path.ts";
 import { getNativeConfigPath, nativeConfigKeysDigest, parseNativeConfigDocument } from "./config-codec.ts";
 import {
   desiredDirectoryEntries,
   desiredResourceDigest,
+  withRecordedItems,
 } from "./resource-plans.ts";
 import {
   prepareResourceAction,
@@ -50,6 +51,7 @@ import {
 } from "./synchronization.errors.ts";
 import type {
   DesiredResource,
+  HeldBack,
   SynchronizationArtifact,
   SynchronizationExecutionLimits,
   SynchronizationRunInput,
@@ -269,6 +271,7 @@ export const executionContexts = (
           artifacts,
           limits,
           applied: priorApplied,
+          heldNames: input.held?.items.get(action.resource)?.names,
           onPartialApplied,
           previouslyHeldSecrets: priorApplied?.ownership === "ConfigKeys" && priorApplied.holdsSecrets === true
             ? true
@@ -324,7 +327,9 @@ export const appliedResourceFor = (
 ): AppliedResourceRecord | undefined => {
   const desired = state.context.desired;
   const owned = desired.kind === "config" ? configOwnership(desired, input.artifacts) : undefined;
-  const digest = owned?.digest ?? desiredResourceDigest(desired);
+  const heldItems = input.held?.items.get(state.action.resource);
+  const ownedFiles = heldItems === undefined ? ownedFilesFor(desired) : withRecordedItems(ownedFilesFor(desired) ?? [], heldItems);
+  const digest = owned?.digest ?? (heldItems === undefined ? desiredResourceDigest(desired) : directoryEntriesDigest(ownedFiles ?? []));
   if (digest === undefined) return undefined;
   return createAppliedResourceRecord({
     resource: state.context.resource,
@@ -332,7 +337,7 @@ export const appliedResourceFor = (
     digest,
     appliedAt,
     desired,
-    ownedFiles: ownedFilesFor(desired),
+    ownedFiles,
     ownedKeys: owned?.ownedKeys,
     mcpNames: owned?.mcpNames,
   });
@@ -354,11 +359,12 @@ export type ActionResult =
   };
 
 export type ActionProgress =
-  | { readonly _tag: "Running"; readonly verified: Set<ResourceId>; readonly human: Array<HumanAction> }
-  | { readonly _tag: "Drift"; readonly conflicts: ReadonlyArray<DriftConflict> }
+  | { readonly _tag: "Running"; readonly verified: Set<ResourceId>; readonly human: Array<HumanAction>; readonly conflicts: Array<DriftConflict> }
   | { readonly _tag: "Failed"; readonly reason: string; readonly occupiedTarget?: string | undefined };
 
-export const startActionProgress = (verified: Set<ResourceId>): ActionProgress => ({ _tag: "Running", verified, human: [] });
+/** `held` holds what planning already set aside, so the outcome reports it with what the actions find. */
+export const startActionProgress = (verified: Set<ResourceId>, held?: HeldBack): ActionProgress =>
+  ({ _tag: "Running", verified, human: [...held?.actions ?? []], conflicts: [...held?.conflicts ?? []] });
 
 export const reduceActionResult = (
   progress: ActionProgress,
@@ -377,7 +383,8 @@ export const reduceActionResult = (
           progress.human.push(result.human);
           return progress;
         case "drift":
-          return { _tag: "Drift", conflicts: [result.drift] };
+          progress.conflicts.push(result.drift);
+          return progress;
         case "failed":
           return { _tag: "Failed", reason: result.reason, occupiedTarget: result.occupiedTarget };
       }
@@ -385,10 +392,11 @@ export const reduceActionResult = (
 
 export const actionProgressOutcome = (run: RunId, progress: ActionProgress): SynchronizationOutcome => {
   switch (progress._tag) {
-    case "Running": return progress.human.length > 0
+    case "Running": return progress.conflicts.length > 0
+      ? { outcome: "FollowerDrift", run, conflicts: progress.conflicts, actions: progress.human.length > 0 ? progress.human : undefined }
+      : progress.human.length > 0
       ? { outcome: "HumanActionRequired", run, actions: progress.human }
       : { outcome: "Converged", run, verified: [...progress.verified].sort() };
-    case "Drift": return { outcome: "FollowerDrift", run, conflicts: progress.conflicts };
     case "Failed": return { outcome: "Failed", run, reason: progress.reason, occupiedTarget: progress.occupiedTarget };
   }
 };
@@ -402,7 +410,7 @@ export const blockedByPrerequisite = (
   return {
     kind: "human",
     human: {
-      reason: `${action.resource} waits for ${waitsFor.join(", ")}, which needs human action`,
+      reason: `${action.resource} waits for ${waitsFor.join(", ")}, which has to be settled first`,
       instructions: `Resolve ${waitsFor.join(", ")}, then run synchronization again.`,
       resource: action.resource,
     },
@@ -906,7 +914,7 @@ export const executeSynchronizationPlan = (
     }
     let failedReason: string | undefined;
     let occupiedTarget: string | undefined;
-    let progress: ActionProgress = startActionProgress(verified);
+    let progress: ActionProgress = startActionProgress(verified, input.held);
     const blocked = new Map<ActionId, ResourceId>();
 
     for (let index = 0; index < states.length; index += 1) {
@@ -917,7 +925,9 @@ export const executeSynchronizationPlan = (
       const result: ActionResult = waiting === undefined
         ? yield* executeSynchronizationAction(input, state)
         : waiting;
-      if (result.kind === "human") blocked.set(state.action.id, state.action.resource);
+      if (result.kind === "human" || (result.kind === "drift" && input.held?.blocksNothing.has(state.action.resource) !== true)) {
+        blocked.set(state.action.id, state.action.resource);
+      }
       if ("verification" in result && result.verification !== undefined) {
         verifications.push(result.verification);
       }
@@ -955,9 +965,8 @@ export const executeSynchronizationPlan = (
         failedReason = result.reason;
         occupiedTarget = result.occupiedTarget;
       }
-      if (result.kind === "drift" || result.kind === "failed") {
-        break;
-      }
+      // Drift holds one item and what depends on it. Only a failure stops the run, since the machine may be the cause.
+      if (result.kind === "failed") break;
     }
 
     const outcome: SynchronizationOutcome = failedReason !== undefined

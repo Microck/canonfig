@@ -8,7 +8,7 @@ import {
   createAppliedResourceRecord,
 } from "../../src/domain/synchronization.ts";
 import { removedResourceState, removedResourceVerification } from "../../src/synchronization/observation.ts";
-import { planRemoved } from "../../src/synchronization/resource-plans.ts";
+import { holdItems, planRemoved } from "../../src/synchronization/resource-plans.ts";
 import type { DesiredResource } from "../../src/synchronization/synchronization.types.ts";
 import { actionProgressOutcome, blockedByPrerequisite, reduceActionResult, startActionProgress, type ActionResult } from "../../src/synchronization/executor.ts";
 
@@ -16,7 +16,6 @@ describe("Action result transitions", () => {
   const run = Schema.decodeUnknownSync(RunId)("action-result-contract");
   const resource = Schema.decodeUnknownSync(ResourceId)("action-resource");
   it.each([
-    [{ kind: "drift", drift: { resource, target: "/disposable/target", desiredDigest: "a".repeat(64), observedDigest: "b".repeat(64), lastAppliedDigest: "c".repeat(64) } }, "FollowerDrift"],
     [{ kind: "failed", reason: "write failed" }, "Failed"],
   ] satisfies ReadonlyArray<readonly [ActionResult, string]>)("stops and never reports convergence after %j", (result, outcome) => {
     const progress = Effect.runSync(reduceActionResult(startActionProgress(new Set()), result));
@@ -24,6 +23,15 @@ describe("Action result transitions", () => {
     expect(Effect.runSync(Effect.flip(reduceActionResult(progress, { kind: "verified", resource })))).toMatchObject({
       _tag: "InvalidExecutionPlanError",
     });
+  });
+
+  it("keeps going after drift and reports it with what else needs a person", () => {
+    const drift = { resource, target: "/disposable/target", desiredDigest: "a".repeat(64), observedDigest: "b".repeat(64), lastAppliedDigest: "c".repeat(64) } satisfies Extract<ActionResult, { kind: "drift" }>["drift"];
+    const human = { reason: "no recipe for agent-tui", instructions: "install agent-tui" };
+    let progress = Effect.runSync(reduceActionResult(startActionProgress(new Set()), { kind: "drift", drift }));
+    progress = Effect.runSync(reduceActionResult(progress, { kind: "verified", resource }));
+    progress = Effect.runSync(reduceActionResult(progress, { kind: "human", human }));
+    expect(actionProgressOutcome(run, progress)).toEqual({ outcome: "FollowerDrift", run, conflicts: [drift], actions: [human] });
   });
 
   it("keeps going after an action that needs a person and reports every such action", () => {
@@ -42,7 +50,7 @@ describe("Action result transitions", () => {
     expect(blockedByPrerequisite({ resource, before: [] }, blocked)).toBeUndefined();
     expect(blockedByPrerequisite({ resource, before: [prerequisite] }, blocked)).toEqual({
       kind: "human",
-      human: { reason: `${resource} waits for ${tool}, which needs human action`, instructions: `Resolve ${tool}, then run synchronization again.`, resource },
+      human: { reason: `${resource} waits for ${tool}, which has to be settled first`, instructions: `Resolve ${tool}, then run synchronization again.`, resource },
     });
   });
 
@@ -201,4 +209,33 @@ describe("Applied Resource Record retirement interpretation", () => {
     expect(removedResourceVerification(applied, state.desired)).toEqual({ method: "symlink", target: "destination" });
   });
 
+});
+
+describe("Held items after an interrupted run", () => {
+  const digest = (letter: string) => Schema.decodeUnknownSync(ContentDigest)(letter.repeat(64));
+  const id = Schema.decodeUnknownSync(ResourceId)("harness:claude-code:skills");
+  const file = (path: string, letter: string) => ({ path, digest: digest(letter), executable: false, mode: 0o600, objectKind: "regular" as const });
+  const resource = { id, kind: "directory", policy: "replace-if-unmodified", target: "/home/me/.claude/skills", dependsOn: [], blobs: [] } satisfies PublishedResource;
+  // Killed while writing a/SKILL.md from "a" to "b"; c/SKILL.md goes from "c" to "d" next.
+  const wanted = [file("a/SKILL.md", "b"), file("c/SKILL.md", "d")];
+  const desired = { kind: "directory", mode: 0o700, directories: [], files: wanted.map(({ objectKind: _, ...entry }) => entry) } satisfies DesiredResource;
+  const applied = createAppliedResourceRecord({
+    resource, revision: "local:1", digest: digest("e"), appliedAt: "2026-12-25T00:00:00.000Z", desired,
+    ownedFiles: [file("a/SKILL.md", "a"), file("c/SKILL.md", "c")], pendingEntry: { kind: "entry", path: "a/SKILL.md", next: file("a/SKILL.md", "b") },
+  });
+  const held = (found: ReadonlyArray<ReturnType<typeof file>>) =>
+    holdItems({ resource, desired, applied, observed: { state: "directory", mode: 0o700, files: found } }, () => false);
+
+  it.each(["a", "b"])("knows the item it was writing, whether the write landed or not (%s)", (letter) => {
+    const split = held([file("a/SKILL.md", letter), file("c/SKILL.md", "f")]);
+    expect(split?.conflicts.map(({ target }) => target)).toEqual(["/home/me/.claude/skills/c"]);
+    expect(split?.items.recorded).toEqual([expect.objectContaining({ path: "c/SKILL.md", digest: digest("c") })]);
+    expect(split?.applied).not.toHaveProperty("pendingEntry", expect.anything());
+  });
+
+  it("holds the item it was writing if someone edited it since", () => {
+    const split = held([file("a/SKILL.md", "f"), file("c/SKILL.md", "c")]);
+    expect(split?.conflicts.map(({ target }) => target)).toEqual(["/home/me/.claude/skills/a"]);
+    expect(split?.desired.files.map(({ path, digest: found }) => [path, found])).toEqual([["c/SKILL.md", digest("d")], ["a/SKILL.md", digest("f")]]);
+  });
 });

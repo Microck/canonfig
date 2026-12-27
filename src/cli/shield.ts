@@ -18,6 +18,7 @@ import { NativePluginManifest, NATIVE_PLUGIN_HARNESSES, nativePluginDigest } fro
 import { parseSurfaceResourceId } from "../domain/brand.ts";
 import { rootContext } from "../projection/plan.ts";
 import { decideLocalChange, listLocalChanges, type LocalChangeAction } from "../projection/local-change-actions.ts";
+import { dropHeldItem, listHeldItems } from "../projection/held-items.ts";
 import { TARGET_IDS } from "../projection/model.ts";
 import { ingestShield, prepareShield } from "../projection/shield-ingest.ts";
 import { addNativePlugin, installerKind, redirectInstaller, shieldLaunch } from "../projection/shield-install.ts";
@@ -36,6 +37,9 @@ export type ShieldInput =
   | { readonly action: "include"; readonly id: string }
   /** `canonfig local changes`: edits this machine keeps on top of published items. They outlive a disabled Shield. */
   | { readonly action: "changes" }
+  /** What the last sync left alone, and going back to the synced version of one such path. */
+  | { readonly action: "held" }
+  | { readonly action: "drop-held"; readonly path: string }
   | { readonly action: "decide-change"; readonly decision: LocalChangeAction; readonly item: string; readonly digest?: string | undefined }
   | { readonly action: "add-plugin"; readonly directory: string; readonly harness: typeof NATIVE_PLUGIN_HARNESSES[number]; readonly entry?: string | undefined };
 
@@ -92,7 +96,9 @@ export const runShield = Effect.fn("Shield.command")(function*(statePath: string
   const folder = dirname(statePath);
   const target: AuthoringTarget = { folder, statePath, scope: status.scope };
   const local: AuthoringTarget = { ...target, scope: "local" };
-  if (input.action === "changes") return { changes: yield* Effect.tryPromise({
+  if (input.action === "held") return { held: yield* listHeldItems };
+  if (input.action === "drop-held") return yield* dropHeldItem(local, input.path);
+  if (input.action === "changes") return { held: yield* listHeldItems, changes: yield* Effect.tryPromise({
     // Only the browser sends the digest back with a decision.
     try: async () => (await listLocalChanges(folder)).map(({ digest: _, ...change }) => change), catch: (error) => error instanceof CanonicalFolderError ? error : new CanonicalFolderError({ path: folder, message: String(error) }),
   }) };

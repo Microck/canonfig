@@ -7,7 +7,7 @@ import {
   ContentDigest as ContentDigestSchema,
   type ContentDigest,
 } from "../domain/brand.ts";
-import { classifyTextOwnership, planTextWriteTransition, type ActionDetail, type ObservedDirectoryFile, type PlannedActionKind, type TextWriteTransition } from "../domain/synchronization.ts";
+import { classifyTextOwnership, planTextWriteTransition, type ActionDetail, type AppliedDirectoryEntry, type AppliedResourceRecord, type DriftConflict, type ObservedDirectoryFile, type PlannedActionKind, type TextWriteTransition } from "../domain/synchronization.ts";
 import type { AutomaticRecipeMethod, BuildPolicy } from "../domain/resource.ts";
 import { isNestedCommandLauncher } from "../agent/agent-resolution.ts";
 import {
@@ -23,6 +23,7 @@ import { compareInstalledVersion, installedVersionMatches } from "./installed-to
 import { InvalidObservedStateError } from "./synchronization.errors.ts";
 import type {
   DesiredResource,
+  HeldDirectoryItems,
   PlannedAgentTask,
   ResourcePlanningContext,
   SkillDriftInput,
@@ -568,6 +569,145 @@ const planAppendLocal = (context: ResourcePlanningContext): ReadonlyArray<Resour
 
 /** The first segment of a tree-relative path: the top-level entry it belongs to. */
 const topLevelEntry = (path: string): string => path.split("/", 1)[0]!;
+
+/**
+ * The record with the write an earlier run was killed in resolved, by looking at that one item: it holds the entries
+ * from before the write or from after it, perhaps with parent folders the write had just made. If someone has edited
+ * the item since, it holds neither, and stays as recorded.
+ */
+const withPendingItem = (
+  record: Extract<AppliedResourceRecord, { readonly ownership: "DirectoryEntries" }>,
+  observed: Extract<ResourcePlanningContext["observed"], { readonly state: "directory" }>,
+): Extract<AppliedResourceRecord, { readonly ownership: "DirectoryEntries" }> => {
+  const pending = record.pendingEntry;
+  if (pending === undefined) return record;
+  if (pending.kind === "root-mode") {
+    return { ...record, mode: observed.mode === pending.mode ? pending.mode : record.mode, pendingEntry: undefined };
+  }
+  const inItem = (entry: { readonly path: string }) => topLevelEntry(entry.path) === topLevelEntry(pending.path);
+  const signature = (entries: ReadonlyArray<Parameters<typeof fileSignature>[0] & { readonly path: string }>) =>
+    entries.filter(inItem).map((entry) => `${entry.path}\0${fileSignature(entry)}`).sort(compareText).join("\n");
+  const after = pending.next === undefined
+    ? record.ownedFiles.filter(({ path }) => path !== pending.path && !path.startsWith(`${pending.path}/`))
+    : [...record.ownedFiles.filter(({ path }) => path !== pending.path), pending.next];
+  const parents = relativePathAncestors([pending.path]);
+  const present = presentObservedFiles(observed.files).filter(inItem);
+  for (const version of [after, record.ownedFiles]) {
+    const known = new Set(version.map(({ path }) => path));
+    const made = present.filter((entry) => entry.objectKind === "directory" && parents.has(entry.path) && !known.has(entry.path));
+    if (signature(present.filter((entry) => !made.includes(entry))) !== signature(version)) continue;
+    const ownedFiles = [...version, ...made.map((entry) => ({
+      path: entry.path,
+      digest: Schema.decodeUnknownSync(ContentDigestSchema)(entry.digest),
+      executable: entry.executable ?? true,
+      mode: entry.mode ?? 0o700,
+      objectKind: "directory" as const,
+    }))];
+    return { ...record, ownedFiles, digest: directoryEntriesDigest(ownedFiles), pendingEntry: undefined };
+  }
+  return { ...record, pendingEntry: undefined };
+};
+
+/** A directory's owned entries, with held items as Canonfig last wrote them, so their drift is still seen next time. */
+export const withRecordedItems = (entries: ReadonlyArray<AppliedDirectoryEntry>, held: HeldDirectoryItems): ReadonlyArray<AppliedDirectoryEntry> =>
+  [...entries.filter((entry) => !held.names.has(topLevelEntry(entry.path))), ...held.recorded]
+    .sort((left, right) => compareText(left.path, right.path));
+
+export interface HeldTree {
+  readonly desired: Extract<DesiredResource, { readonly kind: "directory" }>;
+  /** What is on disk, without the files a held item lacks. */
+  readonly observed: Extract<ResourcePlanningContext["observed"], { readonly state: "directory" }>;
+  readonly applied: AppliedResourceRecord | undefined;
+  readonly items: HeldDirectoryItems;
+  readonly conflicts: ReadonlyArray<DriftConflict>;
+}
+
+/**
+ * Set aside the items of a shared directory that were edited here, so the others can still sync. A held item becomes
+ * part of the desired tree as it is on disk: the plan then has nothing to do for it and verification accepts it. The
+ * run records it as last written (`items`), which keeps it drifted. `kept` names items another check wants untouched,
+ * which it reports itself. Undefined when the ordinary plan for the whole tree is right.
+ */
+export const holdItems = (
+  context: Pick<ResourcePlanningContext, "resource" | "desired" | "observed" | "applied">,
+  kept: (name: string) => boolean,
+): HeldTree | undefined => {
+  const { resource, desired, observed, applied } = context;
+  if (desired.kind !== "directory" || observed.state !== "directory") return undefined;
+  const record = applied?.ownership === "DirectoryEntries" ? withPendingItem(applied, observed) : undefined;
+  const byItem = <Entry extends { readonly path: string }>(entries: ReadonlyArray<Entry>) => {
+    const items = new Map<string, Array<Entry>>();
+    for (const entry of entries) {
+      const item = items.get(topLevelEntry(entry.path));
+      if (item === undefined) items.set(topLevelEntry(entry.path), [entry]);
+      else item.push(entry);
+    }
+    return items;
+  };
+  const present = presentObservedFiles(observed.files);
+  const found = byItem(present);
+  const wanted = byItem(desiredDirectoryEntries(desired));
+  const recorded = byItem(record?.ownedFiles ?? []);
+  const signature = (entries: ReadonlyArray<Parameters<typeof fileSignature>[0] & { readonly path: string }> = []) =>
+    entries.map((entry) => `${entry.path}\0${fileSignature(entry)}`).sort(compareText).join("\n");
+  const appendLocal = resource.policy === "append-local";
+  const conflicts: Array<DriftConflict> = [];
+  const names = new Set<string>();
+  // A name the machine used first in a directory it shares. Canonfig has nothing there, so it stays out of the tree.
+  const foreign = new Set<string>();
+  // Items that already hold what this run would write, such as one copied over by hand. They are as good as written.
+  const adopted = new Set<string>();
+  for (const [name, entries] of found) {
+    const known = recorded.get(name);
+    const current = signature(entries);
+    const drifted = appendLocal
+      ? known === undefined ? wanted.has(name) : current !== signature(known) && current !== signature(wanted.get(name))
+      : resource.policy === "replace-if-unmodified" && record !== undefined
+        && current !== signature(known) && current !== signature(wanted.get(name));
+    if (!drifted && !kept(name)) {
+      if (record !== undefined && (known !== undefined || !appendLocal) && current !== signature(known) && current === signature(wanted.get(name))) adopted.add(name);
+      continue;
+    }
+    (appendLocal && known === undefined ? foreign : names).add(name);
+    if (kept(name)) continue;
+    conflicts.push({
+      resource: resource.id,
+      target: `${resource.target.replace(/[\\/]$/u, "")}${resource.target.includes("\\") ? "\\" : "/"}${name}`,
+      desiredDigest: directoryEntriesDigest(wanted.get(name) ?? []),
+      observedDigest: directoryEntriesDigest(entries),
+      lastAppliedDigest: directoryEntriesDigest(known ?? []),
+    });
+  }
+  // An interrupted write that is now resolved changes the record too.
+  if (names.size === 0 && foreign.size === 0 && adopted.size === 0 && record === applied) return undefined;
+  const free = (entry: { readonly path: string }) => !names.has(topLevelEntry(entry.path)) && !foreign.has(topLevelEntry(entry.path));
+  const digest = Schema.decodeUnknownSync(ContentDigestSchema);
+  const entryOf = (entry: typeof present[number]) => ({
+    path: entry.path,
+    digest: digest(entry.digest),
+    executable: entry.executable ?? false,
+    mode: entry.mode ?? (entry.objectKind === "directory" || entry.executable === true ? 0o700 : 0o600),
+    objectKind: entry.objectKind === "directory" || entry.objectKind === "symlink" ? entry.objectKind : "regular" as const,
+    symlinkTo: entry.symlinkTo,
+  });
+  const asIs = present.filter((entry) => names.has(topLevelEntry(entry.path))).map(entryOf);
+  const ownedFiles = record === undefined ? [] : [
+    ...record.ownedFiles.filter((entry) => free(entry) && !adopted.has(topLevelEntry(entry.path))),
+    ...present.filter((entry) => adopted.has(topLevelEntry(entry.path))).map(entryOf),
+    ...asIs,
+  ];
+  return {
+    observed: { ...observed, files: observed.files.filter((file) => !("state" in file) || free(file)) },
+    desired: {
+      ...desired,
+      files: [...desired.files.filter(free), ...asIs.filter((entry) => entry.objectKind !== "directory").map(({ objectKind: _, ...file }) => file)],
+      directories: [...(desired.directories ?? []).filter(free), ...asIs.filter((entry) => entry.objectKind === "directory").map(({ path, mode }) => ({ path, mode }))],
+    },
+    applied: record === undefined ? applied : { ...record, ownedFiles, digest: directoryEntriesDigest(ownedFiles) },
+    items: { names, recorded: (record?.ownedFiles ?? []).filter((entry) => names.has(topLevelEntry(entry.path))) },
+    conflicts,
+  };
+};
 
 /**
  * The part of an observed directory that `append-local` gives Canonfig: the

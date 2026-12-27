@@ -682,7 +682,8 @@ const buildPlan = (
     }
     if (previous !== undefined) {
       terminalByResource.set(resource.id, previous);
-      if (retired) retirementActions.push(previous);
+      // Replacements wait for removals, except a removal held for drift: nothing replaces its target, or it would need a person above.
+      if (retired && drafts.at(-1)?.kind !== "drift-conflict") retirementActions.push(previous);
     }
     if (retired) for (const draft of drafts) {
       if (draft.detail.kind !== "remove-resource") continue;

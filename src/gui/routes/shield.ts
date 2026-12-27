@@ -6,7 +6,7 @@ import { asJson } from "../../profile/profile-codec.ts";
 import { loadCanonicalFolder } from "../../projection/folder.ts";
 import { listLocalChanges } from "../../projection/local-change-actions.ts";
 import { readShieldLog } from "../../projection/shield-log.ts";
-import { GuiShieldRequest, GuiShieldStatus, type GuiShield } from "../contract/shield.ts";
+import { GuiHeldItem, GuiShieldRequest, GuiShieldStatus, type GuiShield } from "../contract/shield.ts";
 import { mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
 const invalid = (message: string) => new CliCommandFailure({ category: "usage-or-configuration", message });
@@ -20,10 +20,14 @@ export const shieldRoutes = ({ follower: commands, queries }: GuiRouteDependenci
     queryRoute("/api/shield", () => Effect.gen(function*() {
       const session = yield* configured;
       // Status, log and folder are independent reads, so they run together.
-      const [status, [log, loaded, changes]] = yield* Effect.all([
+      const [status, { held }, [log, loaded, changes]] = yield* Effect.all([
         commands.shield({ action: "status" }).pipe(
           Effect.flatMap((payload) => Schema.decodeUnknownEffect(GuiShieldStatus)(payload)),
           Effect.mapError((error) => error instanceof CliCommandFailure ? error : invalid(`Shield status was not readable: ${error.message}`)),
+        ),
+        commands.shield({ action: "held" }).pipe(
+          Effect.flatMap((payload) => Schema.decodeUnknownEffect(Schema.Struct({ held: Schema.Array(GuiHeldItem) }))(payload)),
+          Effect.mapError((error) => error instanceof CliCommandFailure ? error : invalid(`Held items were not readable: ${error.message}`)),
         ),
         Effect.tryPromise({
           try: () => Promise.all([readShieldLog(session.folderPath), loadCanonicalFolder(session.folderPath), listLocalChanges(session.folderPath)]),
@@ -31,7 +35,7 @@ export const shieldRoutes = ({ follower: commands, queries }: GuiRouteDependenci
         }),
       ], { concurrency: "unbounded" });
       const shield: GuiShield = {
-        status, log, changes,
+        status, log, changes, held,
         hookHarnesses: BUILTIN_ADAPTERS.filter(({ descriptor }) => descriptor.capabilities.hooks !== "unsupported").map(({ descriptor }) => descriptor.id),
         // The folder loader already drops plugins this machine excluded; their ids stay in status.excludedPlugins.
         plugins: loaded.model.plugins.map((plugin) => ({

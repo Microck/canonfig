@@ -46,7 +46,7 @@ entries are never published or replaced by a sync.
 | `files/` | Yes | Content of [authored resources](/docs/how-to/manage-files-outside-harnesses). Every file here must be read by a resource. |
 | `local/` | No | Items only this machine projects. See [The local folder](#the-local-folder). |
 | `.history.git/`, `history.json` | No | Machine-local Git history and its settings. See [Keep version history](/docs/how-to/keep-version-history). |
-| `.backups/` | No | Takeover snapshots, of harnesses and of folder entries `canonfig import --replace` replaced. See [Restore a harness from a backup](/docs/how-to/restore-from-a-backup). |
+| `.backups/` | No | Takeover snapshots, of harnesses and of folder entries `canonfig import --replace` replaced. `held/` has this machine's versions of items you dropped with `canonfig local changes drop <path>`. See [Restore a harness from a backup](/docs/how-to/restore-from-a-backup). |
 | `.runtime/` | No | `hook-runner.mjs`, which every projected hook calls. |
 | `state.sqlite` | No | Enrollment, Profile Revisions, run journal, Applied Resource Records, and the export and import journal. |
 | `setup.json` | No | The `canonfig setup` plan and apply results. |
@@ -62,8 +62,8 @@ directory inside the folder. Symbolic links are refused, so neither a link nor
 On a Follower Machine the allowlist entries are the mirror of what its Source
 Machine publishes, and the mirrored `canonfig.jsonc` starts with a comment
 saying so. Do not edit mirror files. An edited mirror file is Follower Drift:
-Canonfig keeps your edit, reports it, and stops with exit 4 while its
-projections stay as they were last applied. Put this machine's own items in
+Canonfig keeps your edit, reports it, and exits 4 after it applied everything
+else. The harnesses get the published version. Put this machine's own items in
 `local/`. `canonfig follower enroll` refuses a folder that already holds
 authored items; see [Enrollment](#enrollment).
 

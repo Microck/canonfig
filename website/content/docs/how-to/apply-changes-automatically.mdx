@@ -60,8 +60,8 @@ finishes. If a multi-file change must land whole, turn the watcher off, make the
 change, and turn it on again; it applies the folder when it starts.
 
 A run that cannot finish is reported and the watcher keeps going. If a harness
-file was edited outside Canonfig, the run reports Follower Drift and leaves that
-file as you left it, as a manual sync would. Fix the cause, then save any file
+file was edited outside Canonfig, the run reports Follower Drift, leaves that
+file as you left it and applies the rest, as a manual sync would. Fix the cause, then save any file
 in the folder or run `canonfig sync --apply` yourself.
 
 ## If the watcher stops

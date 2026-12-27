@@ -117,9 +117,9 @@ Read `next` on success too. An empty array says nothing about convergence.
 Show recorded human instructions to the user. Get approval for commands that
 write, and keep the digest from the plan the user approved.
 
-- Preserve local edits on Follower Drift. Show the conflict and let the user
-  choose whether to publish the edit on the Source, move it to allowed local
-  configuration, or move it aside and apply the Source version. Never force-overwrite drift.
+- Follower Drift holds single items; the rest synced. List them with
+  `canonfig local changes`, move wanted text into the file it comes from, then,
+  with the user's approval, `canonfig local changes drop <path>`. Never force-overwrite drift.
 - If a previous apply stopped partway or was killed, re-run `canonfig sync --plan`
   and `canonfig sync --apply` to finish converging, or restore pre-Canonfig files from
   the Takeover Snapshot with `canonfig restore [snapshot]`.

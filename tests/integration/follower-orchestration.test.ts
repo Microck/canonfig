@@ -559,7 +559,7 @@ describe("production follower orchestration", () => {
     it("keeps a second edit made after a sync stored the first one but could not finish", async () => {
       const { follower, converge, claudeSkill, claude } = await start("retry");
       write(claudeSkill, skill("Read the diff twice.", ...lines.slice(1)));
-      // Generated text is not this machine's to change, so this file is drift and stops the run.
+      // Generated text is not this machine's to change, so this file is held.
       const rendered = read(claude);
       write(claude, rendered.replace("## Canonfig Shield", "## Something else"));
       expect((await follower.apply()).outcome).toMatchObject({ outcome: "FollowerDrift" });
@@ -570,7 +570,7 @@ describe("production follower orchestration", () => {
       expect(read(claudeSkill)).toBe(second);
     });
 
-    it("stops only for harness copies that disagree", async () => {
+    it("holds harness copies that disagree", async () => {
       const { follower, converge, claudeSkill, sharedSkill } = await start("disagree");
       write(claudeSkill, skill("Read the diff twice.", ...lines.slice(1)));
       write(sharedSkill, skill(...lines.slice(0, 4), "Write a short summary."));
@@ -1378,7 +1378,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(ownershipReplan.plan.actions.filter((action) => action.kind !== "no-op")).toEqual([]);
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
 
-    // An edited mirror file is Follower Drift: kept, and the run stops.
+    // An edited mirror file is Follower Drift: kept, and it holds up nothing else.
     write(join(folder, "AGENTS.md"), "local drift\n");
     expect(await follower.apply()).toMatchObject({ outcome: { outcome: "FollowerDrift" } });
     expect(read(join(folder, "AGENTS.md"))).toBe("local drift\n");
@@ -1710,7 +1710,7 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(existsSync(projected)).toBe(false);
   });
 
-  it("retires no harness output while a mirror item has drifted", async () => {
+  it("keeps an edited mirror file and still applies the rest of the revision", async () => {
     const root = temporaryRoot("mirror-drift-retirement");
     const source = await startSource(root, (folder) => authorFolder(folder, {}, {
       "AGENTS.md": "Prefer small diffs.\n",
@@ -1721,14 +1721,17 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
     expect(read(projectedRule)).toContain("Use two spaces.");
 
-    // The next revision drops the last rule, so harness:claude-code:rules is
-    // retired, while the follower has edited its mirrored AGENTS.md.
+    // The next revision drops the last rule and changes the instructions, while the follower has edited its mirrored
+    // AGENTS.md. Projections come from the revision, so the edited file holds up only itself.
     rmSync(join(source.folder, "rules", "style.md"));
     await source.publish();
     write(join(follower.folder, "AGENTS.md"), "local drift\n");
-    expect((await follower.apply()).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    write(join(source.folder, "AGENTS.md"), "Prefer tiny diffs.\n");
+    await source.publish();
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "FollowerDrift", conflicts: [{ target: join(follower.folder, "AGENTS.md") }] });
     expect(read(join(follower.folder, "AGENTS.md"))).toBe("local drift\n");
-    expect(read(projectedRule)).toContain("Use two spaces.");
+    expect(read(join(follower.home, ".claude", "CLAUDE.md"))).toContain("Prefer tiny diffs.");
+    expect(existsSync(projectedRule)).toBe(false);
 
     write(join(follower.folder, "AGENTS.md"), "Prefer small diffs.\n");
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });

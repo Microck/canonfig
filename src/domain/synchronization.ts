@@ -284,13 +284,22 @@ export interface HumanAction {
   readonly reason: string;
   readonly instructions: string;
   readonly resource?: ResourceId | undefined;
+  /** The path of an item sync left alone, when the action is about one. */
+  readonly target?: string | undefined;
 }
 
 /** Run outcome union. */
 export type SynchronizationOutcome =
   | { readonly outcome: "Converged"; readonly run: RunId; readonly verified: ReadonlyArray<ResourceId> }
   | { readonly outcome: "HumanActionRequired"; readonly run: RunId; readonly actions: ReadonlyArray<HumanAction> }
-  | { readonly outcome: "FollowerDrift"; readonly run: RunId; readonly conflicts: ReadonlyArray<DriftConflict> }
+  | {
+    /** Some items were edited here and are held. Everything that does not depend on them was applied. */
+    readonly outcome: "FollowerDrift";
+    readonly run: RunId;
+    readonly conflicts: ReadonlyArray<DriftConflict>;
+    /** What else the same run left for a person. */
+    readonly actions?: ReadonlyArray<HumanAction> | undefined;
+  }
   | {
     readonly outcome: "Failed";
     readonly run: RunId;
@@ -546,6 +555,7 @@ export const HumanActionSchema = Schema.Struct({
   reason: Schema.NonEmptyString,
   instructions: Schema.NonEmptyString,
   resource: Schema.optional(ResourceIdSchema),
+  target: Schema.optional(Schema.NonEmptyString),
 });
 
 export const HumanActionRequiredSchema = Schema.Struct({
@@ -578,6 +588,7 @@ export const SynchronizationOutcomeSchema = Schema.Union([
     outcome: Schema.Literal("FollowerDrift"),
     run: RunId,
     conflicts: Schema.Array(DriftConflictSchema),
+    actions: Schema.optional(Schema.Array(HumanActionSchema)),
   }),
   Schema.Struct({
     outcome: Schema.Literal("Failed"),

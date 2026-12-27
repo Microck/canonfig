@@ -476,7 +476,9 @@ const evaluateLocalCommand = ({ arguments_, format }: AreaContext): CliOutcome =
   if (policy === "changes" && selected === undefined && extra.length === 0) {
     if ((action === undefined || action === "list") && name === undefined) return command({ _tag: "Shield", input: { action: "changes" } }, format);
     if ((action === "drop" || action === "keep" || action === "detach") && name !== undefined) {
-      if (!/^(?:instructions|skills\/[A-Za-z0-9][A-Za-z0-9_-]*)$/u.test(name)) return invalid("Name the item as 'canonfig local changes' lists it: skills/<name> or instructions.");
+      // A held item is named by its path. A shell has usually expanded its ~ by now.
+      if (action === "drop" && /^(?:~|\/|[A-Za-z]:[\\/])/u.test(name)) return command({ _tag: "Shield", input: { action: "drop-held", path: name } }, format);
+      if (!/^(?:instructions|skills\/[A-Za-z0-9][A-Za-z0-9_-]*)$/u.test(name)) return invalid("Name the item as 'canonfig local changes' lists it: skills/<name>, instructions, or for drop the path of a held item.");
       return command({ _tag: "Shield", input: { action: "decide-change", decision: action, item: name } }, format);
     }
   }

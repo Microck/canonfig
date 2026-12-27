@@ -320,6 +320,7 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
     usage: [
       "local changes [list]",
       "local changes drop|keep|detach <item>",
+      "local changes drop <path>",
       "local skills list",
       "local skills add <name>",
       "local skills remove <name>",
@@ -332,6 +333,8 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "changes lists them as skills/<name> or instructions, with what differs. drop goes back to the",
       "published version. keep settles a conflict with this machine's version and still takes later",
       "updates. detach makes a skill this machine's own copy, which gets no more updates.",
+      "changes also lists items the last sync left alone, by path, with the reason; everything else was synced.",
+      "drop <path> moves this machine's version of one to ~/.canonfig/.backups/held/, and the next sync puts its own back.",
       "The other commands edit ~/.canonfig/local/local.jsonc on Sources and Followers; concurrent edits are refused.",
       "Kept-local skill names require Source local.appendLocal to include skills.",
       "Names use lowercase letters, digits and hyphens, starting with a letter or digit.",

@@ -281,6 +281,7 @@ export const commandName = (value: CliCommand): string => {
     case "Synchronize": return `sync.${value.mode}`;
     case "Shield":
       if (value.input.action === "changes") return "local.changes";
+      if (value.input.action === "drop-held") return "local.changes.drop";
       if (value.input.action === "decide-change") return `local.changes.${value.input.decision}`;
       return `shield.${value.input.action}`;
     case "History": return `history.${value.request.action}`;

@@ -508,12 +508,11 @@ describe("folder sync across a Source and its followers", () => {
     expect(Object.keys(JSON.parse(read(join(worker.home, ".claude.json"))).mcpServers).sort()).toEqual(["docs", "git"]);
   }, 240_000);
 
-  it("keeps an edited mirror file as drift and holds what is projected from it", async () => {
+  it("keeps an edited mirror file as drift and still projects the published version", async () => {
     const { source, endpoint } = await startSource();
     const follower = machine("laptop", ["claude-code"]);
     enroll(source, endpoint, follower, "laptop");
     succeed(follower.run(["sync", "--apply"]), "first sync");
-    const projected = read(join(follower.home, ".claude", "CLAUDE.md"));
 
     write(join(follower.folder, "AGENTS.md"), "# Edited on the laptop\n");
     write(join(source.folder, "AGENTS.md"), "# Source instructions, second edition\n");
@@ -523,7 +522,7 @@ describe("folder sync across a Source and its followers", () => {
     expect(drifted.status, drifted.stdout + drifted.stderr).toBe(4);
     expect(JSON.stringify(drifted.envelope)).toContain("FollowerDrift");
     expect(read(join(follower.folder, "AGENTS.md"))).toBe("# Edited on the laptop\n");
-    expect(read(join(follower.home, ".claude", "CLAUDE.md"))).toBe(projected);
+    expect(read(join(follower.home, ".claude", "CLAUDE.md"))).toContain("# Source instructions, second edition");
   }, 240_000);
 
   it("automatically shadows a published item when local/ reuses its name", async () => {

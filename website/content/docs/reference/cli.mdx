@@ -252,6 +252,8 @@ foreign input in place when admission fails. Edits to synced skills and
 instructions are saved too. Changes to other synced files still report
 Follower Drift.
 Credentials in MCP entries must become environment references before admission.
+An item sync can neither import nor write over is left alone and listed by
+`canonfig local changes`; the rest syncs.
 
 `shield run` shares the terminal with the child process and supports
 interactive sessions. Hard mode protects only
@@ -509,6 +511,7 @@ canonfig local changes
 canonfig local changes drop instructions
 canonfig local changes keep skills/review
 canonfig local changes detach skills/review
+canonfig local changes drop ~/.claude/agents/reviewer.md
 canonfig local skills list
 canonfig local skills add deploy
 canonfig local skills remove deploy
@@ -522,8 +525,10 @@ canonfig local mcp project --harness codex --harness claude-code
 `local changes` lists the edits a Follower keeps on top of published skills and
 instructions, with the lines that differ. `drop` goes back to the published
 version, `keep` settles a conflict with this machine's version, and `detach`
-turns a skill into this machine's own copy. Run `canonfig sync --apply`
-afterwards. See
+turns a skill into this machine's own copy. On a Source too, `held` lists the
+items the last sync left alone, by path, with the reason. `drop <path>` moves
+this machine's version of one to `~/.canonfig/.backups/held/`. Run
+`canonfig sync --apply` afterwards. See
 [Edit a published skill or instruction on one machine](/docs/how-to/keep-local-content#edit-a-published-skill-or-instruction-on-one-machine).
 
 The other commands work on Sources and Followers and edit only
@@ -626,7 +631,8 @@ harness from the list removes Canonfig's unmodified outputs there; it does not
 write the takeover snapshot back, which `canonfig restore` does.
 
 A mirror file you edit on a Follower Machine is Follower Drift: Canonfig keeps
-it, reports it, exits 4, and leaves its projections as they were last applied.
+it, reports it, exits 4, and applies everything else. The harnesses get the
+published version.
 
 | Option | Effect |
 | --- | --- |
@@ -667,7 +673,7 @@ owned surfaces are in the [harness reference](/docs/reference/harnesses).
 A failed action rolls back the run's file, directory, and config changes and
 exits 7: "resource `<id>` could not be applied to `<target>`: `<cause>`". Tool
 installs are not rolled back. Human Action Required (exit 3) and Follower Drift
-(exit 4) stop the run without rolling back. See
+(exit 4) hold only the items they name and what depends on them. See
 [the transaction boundary](/docs/explanation/architecture#the-transaction-boundary).
 
 After a successful apply, Canonfig also copies shared secrets when the

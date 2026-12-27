@@ -16,6 +16,7 @@ import { ingestShield } from "../../src/projection/shield-ingest.ts";
 import { buildProjection } from "../../src/projection/plan.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
 import { editedSkills, removeSkillLinks } from "../../src/projection/local-change-capture.ts";
+import { listHeldItems } from "../../src/projection/held-items.ts";
 import { shieldModel } from "../../src/projection/shield.ts";
 import { isPluginSessionMarker, nativeInstallChange } from "../../src/projection/shield-plugins.ts";
 import { nativePluginIssue, nativePackage, nativePluginDigest, projectNativePlugins } from "../../src/projection/native-plugin.ts";
@@ -55,10 +56,25 @@ function fixture() {
   const machine = linuxMachineStateLayer({ environment: [...environment].map(([name, value]) => ({ name, value })), credentialDirectory: join(home, "credentials") });
   const layer = Layer.merge(stateRepositoryLayer(statePath), machine);
   const sync = (mode: "plan" | "apply" = "apply") => Effect.runPromise(synchronizeLocal(statePath, mode, { environment: context.environment }).pipe(Effect.provide(layer)));
-  const ingest = async () => Effect.runPromise(withRunLock(statePath, "shield test", ingestShield({
-    target: { folder, statePath, scope: "local" }, context, loaded: await loadCanonicalFolder(folder), applied: [],
-  })).pipe(Effect.provide(layer)));
-  return { home, folder, context, layer, sync, ingest };
+  /** A sync that leaves one item for a person, and applies the rest. */
+  const holds = async (reason: string) => {
+    const result = await sync();
+    const actions = result.outcome.outcome === "HumanActionRequired" || result.outcome.outcome === "FollowerDrift" ? result.outcome.actions ?? [] : [];
+    expect(actions.map((action) => action.reason)).toContainEqual(expect.stringContaining(reason));
+    expect(result.diagnostics).toContainEqual(expect.objectContaining({ code: "ITEM_HELD", message: expect.stringContaining(reason) }));
+    // Something outside the held item was still written.
+    expect(result.outcome.outcome).not.toBe("Failed");
+    expect(existsSync(join(folder, ".runtime"))).toBe(true);
+    return result;
+  };
+  const ingest = async () => {
+    const loaded = await loadCanonicalFolder(folder);
+    return Effect.runPromise(withRunLock(statePath, "shield test", Effect.gen(function*() {
+      const applied = yield* (yield* StateRepository).loadAppliedResources(localProjectionFollower);
+      return yield* ingestShield({ target: { folder, statePath, scope: "local" }, context, loaded, applied });
+    })).pipe(Effect.provide(layer)));
+  };
+  return { home, folder, context, layer, sync, holds, ingest };
 }
 
 describe("Shield admission and projection", () => {
@@ -131,7 +147,25 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(file, "utf8")).toBe(skill);
   });
 
-  it("refuses takeover before replacing a skill alias into a skipped plugin", async () => {
+  it("keeps a skill it cannot import at takeover, however deep it is or whichever files it lacks", async () => {
+    const f = fixture();
+    write(join(f.folder, "skills", "sample", "SKILL.md"), skill);
+    write(join(f.folder, "skills", "sample", "notes.md"), "Notes.\n");
+    write(join(f.folder, "skills", "nested", "SKILL.md"), skill.replace("name: sample", "name: nested"));
+    // Both differ from the folder's version, so neither can be imported or replaced.
+    const partial = join(f.home, ".claude", "skills", "sample", "SKILL.md");
+    const nested = join(f.home, ".agents", "skills", "team", "nested", "SKILL.md");
+    write(partial, skill + "Mine.\n");
+    write(nested, skill.replace("name: sample", "name: nested") + "Mine.\n");
+    await f.holds("has different canonical content");
+    await f.holds("has different canonical content");
+    expect(readFileSync(partial, "utf8")).toBe(skill + "Mine.\n");
+    expect(existsSync(join(dirname(partial), "notes.md"))).toBe(false);
+    expect(readFileSync(nested, "utf8")).toContain("Mine.");
+    expect(readFileSync(join(f.home, ".agents", "skills", "sample", "notes.md"), "utf8")).toBe("Notes.\n");
+  });
+
+  it("keeps a skill alias into a skipped plugin at takeover", async () => {
     const f = fixture();
     const root = join(f.home, ".claude", "plugins", "cache", "store", "example", "1.0.0");
     const manifest = join(root, ".claude-plugin", "plugin.json");
@@ -144,7 +178,7 @@ describe("Shield admission and projection", () => {
     const alias = join(f.home, ".claude", "skills", "sample");
     mkdirSync(dirname(alias), { recursive: true });
     symlinkSync(source, alias, "junction");
-    await expect(f.sync()).rejects.toThrow("skipped plugin");
+    await f.holds("plugin that was not imported");
     expect(lstatSync(alias).isSymbolicLink()).toBe(true);
     // A plain ingest replaces no directory, so the link must not block an unrelated skill.
     write(join(f.home, ".claude", "skills", "other", "SKILL.md"), skill.replace("name: sample", "name: other"));
@@ -183,18 +217,21 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(join(f.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
   });
 
-  it("refuses a linked projection directory before removing shared skills", async () => {
+  it("leaves a linked projection directory alone and keeps the shared skills behind it", async () => {
     const f = fixture();
     const shared = join(f.home, ".agents", "skills");
     write(join(shared, "sample", "SKILL.md"), skill);
     const alias = join(f.home, ".claude", "skills");
     mkdirSync(dirname(alias), { recursive: true });
     symlinkSync(shared, alias, "junction");
-    await expect(f.sync()).rejects.toThrow("linked parent");
-    expect(readFileSync(join(shared, "sample", "SKILL.md"), "utf8")).toBe(skill);
+    await f.holds("linked parent");
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true);
+    // Saved in the folder and still where Claude reads it.
+    expect(readFileSync(join(f.folder, "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+    expect(readFileSync(join(alias, "sample", "SKILL.md"), "utf8")).toBe(skill);
   });
 
-  it("refuses a linked plugin in a replaceable skills directory before takeover", async () => {
+  it("keeps a linked plugin in a replaceable skills directory at takeover", async () => {
     const f = fixture();
     const root = join(f.home, ".claude", "skills", "example");
     const manifest = join(root, ".claude-plugin", "plugin.json");
@@ -202,7 +239,7 @@ describe("Shield admission and projection", () => {
     const bin = join(root, "node_modules", ".bin", "tool");
     mkdirSync(dirname(bin), { recursive: true });
     symlinkSync(manifest, bin);
-    await expect(f.sync()).rejects.toThrow("linked dependency");
+    await f.holds("linked dependency");
     expect(lstatSync(bin).isSymbolicLink()).toBe(true);
   });
 
@@ -442,7 +479,11 @@ describe("Shield admission and projection", () => {
     const localConfig = join(f.folder, "local", "local.jsonc");
     const enabled = readFileSync(localConfig, "utf8");
     write(localConfig, JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { skills: ["sample"] } }));
-    await expect(f.sync()).rejects.toThrow("machine-kept skill link");
+    const config = join(f.folder, "canonfig.jsonc");
+    const shared = readFileSync(config, "utf8");
+    write(config, JSON.stringify({ ...JSON.parse(shared), local: { appendLocal: ["skills"] } }));
+    await f.holds("links into a plugin");
+    write(config, shared);
     expect(readFileSync(join(alias, "SKILL.md"), "utf8")).toBe(skill);
     expect(existsSync(join(f.folder, "plugins", "claude-code-notes"))).toBe(false);
     write(localConfig, enabled);
@@ -560,8 +601,9 @@ describe("Shield admission and projection", () => {
     const outcome = await f.ingest();
     expect(outcome.warnings.join(" ")).toContain("tools");
     write(join(f.folder, "agents", "other.md"), "---\ndescription: Other\n---\nAnother agent.\n");
-    await expect(f.sync()).rejects.toThrow("tools");
-    expect(existsSync(join(f.home, ".claude", "agents", "other.md"))).toBe(false);
+    await f.holds("tools");
+    expect(await Effect.runPromise(listHeldItems.pipe(Effect.provide(f.layer)))).toMatchObject([{ path: "~/.claude/agents/limited.md", droppable: false, reason: expect.stringContaining("tools") }]);
+    expect(existsSync(join(f.home, ".claude", "agents", "other.md"))).toBe(true);
     expect(readFileSync(path, "utf8")).toBe(agent);
     expect(existsSync(join(f.folder, "local", "agents", "limited.md"))).toBe(false);
   });
@@ -778,13 +820,13 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(canonical, "utf8")).toBe(admitted);
   });
 
-  it("still refuses a changed plugin that the sync would delete", async () => {
+  it("keeps a changed plugin that the sync would delete", async () => {
     const f = fixture();
     const manifest = join(f.home, ".claude", "skills", "example", ".claude-plugin", "plugin.json");
     write(manifest, JSON.stringify({ name: "example", version: "1.0.0" }));
     expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
     write(manifest, JSON.stringify({ name: "example", version: "2.0.0" }));
-    await expect(f.sync()).rejects.toThrow("has different canonical code");
+    await f.holds("has different canonical code");
     expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBe("2.0.0");
   });
 
@@ -804,16 +846,16 @@ describe("Shield admission and projection", () => {
     write(declaration, JSON.stringify({ ...JSON.parse(readFileSync(declaration, "utf8")), review: { digest: plugin!.digest, reviewer: "Test" } }));
     // The harness reinstalls the plugin before the reviewed copy is first projected.
     write(manifest, JSON.stringify({ name: "example", version: "2.0.0" }));
-    await expect(f.sync()).rejects.toThrow("has different canonical code");
+    await f.holds("has different canonical code");
     expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBe("2.0.0");
   });
 
-  it("refuses to take over Claude's skills folder while it holds an excluded plugin", async () => {
+  it("keeps an excluded plugin when it takes over Claude's skills folder", async () => {
     const f = fixture();
     const manifest = join(f.home, ".claude", "skills", "example", ".claude-plugin", "plugin.json");
     write(manifest, JSON.stringify({ name: "example" }));
     write(join(f.folder, "local", "local.jsonc"), JSON.stringify({ shield: { enabled: true, hard: false }, exclusions: { plugins: ["claude-code-example"] } }));
-    await expect(f.sync()).rejects.toThrow("Move this excluded plugin outside the managed directory");
+    await f.holds("This excluded plugin sits in a directory Canonfig manages");
     expect(existsSync(manifest)).toBe(true);
     expect(existsSync(join(f.folder, "plugins", "claude-code-example"))).toBe(false);
     // Ingest alone replaces nothing, and neither does a sync that leaves Claude's skills out.
@@ -841,7 +883,7 @@ describe("Shield admission and projection", () => {
     write(join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "checkout" }));
     const history = join(plugin, ".git", "HEAD");
     write(history, "ref: refs/heads/work");
-    await expect(f.sync()).rejects.toThrow("Git checkout");
+    await f.holds("Git checkout");
     expect(readFileSync(history, "utf8")).toBe("ref: refs/heads/work");
     expect(existsSync(join(f.folder, "plugins", "claude-code-checkout"))).toBe(false);
   });
