@@ -6,7 +6,7 @@ import type * as EffectModule from "effect";
 
 import type { CliIo } from "../cli/cli.ts";
 import { CliExitCode } from "../cli/exit-codes.ts";
-import { helpOrVersion } from "../cli/help.ts";
+import { helpOrVersion, secretsHelpText, skillsHelp, updateHelp } from "../cli/help.ts";
 import { installCommandLog, observedSignalExitCode } from "../logging/command-log.ts";
 import { supportedNodeVersions, nodeRuntimeIsSupported } from "./build-identity.ts";
 import {
@@ -119,9 +119,8 @@ const writeUsageFailure = async (message: string): Promise<void> => {
   nodeCliIo.setExitCode(CliExitCode.usageOrConfiguration);
 };
 
-// Help and --version are answered here, before any command graph loads. The
-// groups with their own dispatchers answer their own help, and a positional
-// invitation is refused below even when --help accompanies it.
+// Group dispatchers have their own detailed text. Keep the shared JSON help
+// and version precedence, and refuse a positional invitation even with --help.
 const explicitHelp = groupHelpRequested(canonfigArguments);
 const globalVersion = !explicitHelp && (ownTokens.includes("--version") || ownTokens.includes("-V"));
 const separateDispatcher = updateCommand || isSecretsCommand(arguments_)
@@ -151,6 +150,10 @@ if (early !== undefined) {
     exitCode: CliExitCode.humanActionRequired,
   }, format));
   nodeCliIo.setExitCode(CliExitCode.humanActionRequired);
+} else if (separateDispatcher && !arguments_.includes("--json") && (explicitHelp || arguments_.length === 1)) {
+  const text = updateCommand ? `${updateHelp}\n` : isSkillsCommand(arguments_) ? skillsHelp : secretsHelpText;
+  nodeCliIo.writeStdout(text);
+  nodeCliIo.setExitCode(CliExitCode.success);
 } else if (isReportIssueCommand(arguments_)) {
   const [{ runReportIssueCli }, { runCancellablePromise }] = await Promise.all([
     import("../cli/report-issue.ts"), import("./cancellable-promise.ts"),
@@ -187,7 +190,7 @@ if (early !== undefined) {
   await runMain((effect) => effect.Effect.promise((signal) => runSkillsCli(argv, nodeCliIo, signal)), `skills.${argv.filter((value) => value !== "--json")[0] ?? "help"}`);
 } else if (arguments_[0] === "mcp" && arguments_[1] === "proxy") {
   const [{ runMcpProxy }, { runtimeMachineLayer }] = await Promise.all([
-    import("./mcp-proxy.ts"), import("./layers.ts"),
+    import("./mcp-proxy.ts"), import("./machine-layer.ts"),
   ]);
   await runMain(({ Effect }) => runMcpProxy(arguments_.slice(1), (message) => {
     nodeCliIo.writeStdout(message);

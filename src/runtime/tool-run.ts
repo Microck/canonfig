@@ -8,7 +8,7 @@ import { windowsNpmShimCommand } from "../machine/npm-command.ts";
 import { readFolderConfig } from "../projection/folder.ts";
 import { toolInstallMethods } from "../synchronization/tool-installer.ts";
 import { launchInteractiveProcess, LAUNCH_EXIT, ProcessLaunchError, resolveLaunchFields, runPreparedLaunch, withProcessEnvironment } from "./interactive-process.ts";
-import { runtimeMachineLayer } from "./layers.ts";
+import { runtimeMachineLayer } from "./machine-layer.ts";
 
 export const prepareToolRun = (id: string, args: ReadonlyArray<string>, environment: NodeJS.ProcessEnv = process.env) =>
   Effect.gen(function*() {

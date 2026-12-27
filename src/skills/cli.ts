@@ -3,38 +3,10 @@ import path from "node:path";
 import { automaticSkillUpdates, type AutomaticSkillOptions } from "./automatic.ts";
 import { CliExitCode, exitCodeForFailure } from "../cli/exit-codes.ts";
 import { CanonfigError, describeSkillFailure } from "./errors.ts";
+import { skillsHelp } from "../cli/help.ts";
 import type { CliIo } from "../cli/cli.ts";
 import { renderCommandResult, toCliPayload } from "../cli/command-output.ts";
 import { checkSkills, listSkills, trackSkill, updateSkills } from "./manager.ts";
-
-export const skillsHelp = `Canonfig upstream skill updates
-
-Usage: canonfig skills <track|list|check|update|auto> [options]
-
-  track   Record upstream provenance for an existing, matching skill
-  list    List configured sources (no network)
-  check   Compare upstream and local state without changing installed files
-  update  Preview updates; --apply is required to replace installed skills
-  auto    Preview once; --apply runs periodic updates, --once supports schedulers
-
-  --root <path>     Root containing installed skills (default: ~/.canonfig, the
-                    Canonical Folder whose skills/ the Source publishes)
-  --config <path>   Root-relative source configuration (default: skills-sources.json)
-  --name <id>       Skill name; repeat to select updates (default: all tracked)
-  --path <path>     Root-relative installed directory, required for track
-  --source <repo>   HTTPS Git URL or local repository path, required for track
-  --ref <ref>       Explicit upstream branch, tag or commit, required for track
-  --subdir <path>   Skill directory inside upstream repository (default: .)
-  --apply           Apply an update after conflict checks; no force overwrite
-  --interval <sec>  auto cadence after each pass (default 86400; 60..604800)
-  --once            auto: one pass instead of a continuous foreground worker
-  --dry-run         Explicit update preview (same as update without --apply)
-  --json            Emit canonfig.cli/v1 structured output
-  --no-input        Never prompt (all commands are noninteractive)
-
-No skill scripts, Git hooks or install commands are executed. HTTPS sources
-must be publicly accessible; credential helpers and interactive login are disabled.
-`;
 
 // On a follower, ~/.canonfig/skills/ is the managed mirror of what the Source
 // publishes, so local updates there would only show up as drift: track and

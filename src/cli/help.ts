@@ -1,4 +1,5 @@
 import { groupHelpRequested, scanGlobalTokens } from "../runtime/command-routing.ts";
+import { maximumSecretBytes, SECRET_SHARE_GROUP } from "../secrets/secret-limits.ts";
 import { buildIdentity } from "../runtime/build-identity.ts";
 import { CliExitCode, cliFailureCategories, exitCodeForFailure } from "./exit-codes.ts";
 
@@ -15,8 +16,8 @@ const helpHeader = `${programDisplayName} ${programVersion}`;
 /**
  * One command group as it appears in help. `areas` are the first argv tokens
  * that select the group, so `canonfig restore --help` finds the sync
- * group. Groups dispatched before `evaluateCli` (secrets, skills, installer)
- * print their own detailed help; the global listing still names them so no
+ * group. Groups dispatched before `evaluateCli` (secrets, skills, update)
+ * have their own detailed help. The global listing still names them so no
  * group is discoverable only from the website.
  */
 export interface HelpGroup {
@@ -29,6 +30,69 @@ export interface HelpGroup {
 export const uiUsage = "ui [--port <n>] [--tailnet | --host <address>] [--origin <https-url>] [--no-open]";
 
 export const secretsHelpCommands = ["set", "list", "remove", "sync"] as const;
+
+export const secretsHelpText = `Canonfig shared secrets
+
+Usage: canonfig secrets <command> [options]
+
+Commands:
+  set <name>      Read a secret from stdin and store it securely
+  list            List secret names and origins
+  remove <name>   Remove a stored secret
+  sync            Pull authorized secrets from the enrolled source
+
+Options:
+  --json          Emit machine-readable JSON
+  -h, --help      Show help
+
+Secret values are accepted only through stdin and are never printed. Piped
+values are stored byte for byte, trailing newlines included. At a terminal,
+entry is hidden and the Enter that ends it is not stored. Values hold at most
+${maximumSecretBytes} bytes of UTF-8 and no NUL bytes.
+Followers must be enrolled with the ${SECRET_SHARE_GROUP} group to receive them.
+`;
+
+export const skillsHelp = `Canonfig upstream skill updates
+
+Usage: canonfig skills <track|list|check|update|auto> [options]
+
+  track   Record upstream provenance for an existing, matching skill
+  list    List configured sources (no network)
+  check   Compare upstream and local state without changing installed files
+  update  Preview updates; --apply is required to replace installed skills
+  auto    Preview once; --apply runs periodic updates, --once supports schedulers
+
+  --root <path>     Root containing installed skills (default: ~/.canonfig, the
+                    Canonical Folder whose skills/ the Source publishes)
+  --config <path>   Root-relative source configuration (default: skills-sources.json)
+  --name <id>       Skill name; repeat to select updates (default: all tracked)
+  --path <path>     Root-relative installed directory, required for track
+  --source <repo>   HTTPS Git URL or local repository path, required for track
+  --ref <ref>       Explicit upstream branch, tag or commit, required for track
+  --subdir <path>   Skill directory inside upstream repository (default: .)
+  --apply           Apply an update after conflict checks; no force overwrite
+  --interval <sec>  auto cadence after each pass (default 86400; 60..604800)
+  --once            auto: one pass instead of a continuous foreground worker
+  --dry-run         Explicit update preview (same as update without --apply)
+  --json            Emit canonfig.cli/v1 structured output
+  --no-input        Never prompt (all commands are noninteractive)
+
+No skill scripts, Git hooks or install commands are executed. HTTPS sources
+must be publicly accessible; credential helpers and interactive login are disabled.
+`;
+
+export const updateHelp = `Usage: canonfig update <status|check|apply|preflight> [options]
+
+status: print installed version, update eligibility, and any interrupted update.
+check: query the official npm registry for the newest stable release in this major.
+apply [--apply]: preview or install that release (staging, verifying, and keeping a backup).
+preflight: report this executable's exact version and supported state format.
+
+Only a user-private global npm prefix under your home is supported.
+Source and Followers pair on the same major.minor; use \`canonfig source update --apply\`
+on a Source Machine to roll out its release to enrolled Followers.
+--json emits structured results. Installing requires --apply.
+`;
 
 export const helpGroups: ReadonlyArray<HelpGroup> = [
   {

@@ -6,7 +6,7 @@ import { findNpxCli, windowsNpmCommand, missingNpxMessage } from "../machine/npm
 import { MachineState } from "../machine/machine-state.service.ts";
 import { loadMcpServer } from "../projection/folder.ts";
 import type { McpServer } from "../projection/model.ts";
-import { runtimeMachineLayer } from "./layers.ts";
+import { runtimeMachineLayer } from "./machine-layer.ts";
 import {
   launchInteractiveProcess,
   type InteractiveInvocation,
