@@ -709,13 +709,33 @@ describe("local projection", () => {
     editFolderConfig(value, { hooks: [] });
     const runtime = join(value.folder, ".runtime");
     const before = tree(runtime);
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    const held = (await sync(value, "apply")).outcome;
+    expect(held).toMatchObject({ outcome: "FollowerDrift", conflicts: [expect.objectContaining({ target: plugin })] });
+    // The runtime waits for the plugin, which is the only thing to settle.
+    expect("actions" in held ? held.actions : undefined).toBeUndefined();
     expect(readFileSync(plugin, "utf8")).toBe(edited);
     expect(tree(runtime)).toEqual(before);
     write(plugin, original);
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     expect(readFileSync(plugin, "utf8")).not.toContain('runCanonfig("format"');
     expect(tree(runtime)).toEqual(new Map());
+  });
+
+  it("retires an old hook runtime while a file that never calls it is held", async () => {
+    const value = fixture(["codex"]);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const runtime = join(value.folder, ".runtime");
+    const old = [...tree(runtime).keys()];
+    // Codex calls hooks from hooks.json; its config.toml only holds MCP servers here.
+    const config = join(value.home, ".codex", "config.toml");
+    write(config, readFileSync(config, "utf8").replace(/command = "[^"]*"/u, 'command = "local-edit"'));
+    editFolderConfig(value, { hooks: [{ id: "new-format", event: "after_tool", run: ["hooks/format.sh"], timeoutMs: 5000 }] });
+    const { outcome } = await sync(value, "apply");
+    expect(outcome).toMatchObject({ outcome: "FollowerDrift", conflicts: [expect.objectContaining({ target: config })] });
+    expect("actions" in outcome ? outcome.actions : undefined).toBeUndefined();
+    const left = [...tree(runtime).keys()];
+    expect(left.length).toBeGreaterThan(0);
+    expect(left.filter((path) => old.includes(path))).toEqual([]);
   });
 
   it("keeps restored shared skills across the next sync", async () => {

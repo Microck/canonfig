@@ -463,52 +463,54 @@ export interface NativeConfigTextEdit {
   readonly sets: ReadonlyArray<{ readonly path: string; readonly value: NativeConfigValue }>;
 }
 
-// Keep the table as one ownership and snapshot key. Codex can change its app
-// server independently unless the applied profile explicitly managed it.
 export interface ConfigOwnership {
   readonly resource: string;
   readonly applied?: AppliedResourceRecord | undefined;
 }
 
-const keepsNativeServer = (resource: string | undefined, applied?: AppliedResourceRecord) =>
-  resource === "harness:codex:config" && !(applied?.ownership === "ConfigKeys" && applied.mcpNames?.includes("node_repl"));
+/** MCP servers the Codex and ChatGPT apps write into Codex's config for themselves, and change when they update. */
+export const codexAppServers: ReadonlyArray<string> = ["node_repl", "cua_repl"];
 
+/**
+ * The app servers in a config that are not Canonfig's. `mcp_servers` stays one ownership and snapshot key, so these are
+ * taken out before it is compared, and put back when it is written. One the profile declares is managed like any other.
+ */
+const nativeAppServers = (resource: string | undefined, document: NativeConfigObject, applied?: AppliedResourceRecord): NativeConfigObject => {
+  const servers = resource === "harness:codex:config" && Object.hasOwn(document, "mcp_servers") ? document.mcp_servers : undefined;
+  if (servers === undefined || !isNativeObject(servers)) return {};
+  const managed = applied?.ownership === "ConfigKeys" ? applied.mcpNames ?? [] : [];
+  return Object.fromEntries(Object.entries(servers).filter(([name]) => codexAppServers.includes(name) && !managed.includes(name)));
+};
+
+/** A config without the app servers that are not Canonfig's. Pass `desired` once it is written: what it declares is now managed. */
 export const managedNativeConfig = (
   resource: string | undefined,
   document: NativeConfigObject,
   applied?: AppliedResourceRecord,
+  desired: NativeConfigObject = {},
 ): NativeConfigObject => {
-  if (!keepsNativeServer(resource, applied) || !Object.hasOwn(document, "mcp_servers")
-    || !isNativeObject(document.mcp_servers) || !Object.hasOwn(document.mcp_servers, "node_repl")) return document;
-  const { node_repl: _native, ...servers } = document.mcp_servers;
+  const native = Object.keys(nativeAppServers(resource, document, applied))
+    .filter((name) => getNativeConfigPath(desired, `mcp_servers.${name}`) === undefined);
+  if (native.length === 0 || !isNativeObject(document.mcp_servers)) return document;
+  const servers = Object.fromEntries(Object.entries(document.mcp_servers).filter(([name]) => !native.includes(name)));
   const managed = { ...document };
   if (Object.keys(servers).length) managed.mcp_servers = servers;
   else delete managed.mcp_servers;
   return managed;
 };
 
-export const managedConfig = (resource: string | undefined, document: ConfigObject, applied?: AppliedResourceRecord): ConfigObject => {
-  if (!keepsNativeServer(resource, applied) || !Object.hasOwn(document, "mcp_servers")
-    || !isConfigObject(document.mcp_servers) || !Object.hasOwn(document.mcp_servers, "node_repl")) return document;
-  const { node_repl: _native, ...servers } = document.mcp_servers;
-  const managed = { ...document };
-  if (Object.keys(servers).length) managed.mcp_servers = servers;
-  else delete managed.mcp_servers;
-  return managed;
-};
-
-const keepNativeServer = (native: NativeConfigValue, edit: NativeConfigTextEdit): NativeConfigTextEdit => {
+const keepNativeServers = (native: NativeConfigObject, edit: NativeConfigTextEdit): NativeConfigTextEdit => {
   const key = "mcp_servers";
   const removesMcpServers = edit.removes?.some((path) => segmentsEqual(configPathSegments(path), [key])) ?? false;
   const removes = edit.removes?.filter((path) => {
     const segments = configPathSegments(path);
-    return !segmentsEqual(segments, [key]) && !segmentsStartWith(segments, [key, "node_repl"]);
+    return !segmentsEqual(segments, [key]) && !Object.keys(native).some((name) => segmentsStartWith(segments, [key, name]));
   });
   let setsMcpServersObject = false;
   const sets = edit.sets.map((entry) => {
     if (segmentsEqual(configPathSegments(entry.path), [key]) && isNativeObject(entry.value)) {
       setsMcpServersObject = true;
-      return { path: entry.path, value: { node_repl: native, ...entry.value } };
+      return { path: entry.path, value: { ...native, ...entry.value } };
     }
     return entry;
   });
@@ -517,7 +519,7 @@ const keepNativeServer = (native: NativeConfigValue, edit: NativeConfigTextEdit)
   // desired sets run, without overwriting a desired mcp_servers table or child.
   return {
     removes,
-    sets: setsMcpServersObject ? sets : [{ path: key, value: { node_repl: native } }, ...sets],
+    sets: setsMcpServersObject ? sets : [{ path: key, value: native }, ...sets],
   };
 };
 
@@ -640,10 +642,8 @@ export const editNativeConfigText = (
   ownership?: ConfigOwnership,
 ): string => {
   const current = text === undefined ? {} : parseNativeConfigDocument(format, text);
-  if (ownership && keepsNativeServer(ownership.resource, ownership.applied)) {
-    const native = getNativeConfigPath(current, "mcp_servers.node_repl");
-    if (native !== undefined) edit = keepNativeServer(native, edit);
-  }
+  const native = nativeAppServers(ownership?.resource, current, ownership?.applied);
+  if (Object.keys(native).length > 0) edit = keepNativeServers(native, edit);
   const expected: NativeConfigObject = cloneNativeObject(current);
   const removes = edit.removes ?? [];
   for (const path of removes) removeNativeConfigPath(expected, path);

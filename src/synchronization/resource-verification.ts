@@ -618,9 +618,7 @@ const verifyConfig = (
     });
     // Key order is not compared: digests use a canonical sorted form and the
     // follower file keeps the order its author wrote.
-    const managed = getNativeConfigPath(desired, "mcp_servers.node_repl") === undefined
-      ? managedNativeConfig(context.resource.id, observed, context.applied)
-      : observed;
+    const managed = managedNativeConfig(context.resource.id, observed, context.applied, desired);
     const passed = keys.every((key) =>
       nativeValuesEqual(getNativeConfigPath(managed, key), getNativeConfigPath(desired, key))
     );

@@ -817,8 +817,9 @@ export const planBuilt = (input: PlanBuiltInput) =>
       heldConflicts.push(...split.conflicts);
     }
     const removedResources: Array<ResourceIdType> = [];
-    const runtimeConsumers = [...resources.map((resource) => resource.id), ...input.retired.map((record) => record.resource)]
-      .filter((id) => parseSurfaceResourceId(id) !== undefined);
+    // An old hook runtime stays only while an output that calls it does. Any other held item has nothing to do with it.
+    const planned = new Set([...resources.map((resource) => resource.id), ...input.retired.map((record) => record.resource)]);
+    const runtimeConsumers = input.appliedResources.flatMap((record) => planned.has(record.resource) && calledHooks(record) ? [record.resource] : []);
     for (const record of input.retired) {
       const state = removedResourceState(record);
       if (state === undefined) {
@@ -950,8 +951,18 @@ const heldResource = (
 
 /** Whether a harness output calls the hook runtime. Everything else in a harness works without it. */
 const runsHooks = (surface: OwnedSurface, content: SurfaceContent): boolean => content.kind === "config"
-  ? content.keys.some(({ path }) => path === "hooks" || path.startsWith("hooks."))
-  : ["hooks", "plugin", "prompt-plugin", "extension"].includes(surface.id);
+  ? content.keys.some(({ path }) => isHookKey(path))
+  : hookSurfaces.has(surface.id);
+
+const hookSurfaces: ReadonlySet<string> = new Set(["hooks", "plugin", "prompt-plugin", "extension"]);
+const isHookKey = (path: string) => path === "hooks" || path.startsWith("hooks.");
+
+/** Whether what Canonfig last wrote for this harness output calls the hook runtime of that time. */
+const calledHooks = (record: AppliedResourceRecord): boolean => {
+  const surface = parseSurfaceResourceId(record.resource);
+  if (surface === undefined || surface.harness === resourcesOwner) return false;
+  return record.ownership === "ConfigKeys" ? record.ownedKeys.some(isHookKey) : hookSurfaces.has(surface.surface);
+};
 
 /** What a projection run writes: built resources plus the takeovers they perform. */
 export interface Projection {

@@ -3,6 +3,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { Schema } from "effect";
 import { formatConfigPath } from "../domain/config-path.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
+import { getNativeConfigPath, parseNativeConfigDocument } from "../synchronization/config-codec.ts";
 import type { AuthoringChange } from "./authoring.ts";
 import { isCodexOwnMarketplace } from "../domain/runtime-artifacts.ts";
 import { adapterFor } from "./adapters/index.ts";
@@ -71,6 +72,16 @@ export const nativeInstallId = async (install: NativeInstall): Promise<string | 
     return nativePluginId(install.harness, Schema.decodeUnknownSync(packageIdentity)(JSON.parse(manifest)).name);
   } catch {
     return undefined;
+  }
+};
+
+/** Whether the harness has this cached plugin switched off, so none of its code runs. An unreadable setting counts as on. */
+export const isSwitchedOff = async ({ disable }: NativeInstall): Promise<boolean> => {
+  if (disable === undefined) return false;
+  try {
+    return getNativeConfigPath(parseNativeConfigDocument(disable.format, await readFile(disable.path, "utf8")), disable.key) === false;
+  } catch {
+    return false;
   }
 };
 
