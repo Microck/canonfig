@@ -12,7 +12,7 @@ import { useLiveShield } from "./shield";
 GlobalRegistrator.register();
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 after(async () => { await GlobalRegistrator.unregister(); });
-const session = { role: "follower" as const, machineName: "test", folderPath: "/tmp/test", version: "9.4.0" };
+const session = { role: "follower" as const, machineName: "test", folderPath: "/tmp/test", version: "9.5.0" };
 const status = { enabled: true, hard: false, scope: "local" as const, destination: "/fixture/local", projected: [], excludedPlugins: [], note: "" };
 let shield: ShieldSlice;
 function Probe({ backend, reload }: { backend: WorkspaceBackend; reload: () => void }) {
