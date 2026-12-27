@@ -1,13 +1,13 @@
 import { readdir, readFile, rename, rm } from "node:fs/promises";
 import { join, posix, win32 } from "node:path";
 
-import { Effect, Schema } from "effect";
+import { Effect, Iterable, Schema } from "effect";
 
 import { ContentDigest } from "../domain/brand.ts";
 import type { RunId } from "../domain/brand.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import type { FileContent, MachinePath } from "../machine/machine-state.types.ts";
+import type { FileContent, MachineDirectoryEntry, MachinePath } from "../machine/machine-state.types.ts";
 import { sha256Hex } from "../profile/profile-codec.ts";
 import {
   getNativeConfigPath,
@@ -520,25 +520,32 @@ export const writeTakeoverSnapshot = (
         if (object !== "directory") return yield* fail(unit.target, `is a ${object}, not a directory`);
         const mode = (yield* machine.permissions(path).pipe(Effect.mapError(snapshotError(unit.target)))).mode;
         const listed = yield* machine.listDirectory(path).pipe(Effect.mapError(snapshotError(unit.target)));
-        const directoryEntries: Array<SnapshotDirectoryEntry> = [];
-        for (const entry of listed) {
+        const directoryCopy = copyPath(unit.harness, unit.target);
+        const captureEntry = (entry: MachineDirectoryEntry) => Effect.gen(function*() {
           const child = yield* machine.normalizePath({ path: entry.path, base: path }).pipe(Effect.mapError(snapshotError(unit.target)));
           if (entry.kind === "directory") {
             const childMode = (yield* machine.permissions(child).pipe(Effect.mapError(snapshotError(child.absolute)))).mode;
-            directoryEntries.push({ path: entry.path, object: "directory", mode: childMode });
-          } else if (entry.kind === "symlink") {
-            directoryEntries.push({
-              path: entry.path,
-              object: "symlink",
-              symlinkTo: yield* machine.readSymlink(child).pipe(Effect.mapError(snapshotError(child.absolute))),
-            });
-          } else if (entry.kind === "regular") {
-            const copy = `${copyPath(unit.harness, unit.target)}/${entry.path}`;
-            directoryEntries.push({ path: entry.path, object: "regular", copy, ...(yield* copyRegular(child, copy)) });
-          } else if (unit.untouched?.has(entry.path.split("/", 1)[0]!) !== true) {
-            // Nothing replaces an object like a pipe inside an untouched entry, so it needs no copy.
-            return yield* fail(child.absolute, `is a ${entry.kind}; Canonfig cannot back it up`);
+            return { path: entry.path, object: "directory", mode: childMode } as const;
           }
+          if (entry.kind === "symlink") {
+            const symlinkTo = yield* machine.readSymlink(child).pipe(Effect.mapError(snapshotError(child.absolute)));
+            return { path: entry.path, object: "symlink", symlinkTo } as const;
+          }
+          if (entry.kind === "regular") {
+            const copy = `${directoryCopy}/${entry.path}`;
+            return { path: entry.path, object: "regular", copy, ...(yield* copyRegular(child, copy)) } as const;
+          }
+          // Nothing replaces an object like a pipe inside an untouched entry, so it needs no copy.
+          if (unit.untouched?.has(entry.path.split("/", 1)[0]!) === true) return undefined;
+          return yield* fail(child.absolute, `is a ${entry.kind}; Canonfig cannot back it up`);
+        });
+        // On Windows sibling copies update the same parent ACL and permission stream.
+        const directoryEntries: Array<SnapshotDirectoryEntry> = [];
+        for (const batch of Iterable.chunksOf(listed, platform === "windows" ? 1 : 32)) {
+          const captured = yield* Effect.validate(batch, captureEntry, { concurrency: "unbounded" }).pipe(
+            Effect.mapError(([first]) => first),
+          );
+          for (const entry of captured) if (entry !== undefined) directoryEntries.push(entry);
         }
         entries.push({ ...base, kind: "directory", state: "present", mode, entries: directoryEntries });
       }
