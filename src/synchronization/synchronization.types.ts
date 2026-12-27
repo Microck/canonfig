@@ -196,6 +196,8 @@ export interface SynchronizationPlannerInput {
    * restore and follower runs never do.
    */
   readonly noReplace?: boolean | undefined;
+  /** Resources a person has to settle first. They stay in the plan, so what depends on them waits. */
+  readonly settleFirst?: ReadonlyMap<ResourceId, HumanAction> | undefined;
 }
 
 export type SkillDriftState =

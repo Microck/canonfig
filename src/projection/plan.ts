@@ -17,6 +17,7 @@ import {
   localProjectionFollower,
   type AppliedResourceRecord,
   type DriftConflict,
+  type HumanAction,
   type ObservedResourceState,
 } from "../domain/synchronization.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
@@ -699,7 +700,10 @@ export const holdsItems = (id: ResourceIdType): boolean => {
 
 /** What a plan holds, for people: the outcome of a run lists the same items. */
 export const heldDiagnostics = (planned: Pick<LocalRevisionPlan, "plan" | "held">): ReadonlyArray<Diagnostic> => [
-  ...(planned.held?.actions ?? []).map(({ target, reason }) => ({ level: "warning" as const, code: "ITEM_HELD", message: `Left as it is: ${target}: ${reason}` })),
+  ...[
+    ...(planned.held?.actions ?? []),
+    ...planned.plan.actions.flatMap(({ detail }) => detail.kind === "human-action" && detail.target !== undefined ? [detail] : []),
+  ].map(({ target, reason }) => ({ level: "warning" as const, code: "ITEM_HELD", message: `Left as it is: ${target}: ${reason}` })),
   ...[
     ...(planned.held?.conflicts ?? []).map(({ target }) => target),
     ...planned.plan.actions.flatMap(({ detail }) => detail.kind === "drift-conflict" ? [detail.target] : []),
@@ -725,8 +729,20 @@ export const planBuilt = (input: PlanBuiltInput) =>
     const heldConflicts: Array<DriftConflict> = [];
     const heldItems = new Map<ResourceIdType, HeldDirectoryItems>();
     const below = (path: string, root: string) => path === root || path.startsWith(root + sep);
-    // Resources left out of this run with everything Canonfig recorded for them, because a kept path is in the way.
-    const skipped = new Set<ResourceIdType>();
+    // Resources with a kept path in the way. They stay in the plan, so a plugin's registration waits for its files.
+    const settleFirst = new Map<ResourceIdType, HumanAction>();
+    const actionFor = ({ path, reason }: KeptPath): HumanAction =>
+      ({ target: path, reason, instructions: `Settle ${path} as described, then sync again. Only what depends on it waits.` });
+    const holdWhole = (item: { readonly resource: PublishedResource; readonly entry: DesiredResourceEntry }, inTheWay: KeptPath) => Effect.gen(function*() {
+      settleFirst.set(item.resource.id, actionFor(inTheWay));
+      resources.push(item.resource);
+      desired.push(item.entry);
+      observations.push({
+        resource: item.resource.id,
+        resolvedTarget: (yield* machine.normalizePath({ path: item.resource.target })).absolute,
+        observed: { state: "unverifiable", reason: inTheWay.reason },
+      });
+    });
     const disappears = (path: string): boolean => {
       while (!removed.has(path)) {
         const parent = dirname(path);
@@ -771,8 +787,9 @@ export const planBuilt = (input: PlanBuiltInput) =>
       });
     for (const item of input.built) {
       const { resource } = item;
-      if (kept.some(({ path }) => below(resource.target, path))) {
-        skipped.add(resource.id);
+      const around = kept.find(({ path }) => below(resource.target, path));
+      if (around !== undefined) {
+        yield* holdWhole(item, around);
         continue;
       }
       const observation = yield* observe(resource, item.entry.desired, item.entry.verification);
@@ -782,8 +799,9 @@ export const planBuilt = (input: PlanBuiltInput) =>
           (name) => kept.some(({ path }) => below(path, join(resource.target, name))));
       if (split === undefined) {
         // Something kept lies inside a tree that cannot be written around it.
-        if (observed.state !== "absent" && kept.some(({ path }) => below(path, resource.target))) {
-          skipped.add(resource.id);
+        const inside = observed.state === "absent" ? undefined : kept.find(({ path }) => below(path, resource.target));
+        if (inside !== undefined) {
+          yield* holdWhole(item, inside);
           continue;
         }
         resources.push(resource);
@@ -802,9 +820,6 @@ export const planBuilt = (input: PlanBuiltInput) =>
     const runtimeConsumers = [...resources.map((resource) => resource.id), ...input.retired.map((record) => record.resource)]
       .filter((id) => parseSurfaceResourceId(id) !== undefined);
     for (const record of input.retired) {
-      // A skipped harness file may still name the hooks in an older runtime.
-      if (skipped.size > 0 && record.resource.startsWith("runtime:")) continue;
-      if (record.target !== undefined && kept.some(({ path }) => below(record.target!, path) || below(path, record.target!))) continue;
       const state = removedResourceState(record);
       if (state === undefined) {
         // Qualified tools release provenance without uninstalling software.
@@ -819,6 +834,12 @@ export const planBuilt = (input: PlanBuiltInput) =>
         dependsOn: retiresRuntime ? [...new Set([...prerequisites, ...runtimeConsumers])] : prerequisites,
       };
       const verification = removedResourceVerification(record, state.desired);
+      const inTheWay = kept.find(({ path }) => below(resource.target, path) || below(path, resource.target));
+      if (inTheWay !== undefined) {
+        yield* holdWhole({ resource, entry: { resource: resource.id, desired: state.desired, verification } }, inTheWay);
+        removedResources.push(resource.id);
+        continue;
+      }
       resources.push(resource);
       desired.push({ resource: resource.id, desired: state.desired, verification });
       removedResources.push(resource.id);
@@ -829,8 +850,7 @@ export const planBuilt = (input: PlanBuiltInput) =>
     const content = {
       origin: input.origin,
       originDigest: Schema.decodeUnknownSync(ContentDigest)(input.originDigest),
-      resources: skipped.size === 0 ? resources
-        : resources.map((resource) => ({ ...resource, dependsOn: resource.dependsOn.filter((id) => !skipped.has(id)) })),
+      resources,
       desired,
       blobs: [],
       removedResources: [...new Set([...removedResources, ...input.endsOwnership ?? []])].sort(),
@@ -853,11 +873,13 @@ export const planBuilt = (input: PlanBuiltInput) =>
       },
       appliedResources: [...acknowledged.values()],
       noReplace: input.noReplace,
+      settleFirst,
     });
     const artifacts = [...new Map(input.built.flatMap((item) => item.artifacts).map((artifact) => [artifact.digest, artifact])).values()];
     const held: HeldBack | undefined = input.hold === undefined ? undefined : {
       conflicts: heldConflicts,
-      actions: kept.map(({ path, reason }) => ({ target: path, reason, instructions: `Settle ${path} as described, then sync again. It holds up nothing else.` })),
+      // The plan's own actions report the others.
+      actions: kept.filter(({ path }) => ![...settleFirst.values()].some(({ target }) => target === path)).map(actionFor),
       items: heldItems,
       blocksNothing: new Set(input.hold.blocksNothing),
     };
@@ -925,6 +947,11 @@ const heldResource = (
     return parsed !== undefined && harnesses.has(parsed.harness);
   };
 };
+
+/** Whether a harness output calls the hook runtime. Everything else in a harness works without it. */
+const runsHooks = (surface: OwnedSurface, content: SurfaceContent): boolean => content.kind === "config"
+  ? content.keys.some(({ path }) => path === "hooks" || path.startsWith("hooks."))
+  : ["hooks", "plugin", "prompt-plugin", "extension"].includes(surface.id);
 
 /** What a projection run writes: built resources plus the takeovers they perform. */
 export interface Projection {
@@ -1119,25 +1146,30 @@ export const buildProjection = (
       if (covered.size === 0) continue;
       built.push(configResource(record.resource, record.target, "replace-if-unmodified", record.configFormat, [], [...covered]));
     }
-    // A native loader must never see registration before its reviewed package.
+    // A native loader must never see registration before its reviewed package. Only these two things register one: a
+    // module harness's loader file, and Codex's config. Nothing else in the harness has to wait for a plugin.
     const payloads = projected.surfaces.filter(({ surface }) => surface.id.startsWith("native-plugin-") && surface.kind === "directory");
+    const registers = (surface: string, harness: string, payload: string) => harness === "codex" ? surface === "config"
+      : surface === payload.replace("native-plugin-", "native-loader-");
     for (let index = 0; index < built.length; index++) {
       const item = built[index]!;
       const owner = parseSurfaceResourceId(item.resource.id);
       if (owner === undefined) continue;
-      const dependencies = payloads.filter((payload) => payload.harness === owner.harness)
+      const dependencies = payloads.filter((payload) => payload.harness === owner.harness && registers(owner.surface, owner.harness, payload.surface.id))
         .map((payload) => surfaceResourceId(payload.harness, payload.surface.id));
       if (!dependencies.includes(item.resource.id)) built[index] = { ...item, resource: { ...item.resource, dependsOn: [...item.resource.dependsOn, ...dependencies] } };
     }
     const diagnostics = [...projected.diagnostics];
     if (loaded.model.hooks.length > 0) {
-      // Install the runtime before any harness output can begin referring to it.
+      // Install the runtime before a harness output that calls it.
       const version = projected.runtimeVersion;
       const runtimeDependencies = [`runtime:hook-runner:${version}`, `runtime:hooks:${version}`].map((id) => Schema.decodeUnknownSync(ResourceId)(id));
       const guardId = guard && Schema.decodeUnknownSync(ResourceId)(`runtime:shield:${guard.digest}`);
       if (guardId) runtimeDependencies.push(guardId);
+      const callers = new Set(projected.surfaces.flatMap(({ harness, surface, content }) => runsHooks(surface, content) ? [surfaceResourceId(harness, surface.id)] : []));
       for (let index = 0; index < built.length; index += 1) {
         const item = built[index]!;
+        if (!callers.has(item.resource.id)) continue;
         built[index] = { ...item, resource: { ...item.resource, dependsOn: [...item.resource.dependsOn, ...runtimeDependencies] } };
       }
       built.push(
@@ -1158,10 +1190,13 @@ export const buildProjection = (
     } satisfies Projection;
   });
 
-/** The takeovers a plan really makes: a surface that was left out of it is not taken over, nor copied beforehand. */
+/** The takeovers a plan really makes: a surface it leaves for a person is not taken over, nor copied beforehand. */
 export const plannedTakeovers = (takeovers: ReadonlyArray<TakeoverUnit>, planned: LocalRevisionPlan): ReadonlyArray<TakeoverUnit> => {
-  const resources = new Set(planned.revision.resources.map(({ id }) => id));
-  return takeovers.filter((unit) => resources.has(surfaceResourceId(unit.harness, unit.surface.split("#", 1)[0]!)));
+  const held = new Set(planned.plan.actions.flatMap(({ kind, resource }) => kind === "human-action" ? [resource] : []));
+  return takeovers.flatMap((unit) => {
+    const resource = surfaceResourceId(unit.harness, unit.surface.split("#", 1)[0]!);
+    return held.has(resource) ? [] : [{ ...unit, untouched: planned.held?.items.get(resource)?.names }];
+  });
 };
 
 /** Plan a projection of this machine's own folder as a local run. */

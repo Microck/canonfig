@@ -641,7 +641,10 @@ const buildPlan = (
       platform: input.observedState.platform,
       noReplace: input.noReplace,
     };
-    let drafts = removeTargets.has(resource.id) ? planRemoveTarget(context) : retired ? planRemoved(context) : planResource(context);
+    const settleFirst = input.settleFirst?.get(resource.id);
+    let drafts: ReadonlyArray<ResourceActionDraft> = settleFirst !== undefined
+      ? [{ kind: "human-action", detail: { kind: "human-action", reason: settleFirst.reason, instructions: settleFirst.instructions, target: settleFirst.target } }]
+      : removeTargets.has(resource.id) ? planRemoveTarget(context) : retired ? planRemoved(context) : planResource(context);
     const successors = retired && isFilesystemResource(resource) ? activeResources.filter((next) =>
       isFilesystemResource(next) && targetPathsOverlap(target, normalize(indexed.resolvedTargets.get(next.id) ?? next.target))) : [];
     if (successors.length > 0) {

@@ -77,7 +77,9 @@ save:
 
 - **A mirror file on a Follower Machine**, such as `~/.canonfig/AGENTS.md` or
   a skill under `~/.canonfig/skills/`. The harnesses still get the published
-  version.
+  version. Two kinds of file are used where they are: an edited hook script
+  keeps running, and new hooks wait for it; and a harness that links to a rule
+  reads your edit.
 - **A harness file Canonfig manages**, such as `~/.claude/CLAUDE.md`, or an
   entry someone added to a directory Canonfig owns, such as a skill copied
   into `~/.claude/skills/`.

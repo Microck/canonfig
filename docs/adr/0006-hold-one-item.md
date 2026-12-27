@@ -15,9 +15,9 @@ A run that holds anything does not converge. It ends as Follower Drift (exit 4) 
 
 The unit is what a person thinks of as one item. In a folder of skills, agents, rules or commands that is one top-level entry. A native plugin, an authored directory resource and a single file are held whole, because half an update there may not work. A config file is held whole too: its Applied Resource Record has one digest over all its keys, so it cannot say which key changed.
 
-A held entry is put into the desired tree as it is on disk, so there is nothing to write for it and verification accepts it. The run records it as Canonfig last wrote it. Recording it as found would make the next sync treat the edit as its own and write over it.
+A held entry is left out of what the run wants, finds and verifies, so nothing can touch it. Afterwards the run records it as Canonfig last wrote it. Recording it as found would make the next sync treat the edit as its own and write over it.
 
-A resource that depends on a held one waits: an old hook runtime is not removed while a held file still calls it. Two orderings are not such dependencies. An edited file in a Follower's mirror holds up nothing, because projections come from the published revision and never from the mirror's files. A leftover that was edited stays, and new items do not wait for it.
+A resource that depends on a held one waits. A plugin is not switched on while its files are held, because the files on disk are not the ones that were reviewed. An old hook runtime is not removed while a held file still calls it, and new hooks wait for an edited hook script, which harnesses run from the mirror itself. Two orderings are not such dependencies. Any other edited file in a Follower's mirror holds up nothing, because projections come from the published revision. A rule that a harness links to is read where it is, so that harness sees the edit until it is settled. A leftover that was edited stays, and new items do not wait for it.
 
 A failed write still stops the run, because the cause may be the machine itself. Import and restore still refuse as a whole: each is one deliberate step.
 

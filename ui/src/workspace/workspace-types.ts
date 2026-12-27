@@ -58,8 +58,8 @@ export interface PlanItem {
   /** The last applied revision for this held resource, independent of newer successful items. */
   appliedRevision?: number;
   /**
-   * You edited this item's mirror file after Canonfig last applied it. Canonfig keeps the edit, reports it
-   * and holds what it projects from the item; a machine that never applied anything has nothing that could have drifted.
+   * You edited this item's mirror file after Canonfig last applied it. Canonfig keeps the edit and reports it,
+   * and projects the published item; a machine that never applied anything has nothing that could have drifted.
    */
   drift?: boolean;
   /**

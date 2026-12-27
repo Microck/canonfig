@@ -1211,6 +1211,17 @@ describe("local projection", () => {
     expect(readFileSync(config, "utf8")).toContain('personality = "calm"');
   });
 
+  it("lists a file it holds because it can no longer share it", async () => {
+    const value = fixture(["claude-code"], { local: { appendLocal: ["instructions"] } });
+    const file = join(value.home, ".claude", "CLAUDE.md");
+    write(file, "Only mine.\n");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    editFolderConfig(value, { local: {} });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "HumanActionRequired" });
+    const held = await Effect.runPromise(listHeldItems.pipe(Effect.provide(layer(value))));
+    expect(held).toMatchObject([{ path: "~/.claude/CLAUDE.md", droppable: false, reason: expect.stringContaining("own text") }]);
+  });
+
   it("does not offer to drop a shared instructions file, which also holds the machine's own text", async () => {
     const value = fixture(["claude-code"], { local: { appendLocal: ["instructions"] } });
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
@@ -1251,10 +1262,10 @@ describe("local projection", () => {
   it("deletes the snapshot of a failed run that applied none of its takeovers", async () => {
     const value = fixture(["claude-code"]);
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    // The hook runtime is written before anything that uses it, so failing there leaves every takeover undone.
+    // The hook runtime is written before the plugin files that call it, so failing there leaves their takeover undone.
     const runtime = join(value.folder, ".runtime");
     chmodSync(runtime, 0o500);
-    editFolderConfig(value, { harnesses: ["claude-code", "opencode"], hooks: [{ id: "new-format", event: "after_tool", run: ["hooks/format.sh"], timeoutMs: 5000 }] });
+    editFolderConfig(value, { harnesses: ["claude-code", "opencode"], surfaces: { opencode: ["hooks"] }, hooks: [{ id: "new-format", event: "after_tool", run: ["hooks/format.sh"], timeoutMs: 5000 }] });
     const stopped = await sync(value, "apply").finally(() => chmodSync(runtime, 0o700));
     expect(stopped.outcome).toMatchObject({ outcome: "Failed" });
     expect(stopped.snapshot).toBeUndefined();

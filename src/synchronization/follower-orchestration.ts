@@ -520,10 +520,18 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   const requiredTools = [...projection.requiredMcpTools].filter((id) => authorized.has(id));
   const pluginTools = projection.requiredPluginTools;
   for (const id of pluginTools) if (!authorized.has(id)) return yield* configurationError("invalid-profile", `Native Plugin requires ${id}, which this follower is not authorized to receive`);
-  const prerequisites = [...new Set([...mirrored, ...[...requiredTools, ...pluginTools].map((id) => Schema.decodeUnknownSync(ResourceId)(id))])].sort();
+  // Harnesses run hook scripts from the mirror itself, so new hooks wait for an edited script. Everything else is
+  // projected from the revision, and rules a harness links to stay readable where they are.
+  const hookScripts = built.flatMap(({ resource }) => {
+    const path = relative(folderPath.absolute, resource.target);
+    return path.startsWith(`hooks${sep}`) ? [resource.id] : [];
+  });
+  const callsHooks = (item: BuiltResource) => item.resource.id.startsWith("runtime:") || item.resource.dependsOn.some((id) => id.startsWith("runtime:"));
+  const published = mirrored.filter((id) => !hookScripts.includes(id));
+  const prerequisites = [...new Set([...published, ...[...requiredTools, ...pluginTools].map((id) => Schema.decodeUnknownSync(ResourceId)(id))])].sort();
   built.push(...projection.built.map((item) => ({
     ...item,
-    resource: { ...item.resource, dependsOn: [...new Set([...item.resource.dependsOn, ...prerequisites])] },
+    resource: { ...item.resource, dependsOn: [...new Set([...item.resource.dependsOn, ...prerequisites, ...callsHooks(item) ? hookScripts : []])] },
   })));
   const current = new Set(built.map((item) => item.resource.id));
   const heldConsumers = appliedResources.some((record) => parseSurfaceResourceId(record.resource) !== undefined && projection.isHeld(record));
@@ -545,16 +553,16 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     originDigest: fetched.metadata.metadataDigest,
     removedByShield: [...admission?.removed ?? [], ...(captured?.links ?? []).map((link) => link.path)],
     storedEdits: captured?.stored,
-    hold: { kept: admission?.held ?? [], blocksNothing: mirrored },
+    hold: { kept: admission?.held ?? [], blocksNothing: published },
     sourceRevision: Schema.decodeUnknownSync(ProfileRevisionId)(fetched.metadata.id),
     built,
     retired,
     retiredDependsOn: (record) => {
       if (isLinkedFile(record.target)) return consumers;
-      if (record.target === undefined || !isAbsolute(record.target)) return mirrored;
+      if (record.target === undefined || !isAbsolute(record.target)) return published;
       const fromFolder = relative(folderPath.absolute, record.target);
       const inside = fromFolder !== ".." && !fromFolder.startsWith(`..${sep}`) && !isAbsolute(fromFolder);
-      return inside ? [] : mirrored;
+      return inside ? [] : published;
     },
     appliedResources: projectionApplied,
   });

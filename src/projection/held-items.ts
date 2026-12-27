@@ -67,8 +67,10 @@ const entriesOf = async (outcome: SynchronizationOutcome | undefined, applied: R
     }),
     ...(outcome.actions ?? []).flatMap(({ target, reason }) => target === undefined ? [] : [{ absolute: target, record: undefined, droppable: false, reason }]),
   ].map((entry) => ({ ...entry, path: homeRelative(entry.absolute, home) }));
-  const present = await Promise.all(entries.map((entry) => stillThere(entry.absolute, entry.record)));
-  return entries.filter((_, index) => present[index]);
+  // Several outputs can wait in one file. The first entry says why.
+  const unique = entries.filter((entry, index) => entries.findIndex(({ absolute }) => absolute === entry.absolute) === index);
+  const present = await Promise.all(unique.map((entry) => stillThere(entry.absolute, entry.record)));
+  return unique.filter((_, index) => present[index]);
 };
 
 const readHeld = Effect.fn("HeldItems.read")(function*() {

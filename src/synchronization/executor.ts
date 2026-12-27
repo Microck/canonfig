@@ -271,7 +271,6 @@ export const executionContexts = (
           artifacts,
           limits,
           applied: priorApplied,
-          heldNames: input.held?.items.get(action.resource)?.names,
           onPartialApplied,
           previouslyHeldSecrets: priorApplied?.ownership === "ConfigKeys" && priorApplied.holdsSecrets === true
             ? true
@@ -401,9 +400,14 @@ export const actionProgressOutcome = (run: RunId, progress: ActionProgress): Syn
   }
 };
 
+/** Where a resource is on disk. A tool's target is a command name and a credential's a reference. */
+const targetPathOf = ({ context: { resource } }: ActionState): string | undefined =>
+  resource.kind === "tool" || resource.kind === "credential" ? undefined : resource.target;
+
 export const blockedByPrerequisite = (
   action: { readonly resource: ResourceId; readonly before: ReadonlyArray<ActionId> },
   blocked: ReadonlyMap<ActionId, ResourceId>,
+  target?: string,
 ): ActionResult | undefined => {
   const waitsFor = [...new Set(action.before.flatMap((id) => blocked.has(id) ? [blocked.get(id)!] : []))].sort();
   if (waitsFor.length === 0) return undefined;
@@ -413,6 +417,7 @@ export const blockedByPrerequisite = (
       reason: `${action.resource} waits for ${waitsFor.join(", ")}, which has to be settled first`,
       instructions: `Resolve ${waitsFor.join(", ")}, then run synchronization again.`,
       resource: action.resource,
+      target,
     },
   };
 };
@@ -539,6 +544,7 @@ export const executeSynchronizationAction = (
           reason: detail.reason,
           instructions: detail.instructions,
           resource: state.action.resource,
+          target: detail.target ?? targetPathOf(state),
         },
       } satisfies ActionResult;
     }
@@ -919,9 +925,10 @@ export const executeSynchronizationPlan = (
 
     for (let index = 0; index < states.length; index += 1) {
       const state = states[index]!;
-      const waiting = state.action.detail.kind === "drift-conflict"
+      // An action with nothing to do cannot start using what is held, so it need not wait for it.
+      const waiting = state.action.detail.kind === "drift-conflict" || state.action.detail.kind === "no-op"
         ? undefined
-        : blockedByPrerequisite(state.action, blocked);
+        : blockedByPrerequisite(state.action, blocked, targetPathOf(state));
       const result: ActionResult = waiting === undefined
         ? yield* executeSynchronizationAction(input, state)
         : waiting;

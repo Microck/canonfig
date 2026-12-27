@@ -147,6 +147,19 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(file, "utf8")).toBe(skill);
   });
 
+  it("holds a plugin with an object no file can stand for, and syncs the rest", async () => {
+    const f = fixture();
+    const plugin = join(f.home, ".claude", "skills", "example");
+    write(join(plugin, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "example" }));
+    expect(spawnSync("mkfifo", [join(plugin, "pipe")]).status).toBe(0);
+    write(join(f.folder, "skills", "sample", "SKILL.md"), skill);
+    for (const attempt of [1, 2]) {
+      expect((await f.holds("pipe")).outcome.outcome, `attempt ${attempt}`).not.toBe("Failed");
+      expect(lstatSync(join(plugin, "pipe")).isFIFO()).toBe(true);
+      expect(readFileSync(join(f.home, ".claude", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill);
+    }
+  });
+
   it("keeps a skill it cannot import at takeover, however deep it is or whichever files it lacks", async () => {
     const f = fixture();
     write(join(f.folder, "skills", "sample", "SKILL.md"), skill);
@@ -846,8 +859,14 @@ describe("Shield admission and projection", () => {
     write(declaration, JSON.stringify({ ...JSON.parse(readFileSync(declaration, "utf8")), review: { digest: plugin!.digest, reviewer: "Test" } }));
     // The harness reinstalls the plugin before the reviewed copy is first projected.
     write(manifest, JSON.stringify({ name: "example", version: "2.0.0" }));
-    await f.holds("has different canonical code");
+    const { outcome } = await f.holds("has different canonical code");
     expect(JSON.parse(readFileSync(manifest, "utf8")).version).toBe("2.0.0");
+    if (harness !== "codex") return;
+    // The files on disk were never reviewed, so nothing may switch them on.
+    const config = join(f.home, ".codex", "config.toml");
+    expect(existsSync(config) ? readFileSync(config, "utf8") : "").not.toContain("example@canonfig");
+    expect(JSON.stringify(outcome)).toContain("harness:codex:config waits for harness:codex:native-plugin-");
+    expect(readFileSync(join(f.home, ".codex", "AGENTS.md"), "utf8")).toContain("Canonfig Shield");
   });
 
   it("keeps an excluded plugin when it takes over Claude's skills folder", async () => {

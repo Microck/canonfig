@@ -324,8 +324,7 @@ const prepareMirror = (
         yield* persistProgress();
       }
       const rootIdentity = (yield* activeMachine.inspectPath(root)).identity;
-      // Held items are desired as they are. Even setting their modes would record a machine's edit as Canonfig's.
-      const orderedDirectories = [...desiredDirectories.values()].filter(({ path }) => context.heldNames?.has(path.split("/", 1)[0]!) !== true).sort((left, right) =>
+      const orderedDirectories = [...desiredDirectories.values()].sort((left, right) =>
         left.path.split("/").length - right.path.split("/").length
         || left.path.localeCompare(right.path)
       );

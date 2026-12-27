@@ -61,6 +61,8 @@ export interface TakeoverUnit {
   readonly target: string;
   readonly format?: ConfigFormat | undefined;
   readonly key?: string | undefined;
+  /** Top-level entries of a directory that this run leaves alone. */
+  readonly untouched?: ReadonlySet<string> | undefined;
 }
 
 const DirectoryEntry = Schema.Union([
@@ -533,7 +535,8 @@ export const writeTakeoverSnapshot = (
           } else if (entry.kind === "regular") {
             const copy = `${copyPath(unit.harness, unit.target)}/${entry.path}`;
             directoryEntries.push({ path: entry.path, object: "regular", copy, ...(yield* copyRegular(child, copy)) });
-          } else {
+          } else if (unit.untouched?.has(entry.path.split("/", 1)[0]!) !== true) {
+            // Nothing replaces an object like a pipe inside an untouched entry, so it needs no copy.
             return yield* fail(child.absolute, `is a ${entry.kind}; Canonfig cannot back it up`);
           }
         }

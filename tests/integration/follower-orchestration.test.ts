@@ -1710,6 +1710,28 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(existsSync(projected)).toBe(false);
   });
 
+  it("makes new hooks wait for an edited hook script, which harnesses run from the mirror", async () => {
+    const root = temporaryRoot("mirror-hook-script");
+    const hook = (id: string) => ({ id, event: "before_tool", run: ["hooks/check.sh"], onFailure: "warn" });
+    const files = { "AGENTS.md": "Prefer small diffs.\n", "hooks/check.sh": "#!/bin/sh\nexit 0\n" };
+    const source = await startSource(root, (folder) => authorFolder(folder, { harnesses: ["claude-code"], hooks: [hook("check")] }, files));
+    const follower = await enroll(root, source, { name: "Hook follower", harnesses: ["claude-code"] });
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    const settings = join(follower.home, ".claude", "settings.json");
+    const before = read(settings);
+    const script = join(follower.folder, "hooks", "check.sh");
+    write(script, "#!/bin/sh\nexit 1\n");
+    writeConfig(source.folder, { harnesses: ["claude-code"], hooks: [hook("check"), hook("second")] });
+    write(join(source.folder, "AGENTS.md"), "Prefer tiny diffs.\n");
+    await source.publish();
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "FollowerDrift", conflicts: [{ target: script }] });
+    expect(read(settings)).toBe(before);
+    expect(read(join(follower.home, ".claude", "CLAUDE.md"))).toContain("Prefer tiny diffs.");
+    rmSync(script);
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(read(settings)).toContain("second");
+  });
+
   it("keeps an edited mirror file and still applies the rest of the revision", async () => {
     const root = temporaryRoot("mirror-drift-retirement");
     const source = await startSource(root, (folder) => authorFolder(folder, {}, {

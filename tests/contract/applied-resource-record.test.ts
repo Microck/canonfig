@@ -236,6 +236,7 @@ describe("Held items after an interrupted run", () => {
   it("holds the item it was writing if someone edited it since", () => {
     const split = held([file("a/SKILL.md", "f"), file("c/SKILL.md", "c")]);
     expect(split?.conflicts.map(({ target }) => target)).toEqual(["/home/me/.claude/skills/a"]);
-    expect(split?.desired.files.map(({ path, digest: found }) => [path, found])).toEqual([["c/SKILL.md", digest("d")], ["a/SKILL.md", digest("f")]]);
+    expect(split?.desired.files.map(({ path, digest: found }) => [path, found])).toEqual([["c/SKILL.md", digest("d")]]);
+    expect(split?.items.recorded).toEqual([expect.objectContaining({ path: "a/SKILL.md", digest: digest("a") })]);
   });
 });

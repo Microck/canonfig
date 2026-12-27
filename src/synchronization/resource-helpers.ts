@@ -43,8 +43,6 @@ export interface ResourceExecutionContext {
   readonly applied?: AppliedResourceRecord | undefined;
   readonly onPartialApplied?: ((record: AppliedResourceRecord) => Effect.Effect<void, StateRepositoryError>) | undefined;
   readonly previouslyHeldSecrets?: boolean | undefined;
-  /** Top-level entries of a shared directory this run leaves alone. */
-  readonly heldNames?: ReadonlySet<string> | undefined;
   readonly previousSchedule?: SyncSchedule | undefined;
   /**
    * The default is the bounded HTTPS artifact transport. This optional seam

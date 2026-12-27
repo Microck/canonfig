@@ -615,7 +615,6 @@ export const withRecordedItems = (entries: ReadonlyArray<AppliedDirectoryEntry>,
 
 export interface HeldTree {
   readonly desired: Extract<DesiredResource, { readonly kind: "directory" }>;
-  /** What is on disk, without the files a held item lacks. */
   readonly observed: Extract<ResourcePlanningContext["observed"], { readonly state: "directory" }>;
   readonly applied: AppliedResourceRecord | undefined;
   readonly items: HeldDirectoryItems;
@@ -623,10 +622,10 @@ export interface HeldTree {
 }
 
 /**
- * Set aside the items of a shared directory that were edited here, so the others can still sync. A held item becomes
- * part of the desired tree as it is on disk: the plan then has nothing to do for it and verification accepts it. The
- * run records it as last written (`items`), which keeps it drifted. `kept` names items another check wants untouched,
- * which it reports itself. Undefined when the ordinary plan for the whole tree is right.
+ * Set aside the items of a shared directory that were edited here, so the others can still sync. The run neither
+ * sees nor writes a held item: it is left out of what is wanted, found and applied. Afterwards it is recorded as last
+ * written (`items`), which keeps it drifted. `kept` names items another check wants untouched, which it reports itself.
+ * Undefined when the ordinary plan for the whole tree is right.
  */
 export const holdItems = (
   context: Pick<ResourcePlanningContext, "resource" | "desired" | "observed" | "applied">,
@@ -653,8 +652,6 @@ export const holdItems = (
   const appendLocal = resource.policy === "append-local";
   const conflicts: Array<DriftConflict> = [];
   const names = new Set<string>();
-  // A name the machine used first in a directory it shares. Canonfig has nothing there, so it stays out of the tree.
-  const foreign = new Set<string>();
   // Items that already hold what this run would write, such as one copied over by hand. They are as good as written.
   const adopted = new Set<string>();
   for (const [name, entries] of found) {
@@ -668,7 +665,7 @@ export const holdItems = (
       if (record !== undefined && (known !== undefined || !appendLocal) && current !== signature(known) && current === signature(wanted.get(name))) adopted.add(name);
       continue;
     }
-    (appendLocal && known === undefined ? foreign : names).add(name);
+    names.add(name);
     if (kept(name)) continue;
     conflicts.push({
       resource: resource.id,
@@ -679,8 +676,8 @@ export const holdItems = (
     });
   }
   // An interrupted write that is now resolved changes the record too.
-  if (names.size === 0 && foreign.size === 0 && adopted.size === 0 && record === applied) return undefined;
-  const free = (entry: { readonly path: string }) => !names.has(topLevelEntry(entry.path)) && !foreign.has(topLevelEntry(entry.path));
+  if (names.size === 0 && adopted.size === 0 && record === applied) return undefined;
+  const free = (entry: { readonly path: string }) => !names.has(topLevelEntry(entry.path));
   const digest = Schema.decodeUnknownSync(ContentDigestSchema);
   const entryOf = (entry: typeof present[number]) => ({
     path: entry.path,
@@ -690,19 +687,13 @@ export const holdItems = (
     objectKind: entry.objectKind === "directory" || entry.objectKind === "symlink" ? entry.objectKind : "regular" as const,
     symlinkTo: entry.symlinkTo,
   });
-  const asIs = present.filter((entry) => names.has(topLevelEntry(entry.path))).map(entryOf);
   const ownedFiles = record === undefined ? [] : [
     ...record.ownedFiles.filter((entry) => free(entry) && !adopted.has(topLevelEntry(entry.path))),
     ...present.filter((entry) => adopted.has(topLevelEntry(entry.path))).map(entryOf),
-    ...asIs,
   ];
   return {
-    observed: { ...observed, files: observed.files.filter((file) => !("state" in file) || free(file)) },
-    desired: {
-      ...desired,
-      files: [...desired.files.filter(free), ...asIs.filter((entry) => entry.objectKind !== "directory").map(({ objectKind: _, ...file }) => file)],
-      directories: [...(desired.directories ?? []).filter(free), ...asIs.filter((entry) => entry.objectKind === "directory").map(({ path, mode }) => ({ path, mode }))],
-    },
+    observed: { ...observed, files: observed.files.filter(free), runtimeArtifacts: observed.runtimeArtifacts?.filter((path) => free({ path })) },
+    desired: { ...desired, files: desired.files.filter(free), directories: desired.directories.filter(free) },
     applied: record === undefined ? applied : { ...record, ownedFiles, digest: directoryEntriesDigest(ownedFiles) },
     items: { names, recorded: (record?.ownedFiles ?? []).filter((entry) => names.has(topLevelEntry(entry.path))) },
     conflicts,
