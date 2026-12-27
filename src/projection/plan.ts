@@ -817,13 +817,8 @@ export const planBuilt = (input: PlanBuiltInput) =>
       heldConflicts.push(...split.conflicts);
     }
     const removedResources: Array<ResourceIdType> = [];
-    // An old hook runtime stays only while an output that calls it does. Any other held item has nothing to do with it.
-    // An interrupted run can write an output and not record it, so one that is to call hooks now counts as well.
-    const planned = new Set([...resources.map((resource) => resource.id), ...input.retired.map((record) => record.resource)]);
-    const runtimeConsumers = [
-      ...input.appliedResources.flatMap((record) => planned.has(record.resource) && calledHooks(record) ? [record.resource] : []),
-      ...resources.flatMap(({ id, dependsOn }) => parseSurfaceResourceId(id) !== undefined && dependsOn.some((other) => other.startsWith("runtime:")) ? [id] : []),
-    ];
+    const runtimeConsumers = [...resources.map((resource) => resource.id), ...input.retired.map((record) => record.resource)]
+      .filter((id) => parseSurfaceResourceId(id) !== undefined);
     for (const record of input.retired) {
       const state = removedResourceState(record);
       if (state === undefined) {
@@ -835,7 +830,8 @@ export const planBuilt = (input: PlanBuiltInput) =>
       const retiresRuntime = record.resource.startsWith("runtime:");
       const resource = {
         ...state.resource,
-        // A held consumer still needs it, and earlier deletions are never rolled back.
+        // A held consumer still needs it, and earlier deletions are never rolled back. Any harness output may be one:
+        // after an interrupted run neither its record nor its new version says whether the file on disk calls hooks.
         dependsOn: retiresRuntime ? [...new Set([...prerequisites, ...runtimeConsumers])] : prerequisites,
       };
       const verification = removedResourceVerification(record, state.desired);
@@ -955,18 +951,8 @@ const heldResource = (
 
 /** Whether a harness output calls the hook runtime. Everything else in a harness works without it. */
 const runsHooks = (surface: OwnedSurface, content: SurfaceContent): boolean => content.kind === "config"
-  ? content.keys.some(({ path }) => isHookKey(path))
-  : hookSurfaces.has(surface.id);
-
-const hookSurfaces: ReadonlySet<string> = new Set(["hooks", "plugin", "prompt-plugin", "extension"]);
-const isHookKey = (path: string) => path === "hooks" || path.startsWith("hooks.");
-
-/** Whether what Canonfig last wrote for this harness output calls the hook runtime of that time. */
-const calledHooks = (record: AppliedResourceRecord): boolean => {
-  const surface = parseSurfaceResourceId(record.resource);
-  if (surface === undefined || surface.harness === resourcesOwner) return false;
-  return record.ownership === "ConfigKeys" ? record.ownedKeys.some(isHookKey) : hookSurfaces.has(surface.surface);
-};
+  ? content.keys.some(({ path }) => path === "hooks" || path.startsWith("hooks."))
+  : ["hooks", "plugin", "prompt-plugin", "extension"].includes(surface.id);
 
 /** What a projection run writes: built resources plus the takeovers they perform. */
 export interface Projection {

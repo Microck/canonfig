@@ -949,7 +949,7 @@ export const executeSynchronizationPlan = (
       if (isRemoval && result.resource !== undefined) {
         removedResources.add(result.resource);
       }
-      // Canonfig's own hook runtime is nothing a person can settle: the item it waits for is reported already.
+      // Nobody can settle Canonfig's own hook runtime, and the item it waits for is reported already.
       if (result !== waiting || !state.action.resource.startsWith("runtime:")) {
         progress = yield* reduceActionResult(progress, result);
       }

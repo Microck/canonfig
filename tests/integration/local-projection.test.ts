@@ -721,55 +721,22 @@ describe("local projection", () => {
     expect(tree(runtime)).toEqual(new Map());
   });
 
-  it("retires an old hook runtime while a file that never calls it is held", async () => {
+  it("reports only the held file while an old hook runtime waits for it", async () => {
     const value = fixture(["codex"]);
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     const runtime = join(value.folder, ".runtime");
     const old = [...tree(runtime).keys()];
-    // Codex calls hooks from hooks.json; its config.toml only holds MCP servers here.
     const config = join(value.home, ".codex", "config.toml");
-    write(config, readFileSync(config, "utf8").replace(/command = "[^"]*"/u, 'command = "local-edit"'));
+    const synced = readFileSync(config, "utf8");
+    write(config, synced.replace(/command = "[^"]*"/u, 'command = "local-edit"'));
     editFolderConfig(value, { hooks: [{ id: "new-format", event: "after_tool", run: ["hooks/format.sh"], timeoutMs: 5000 }] });
     const { outcome } = await sync(value, "apply");
     expect(outcome).toMatchObject({ outcome: "FollowerDrift", conflicts: [expect.objectContaining({ target: config })] });
     expect("actions" in outcome ? outcome.actions : undefined).toBeUndefined();
-    const left = [...tree(runtime).keys()];
-    expect(left.length).toBeGreaterThan(0);
-    expect(left.filter((path) => old.includes(path))).toEqual([]);
-  });
-
-  it("keeps the hook runtime a held file calls although an interrupted run never recorded it", async () => {
-    const value = fixture(["claude-code", "codex"]);
-    const profile = (hook: string, surfaces: ReadonlyArray<string>) => editFolderConfig(value, {
-      settings: { "claude-code": { model: "opus" } }, surfaces: { "claude-code": surfaces },
-      hooks: [{ id: hook, event: "after_tool", run: ["hooks/format.sh"], timeoutMs: 5000 }],
-    });
-    const record = (write?: string) => {
-      const database = new DatabaseSync(value.statePath);
-      try {
-        const id = "harness:claude-code:settings";
-        if (write !== undefined) database.prepare("UPDATE applied_resources SET record_json = ? WHERE resource_id = ?").run(write, id);
-        return String(database.prepare("SELECT record_json FROM applied_resources WHERE resource_id = ?").get(id)!.record_json);
-      } finally {
-        database.close();
-      }
-    };
-    profile("one", ["settings"]);
+    expect([...tree(runtime).keys()]).toEqual(expect.arrayContaining(old));
+    write(config, synced);
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    const before = record();
-    expect(before).not.toContain("hooks");
-    profile("one", ["settings", "hooks"]);
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
-    expect(record()).toContain("hooks");
-    // As if the run stopped after it wrote the file.
-    record(before);
-    const settings = join(value.home, ".claude", "settings.json");
-    write(settings, readFileSync(settings, "utf8").replace("opus", "sonnet"));
-    const old = [...tree(join(value.folder, ".runtime")).keys()];
-    expect(old.length).toBeGreaterThan(0);
-    profile("two", ["settings", "hooks"]);
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift", conflicts: [expect.objectContaining({ target: settings })] });
-    expect([...tree(join(value.folder, ".runtime")).keys()]).toEqual(expect.arrayContaining(old));
+    expect([...tree(runtime).keys()].filter((path) => old.includes(path))).toEqual([]);
   });
 
   it("keeps restored shared skills across the next sync", async () => {

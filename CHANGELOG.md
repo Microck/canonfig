@@ -7,7 +7,7 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 ### Sync
 
 - The `cua_repl` server that the ChatGPT app adds to `~/.codex/config.toml` no longer holds that file; Canonfig leaves it alone, as it does with `node_repl`, unless your profile declares it.
-- `canonfig local changes` and **Needs review** no longer list Canonfig's own old hook files, and a held file that calls no hooks no longer keeps them on disk.
+- `canonfig local changes` and **Needs review** no longer list Canonfig's own old hook files; sync removes them once the item they wait for is settled.
 - A plugin that Shield cannot import no longer waits for you when it is switched off in Claude Code or Codex and sits in a marketplace cache that sync never writes to; sync warns about it instead.
 
 ## v9.5.0 - 2026-12-27
