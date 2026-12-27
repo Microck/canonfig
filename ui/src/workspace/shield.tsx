@@ -11,6 +11,7 @@
 // slides, a resolved review crossfades, and notices fold open and closed. Reduced motion keeps only the fades.
 import { useState, type ReactNode } from "react";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
@@ -209,6 +210,65 @@ function HeldDialog({ item, busy, error, onClose, onDrop }: { item: GuiHeldItem;
   );
 }
 
+function PrivateSkills({ copies }: { copies: GuiShield["duplicates"] }) {
+  const { shield } = useWorkspace();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [review, setReview] = useState(false);
+  const returnFocus = useDialogReturnFocus(focusPageHeading);
+  const busy = shield.action.loading;
+  const eligible = copies.flatMap(copy => copy.digest ? [{ ...copy, digest: copy.digest }] : []);
+  const chosen = eligible.filter(copy => selected.includes(copy.digest));
+  const archive = async () => {
+    const [first, ...rest] = chosen.map(({ name, digest }) => ({ name, digest }));
+    if (first && await shield.run({ action: "archive", selected: [first, ...rest] })) setReview(false);
+  };
+  return (
+    <section aria-label="Private Codex skills" className="grid gap-2">
+      <h2 className="text-sm font-semibold">Private Codex skills</h2>
+      <p className="text-sm text-muted-foreground">Sync leaves these private copies alone. Only skills with verified shared replacements can be archived.</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <label className="flex min-h-11 items-center gap-3 text-sm">
+          <Checkbox checked={chosen.length > 0 && (chosen.length === eligible.length || "indeterminate")} disabled={!eligible.length || busy}
+            onCheckedChange={checked => setSelected(checked ? eligible.map(copy => copy.digest) : [])} />
+          Select all verified copies
+        </label>
+        <Button size="sm" variant="outline" disabled={!chosen.length || busy} onClick={() => setReview(true)}>Review archive ({chosen.length})</Button>
+      </div>
+      <ul className="divide-y divide-border/70">
+        {copies.map(({ name, privatePath, sharedPath, digest, replacement, differs }) => (
+          <li key={privatePath}>
+            <label className="flex min-h-11 items-center gap-3 py-2 text-sm">
+              <Checkbox checked={!!digest && selected.includes(digest)} disabled={!digest || busy} aria-label={`Select ${name}`}
+                onCheckedChange={checked => digest && setSelected(items => checked ? [...items, digest] : items.filter(item => item !== digest))} />
+              <span className="grid gap-0.5 [overflow-wrap:anywhere]">
+                <span><strong>{name}</strong> · Shared copy {replacement}{differs === null ? "" : differs ? ", different" : ", identical"}</span>
+                <Mono className="text-muted-foreground">{privatePath}</Mono>
+                <Mono className="text-muted-foreground">{sharedPath}</Mono>
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+      {review && <Dialog open onOpenChange={open => !open && !busy && setReview(false)}>
+        <DialogContent className="grid-cols-[minmax(0,1fr)] gap-5 sm:max-w-[620px]" {...returnFocus}>
+          <DialogHeader>
+            <DialogTitle>Archive {chosen.length} private {chosen.length === 1 ? "copy" : "copies"}?</DialogTitle>
+            <DialogDescription>These folders will move into the backups folder. To undo, move them back to the paths below. The shared copies stay in place.</DialogDescription>
+          </DialogHeader>
+          <ul className="grid max-h-[45vh] gap-2 overflow-auto text-sm">
+            {chosen.map(copy => <li key={copy.privatePath}><Mono className="[overflow-wrap:anywhere]">{copy.privatePath}</Mono></li>)}
+          </ul>
+          {shield.action.error && <ErrorNotice error={shield.action.error} />}
+          <DialogFooter>
+            <Button variant="ghost" className={DIALOG_HIT} disabled={busy} onClick={() => setReview(false)}>Cancel</Button>
+            <Button variant="outline" className={DIALOG_HIT} disabled={busy} onClick={() => void archive()}>Archive selected</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>}
+    </section>
+  );
+}
+
 export function ShieldView() {
   const ws = useWorkspace();
   const reduced = usePrefersReducedMotion();
@@ -222,7 +282,7 @@ export function ShieldView() {
   const { status } = shield;
   const pending = shield.plugins.filter((plugin) => !plugin.reviewed);
   const conflicts = shield.changes.filter((change) => change.state === "conflict");
-  const waiting = pending.length + conflicts.length + shield.held.length;
+  const waiting = pending.length + conflicts.length + shield.held.length + shield.duplicates.length;
   const rows: Row[] = filter === "all" ? logRows(shield) : [
     ...shield.held.map((item) => ({ key: `held:${item.path}`, what: blockedLabel(item.path), who: "left alone by sync", where: item.path, held: item })),
     ...conflicts.map((change) => ({ key: `change:${change.item}`, what: itemLabel(change.item), who: "changed here and on the Source", change })),
@@ -293,7 +353,9 @@ export function ShieldView() {
               </div>
             </LayoutGroup>
 
-            {rows.length === 0 && <p className="py-8 text-center text-sm text-muted-foreground">{filter === "all" ? "Nothing caught in the last 30 days." : "Nothing to review."}</p>}
+            {ws.shield.archiveDirectory && <p role="status" className="text-sm [overflow-wrap:anywhere]">Archived private copies in <Mono>{ws.shield.archiveDirectory}</Mono>.</p>}
+            {shield.duplicates.length > 0 && <PrivateSkills key={JSON.stringify(shield.duplicates)} copies={shield.duplicates} />}
+            {rows.length === 0 && !shield.duplicates.length && <p className="py-8 text-center text-sm text-muted-foreground">{filter === "all" ? "Nothing caught in the last 30 days." : "Nothing to review."}</p>}
             <div className="grid gap-4" data-tour="shield-log">
               <AnimatePresence initial={false} mode="popLayout">
                 {[...groups].map(([day, dayRows]) => (

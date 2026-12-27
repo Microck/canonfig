@@ -16,7 +16,7 @@ it("edits kept-local policies with the displayed digest and explains preservatio
   const writes: unknown[] = [];
   const live: Pick<FollowerLive, "local" | "action" | "savePreferences"> = {
     action: { loading: false, error: null },
-    local: { items: [{ path: "local.jsonc", digest: "displayed-digest", files: [] }], config: { exclusions: { skills: ["deploy"], mcp: true } }, settingsFiles: {}, canonicalConfig: { local: { appendLocal: ["skills"] } } },
+    local: { items: [{ path: "local.jsonc", digest: "displayed-digest", files: [] }], config: { exclusions: { skills: ["deploy"], mcp: true } }, delivery: [], settingsFiles: {}, canonicalConfig: { local: { appendLocal: ["skills"] } } },
     savePreferences: async (input) => { writes.push(input); return true; },
   };
   const container = document.createElement("div");

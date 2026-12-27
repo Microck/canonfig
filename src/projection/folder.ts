@@ -296,6 +296,8 @@ export interface LoadedFolder {
   /** Full authored resources, before this machine's exclusions, for authoring validation. */
   readonly authoredResources: CanonicalModel["resources"];
   readonly local: LocalPolicy;
+  /** Full local copies, separate from edits stored under local/changes/. */
+  readonly localItems: ReadonlyArray<string>;
   /** Digest of the model, the identity a local run records as its origin. */
   readonly digest: ContentDigest;
   /** Published items or setting keys shadowed by this machine's `local/` items. */
@@ -1477,7 +1479,7 @@ const loadFolderSource = async (published: FolderSource): Promise<LoadedFolder> 
 
   const { effective: rules } =
     await mergeItems("rules", "rule", authored.rules, (rule) => rule.id, (directory) => loadRules(source, directory));
-  const { effective: skills } =
+  const { effective: skills, local: localSkills } =
     await mergeItems("skills", "skill", authored.skills, (skill) => skill.name, (directory) => loadSkills(source, directory, loadFile));
   const { effective: agents } =
     await mergeItems("agents", "agent", authored.agents, (agent) => agent.id, (directory) => loadAgents(source, directory));
@@ -1541,5 +1543,9 @@ const loadFolderSource = async (published: FolderSource): Promise<LoadedFolder> 
     effectiveMcp: model.mcp,
     tools: config.tools ?? {},
   };
-  return { model, authoredResources: authored.resources, local, digest: modelDigest(model, local), shadowed, changes, mcpDiagnostics };
+  const localItems = [
+    ...(localInstructions === undefined ? [] : ["AGENTS.md"]),
+    ...localSkills.map((skill) => `skills/${skill.name}`),
+  ];
+  return { model, authoredResources: authored.resources, local, localItems, digest: modelDigest(model, local), shadowed, changes, mcpDiagnostics };
 };

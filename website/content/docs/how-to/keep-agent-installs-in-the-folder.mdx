@@ -32,6 +32,29 @@ review** with the reason, and `canonfig local changes` lists it too.
 
 If Shield's own check fails or takes longer than two seconds, the command runs anyway. Sync moves a plugin the check missed into the folder, where it stays off until you review it.
 
+## Review private Codex skills
+
+Codex can read both its private skills and `~/.agents/skills/`. Sync can
+converge while a private copy still differs. In **Shield**, open **Private
+Codex skills**, select the copies you want to retire, and choose **Review
+archive**. Check the paths before choosing **Archive selected**.
+
+In the terminal, run `canonfig shield duplicates`. Each verified pair has a
+`name=digest` value. Pass just the values you reviewed to
+`canonfig shield archive`, separated by spaces. The digest covers both
+paths and both skill trees, including supporting files.
+
+If a shared replacement is missing or unverified, sync and check it again.
+Canonfig checks the entire selection before moving anything. A changed copy
+requires a new review. Unselected and excluded skills stay where they are.
+
+The result gives the archive directory under
+`~/.canonfig/.backups/codex-skills/`. Each copy keeps its path within the
+private skills directory, so you can archive `team-a/review` and
+`team-b/review` together. To undo, move each archived folder back to its
+original private path, usually `~/.codex/skills/<name>/`. If another
+copy appeared there, compare the two before moving either one.
+
 ## Turn Shield on
 
 In the browser, open **Shield** and turn on the switch. From the CLI:

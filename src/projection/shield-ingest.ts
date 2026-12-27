@@ -300,7 +300,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
           yield* refuse(candidate.path, message);
           continue;
         }
-        warnings.push(`${candidate.path}: ${message}`);
+        warnings.push(`${candidate.path}: ${message}. Review private copies with canonfig shield duplicates.`);
         continue;
       }
       if (existing === undefined) changes.set(candidate.target, { path: candidate.target, expectedDigest: null, files });

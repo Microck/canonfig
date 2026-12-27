@@ -108,6 +108,8 @@ describe("command logging", () => {
         ["watch bogus", "unknown"],
         ["harnesses bogus", "unknown"],
         ["shield status --json", "shield.status"],
+        ["shield duplicates --json", "shield.duplicates"],
+        [`shield archive private-name=${"a".repeat(64)}`, "shield.archive"],
         ["tools check --json", "tools.check"],
         ["mcp run private-name", "mcp.run"],
         ["watch --no-input", "watch"],

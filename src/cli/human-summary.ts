@@ -697,9 +697,23 @@ const summarizePreview = (data: PayloadRecord, outline: Outline): boolean => {
   return true;
 };
 
+/** A review must show the exact set, including entries past the usual list limit. */
+const summarizeDuplicates = (data: PayloadRecord, outline: Outline): boolean => {
+  const copies = recordsOf(data.duplicates);
+  if (!copies.length) outline.lines.push("No conflicting private Codex skills.");
+  for (const copy of copies) {
+    const comparison = copy.differs === null ? "cannot compare" : copy.differs ? "different" : "identical";
+    outline.lines.push(`${textOf(copy.privatePath)} → ${textOf(copy.sharedPath)} (${textOf(copy.replacement)}, ${comparison})`);
+    if (copy.digest) outline.lines.push(`  ${textOf(copy.name)}=${textOf(copy.digest)}`);
+  }
+  if (copies.some(copy => copy.digest)) outline.lines.push("Move selected private copies with canonfig shield archive <name>=<digest> ...");
+  return true;
+};
+
 const summaries: ReadonlyArray<readonly [(command: string) => boolean, (data: PayloadRecord, outline: Outline) => boolean]> = [
   [(command) => command.startsWith("history."), summarizeHistory],
   [(command) => command === "doctor", summarizeDoctor],
+  [(command) => command === "shield.duplicates", summarizeDuplicates],
   [(command) => command === "status", summarizeStatus],
   [(command) => command.startsWith("sync.") || command === "restore" || command.startsWith("import"), summarizeSync],
   [(command) => command === "harnesses" || command.startsWith("harnesses."), summarizeHarnesses],

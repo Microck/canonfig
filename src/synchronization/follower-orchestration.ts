@@ -37,6 +37,7 @@ import { MachineState } from "../machine/machine-state.service.ts";
 import { previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked } from "../projection/authoring.ts";
 import { detectHarnesses } from "../projection/detect.ts";
 import { captureLocalChanges, checkSkillLinks, editedInstructions, editedSkills, removeSkillLinks } from "../projection/local-change-capture.ts";
+import { localDelivery } from "../projection/local-delivery.ts";
 import { prepareShield } from "../projection/shield-ingest.ts";
 import {
   CanonicalFolderError,
@@ -591,6 +592,11 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
       if (admission !== undefined) yield* admission.apply;
     }),
     home: context.home,
+    delivery: Effect.gen(function*() {
+      if (!loaded.localItems.length) return undefined;
+      const records = yield* repository.loadAppliedResources(configuration.follower.id);
+      return yield* Effect.promise(() => localDelivery(loaded, projection, records));
+    }),
   };
 });
 
@@ -1162,6 +1168,7 @@ export const applyFollowerSynchronization = Effect.fn(
     ...base,
     agentResolutions: appliedAgentResolutions,
     snapshot: result.snapshot,
+    delivery: yield* followerPlan.delivery,
     outcome,
     schedule,
     warnings: result.warnings,

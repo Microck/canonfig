@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
+import { effectiveSurfacesFor, isHarnessManaged } from "@/shared/machine-map/harnesses";
 import { demoProjection } from "./demo-projection";
 import { effectiveRules, effectiveSettingsKeys } from "./local-collisions";
 import {
@@ -384,6 +385,46 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   );
   const [backups, setBackups] = useState(true);
   const [local, setLocal] = useState<LocalItem[]>(() => (joined ? [] : followerSelf.local));
+  const localTargets = useMemo(() => {
+    const targets: Record<"instructions" | "skills", HarnessId[]> = { instructions: [], skills: [] };
+    for (const harness of harnessRows.filter(isHarnessManaged)) {
+      for (const category of effectiveSurfacesFor(harness.id, surfaces, demoProjection.supportedSurfaces)) {
+        if (category === "instructions" || category === "skills") targets[category].push(harness.id);
+      }
+    }
+    return targets;
+  }, [harnessRows, surfaces]);
+  const [delivered, setDelivered] = useState(() => {
+    const initial = new Map<LocalItem, HarnessId[]>();
+    if (role === "follower") for (const edit of local) {
+      if (edit.category === "instructions" || edit.category === "skills") initial.set(edit, localTargets[edit.category]);
+    }
+    return initial;
+  });
+  const localProjection = useMemo(() => {
+    const delivery: Workspace["localDelivery"][number][] = [];
+    const steps: PlanItem[] = [];
+    const afterApply = new Map<LocalItem, HarnessId[]>();
+    for (const edit of local) {
+      const { id, category } = edit;
+      if (category !== "instructions" && category !== "skills") continue;
+      const item = category === "instructions" ? "AGENTS.md" : id;
+      const targets = localTargets[category];
+      if (!targets.length) {
+        delivery.push({ item, state: "pending", reason: "No installed harness is selected for this item." });
+        continue;
+      }
+      const previous = delivered.get(edit) ?? [];
+      const missing = targets.filter(harness => !previous.includes(harness));
+      delivery.push({ item, state: missing.length ? "pending" : "delivered" });
+      if (missing.length) steps.push({
+        resource: id, category, target: missing.map(harness => HARNESS_NAMES[harness]).join(", "), action: "write",
+        reason: `Applies this machine's local ${category === "instructions" ? "instructions" : "skill"} to the selected harnesses.`,
+      });
+      afterApply.set(edit, targets);
+    }
+    return { delivery, steps, afterApply };
+  }, [delivered, local, localTargets]);
   const [watchEnabled, setWatchEnabled] = useState(role === "follower");
   const [appliedSourceItems, setAppliedSourceItems] = useState(() => new Map<string, SourceProjectionItem>());
   const claude = harnessRows.find((harness) => harness.id === "claude-code");
@@ -405,7 +446,11 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       : joined
         ? { kind: "planned", plan: JOINED_PLAN }
         : { kind: "planned", plan: FOLLOWER_PLAN.map((item) => item.action === "skip-drift" ? { ...item, appliedRevision: followerSelf.revision } : item) },
-    evidence: { appliedRevision: joined || role === "source" ? 0 : followerSelf.revision, humanAction: false, runs: joined || role === "source" ? [] : SEED_RUNS },
+    evidence: {
+      appliedRevision: joined || role === "source" ? 0 : followerSelf.revision, humanAction: false,
+      runs: joined || role === "source" ? [] : SEED_RUNS,
+      kept: joined ? [] : followerSelf.kept,
+    },
   }));
   const followerFlow = useStateMachine<SimulatedFollowerState, SimulatedFollowerEvent>(initialFollower, transitionSimulatedFollower);
   const { send: sendFollower, current: followerCurrent } = followerFlow;
@@ -413,10 +458,22 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
   const evidence = follower.kind === "enrolled" ? follower.evidence : follower.lastEvidence;
   const running = follower.kind === "enrolled" && follower.run.kind === "applying";
   const completed = follower.kind === "enrolled" && follower.run.kind === "applied";
-  const phase = running ? "running" : completed && (role !== "source" || sourceChanges.length === 0) ? "done" : "plan";
-  const plan = role === "source" && phase === "plan" ? sourceChanges.map(({ step }) => step) : simulatedPlan(follower);
+  const pendingEdits = localProjection.steps.length > 0 || sourceChanges.length > 0;
+  const phase = running ? "running" : completed && !pendingEdits ? "done" : "plan";
+  const plan = useMemo(() => {
+    if (phase !== "plan") return simulatedPlan(follower);
+    // A retry preserves held evidence without replaying completed writes or first adoptions.
+    const steps = role === "source" ? sourceChanges.map(({ step }) => step)
+      : simulatedPlan(follower).filter(step => !completed || step.action === "skip-drift");
+    // A revision can adopt one file while a local edit still needs to reach other harnesses.
+    const revisionItems = new Set(steps.map(step => step.resource));
+    for (const step of localProjection.steps) {
+      steps.push(revisionItems.has(step.resource) ? { ...step, resource: `local/${step.resource}` } : step);
+    }
+    return steps;
+  }, [completed, follower, localProjection, phase, role, sourceChanges]);
   const progress = follower.kind === "enrolled" && follower.run.kind === "applying" ? follower.run.progress : phase === "done" ? 100 : 0;
-  const { appliedRevision, humanAction, runs } = evidence;
+  const { appliedRevision, humanAction, runs, kept } = evidence;
   const [unenrollOpen, setUnenrollOpen] = useState(false);
   const unenrolled = follower.kind === "unenrolled";
   const isStopped = useCallback(() => followerCurrent.current.kind === "unenrolled", [followerCurrent]);
@@ -427,7 +484,6 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     if (value) throw new TransitionError("Demo follower", current.kind, "create human action");
     sendFollower({ kind: "acknowledge" });
   };
-  const kept = joined ? [] : followerSelf.kept;
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearInterval(timer.current), []);
 
@@ -444,6 +500,8 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       // `restore` runs as a journaled Synchronization Run, so it shows with the others.
       sendFollower({ kind: "restore", snapshot: id });
       setExcluded((prev) => [...new Set([...prev, ...snapshot.harnesses])]);
+      setDelivered(previous => new Map([...previous].map(([edit, targets]) =>
+        [edit, targets.filter(harness => !snapshot.harnesses.includes(harness))])));
       if (role === "source" && snapshot.harnesses.includes("claude-code")) setAppliedSourceItems(new Map());
       toast.success(`Restored ${names}`, {
         description: `Put back ${snapshot.files} files from ${id}.\nExcluded ${names} on this machine in ~/.canonfig/local/local.jsonc.${DEMO ? "\nSimulated in this demo; no files changed." : ""}`,
@@ -478,13 +536,10 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     toast(`${machineName} stopped syncing`, { description: "In the real app this screen would return to setup." });
   }, [machineName, sendFollower]);
   const applyPlan = useCallback(() => {
-    const local = role === "source";
+    const source = role === "source";
     const current = followerCurrent.current;
-    if (local && (sourceChanges.length === 0 || (current.kind === "enrolled" && current.run.kind === "applying"))) return;
-    const started = sendFollower({
-      kind: "apply", target: targetRevision,
-      plan: local ? sourceChanges.map(({ step }) => step) : undefined,
-    });
+    if (source && (!plan.length || (current.kind === "enrolled" && current.run.kind === "applying"))) return;
+    const started = sendFollower({ kind: "apply", target: targetRevision, plan });
     if (started.kind !== "enrolled" || started.run.kind !== "applying") throw new TransitionError("Demo follower", started.kind, "apply");
     const id = started.run.id;
     let tick = 0;
@@ -500,7 +555,8 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       if (value < 100) return;
       window.clearInterval(timer.current);
       if (next.kind !== "enrolled" || next.run.kind !== "applied") return;
-      if (local) {
+      setDelivered(localProjection.afterApply);
+      if (source) {
         // Keep the bytes from the start of the pass. A later edit still needs its own pass.
         setAppliedSourceItems((applied) => {
           const next = new Map(applied);
@@ -518,12 +574,12 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       if (held) toast(`Revision ${targetRevision} applied, ${heldText}`, { description: `${held === 1 ? "It keeps" : "They keep"} your local edit.\nSee Sync for how to settle ${held === 1 ? "it" : "them"}.${next.evidence.humanAction ? "\nAlso sign in to the GitHub CLI." : ""}` });
       else toast.success(`Revision ${targetRevision} applied`, { description: next.evidence.humanAction ? "One step needs you: sign in to the GitHub CLI." : "This machine is up to date." });
     }, 140);
-  }, [role, sourceChanges, targetRevision, followerCurrent, sendFollower]);
+  }, [role, sourceChanges, targetRevision, followerCurrent, sendFollower, localProjection, plan]);
   useEffect(() => {
-    if (role !== "source" || !watchEnabled || phase !== "plan" || sourceChanges.length === 0) return;
+    if (role !== "source" || !watchEnabled || phase !== "plan" || !plan.length) return;
     const debounce = window.setTimeout(applyPlan, 500);
     return () => window.clearTimeout(debounce);
-  }, [applyPlan, phase, role, sourceChanges.length, watchEnabled]);
+  }, [applyPlan, phase, role, plan.length, watchEnabled]);
   const [followerSchedule] = useSharedState(followerScheduleKey);
   const [secretsRefresh] = useSharedState(secretsRefreshKey);
   const [serviceInstalled] = useSharedState(serviceInstalledKey);
@@ -627,6 +683,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     restore,
     exportArchive,
     local,
+    localDelivery: localProjection.delivery,
     setLocal,
     kept,
     unenrollOpen,

@@ -45,7 +45,7 @@ const ownedKeysDigest = (record: ConfigRecord, text: string): string | undefined
   nativeConfigKeysDigest(record.configFormat, managedNativeConfig(record.resource, parseNativeConfigDocument(record.configFormat, text), record), record.ownedKeys);
 
 /** Whether an item holds exactly what Canonfig last wrote again, permissions included, so there is nothing left to settle. */
-const putBack = async (absolute: string, record: AppliedResourceRecord): Promise<boolean> => {
+export const matchesAppliedItem = async (absolute: string, record: AppliedResourceRecord): Promise<boolean> => {
   // The kind comes first: reading a pipe would wait for a writer.
   const isA = async (path: string, kind: "regular" | "directory", mode: number) => {
     const status = await lstat(path);
@@ -88,7 +88,7 @@ const current = async (entry: HeldEntry): Promise<ReadonlyArray<HeldEntry>> => {
     const status = await lstat(entry.absolute);
     if (entry.record?.ownership !== "ConfigKeys") {
       // One that cannot be compared, such as one with a file missing, was not put back.
-      return entry.record !== undefined && await putBack(entry.absolute, entry.record).catch(() => false) ? [] : [entry];
+      return entry.record !== undefined && await matchesAppliedItem(entry.absolute, entry.record).catch(() => false) ? [] : [entry];
     }
     if (!status.isFile()) return [{ ...entry, droppable: false, reason: "It is not a regular file. Put a regular file here, or remove it." }];
   } catch (error) {

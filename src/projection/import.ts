@@ -1261,3 +1261,20 @@ export const discoverKeptSkillPaths = async (context: RootContext, folder: strin
   }
   return paths;
 };
+
+/** Codex discovers nested private skills. A folder we may move must also pass the strict, link-free reader. */
+export const codexSkillCopies = async (context: RootContext, folder: string) => {
+  const scope = harnessScope(context, folder);
+  const layout = scope.layouts.find(([id]) => id === "codex")![1];
+  const native = layout.skillSources.find(source => !source.shared)!;
+  const shared = layout.skillSources.find(source => source.shared)!;
+  const paths: string[] = [];
+  if (within(scope, native.path, context.home) && !within(scope, native.path, shared.path)) {
+    const reader = await SkillReader.create(context, scope.neverTouch, folder, scope.configPaths);
+    await reader.discover(native, async (path, depth) => {
+      if (depth > 0) paths.push(path);
+    }, () => undefined);
+  }
+  const strict = { ...scope, neverTouch: [...scope.neverTouch, ...scope.configPaths] };
+  return { paths, privateRoot: native.path, sharedRoot: shared.path, read: (path: string) => readSkill(strict, path) };
+};

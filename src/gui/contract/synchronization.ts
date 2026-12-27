@@ -78,7 +78,13 @@ export const GuiLocalItem = Schema.Struct({
   path: Schema.String, digest: Schema.NullOr(Schema.String), files: Schema.Array(GuiLocalFile),
 });
 export interface GuiLocalItem extends Schema.Schema.Type<typeof GuiLocalItem> {}
+export const GuiLocalDelivery = Schema.Struct({
+  item: Schema.String,
+  state: Schema.Literals(["pending", "delivered"]),
+  reason: Schema.optionalKey(Schema.String),
+});
 export const GuiLocalItems = Schema.Struct({
+  delivery: Schema.Array(GuiLocalDelivery),
   items: Schema.Array(GuiLocalItem),
   config: Schema.Record(Schema.String, Schema.Json),
   canonicalConfig: Schema.Record(Schema.String, Schema.Json),

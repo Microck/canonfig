@@ -71,6 +71,22 @@ canonfig sync --plan
 canonfig sync --apply
 ```
 
+## Check whether an edit reached the harnesses
+
+Open local settings or run `canonfig local changes` on this machine. A skill or
+`local/AGENTS.md` stays **Pending** until its projected files match what
+Canonfig applied in every selected, installed harness. **Delivered** confirms
+the files on disk. A running harness may still need a reload.
+
+A Follower saves edits even when it cannot reach the Source. It waits for a
+fresh authorized revision before writing them into harnesses. If sync reports
+a network or release problem, reconnect to the private network or update the
+incompatible installation, then use **Open Sync** or retry
+`canonfig sync --apply`. Check the result for each item. An unrelated held
+file can still make sync exit 4 after your skill was delivered.
+
+## Local settings
+
 `local.jsonc` also holds machine-local exclusions and backup settings:
 
 | Key | What it does |

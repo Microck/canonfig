@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { runCliWithCommands } from "../../src/cli/cli.ts";
 import { CliExitCode } from "../../src/cli/exit-codes.ts";
+import { runShield } from "../../src/cli/shield.ts";
 import { createRuntimeCommands } from "../../src/runtime/layers.ts";
 import type { AgentResolver } from "../../src/agent/agent-resolution.ts";
 import { DeniedAgentCapabilityError } from "../../src/agent/agent-resolution.errors.ts";
@@ -508,6 +509,112 @@ describe("production follower orchestration", () => {
         stored: join(follower.folder, "local", "changes"),
       };
     };
+
+    it("shows saved local instructions as pending before the first authorized mirror", async () => {
+      const root = realpathSync(temporaryRoot("first-delivery"));
+      const source = await startSource(root, folder => authorFolder(folder, { local: { appendLocal: ["instructions"] } }));
+      const follower = await enroll(root, source, { name: "New follower", harnesses: ["claude-code"] });
+      write(join(follower.folder, "local/AGENTS.md"), "Use this laptop.\n");
+      const changes = () => Effect.runPromise(runShield(follower.state, { action: "changes" }).pipe(Effect.provide(follower.application)));
+      expect(await changes()).toMatchObject({ delivery: [{ item: "AGENTS.md", state: "pending" }] });
+      expect(existsSync(join(follower.home, ".claude/CLAUDE.md"))).toBe(false);
+      expect(await follower.apply()).toMatchObject({ delivery: [{ item: "AGENTS.md", state: "delivered" }] });
+    });
+
+    it("counts only selected categories and installed owners for local delivery", async () => {
+      const root = realpathSync(temporaryRoot("delivery-targets"));
+      const source = await startSource(root, folder => authorFolder(folder, {
+        harnesses: ["claude-code", "codex", "amp"],
+        surfaces: { "claude-code": ["skills"], codex: ["rules", "commands"], amp: ["skills"] },
+      }, {
+        "rules/review.md": "Review changes.\n",
+        "commands/review.md": "---\ndescription: Review a change\n---\nReview the diff.\n",
+      }));
+      const follower = await enroll(root, source, { name: "Selective follower", harnesses: ["claude-code", "codex"] });
+      write(join(follower.folder, "local/AGENTS.md"), instructions);
+      write(join(follower.folder, "local/skills/review/SKILL.md"), skill(...lines));
+      const changes = () => Effect.runPromise(runShield(follower.state, { action: "changes" }).pipe(Effect.provide(follower.application)));
+      const delivery = [
+        { item: "AGENTS.md", state: "pending", reason: "No installed harness is selected for this item." },
+        { item: "skills/review", state: "delivered" },
+      ];
+      const applied = await follower.apply();
+      expect(read(join(follower.home, ".codex/AGENTS.md"))).toContain("review.md");
+      expect(read(join(follower.home, ".claude/skills/review/SKILL.md"))).toBe(skill(...lines));
+      const shared = join(follower.home, ".agents/skills");
+      expect(readdirSync(shared)).toEqual(["command-review"]);
+      expect(applied).toMatchObject({ outcome: { outcome: "Converged" }, delivery });
+      expect(await changes()).toMatchObject({ delivery });
+
+      // Amp now requests authored skills on the directory that held only Codex commands.
+      write(join(follower.bin, "amp"), "#!/bin/sh\nexit 0\n", 0o755);
+      expect(await changes()).toMatchObject({ delivery: [delivery[0], { item: "skills/review", state: "pending" }] });
+      expect(await follower.apply()).toMatchObject({ delivery });
+      expect(read(join(shared, "review/SKILL.md"))).toBe(skill(...lines));
+    });
+
+    it("keeps intact local skills delivered during a sibling's interrupted update", async () => {
+      const { follower, converge } = await start("delivery-checkpoint");
+      for (const name of ["mine", "mine-two"]) {
+        write(join(follower.folder, "local/skills", name, "SKILL.md"), skill("Local only.").replace("name: review", "name: " + name));
+      }
+      await converge();
+      const changes = () => Effect.runPromise(runShield(follower.state, { action: "changes" }).pipe(Effect.provide(follower.application)));
+      const checkpoint = (path: string) => follower.withRepository(Effect.gen(function*() {
+        const repository = yield* StateRepository;
+        const records = yield* repository.loadAppliedResources(follower.follower.id);
+        const shared = records.find(record => record.target === join(follower.home, ".agents/skills"));
+        if (shared?.ownership !== "DirectoryEntries") throw new Error("Missing shared skill ownership");
+        // A deletion was journaled but the process stopped before touching the files.
+        yield* repository.replaceAppliedResource(follower.follower.id, { ...shared, pendingEntry: { kind: "entry", path } });
+      }));
+      for (const path of ["mine/SKILL.md", "mine"]) {
+        await checkpoint(path);
+        expect(await changes()).toMatchObject({ delivery: [
+          { item: "skills/mine", state: "pending" },
+          { item: "skills/mine-two", state: "delivered" },
+        ] });
+      }
+      await converge();
+      expect(await changes()).toMatchObject({ delivery: [
+        { item: "skills/mine", state: "delivered" },
+        { item: "skills/mine-two", state: "delivered" },
+      ] });
+    });
+
+    it("reports local delivery only after authorized sync, independently of other held items", async () => {
+      const { follower, source, claudeSkill, codex } = await start("delivery", { local: { appendLocal: ["instructions", "skills"] } });
+      const changes = () => Effect.runPromise(runShield(follower.state, { action: "changes" }).pipe(Effect.provide(follower.application)));
+      const localSkill = join(follower.folder, "local/skills/mine/SKILL.md");
+      const manifest = skill("Local only.").replace("name: review", "name: mine");
+      const shared = join(follower.home, ".agents/skills/mine/SKILL.md");
+      const pending = [
+        { item: "AGENTS.md", state: "pending" },
+        { item: "skills/mine", state: "pending" },
+      ];
+      write(localSkill, manifest);
+      write(join(follower.folder, "local/AGENTS.md"), "Use this laptop.\n");
+      write(claudeSkill, "Invalid skill.\n");
+      const offline = synchronizeFollower(follower.state, "apply", { environment: () => undefined }, undefined, false, "https://127.0.0.1:1");
+      await expect(Effect.runPromise(offline.pipe(Effect.provide(follower.application)))).rejects.toThrow();
+      expect(await changes()).toMatchObject({ delivery: pending });
+      expect(read(localSkill)).toBe(manifest);
+      expect(existsSync(shared)).toBe(false);
+      expect(read(codex)).not.toContain("Use this laptop.");
+
+      await follower.plan();
+      expect(await changes()).toMatchObject({ delivery: pending });
+      const delivered = pending.map(({ item }) => ({ item, state: "delivered" }));
+      expect(await follower.apply()).toMatchObject({ outcome: { outcome: "FollowerDrift" }, delivery: delivered });
+      expect(read(shared)).toBe(manifest);
+      expect(read(codex)).toContain("Use this laptop.");
+      expect(await changes()).toMatchObject({ delivery: delivered });
+      write(join(dirname(localSkill), "notes.txt"), "A second edit.");
+      await source.run(Effect.flatMap(makeEnrollment(), (enrollment) => enrollment.revokeFollower(follower.follower.id)));
+      await expect(follower.apply()).rejects.toMatchObject({ _tag: "RevokedFollowerCredentialError" });
+      expect(await changes()).toMatchObject({ delivery: [delivered[0], pending[1]] });
+      expect(existsSync(join(dirname(shared), "notes.txt"))).toBe(false);
+    });
 
     it("keeps an edited skill, gives it to every harness and merges later updates into it", async () => {
       const { follower, converge, update, claudeSkill, sharedSkill, stored } = await start("edit");

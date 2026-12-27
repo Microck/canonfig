@@ -12,7 +12,7 @@ import type { GuiEnrollment, GuiInvitationDownload, GuiMachines } from "../../..
 import type { Schema } from "effect";
 import type { ToolRecipeCheck, ToolUpdateReport } from "../../../src/domain/recipe-versions";
 import type { GuiProfileSnapshot, GuiProfileValidation, GuiProfileConfigWrite, GuiSkillCheck } from "../../../src/gui/contract/profile";
-import type { GuiArchiveDownload } from "../../../src/gui/contract/synchronization";
+import type { GuiArchiveDownload, GuiLocalItems } from "../../../src/gui/contract/synchronization";
 import type { HistoryDiff, HistoryOperationResult, HistoryRequest, HistoryStatus } from "../../../src/gui/contract/history";
 import type { GuiShield, GuiShieldRequest } from "../../../src/gui/contract/shield";
 import type { ExactDraft } from "./profile-authoring";
@@ -403,6 +403,7 @@ export interface FollowerSlice {
   restore: (snapshot: string) => void;
   /** This machine's ~/.canonfig/local/ items. */
   local: LocalItem[];
+  localDelivery: GuiLocalItems["delivery"];
   setLocal: SetState<LocalItem[]>;
   /** What `local.appendLocal` keeps of this machine's own in harness files it already applied. */
   kept: KeptSurface[];
@@ -418,6 +419,7 @@ export interface FollowerSlice {
 /** The Shield page: this machine's policy, 30-day log and plugin reviews. Live reads /api/shield; the demo simulates it. */
 export interface ShieldSlice {
   data: GuiShield | null;
+  archiveDirectory: string | null;
   state: ResourceState;
   /** The last change: loading while it runs, its error after a refusal. */
   action: ResourceState;

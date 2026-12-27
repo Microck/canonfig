@@ -626,7 +626,7 @@ function SyncForm() {
                   ) : (
                     `Update #${ws.runs[0].n} finished`
                   )
-                ) : ws.appliedRevision === 0 ? (
+                ) : ws.appliedRevision === 0 || ws.appliedRevision === rev ? (
                   `Revision ${rev}`
                 ) : (
                   `From revision ${ws.appliedRevision} to ${rev}`
@@ -1057,6 +1057,9 @@ function LocalForm() {
   const [disableBackups, setDisableBackups] = useState(false);
   const [preservation, setPreservation] = useSharedState(preservationKey);
   const statusOf = (l: LocalItem): [StatusKind, string, string | undefined] => {
+    const delivery = ws.localDelivery.find(entry => entry.item === (l.category === "instructions" ? "AGENTS.md" : l.id));
+    if (delivery?.state === "pending") return ["warn", "Pending", delivery.reason];
+    if (delivery?.state === "delivered") return ["ok", "Delivered", "Every selected, installed harness has this version."];
     if (ws.followerLive) return ["ok", "Local item; checked on the next sync", undefined];
     const shadow = shadowingOf(l, ws);
     if (shadow) {
@@ -1094,6 +1097,12 @@ function LocalForm() {
           Items in <Mono className="text-foreground">~/.canonfig/local</Mono> stay on this machine and automatically override published items of the same name.
         </p>
         <div>
+        {ws.localDelivery.some(entry => entry.state === "pending") && (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-[18px] py-2 text-sm">
+            <span>Pending edits are saved here. Sync again to deliver them.</span>
+            <Button variant="outline" size="sm" onClick={() => ws.setView("sync")}>{ws.role === "source" ? "Open Local sync" : "Open Sync"}</Button>
+          </div>
+        )}
         <ListHead cols={cols} minWidth={colsMin} data-tour="local-list">
           <span>Name</span>
           <span>In ~/.canonfig/local</span>
