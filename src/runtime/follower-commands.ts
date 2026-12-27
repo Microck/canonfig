@@ -49,6 +49,7 @@ import {
   restoreLocal,
   applyLocalProjection,
 } from "../projection/sync.ts";
+import { checkScheduleTools } from "../schedule/linux-schedule.ts";
 import { makeScheduleManager, validateSchedule } from "../schedule/schedule-manager.ts";
 import {
   syncScheduleFromDefault,
@@ -1235,39 +1236,34 @@ export const makeFollowerCommands = (
           ),
           Effect.map(payload),
         ),
-      setSchedule: (input) =>
-        // Record the decision before installing it, so the schedule survives
-        // the next apply and `schedule status` compares against it rather than
-        // against a built-in default.
-        "profileDefault" in input
-          ? mapFailure(repository.getFollowerSynchronizationConfiguration()).pipe(
-            Effect.flatMap((configuration) =>
-              (configuration !== undefined && configuration.lifecycle._tag !== "Active")
-                ? Effect.fail(new CliCommandFailure({ category: "usage-or-configuration",
-                  message: "follower enrollment is pending; finish or resume enrollment before selecting a schedule" }))
-                : configuration?.scheduleDefault === undefined
-                ? Effect.fail(new CliCommandFailure({
-                  category: "usage-or-configuration",
-                  message: configuration === undefined
-                    ? "canonfig schedule set --default needs an enrolled follower; enroll, then apply the selected profile first"
-                    : "the selected profile declares no scheduleDefault (or no revision has been applied yet); run `canonfig sync --apply`, or choose a calendar with `canonfig schedule set <calendar>`",
-                }))
-                : mapFailure(validateSchedule(syncScheduleFromDefault(configuration.scheduleDefault))).pipe(
-                  Effect.flatMap((schedule) => persistScheduleOverride(repository, { kind: "inherit" }).pipe(
-                    Effect.andThen(mapFailure(schedules.update({ schedule }))),
-                    Effect.map(payload),
-                  )),
-                )
-            ),
-          )
-          : mapFailure(validateSchedule(input.schedule)).pipe(
-            Effect.flatMap((schedule) => persistScheduleOverride(repository, {
-              kind: "schedule", schedule, executable: input.executable,
-            }).pipe(
-              Effect.andThen(mapFailure(schedules.update({ ...input, schedule }))),
-              Effect.map(payload),
-            )),
-          ),
+      setSchedule: (input) => Effect.gen(function*() {
+        const configuration = yield* mapFailure(repository.getFollowerSynchronizationConfiguration());
+        if (!configuration) return yield* new CliCommandFailure({
+          category: "usage-or-configuration",
+          message: `canonfig schedule set${"profileDefault" in input ? " --default" : ""} needs an enrolled follower; enroll, then apply the selected profile first`,
+        });
+        if (configuration.lifecycle._tag !== "Active") return yield* new CliCommandFailure({
+          category: "usage-or-configuration",
+          message: "follower enrollment is pending; finish or resume enrollment before selecting a schedule",
+        });
+        const calendar = "profileDefault" in input
+          ? configuration.scheduleDefault && syncScheduleFromDefault(configuration.scheduleDefault)
+          : input.schedule;
+        if (!calendar) return yield* new CliCommandFailure({
+          category: "usage-or-configuration",
+          message: "the selected profile declares no scheduleDefault (or no revision has been applied yet); run `canonfig sync --apply`, or choose a calendar with `canonfig schedule set <calendar>`",
+        });
+        const schedule = yield* mapFailure(validateSchedule(calendar));
+        const { toolDirectory } = input;
+        const desired = { schedule, toolDirectory, executable: "profileDefault" in input ? undefined : input.executable };
+        yield* mapFailure(checkScheduleTools(configuration.follower.id, desired).pipe(
+          Effect.provideService(MachineState, machine), Effect.provideService(StateRepository, repository),
+        ));
+        // Only a successful preflight may change what the next apply reconciles.
+        yield* persistScheduleOverride(repository, configuration, "profileDefault" in input
+          ? { kind: "inherit", toolDirectory } : { kind: "schedule", ...desired });
+        return payload(yield* mapFailure(schedules.update(desired)));
+      }),
       scheduleStatus: () =>
         mapFailure(repository.getFollowerSynchronizationConfiguration()).pipe(
           Effect.flatMap((configuration) => {
@@ -1281,8 +1277,8 @@ export const makeFollowerCommands = (
               return mapFailure(schedules.status()).pipe(
                 Effect.map((native) =>
                   payload(native.state === "not-installed"
-                    ? { state: "not-selected", detail: unscheduledDetail(configuration) }
-                    : { state: "unmanaged", detail: configuration === undefined || configuration.lifecycle._tag !== "Active"
+                    ? { state: "not-selected", platform: native.platform, detail: unscheduledDetail(configuration) }
+                    : { state: "unmanaged", platform: native.platform, detail: configuration === undefined || configuration.lifecycle._tag !== "Active"
                       ? `${unscheduledDetail(configuration)}. A native job remains installed; remove it with \`canonfig schedule remove\` if it is no longer wanted`
                       : unmanagedScheduleDetail, nativeState: native.state })
                 ),
@@ -1292,6 +1288,8 @@ export const makeFollowerCommands = (
               Effect.map((status) =>
                 payload({
                   ...status,
+                  toolDirectory: input.toolDirectory,
+                  profileDefault: configuration?.scheduleOverride?.kind === "inherit",
                   lastFire: currentScheduleFires(status, fires).at(-1),
                   unattendedRuns: describeUnattendedRuns(currentScheduleFires(status, fires)).text,
                 })
@@ -1332,7 +1330,8 @@ export const makeFollowerCommands = (
         return payload(result);
       }),
       removeSchedule: () =>
-        persistScheduleOverride(repository, { kind: "disabled" }).pipe(
+        mapFailure(repository.getFollowerSynchronizationConfiguration()).pipe(
+          Effect.flatMap((configuration) => persistScheduleOverride(repository, configuration, { kind: "disabled" })),
           Effect.andThen(mapFailure(schedules.remove())),
           Effect.map(payload),
         ),

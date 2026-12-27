@@ -1,6 +1,7 @@
 // Schedule picker shared by the follower's Schedule and the profile's default.
 // Mirrors `canonfig schedule set <daily@HH:mm|weekly:Day[,Day...]@HH:mm>` and `--default`.
 import { useRef, useState } from "react";
+import { toolDirectoryError } from "../../../src/schedule/schedule-manager.types";
 import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
@@ -22,6 +23,7 @@ export interface Schedule {
   time: string;
   expression?: string;
   timezone?: string;
+  toolDirectory?: string;
 }
 
 function daysOf(s: Schedule): Day[] {
@@ -40,6 +42,8 @@ const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
  * `daily@` or `weekly:@09:00` isn't a command the CLI accepts.
  */
 export function scheduleError(s: Schedule): string | null {
+  const directoryError = toolDirectoryError(s.toolDirectory);
+  if (directoryError) return directoryError;
   if (s.cadence === "default") return null;
   const zoneError = timezoneError(s.timezone);
   if (zoneError) return zoneError;
@@ -111,6 +115,7 @@ export function ScheduleFields({
   defaultLabel,
   allowCustom = false,
   machineTimezone,
+  linux = false,
 }: {
   idPrefix: string;
   value: Schedule;
@@ -120,6 +125,7 @@ export function ScheduleFields({
   allowCustom?: boolean;
   /** Only the Follower editor accepts timezone overrides, never Profile defaults. */
   machineTimezone?: string;
+  linux?: boolean;
 }) {
   // A half-typed time ("10:") is not a mistake yet, so its error waits until the field loses focus. Both forms
   // disable Save while the schedule is incomplete, so no Save attempt has to reveal it sooner.
@@ -132,6 +138,7 @@ export function ScheduleFields({
   // Both problems can hold at once, so each shows under its own control.
   const daysError = value.cadence === "days" && value.days.length === 0 ? DAYS_ERROR : null;
   const timeError = timeBlurred && custom && !TIME.test(value.time) ? TIME_ERROR : null;
+  const directoryError = toolDirectoryError(value.toolDirectory);
   const zoneError = zoneBlurred ? timezoneError(value.timezone) : null;
   const toggle = (d: Day) => {
     const next = shownDays.includes(d) ? shownDays.filter((x) => x !== d) : WEEK.filter((x) => x === d || shownDays.includes(x));
@@ -216,6 +223,21 @@ export function ScheduleFields({
           <datalist id={`${idPrefix}-timezones`}>
             {TIMEZONES.map((zone) => <option key={zone} value={zone} />)}
           </datalist>
+        </Field>
+      )}
+      {linux && (
+        <Field label="Scheduled tool directory" htmlFor={`${idPrefix}-tool-dir`} error={directoryError}
+          description="Optional. The Linux timer searches this directory before system directories. Only add a directory you trust.">
+          <Input
+            id={`${idPrefix}-tool-dir`}
+            value={value.toolDirectory ?? ""}
+            placeholder="/home/alex/.nix-profile/bin"
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={directoryError !== null}
+            aria-describedby={`${idPrefix}-tool-dir-note`}
+            onChange={(event) => onChange({ ...value, toolDirectory: event.target.value || undefined })}
+          />
         </Field>
       )}
     </div>

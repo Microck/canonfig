@@ -48,7 +48,13 @@ export const SyncScheduleSchema = Schema.Union([
 
 export type SyncSchedule = typeof SyncScheduleSchema.Type;
 
+export const toolDirectoryError = (path: string | undefined): string | null =>
+  path !== undefined && (!path.startsWith("/") || /[:\0\r\n]/u.test(path) || path.split("/").includes(".."))
+    ? "Enter one absolute Linux directory without a colon, line break or parent segment."
+    : null;
+
 export interface SetScheduleInput {
+  readonly toolDirectory?: string | undefined;
   readonly schedule?: SyncSchedule | undefined;
   readonly executable?: string | undefined;
 }
@@ -213,12 +219,10 @@ export const desiredScheduleInput = (
   scheduleDefault: ScheduleDefault | undefined,
 ): ResolvedScheduleInput | undefined => {
   if (override?.kind === "schedule") {
-    return override.executable === undefined
-      ? { schedule: override.schedule }
-      : { schedule: override.schedule, executable: override.executable };
+    return { schedule: override.schedule, executable: override.executable, toolDirectory: override.toolDirectory };
   }
   return override?.kind === "inherit" && scheduleDefault !== undefined
-    ? { schedule: syncScheduleFromDefault(scheduleDefault) }
+    ? { schedule: syncScheduleFromDefault(scheduleDefault), toolDirectory: override.toolDirectory }
     : undefined;
 };
 

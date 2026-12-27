@@ -480,7 +480,12 @@ export const installInvocation = (
       indexPolicy,
       replaces,
     );
-    const installer = yield* resolveInstallerInvocation(request.method);
+    const installer = yield* resolveInstallerInvocation(request.method).pipe(
+      Effect.catchTag("ExecutableNotFoundError", (error) => Effect.fail(new ActionExecutionError({
+        action: context.action.id,
+        message: `The ${request.method} recipe for ${context.resource.target} needs ${error.executable}, which was not found (searched: ${error.searched.join(", ")}). Make the tool available on PATH or choose a recipe supported on this machine.`,
+      }))),
+    );
     const packageSpecifier = request.effectiveVersion === undefined
       ? request.packageName
       : `${request.packageName}@${request.effectiveVersion}`;

@@ -1,4 +1,4 @@
-import { installedSystemdCommand } from "./installed-scheduler-command.ts";
+import { installedSystemdCommand, schedulerSearchPath, usableFile } from "./installed-scheduler-command.ts";
 import { fileSchedulerIdentity } from "./scheduler-identity.ts";
 import { atomicWriteLeaf, mutatePosixLeaf, prepareManagedLeafKind, removeMatchingFile, setPosixLeafMode } from "./atomic-file.ts";
 import { createPrivateCredentialStore } from "./credential-store.ts";
@@ -6,7 +6,6 @@ import { directoryEntries, pathEntryMetadata, regularFileBytes, regularFileDiges
 import { terminateProcessTree } from "./process-tree.ts";
 import { spawn } from "node:child_process";
 import {
-  access,
   chmod,
   lstat,
   mkdir,
@@ -591,9 +590,13 @@ const renderSystemdJob = (
       ),
     ].join(" ");
     const calendar = yield* schedulerExpression(job.calendar);
-    const executableDirectory = dirname(executable);
-    const servicePath = [...new Set([executableDirectory, "/usr/local/bin", "/usr/bin", "/bin"])]
-      .join(":");
+    const directories = schedulerSearchPath(executable, job.toolDirectory);
+    if (directories.some((directory) => !posix.isAbsolute(directory) || directory.includes(":"))) {
+      return yield* new InvalidSchedulerJobError({
+        field: "PATH", message: "Each systemd search directory must be absolute and contain no colon.",
+      });
+    }
+    const servicePath = directories.join(":");
     const pathEnvironment = yield* systemdQuote(`PATH=${servicePath}`, "executable", "environment");
     const serviceName = `${job.name}.service`;
     return {
@@ -608,10 +611,6 @@ const renderSystemdJob = (
         "Type=oneshot",
         // Keep systemd's default control-group cleanup. Long-lived managed
         // routes recovered by this job belong to separate user services.
-        // ExecStart remains absolute. The scheduled process gets only the
-        // installing runtime's bin directory plus standard system locations,
-        // so npm-managed tools installed beside that runtime remain verifiable
-        // without inheriting shell startup state.
         `Environment=${pathEnvironment}`,
         `ExecStart=${command}`,
         "",
@@ -1202,11 +1201,7 @@ export const linuxMachineStateLayer = (
           for (const directory of search) {
             const directoryPath = yield* checkLinuxPath(directory);
             const candidate = join(directoryPath, query.name);
-            const available = yield* Effect.promise(() =>
-              access(candidate, filesystemConstants.X_OK)
-                .then(() => true)
-                .catch(() => false)
-            );
+            const available = yield* Effect.promise(() => usableFile(candidate, filesystemConstants.X_OK));
             if (available) {
               return { name: query.name, path: linuxPath(candidate) };
             }

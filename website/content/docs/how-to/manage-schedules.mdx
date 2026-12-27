@@ -84,6 +84,36 @@ changes the suggested schedule, the next apply updates the job. If a Profile
 Revision drops the suggestion, the next apply removes the job and says so; run
 `canonfig schedule set daily@09:00` (or another calendar) to keep one.
 
+## Make tools visible to the Linux timer
+
+A tool can work in a terminal and still be missing from the systemd user
+service. Before saving, Canonfig checks the tools and verification commands
+from the last sync against the timer's search path. It also checks the usual
+install locations for each recipe. This check runs no installers or tool
+commands.
+
+If only the current session can find a tool, Canonfig stops with exit 3 and
+shows where it found it. Review that directory. If you trust every command in
+it, enter its absolute path in **Scheduled tool directory** on the Follower
+Machine's **Schedule** page, or set it with `--tool-dir`:
+
+```bash
+canonfig schedule set daily@09:00 --tool-dir /home/alex/.nix-profile/bin
+canonfig schedule set --default --tool-dir /home/alex/.nix-profile/bin
+```
+
+The service searches the runtime directory first, then this one optional
+directory, then `/usr/local/bin`, `/usr/bin` and `/bin`. It never loads a
+login shell. The directory applies only to this Follower Machine, including
+when it follows the Source's calendar. Clear the field or omit `--tool-dir`
+when setting the schedule to remove it.
+
+If both the tool and the recipe's installer are missing, install the tool
+locally and add its directory, or choose a recipe the machine supports.
+For example, a Linux recipe using `apt` requires `apt-get` only when it needs
+to install the tool. Use `canonfig schedule run` to check the installed job
+after saving.
+
 ## Pin the schedule to a time zone (Linux only)
 
 On Linux, you can run at a time in a named IANA time zone instead of the
@@ -272,7 +302,7 @@ again without `--executable`.
 | "the selected profile declares no scheduleDefault (or no revision has been applied yet); ..." (exit 2) | `--default` needs a suggestion from an applied Profile Revision. | Run `canonfig sync --apply`, or choose a calendar yourself. |
 | "Invalid schedule calendar: daily@9:00" (exit 2) | The time is not written as `HH:mm`. | Write the time with two digits, for example `daily@09:00`. |
 | "unsupported IANA timezone: +05:30" (exit 2) | `--timezone` takes a zone name, not an offset. | Use a zone name such as `Asia/Kolkata`. |
-| "canonfig schedule set --default takes no calendar, --timezone, or --executable: ..." (exit 2) | `--default` was combined with other options. | Run `canonfig schedule set --default` on its own. |
+| "canonfig schedule set --default takes no calendar, --timezone, or --executable: ..." (exit 2) | `--default` was combined with other options. | Use only `--default` and, on Linux, an optional `--tool-dir`. |
 | "use the macOS follower timezone for scheduled sync: ..." or "use the Windows follower timezone for scheduled sync: ..." (exit 3) | `--timezone` works on Linux only. | Run the command again without `--timezone`. |
 | "install the Canonfig scheduled synchronization: a native override changes the Canonfig job ..." (exit 3) | An override, such as a systemd drop-in file, changes the job. | Remove the override named in the message, or run `canonfig schedule remove` and manage the job yourself. |
 | "arm the macOS schedule after a timezone change: ..." (exit 3) | The Mac's time zone changed since it started. | Restart the Mac, sign in to the desktop, and run the command again. |

@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,9 +9,10 @@ import { Effect, Fiber, Layer, ManagedRuntime, Redacted, Schema } from "effect";
 import { parse as parseJsonc } from "jsonc-parser";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { runCliWithCommands } from "../../src/cli/cli.ts";
+import { runCli, runCliWithCommands } from "../../src/cli/cli.ts";
 import { CliExitCode } from "../../src/cli/exit-codes.ts";
 import { runShield } from "../../src/cli/shield.ts";
+import { installedSystemdCommand } from "../../src/machine/installed-scheduler-command.ts";
 import { createRuntimeCommands } from "../../src/runtime/layers.ts";
 import type { AgentResolver } from "../../src/agent/agent-resolution.ts";
 import { DeniedAgentCapabilityError } from "../../src/agent/agent-resolution.errors.ts";
@@ -1181,6 +1182,113 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
 
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
     expect(installs).toBe(2);
+  });
+
+  it.skipIf(process.platform !== "linux")("checks a Nix-only tool before saving and syncs under the rendered timer PATH", async () => {
+    const root = temporaryRoot("timer-tools");
+    const artifact = readFileSync("/bin/sh");
+    const source = await startSource(root, (folder) => authorFolder(folder, {
+      scheduleDefault: "daily@04:30",
+      tools: {
+        // The published executable is not a PATH dependency for a managed binary.
+        artifact: {
+          executable: "unused-artifact-alias",
+          recipes: [{
+            platform: "linux", method: "binary", package: "fixture-shell", version: "1.0.0", architecture: process.arch,
+            source: { source: "https://example.test/releases/1.0.0/fixture-shell", integrity: `sha256-${createHash("sha256").update(artifact).digest("base64")}` },
+          }],
+          verify: { method: "command", command: ["fixture-shell", "-c", "exit 0"] },
+        },
+        image: {
+          executable: "fixture-convert",
+          recipes: [{ platform: "linux", method: "apt", package: "fixture-image", version: "1.0" }],
+          verify: { method: "command", command: ["fixture-convert", "--version"] },
+        },
+        other: { executable: "unselected-tool", recipes: [{ platform: "linux", method: "source", package: "other", version: "1.0" }] },
+      },
+      groups: { restricted: ["tools/other"] },
+    }));
+    const profile = join(root, "nix", "home", ".nix-profile", "bin");
+    const aptCalls = join(root, "apt-calls");
+    const toolCalls = join(root, "tool-calls");
+    const binary = join(root, "nix", "store", "image", "bin", "fixture-convert");
+    write(binary, `#!/bin/sh\necho "$1" >> "${toolCalls}"\n`, 0o755);
+    write(join(profile, "apt-get"), `#!/bin/sh\necho called >> "${aptCalls}"\nexit 1\n`, 0o755);
+    symlinkSync(binary, join(profile, "fixture-convert"));
+    let installed: RenderedSchedulerJob | undefined;
+    const schedulerBackend: SchedulerBackend = {
+      inspect: (job) => Effect.sync(() => ({
+        installed: installed !== undefined, enabled: installed !== undefined,
+        matches: installed?.service === job.service && installed.schedule === job.schedule,
+      })),
+      install: (job) => Effect.sync(() => { installed = job; }),
+      start: () => Effect.die("unused"),
+      snapshot: () => Effect.die("unused"),
+      restore: () => Effect.die("unused"),
+      remove: () => Effect.die("unused"),
+    };
+    const follower = await enroll(root, source, { name: "Nix", path: [profile], schedulerBackend, schedules: true });
+    mkdirSync(join(follower.home, ".local", "bin"), { recursive: true });
+    writeFileSync(join(follower.home, ".local", "bin", "fixture-shell"), artifact, { mode: 0o700 });
+    const first = await follower.apply();
+    expect(first.outcome, JSON.stringify(first.outcome)).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(toolCalls, "utf8")).toContain("--version");
+    rmSync(toolCalls);
+
+    const cli = (args: readonly string[], machine = follower.machine) => Effect.runPromise(Effect.gen(function*() {
+      const commands = yield* createRuntimeCommands({ statePath: follower.state });
+      let output = "";
+      let exitCode = -1;
+      yield* runCli([...args, "--json"], {
+        writeStdout: (text) => { output += text; }, writeStderr: (text) => { output += text; },
+        setExitCode: (code) => { exitCode = code; },
+      }, commands);
+      return { exitCode, output };
+    }).pipe(Effect.provide(Layer.merge(machine, stateRepositoryLayer(follower.state)))));
+
+    for (const invalid of ["relative", `${profile}:/other`, `${profile}\nExecStart=/bin/false`, join(profile, "fixture-convert")]) {
+      const bad = await cli(["schedule", "set", "daily@04:30", "--tool-dir", invalid]);
+      expect(bad.exitCode, bad.output).toBe(2);
+    }
+    const refused = await cli(["schedule", "set", "daily@04:30"]);
+    expect(refused.exitCode, refused.output).toBe(3);
+    expect(refused.output).toContain("fixture-convert");
+    expect(refused.output).toContain(profile);
+    const shadow = join(root, "shadow");
+    mkdirSync(join(shadow, "fixture-convert"), { recursive: true });
+    const shadowed = await cli(["schedule", "set", "daily@04:30", "--tool-dir", shadow]);
+    expect(shadowed.exitCode, shadowed.output).toBe(3);
+    expect(installed).toBeUndefined();
+    expect((await cli(["schedule", "status"])).output).toContain("not-selected");
+
+    const saved = await cli(["schedule", "set", "--default", "--tool-dir", profile]);
+    expect(saved.exitCode, saved.output).toBe(0);
+    expect(existsSync(toolCalls)).toBe(false);
+    const command = installedSystemdCommand(installed!.service)!;
+    expect(command.searchPath).toEqual([...new Set([dirname(command.executable), profile, "/usr/local/bin", "/usr/bin", "/bin"])]);
+    const timer = linuxMachineStateLayer({
+      environment: [{ name: "HOME", value: follower.home }, { name: "PATH", value: command.searchPath!.join(":") }],
+      credentialDirectory: join(root, "nix", "credentials"), schedulerBackend,
+    });
+    const scheduled = await cli(command.arguments.slice(1), timer);
+    expect(scheduled.exitCode, scheduled.output).toBe(0);
+    expect(JSON.parse(scheduled.output).data).toMatchObject({
+      outcome: { outcome: "Converged", verified: expect.arrayContaining(["tools:image", "tools:artifact"]) },
+      schedule: { action: "unchanged" },
+    });
+    expect(readFileSync(toolCalls, "utf8")).toContain("--version");
+    expect(existsSync(aptCalls)).toBe(false);
+    const status = await cli(["schedule", "status"]);
+    expect(JSON.parse(status.output).data).toMatchObject({ state: "current", toolDirectory: profile, profileDefault: true });
+
+    // A later profile or a removed executable can still require an installer after setup.
+    rmSync(join(profile, "fixture-convert"));
+    rmSync(join(profile, "apt-get"));
+    const absent = await cli(command.arguments.slice(1), follower.machine);
+    expect(absent.exitCode, absent.output).toBe(7);
+    expect(absent.output).toContain("fixture-convert");
+    expect(absent.output).toContain("apt-get");
+    expect(absent.output).toContain("choose a recipe supported on this machine");
   });
 
   it("offers a profile default without installing it, and never recreates a job disabled or deleted outside Canonfig", async () => {

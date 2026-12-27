@@ -38,6 +38,7 @@ function Fixture({ backend }: { backend: WorkspaceBackend }) {
 /** A real HTTP fixture provides schedule evidence, including a host zone unlike the browser's. */
 async function schedulePage() {
   let schedule: Record<string, unknown> = { kind: "daily", localTime: "09:00", timezone: "Europe/Paris" };
+  let toolDirectory: string | undefined;
   let removed = false;
   let failRemove = false;
   let failSave = false;
@@ -56,8 +57,8 @@ async function schedulePage() {
       outgoing.statusCode = 404; outgoing.end(JSON.stringify({ category: "internal", exitCode: 1, message: `Unexpected request ${incoming.url}` })); return;
     }
     if (incoming.method === "GET") {
-      outgoing.end(JSON.stringify(removed ? { state: "not-selected", machineTimezone: "Pacific/Honolulu" } : {
-        state: "current", platform: "linux", machineTimezone: "Pacific/Honolulu", timezone: schedule.timezone ?? "Pacific/Honolulu", schedule,
+      outgoing.end(JSON.stringify(removed ? { state: "not-selected", platform: "linux", machineTimezone: "Pacific/Honolulu" } : {
+        state: "current", platform: "linux", toolDirectory, machineTimezone: "Pacific/Honolulu", timezone: schedule.timezone ?? "Pacific/Honolulu", schedule,
       })); return;
     }
     let body = "";
@@ -73,7 +74,7 @@ async function schedulePage() {
       outgoing.end(JSON.stringify({ category: "human-action-required", exitCode: 3, message: "Fixture scheduler refused the change." })); return;
     }
     if (incoming.method === "DELETE") removed = true;
-    else { schedule = JSON.parse(body).schedule; removed = false; }
+    else { ({ schedule, toolDirectory } = JSON.parse(body)); removed = false; }
     outgoing.end(JSON.stringify({ change: removed ? "removed" : "updated" }));
   });
   server.listen(0, "127.0.0.1");
@@ -99,8 +100,17 @@ async function schedulePage() {
     const found = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.trim() === name);
     assert.ok(found, `No ${name} button`); return found;
   };
+  // Wait for the saved schedule to reload. The submit button says "Saving…" during the request.
+  const saveChanges = async () => {
+    const form = document.getElementById("schedule-form");
+    const count = writes.length;
+    await act(async () => { button("Save schedule").click(); });
+    await until(() => writes.length === count + 1 && document.getElementById("schedule-form") !== form
+      && document.getElementById("schedule-fixture")?.getAttribute("aria-busy") === "false"
+      && document.querySelector<HTMLButtonElement>('button[form="schedule-form"]')?.disabled === false);
+  };
   return {
-    writes, until, button,
+    writes, until, button, saveChanges,
     failSave: () => { failSave = true; },
     failRemove: (value: boolean) => { failRemove = value; },
     async releaseRemoval() { await until(() => releaseRemoval !== null); await act(async () => { releaseRemoval?.(); releaseRemoval = null; }); },
@@ -112,11 +122,11 @@ async function schedulePage() {
   };
 }
 
-async function fillZone(zone: string) {
-  const input = document.getElementById("sch-timezone");
+async function fill(id: string, value: string) {
+  const input = document.getElementById(id);
   assert.ok(input instanceof HTMLInputElement);
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, zone);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
@@ -127,22 +137,39 @@ it("edits the saved zone, shows the machine default, and retains a refused draft
     await page.until(() => document.body.textContent?.includes("Pacific/Honolulu") === true);
     assert.equal((document.getElementById("sch-timezone") as HTMLInputElement).value, "Europe/Paris");
     assert.ok(document.body.textContent?.includes("Pacific/Honolulu"));
-    await fillZone("America/New_York");
-    await act(async () => { page.button("Save schedule").click(); });
-    await page.until(() => page.writes.length === 1 && document.getElementById("schedule-fixture")?.getAttribute("aria-busy") === "false" && (document.getElementById("sch-timezone") as HTMLInputElement).value === "America/New_York" && !page.button("Save schedule").disabled);
+    await fill("sch-timezone", "America/New_York");
+    await page.saveChanges();
+    assert.equal((document.getElementById("sch-timezone") as HTMLInputElement).value, "America/New_York");
     assert.deepEqual(page.writes[0], { method: "PUT", body: { schedule: { kind: "daily", localTime: "09:00", timezone: "America/New_York" } } });
-    await fillZone("+05:30");
+    await fill("sch-timezone", "+05:30");
     assert.equal(page.button("Save schedule").disabled, true);
-    await fillZone("");
-    await act(async () => { page.button("Save schedule").click(); });
-    await page.until(() => page.writes.length === 2);
+    await fill("sch-timezone", "");
+    await page.saveChanges();
     assert.deepEqual(page.writes[1].body, { schedule: { kind: "daily", localTime: "09:00" } });
-    await page.until(() => document.getElementById("schedule-fixture")?.getAttribute("aria-busy") === "false" && (document.getElementById("sch-timezone") as HTMLInputElement).value === "" && !page.button("Save schedule").disabled);
+    assert.equal((document.getElementById("sch-timezone") as HTMLInputElement).value, "");
     page.failSave();
-    await fillZone("Asia/Tokyo");
+    await fill("sch-timezone", "Asia/Tokyo");
     await act(async () => { page.button("Save schedule").click(); });
     await page.until(() => document.body.textContent?.includes("Fixture scheduler refused") === true);
     assert.equal((document.getElementById("sch-timezone") as HTMLInputElement).value, "Asia/Tokyo");
+  } finally { await page.close(); }
+});
+
+it("saves one Linux tool directory and keeps it when editing the time zone", async () => {
+  const page = await schedulePage();
+  const directory = "/home/alex/.nix-profile/bin";
+  try {
+    await page.until(() => document.getElementById("sch-tool-dir") !== null);
+    await fill("sch-tool-dir", "/bin:/other");
+    assert.equal(page.button("Save schedule").disabled, true);
+    await fill("sch-tool-dir", directory);
+    await page.saveChanges();
+    const saved = document.getElementById("sch-tool-dir");
+    assert.ok(saved instanceof HTMLInputElement);
+    assert.equal(saved.value, directory);
+    await fill("sch-timezone", "UTC");
+    await page.saveChanges();
+    assert.deepEqual(page.writes[1].body, { toolDirectory: directory, schedule: { kind: "daily", localTime: "09:00", timezone: "UTC" } });
   } finally { await page.close(); }
 });
 

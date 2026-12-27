@@ -157,39 +157,25 @@ export const unscheduledDetail = (
 
 export const persistScheduleOverride = (
   repository: StateRepository["Service"],
-  scheduleOverride: FollowerSynchronizationConfiguration["scheduleOverride"],
+  configuration: FollowerSynchronizationConfiguration | undefined,
+  scheduleOverride: NonNullable<FollowerSynchronizationConfiguration["scheduleOverride"]>,
 ): Effect.Effect<void, CliCommandFailure> =>
-  mapFailure(repository.getFollowerSynchronizationConfiguration()).pipe(
-    Effect.flatMap((configuration) => {
-      const unavailable = () => scheduleOverride?.kind === "disabled" ? Effect.void
-        : Effect.fail(new CliCommandFailure({
-          category: "usage-or-configuration",
-          message: "canonfig schedule set needs an enrolled follower; enroll, then apply the selected profile first",
-        }));
-      if (configuration === undefined) return unavailable();
-      if (configuration.lifecycle._tag !== "Active" && scheduleOverride?.kind !== "disabled") {
-        return Effect.fail(new CliCommandFailure({
-          category: "usage-or-configuration",
-          message: "follower enrollment is pending; finish or resume enrollment before selecting a schedule",
-        }));
-      }
-      return mapFailure(repository.loadState(configuration.follower.id)).pipe(
-        Effect.flatMap((state) =>
-          state.sourceIdentity === undefined ? unavailable() : mapFailure(
-            repository.saveFollowerSynchronizationConfiguration({
-              expectedConfiguration: configuration,
-              sourceIdentity: state.sourceIdentity,
-              configuration: {
-                ...configuration,
-                scheduleOverride,
-                updatedAt: new Date().toISOString(),
-              },
-            }),
-          )
-        ),
-      );
-    }),
-  );
+  Effect.gen(function*() {
+    if (!configuration) return;
+    const state = yield* mapFailure(repository.loadState(configuration.follower.id));
+    if (!state.sourceIdentity) {
+      if (scheduleOverride.kind === "disabled") return;
+      return yield* new CliCommandFailure({
+        category: "usage-or-configuration",
+        message: "canonfig schedule set needs an enrolled follower; enroll, then apply the selected profile first",
+      });
+    }
+    yield* mapFailure(repository.saveFollowerSynchronizationConfiguration({
+      expectedConfiguration: configuration,
+      sourceIdentity: state.sourceIdentity,
+      configuration: { ...configuration, scheduleOverride, updatedAt: new Date().toISOString() },
+    }));
+  });
 
 /**
  * What this follower's native job should be, or undefined when it should have

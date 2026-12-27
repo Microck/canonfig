@@ -985,7 +985,7 @@ function ScheduleForm() {
           {(stopped || saved === null) && <p role="status" className="mb-6 text-sm text-muted-foreground">{stopped ? `${stopped} Its schedule was removed.` : "No schedule is set, so this machine only updates when you apply from Sync."}</p>}
           <form id="schedule-form" onSubmit={(event) => { event.preventDefault(); void save(); }}>
             <fieldset disabled={busy} className="min-w-0">
-              <ScheduleFields idPrefix="sch" value={draft} onChange={setDraft} defaultLabel={defaultLabel} allowCustom={!!ws.followerLive} machineTimezone={ws.followerLive?.schedule?.machineTimezone} />
+              <ScheduleFields idPrefix="sch" value={draft} onChange={setDraft} defaultLabel={defaultLabel} allowCustom={!!ws.followerLive} linux={!ws.followerLive || ws.followerLive.schedule?.platform === "linux"} machineTimezone={ws.followerLive?.schedule?.machineTimezone} />
             </fieldset>
           </form>
           {ws.followerLive ? <div className={cn("mt-8", settingsGroup)}>
@@ -998,8 +998,8 @@ function ScheduleForm() {
           </div> : <div data-tour="schedule-next" className={cn("mt-8", settingsGroup)}>
             {/* Only a saved schedule has a real next check; an edited or never-saved one is a preview. */}
             <SettingRow title={!stopped && dirty ? "If you save this" : "Next check"}>{stopped ? "None" : nextCheck(draft, DEFAULT_TIME)}</SettingRow>
-            <SettingRow title="Runs through" description="launchd agent">
-              <Mono className="text-foreground">com.canonfig.follower</Mono>
+            <SettingRow title="Runs through" description="systemd user timer">
+              <Mono className="text-foreground">canonfig-sync.timer</Mono>
             </SettingRow>
             <SettingRow title="If asleep">Runs when it wakes up</SettingRow>
           </div>}

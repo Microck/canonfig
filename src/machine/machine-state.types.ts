@@ -275,6 +275,8 @@ export type SchedulerCalendar =
   };
 
 export interface SchedulerJob {
+  /** One local directory reviewed by the Linux follower for scheduled tools. */
+  readonly toolDirectory?: string | undefined;
   readonly name: string;
   readonly description: string;
   readonly executable: MachinePath;

@@ -3,6 +3,14 @@ import { access, open, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { basename, join, posix, win32 } from "node:path";
 
+/** Keep the probe and the native service independent of shell startup files. */
+export const schedulerSearchPath = (executable: string, toolDirectory?: string): string[] =>
+  [...new Set([
+    posix.dirname(executable),
+    ...(toolDirectory === undefined ? [] : [toolDirectory]),
+    "/usr/local/bin", "/usr/bin", "/bin",
+  ])];
+
 export interface InstalledSchedulerCommand {
   readonly executable: string;
   readonly arguments: ReadonlyArray<string>;
@@ -133,7 +141,7 @@ export const installedWindowsCommand = (executable: string | undefined, argument
 };
 
 const absolute = (path: string) => posix.isAbsolute(path) || win32.isAbsolute(path);
-const usableFile = async (path: string, mode: number): Promise<boolean> => {
+export const usableFile = async (path: string, mode: number): Promise<boolean> => {
   try { await access(path, mode); return (await stat(path)).isFile(); }
   catch { return false; }
 };

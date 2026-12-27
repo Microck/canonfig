@@ -1,6 +1,5 @@
-import { installedBindingProblem, type InstalledSchedulerCommand } from "../machine/installed-scheduler-command.ts";
+import { installedBindingProblem, schedulerSearchPath, type InstalledSchedulerCommand } from "../machine/installed-scheduler-command.ts";
 import { userInfo } from "node:os";
-import { dirname } from "node:path";
 import { Clock, Effect, Schedule, Semaphore } from "effect";
 
 import { MachineState } from "../machine/machine-state.service.ts";
@@ -345,7 +344,7 @@ export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, nev
       const machine = yield* MachineState;
       const mutationLock = yield* Semaphore.make(1);
       const verifyCustomExecutable = (
-        rawPath: string,
+        rawPath: string, toolDirectory?: string,
       ): Effect.Effect<void, ScheduleManagerError> =>
         Effect.gen(function*() {
           // A custom --executable may be an npm wrapper with an env-based
@@ -359,12 +358,7 @@ export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, nev
           // Node >= 24 (engines).
           const probed = yield* machine.normalizePath({ path: rawPath });
           if (probed.platform === "windows") return;
-          const nativePath = [...new Set([
-            dirname(probed.absolute),
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-          ])].join(":");
+          const nativePath = schedulerSearchPath(probed.absolute, toolDirectory).join(":");
           const probe = yield* machine.runProcess({
             executable: probed,
             arguments: ["--version"],
@@ -399,13 +393,14 @@ export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, nev
           const calendar = yield* calendarFor(executable.platform, schedule);
           const rendered = yield* machine.renderSchedulerJob({
             name: "canonfig-sync",
+            toolDirectory: input.toolDirectory,
             description: "Canonfig follower synchronization",
             executable,
             arguments: command.arguments,
             calendar,
           });
           return { schedule, definition: rendered, command: { ...command, executable: executable.absolute,
-            searchPath: [dirname(executable.absolute), "/usr/local/bin", "/usr/bin", "/bin"],
+            searchPath: schedulerSearchPath(executable.absolute, input.toolDirectory),
           } };
         },
       );
@@ -587,7 +582,7 @@ export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, nev
           ScheduleManagerError
         > {
           if (input.executable !== undefined) {
-            yield* verifyCustomExecutable(input.executable);
+            yield* verifyCustomExecutable(input.executable, input.toolDirectory);
           }
           // A stopped, disabled, or deleted job is restored here: an explicit
           // install is the user's decision, unlike the post-apply reconciler.
@@ -614,7 +609,7 @@ export const makeScheduleManager = (): Effect.Effect<ScheduleManagerService, nev
             const before = yield* inspect(input);
             if (before.state === "current") return { action: "unchanged", status: before };
             if (before.state !== "drifted") return { action: "left-as-is", status: before };
-            yield* verifyCustomExecutable(input.executable);
+            yield* verifyCustomExecutable(input.executable, input.toolDirectory);
           }
           // Re-verify inside the serialized critical section right before
           // installing so an out-of-band disable, stop, override, or removal
