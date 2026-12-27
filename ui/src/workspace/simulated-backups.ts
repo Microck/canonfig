@@ -34,10 +34,21 @@ function demoFiles(policy: LocalBackupPolicy) {
     for (const id of policy.harnesses.targets) sources.set(`harnesses/${id}/`, [`.${id}/AGENTS.md`]);
   }
   if (policy.extraDirectory) sources.set(`extra/${policy.extraDirectory.name}/`, ["note.md", "archive/old.md"]);
+  const excluded = (prefix: string, file: string, walked: boolean) => {
+    if (!walked) return policy.exclude.some(glob => matches(prefix + file, glob));
+    const parts = file.split("/");
+    return parts.some((_, index) => {
+      const candidate = prefix + parts.slice(0, index + 1).join("/");
+      return policy.exclude.some(glob => matches(candidate, glob));
+    });
+  };
   const members: string[] = [];
   const roots = [...sources].map(([prefix, files]) => {
-    const selected = files.map(file => prefix + file).filter(path =>
-      (!policy.include.length || policy.include.some(glob => matches(path, glob))) && !policy.exclude.some(glob => matches(path, glob)));
+    const walked = prefix.startsWith("extra/") || (prefix.startsWith("harnesses/") && policy.harnesses.mode !== "managed");
+    const selected = files
+      .filter(file => !excluded(prefix, file, walked))
+      .map(file => prefix + file)
+      .filter(path => !policy.include.length || policy.include.some(glob => matches(path, glob)));
     members.push(...selected);
     return { prefix, files: selected.length };
   });

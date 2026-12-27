@@ -145,8 +145,12 @@ it("matches live globstar filters in demo previews and inspections", async () =>
     const paths = ["extra/notes/note.md", "extra/notes/archive/old.md"];
     const policy = { ...ws.backup.status!.policies.nightly!, extraDirectory: { name: "notes", path: "/Users/maria/.agent" },
       include: ["extra/notes/**/*.md"] };
-    for (const exclude of [[], ["**/note.md"], ["extra/notes/**/old.md"]]) {
-      const selected = paths.filter(path => policy.include.some(glob => matchesGlob(path, glob)) && !exclude.some(glob => matchesGlob(path, glob)));
+    const walkedExcluded = (path: string, exclude: readonly string[]) => {
+      const below = path.slice("extra/notes/".length).split("/");
+      return below.some((_, index) => exclude.some(glob => matchesGlob(`extra/notes/${below.slice(0, index + 1).join("/")}`, glob)));
+    };
+    for (const exclude of [[], ["**/note.md"], ["extra/notes/**/old.md"], ["extra/notes/archive"]]) {
+      const selected = paths.filter(path => policy.include.some(glob => matchesGlob(path, glob)) && !walkedExcluded(path, exclude));
       await act(async () => {
         const checked = await ws.backup.run({ action: "preview", policy: { ...policy, exclude } });
         assert.deepEqual(checked?.preview?.roots.at(-1), { prefix: "extra/notes/", files: selected.length });
