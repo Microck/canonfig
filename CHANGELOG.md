@@ -18,6 +18,12 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Sync now explains which part of an `append-local` instructions file needs repair, including a missing blank line after the Source end marker.
 - The command log now identifies operations such as `mcp run`, `watch` and `local changes` without recording their arguments.
 
+### Publishing
+
+- `canonfig source preview` and the Publish dialog show every change since the last signed revision, and `canonfig source publish --reviewed-digest <digest>` refuses content that changed after review.
+- You can export one local skill, review and import it as an unpublished Source change, then compare the shared copy on the Follower after sync.
+- Skill transfers preserve executable flags on Windows, and `canonfig local skills compare` and the browser warn when removing a matching copy would reactivate an older edit.
+
 ## v9.5.1 - 2026-12-27
 
 ### Sync

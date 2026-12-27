@@ -2,7 +2,7 @@
 // renders live and demo data. Changes stay in memory, like the rest of the demo.
 import { useState } from "react";
 import type { GuiLocalChange, GuiShield, GuiShieldRequest } from "../../../src/gui/contract/shield";
-import type { ShieldSlice } from "./workspace-types";
+import type { ShieldSlice, Workspace } from "./workspace-types";
 
 const READY = { loading: false, error: null };
 const NOTE = "Hooks apply after sync and client reload. Hard protection applies only to shield run. Mixed config files stay writable for native authentication.";
@@ -70,16 +70,24 @@ function apply(shield: GuiShield, request: GuiShieldRequest): GuiShield {
 }
 
 /** The demo provider is keyed by role (simulated-app.tsx), so each role starts from its own seed. */
-export function useSimulatedShield(role: "source" | "follower", folder: string, addLocalSkill: (name: string, body: string) => void, setWatch?: (enabled: boolean) => Promise<boolean>): ShieldSlice {
-  const [shield, setShield] = useState(() => seed(role, folder));
+export function useSimulatedShield(role: "source" | "follower", { folderPath, local, setLocal, demoWatch }: Pick<Workspace, "folderPath" | "local" | "setLocal" | "demoWatch">): ShieldSlice {
+  const [shield, setShield] = useState(() => seed(role, folderPath));
+  const changes = shield.changes.map((change): GuiLocalChange =>
+    local.some((item) => item.category === "skills" && item.id === change.item)
+      ? { ...change, state: "shadowed", conflicts: [] } : change);
   return {
-    data: { ...shield, plugins: shield.plugins.filter(({ id }) => !shield.status.excludedPlugins.includes(id)) }, state: READY, action: READY,
+    data: { ...shield, changes, plugins: shield.plugins.filter(({ id }) => !shield.status.excludedPlugins.includes(id)) }, state: READY, action: READY,
     run: async (request) => {
       if (role === "follower" && (request.action === "enable" || request.action === "disable")) {
-        await setWatch?.(request.action === "enable");
+        await demoWatch?.setWatch(request.action === "enable");
       }
       if (request.action === "decide-change" && request.decision === "detach") {
-        addLocalSkill(request.item.slice("skills/".length), "Read the diff and the files around it before you comment.");
+        const id = request.item;
+        const summary = "Kept from a published skill";
+        setLocal((items) => [
+          ...items.filter((item) => item.id !== id),
+          { id, category: "skills", path: `${id}/SKILL.md`, summary, detail: { Description: summary, Body: "Read the diff and the files around it before you comment." } },
+        ]);
       }
       setShield((current) => apply(current, request));
       return true;

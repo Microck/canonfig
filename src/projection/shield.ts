@@ -493,7 +493,7 @@ export const shieldModel = (model: CanonicalModel, context: RootContext, scope: 
     throw new Error(`${shieldHookId} is reserved while Shield is enabled`);
   }
   const kept = scope === "local"
-    ? `keeps them on this machine, in ${context.join(model.folder, "local")}, and updates from the Source still arrive. To give a skill its own copy that no longer updates, run \`canonfig local changes detach skills/<name>\` after that sync.`
+    ? `keeps them on this machine, in ${context.join(model.folder, "local")}, and updates from the Source still arrive. To propose sharing a new local skill, use \`canonfig local skills export <name> --output <file>\` and give the file to the Source operator for review. To give a skill its own copy that no longer updates, run \`canonfig local changes detach skills/<name>\` after that sync.`
     : `saves them in ${model.folder} as unpublished changes. To remove a skill, delete it from ${context.join(model.folder, "skills")}.`;
   const instructions = `## Canonfig Shield\n\nCanonfig syncs this machine's agent setup. Edit these instructions and skills where they are, and add skills, agents, rules, commands and MCP servers the usual way. The next \`canonfig sync --apply\` ${kept}\n\nPlugin code needs the user's review first: install it with \`canonfig shield install -- <original command>\`, sync, then ask the user to approve it on the Shield page of \`canonfig ui\`. Publish only when the user asks.\n`;
   const source = guardSource(guardedPaths(model, context, keptSkills), model.folder, scope, context.home, context.join(model.folder, ...shieldLogSegments));

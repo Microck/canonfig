@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Schema } from "effect";
+import { LocalSkillTransfer } from "./skill-transfer";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
@@ -244,6 +245,7 @@ export function LocalAuthoringEditor({ live, item, onClose }: { live: FollowerLi
     <div className="ml-auto flex gap-2"><Button variant="ghost" size="sm" disabled={submitting} onClick={discard}>Discard</Button><Button variant="primary" size="sm" disabled={submitting || reading || live.action.loading || (!dirty && item !== null) || (draft.kind === "file-item" && draft.files.length === 0)} onClick={() => { void save(); }}>Save</Button></div>
   </>}>
     <fieldset disabled={submitting} className="min-w-0 space-y-5 p-4">
+      {item?.category === "skills" && <LocalSkillTransfer item={item} dirty={dirty} />}
       {live.action.error && <ErrorNotice error={live.action.error} />}
       {flow.tag === "failed" && <p role="alert" className="text-sm text-bad">{flow.error}</p>}
       {!item && <Field label="Kind" htmlFor="local-kind"><select id="local-kind" className="min-h-10 w-full rounded border border-border bg-background px-3" value={draft.category} onChange={(event) => { const selected = LOCAL_CATEGORIES.find((entry) => entry === event.target.value); if (selected) send({ type: "category", category: selected }); }}>{LOCAL_CATEGORIES.map((entry) => <option key={entry} value={entry}>{CATEGORY_LABEL[entry].label}</option>)}</select></Field>}

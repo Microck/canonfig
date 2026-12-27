@@ -31,8 +31,10 @@ import {
 } from "../profile/profile-catalog.errors.ts";
 import {
   makePublication,
+  previewPublication,
   type ProfileRevisionSigner,
 } from "../profile/publication.ts";
+import { importSkillFile } from "../projection/skill-transfer.ts";
 import type { ArchiveSigner } from "../projection/archive.ts";
 import { makeSourceService } from "../source-service/source-service.ts";
 import { refuseOnFollower } from "../state/machine-role.ts";
@@ -172,6 +174,15 @@ export const makeSourceCommands = (
         mapFailure(refuseOnFollower(repository, "check its tool pins")).pipe(
           Effect.andThen(mapFailure(updateToolPins(folder, input).pipe(Effect.provideService(MachineState, machine)))),
         ),
+      importSkill: (file, reviewedDigest) => asSource("import a shared skill", mapFailure(
+        importSkillFile(statePath, file, reviewedDigest).pipe(
+          Effect.provideService(MachineState, machine),
+          Effect.provideService(StateRepository, repository),
+        ),
+      ).pipe(Effect.map(payload))),
+      preview: () => asSource("preview publication", mapFailure(previewPublication(folder, repository)).pipe(
+        Effect.map(({ profile, reviewDigest, changes }) => payload({ profileId: profile.id, reviewDigest, ...changes })),
+      )),
       publish: (input) =>
         asSource("publish a revision", Effect.gen(function*() {
           const publish = publishFolder(enrollment, folder, input);

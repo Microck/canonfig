@@ -7,7 +7,6 @@ import {
   lstat,
   mkdir,
   open,
-  readFile,
   realpath,
   rename,
   rmdir,
@@ -41,6 +40,8 @@ import { windowsPowerShellExecutable } from "./system-executable.ts";
 
 export { windowsPowerShellExecutable };
 import {
+  permissionIntentStream,
+  readWindowsMode,
   removeTemporaryEntriesAt,
   temporaryEntryName,
 } from "./temporary-entries.ts";
@@ -79,10 +80,6 @@ export interface WindowsMachineStateOptions {
    */
   readonly readPersistedPath?: (() => Effect.Effect<string>) | undefined;
 }
-
-class MissingPermissionIntent extends Error {}
-
-
 
 /** A single-quoted PowerShell string: only `'` needs escaping, by doubling. */
 const powershellLiteral = (value: string): string =>
@@ -729,7 +726,7 @@ export const windowsMachineStateLayer = (
         mode: number,
       ): Effect.Effect<void, MachineStateError> =>
         Effect.tryPromise({
-          try: () => writeFile(`${path}:canonfig.mode`, mode.toString(8), "utf8"),
+          try: () => writeFile(path + permissionIntentStream, mode.toString(8), "utf8"),
           catch: (cause) =>
             filesystemFailure("record Windows permission intent", path, cause),
         }).pipe(
@@ -744,33 +741,9 @@ export const windowsMachineStateLayer = (
         const remembered = semanticModes.get(win32.normalize(path));
         if (remembered !== undefined) return Effect.succeed(remembered);
         return Effect.tryPromise({
-          try: () => readFile(`${path}:canonfig.mode`, "utf8"),
-          catch: (cause) => {
-            const code = cause instanceof Error && "code" in cause
-              ? String(cause.code)
-              : "";
-            return code === "ENOENT"
-              ? new MissingPermissionIntent()
-              : filesystemFailure("read Windows permission intent", path, cause);
-          },
-        }).pipe(
-          Effect.catchIf(
-            (cause): cause is MissingPermissionIntent =>
-              cause instanceof MissingPermissionIntent,
-            () => Effect.succeed(undefined),
-          ),
-          Effect.flatMap((encoded) => {
-            if (encoded === undefined) return Effect.succeed(fallback);
-            const mode = Number.parseInt(encoded, 8);
-            return Number.isSafeInteger(mode) && mode >= 0 && mode <= 0o7777
-              ? Effect.succeed(mode)
-              : Effect.fail(new MachineFilesystemError({
-                operation: "read Windows permission intent",
-                path,
-                message: "stored permission intent is invalid",
-              }));
-          }),
-        );
+          try: () => readWindowsMode(path, fallback),
+          catch: (cause) => filesystemFailure("read Windows permission intent", path, cause),
+        });
       };
       const confirmWindowsEntry = (path: string, expected: FileIdentity) =>
         Effect.tryPromise({

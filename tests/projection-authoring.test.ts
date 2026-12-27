@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { Effect, Layer, Schema } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
+import { windowsMachineStateLayer } from "../src/machine/windows.layer.ts";
 import { MachineFilesystemError } from "../src/machine/machine-state.errors.ts";
 import { MachineState } from "../src/machine/machine-state.service.ts";
-import { maximumAuthoringBytes, readAuthoringItem, readAuthoringItems, writeAuthoringItems, editAuthoringConfig, localPreservation, type AuthoringTarget } from "../src/projection/authoring.ts";
+import { maximumAuthoringBytes, readAuthoringItem, readAuthoringItems, readSkillCopies, writeAuthoringItems, editAuthoringConfig, localPreservation, type AuthoringTarget } from "../src/projection/authoring.ts";
 import { decodeFolderConfig, loadAuthoredFolder, loadCanonicalFiles } from "../src/projection/folder.ts";
 import { harnessesLocal } from "../src/projection/sync.ts";
 import { stateRepositoryLayer } from "../src/state/state-repository.layer.ts";
@@ -30,6 +31,27 @@ const fixture = (config = '{\n  // Keep this explanation.\n  "version": 1,\n  "h
 const file = (path: string, text: string) => ({ path, content: new TextEncoder().encode(text), executable: false });
 
 describe("shared folder authoring", () => {
+  it("reads Windows executable intent for both the local skill and its mirror", async () => {
+    const { home, target, layer } = fixture();
+    for (const root of [target.folder, join(target.folder, "local")]) {
+      const skill = join(root, "skills/review");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "run.sh"), "#!/bin/sh\n", { mode: 0o600 });
+      writeFileSync(join(skill, "run.sh:canonfig.mode"), "700");
+    }
+    // Keep host path separators for the fixture while the Windows adapter reads the mode stream.
+    const windows = await Effect.runPromise(MachineState.pipe(Effect.provide(windowsMachineStateLayer({ environment: [{ name: "USERPROFILE", value: home }] }))));
+    const copies = await Effect.runPromise(readSkillCopies({ ...target, scope: "local" }, "skills/review").pipe(
+      Effect.updateService(MachineState, (machine) => ({
+        ...machine, permissions: ({ absolute }) => windows.permissions({ platform: "windows", absolute }),
+      })),
+      Effect.provide(layer),
+    ));
+    for (const copy of [copies.local, copies.mirror]) {
+      expect(copy.files.find(({ path }) => path === "skills/review/run.sh")?.executable).toBe(true);
+    }
+  });
+
   it("validates candidate-local items in memory without consulting the disk", async () => {
     const { target } = fixture();
     const candidate = new Map([

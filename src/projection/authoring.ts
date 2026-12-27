@@ -86,7 +86,7 @@ export const itemFrom = (path: string, files: ReadonlyMap<string, FolderFile>): 
 
 const stagingArtifactPattern = /^\.cf-[0-9a-f]+\.(?:tmp|guard)$/iu;
 const isTransientStagingName = (name: string): boolean => stagingArtifactPattern.test(name);
-const isIgnoredArtifact = (name: string, kind: "regular" | "directory"): boolean =>
+export const isIgnoredArtifact = (name: string, kind: "regular" | "directory"): boolean =>
   isRuntimeArtifact(name, kind)
   || isTransientStagingName(name)
   || (kind === "regular" && name.toLowerCase() === "thumbs.db");
@@ -114,7 +114,8 @@ const assertInsideRoot = async (realRoot: string, candidate: string): Promise<vo
 const scanAuthoringDirectory = async (
   realRoot: string,
   relativeDirectory: string,
-): Promise<Array<{ readonly path: string; readonly executable: boolean }>> => {
+  include?: (path: string) => boolean,
+): Promise<string[]> => {
   const directory = join(realRoot, ...relativeDirectory.split("/"));
   const rootStat = await lstatOptional(directory);
   if (rootStat === undefined) return [];
@@ -125,16 +126,17 @@ const scanAuthoringDirectory = async (
   const insidePlugin = relativeDirectory.startsWith("plugins/") || relativeDirectory.startsWith("local/plugins/");
   const listed = (await readdir(directory, { withFileTypes: true }))
     .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
-  const entries: Array<{ readonly path: string; readonly executable: boolean }> = [];
+  const entries: string[] = [];
   for (const entry of listed) {
+    const relativePath = `${relativeDirectory}/${entry.name}`;
+    if (include && !include(relativePath)) continue;
     const childPath = join(directory, entry.name);
     if (entry.isSymbolicLink()) throw invalid(childPath, "is a link; links are not authoring input");
     const kind = entry.isDirectory() ? "directory" : entry.isFile() ? "regular" : "special";
     if (kind === "special") throw invalid(childPath, "is not a regular file; links and special files are not authoring input");
     if (!insidePlugin && isIgnoredArtifact(entry.name, kind)) continue;
-    const relativePath = `${relativeDirectory}/${entry.name}`;
     if (kind === "directory") {
-      entries.push(...await scanAuthoringDirectory(realRoot, relativePath));
+      entries.push(...await scanAuthoringDirectory(realRoot, relativePath, include));
       continue;
     }
     const stat = await lstatOptional(childPath);
@@ -146,60 +148,82 @@ const scanAuthoringDirectory = async (
       if (error instanceof Error && isMissingError(error) && isTransientStagingName(entry.name)) continue;
       throw error;
     }
-    entries.push({ path: relativePath, executable: (stat.mode & 0o100) !== 0 });
+    entries.push(relativePath);
   }
   return entries;
 };
 
-/** Reads only authoring entries, through MachineState's no-follow bounded reader. */
-const readFiles = Effect.fn("Authoring.readFiles")(function*(folder: string) {
-  const machine = yield* MachineState;
+const scanFiles = Effect.fn("Authoring.scanFiles")(function*(folder: string, include?: (path: string) => boolean) {
   const root = yield* Effect.tryPromise({ try: () => realpath(folder), catch: (error) => invalid(folder, String(error)) });
-  const files = new Map<string, FolderFile>();
   const names = yield* Effect.tryPromise({
     try: async () => {
-      const entries: Array<{ path: string; executable: boolean }> = [];
+      const entries: string[] = [];
       for (const directory of [...AUTHORING_ENTRIES.filter((entry) => !entry.includes(".")), "local"]) {
-        entries.push(...await scanAuthoringDirectory(root, directory));
+        if (!include || include(directory)) entries.push(...await scanAuthoringDirectory(root, directory, include));
       }
       return entries;
     },
     catch: (error) => error instanceof AuthoringInvalid ? error : invalid(folder, String(error)),
   });
   for (const path of ["canonfig.jsonc", "AGENTS.md"]) {
+    if (include && !include(path)) continue;
     const observed = yield* Effect.tryPromise({
       try: () => lstatOptional(join(root, path)),
       catch: (error) => invalid(path, String(error)),
     });
     if (observed !== undefined) {
       if (!observed.isFile()) return yield* Effect.fail(invalid(path, "Authoring input must be a regular file."));
-      names.push({ path, executable: (observed.mode & 0o100) !== 0 });
+      names.push(path);
     }
   }
+  return { root, names };
+});
+
+/** Read the selected entries through MachineState's no-follow bounded reader. */
+const readEntries = Effect.fn("Authoring.readEntries")(function*(root: string, names: readonly string[]) {
+  const machine = yield* MachineState;
+  const files = new Map<string, FolderFile>();
   let remaining = maximumAuthoringBytes;
-  for (const entry of names) {
-    const insidePlugin = entry.path.startsWith("plugins/") || entry.path.startsWith("local/plugins/");
-    if (!insidePlugin && isTransientStagingName(basename(entry.path))) continue;
-    const path = yield* machine.normalizePath({ path: join(root, entry.path) });
+  for (const name of names) {
+    const insidePlugin = name.startsWith("plugins/") || name.startsWith("local/plugins/");
+    if (!insidePlugin && isTransientStagingName(basename(name))) continue;
+    const path = yield* machine.normalizePath({ path: join(root, name) });
     const content = yield* machine.readFile({ path, maximumBytes: remaining }).pipe(
       Effect.map((bytes): Uint8Array | undefined => bytes),
       Effect.catchTag("MachineFilesystemError", (error) =>
-        /\b(?:ENOENT|ENOTDIR)\b/u.test(error.message) && isTransientStagingName(basename(entry.path))
+        /\b(?:ENOENT|ENOTDIR)\b/u.test(error.message) && isTransientStagingName(basename(name))
           ? Effect.succeed(undefined)
           : Effect.fail(error)
       ),
     );
     if (content === undefined) continue;
     remaining -= content.length;
-    files.set(entry.path, { content, executable: entry.executable });
+    // On Windows the executable bit lives in Canonfig's permission stream, outside lstat.
+    const { executableByOwner } = yield* machine.permissions(path);
+    files.set(name, { content, executable: executableByOwner });
   }
   return { root, files };
 });
+
+const readFiles = (folder: string) =>
+  scanFiles(folder).pipe(Effect.flatMap(({ root, names }) => readEntries(root, names)));
 
 const scopedFiles = (target: AuthoringTarget, files: ReadonlyMap<string, FolderFile>) => new Map(
   [...files].filter(([path]) => target.scope === "local" ? path.startsWith("local/") : !path.startsWith("local/"))
     .map(([path, file]) => [target.scope === "local" ? path.slice(6) : path, file]),
 );
+
+/** A full local skill hides stored edits. Their presence matters, but their contents never enter a transfer. */
+export const readSkillCopies = Effect.fn("Authoring.readSkillCopies")(function*(target: AuthoringTarget, path: string) {
+  const change = `local/changes/${path}`;
+  const roots = [path, `local/${path}`, `${change}/base`, `${change}/edited`];
+  const { root, names } = yield* scanFiles(target.folder, (entry) =>
+    roots.some((tree) => tree === entry || tree.startsWith(`${entry}/`) || entry.startsWith(`${tree}/`)));
+  const copies = names.filter((name) => !name.startsWith(`${change}/`));
+  const shadowed = copies.length !== names.length;
+  const { files } = yield* readEntries(root, copies);
+  return { local: itemFrom(path, scopedFiles(target, files)), mirror: itemFrom(path, files), shadowed };
+});
 
 export const authoringItemsOf = (target: AuthoringTarget, files: ReadonlyMap<string, FolderFile>): ReadonlyArray<AuthoringItem> => {
   const scoped = scopedFiles(target, files);

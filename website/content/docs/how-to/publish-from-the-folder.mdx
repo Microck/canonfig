@@ -34,10 +34,21 @@ added item, a changed one, and a removal all follow the same steps.
    This projects the folder on the Source Machine only, so you see the change
    in your own harnesses, and an invalid file fails here before you publish.
 
-3. Publish:
+3. Review the whole change against the last signed revision. In the browser,
+   open **Publish revision**. In the CLI, run:
 
    ```bash
-   canonfig source publish --reviewer "$USER"
+   canonfig source preview
+   ```
+
+   If another item changed, review that too. Each publication includes the
+   entire profile. Copy the review digest only after approving the change.
+
+4. Publish using that digest. If the compiled content changed since the
+   preview, review it again before retrying.
+
+   ```bash
+   canonfig source publish --reviewer "$USER" --reviewed-digest "$REVIEW_DIGEST"
    ```
 
    ```text

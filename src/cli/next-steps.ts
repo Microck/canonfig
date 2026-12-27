@@ -227,6 +227,9 @@ export const nextSteps = (
 
 const forCommand = (command: string, data: CliPayload | undefined, exitCode: CliExitCode, code: string | undefined) => {
   if (command === "status") return forStatus(objectOf(data));
+  if ((command === "local.skills.compare" || command === "local.skills.export") && objectOf(data)?.comparison === "shadowed") {
+    return [agent("local changes", "The files match, but removing the local copy would reactivate an older edit. Review it first.")];
+  }
   if (command.startsWith("setup.")) return forSetup(objectOf(data), exitCode);
   if (command.startsWith("sync.")) {
     return [...forSync(command, objectOf(data), exitCode, code), ...forLocalChanges(objectOf(data))];

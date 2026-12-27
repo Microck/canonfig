@@ -125,6 +125,9 @@ export const redirectInstaller = Effect.fn("Shield.redirectInstaller")(function*
     });
     if (imported.imported.length === 0 && !(kind === "plugin" && command[1] === "marketplace" && command[2] === "add")) return yield* failure(home, `installer produced no importable items. ${imported.warnings.join("; ")}`);
     yield* recordShieldLog(target.folder, [{ at: new Date().toISOString(), kind: "installed", installer: kind, items: imported.imported }]);
-    return { ...imported, stagingHome: home, installerExitCode: result.exitCode, published: false };
+    const scope = target.scope === "local"
+      ? "Only this machine receives these items on sync. Export a local skill for Source review to share it."
+      : "These items are unpublished. Followers receive them only after publication and sync.";
+    return { ...imported, stagingHome: home, installerExitCode: result.exitCode, published: false, scope };
   }));
 });

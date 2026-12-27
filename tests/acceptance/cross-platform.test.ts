@@ -57,6 +57,7 @@ import type {
 import { windowsMachineStateLayer } from "../../src/machine/windows.layer.ts";
 import { makePublication, type ProfileRevisionSigner } from "../../src/profile/publication.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
+import { localSkill } from "../../src/projection/skill-transfer.ts";
 import type { LocalSyncOptions } from "../../src/projection/sync.ts";
 import { makeScheduleManager } from "../../src/schedule/schedule-manager.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
@@ -363,7 +364,17 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
     const sourceFolder = sourceMachine.folder;
     write(join(sourceFolder, "canonfig.jsonc"), `// Acceptance Source\n${JSON.stringify(sourceConfig, undefined, 2)}\n`);
     write(join(sourceFolder, "AGENTS.md"), instructions);
-    write(join(sourceFolder, "skills", "acceptance", "SKILL.md"), skillContent);
+    // MachineState records executable intent on NTFS as well as on POSIX.
+    const writeSkill = async (machine: PlatformFixture, folder: string) => {
+      const skill = join(folder, "skills", "acceptance");
+      write(join(skill, "SKILL.md"), skillContent);
+      await Effect.runPromise(Effect.gen(function*() {
+        const state = yield* MachineState;
+        const path = yield* state.normalizePath({ path: join(skill, "run.sh") });
+        yield* state.atomicWrite({ path, content: Buffer.from("#!/bin/sh\necho accepted\n"), mode: 0o700 });
+      }).pipe(Effect.provide(machine.layer)));
+    };
+    await writeSkill(sourceMachine, sourceFolder);
     write(join(sourceFolder, "skills", "hidden", "SKILL.md"), "---\nname: hidden\ndescription: Hidden\n---\nMust stay unauthorized.\n");
     write(join(sourceFolder, "hooks", "format.sh"), "#!/bin/sh\nexit 0\n", 0o755);
 
@@ -743,5 +754,12 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
     expect(existsSync(agentInstalledExecutable)).toBe(true);
     expect(await readFile(hookRunner, "utf8")).toBe(canonicalHookRunner);
     expect(await readFile(join(mirrorSkill, "SKILL.md"), "utf8")).toBe(skillContent);
+
+    await writeSkill(followerMachine, join(followerMachine.folder, "local"));
+    const copy = await Effect.runPromise(localSkill(followerDatabase, "acceptance", true).pipe(Effect.provide(application)));
+    expect(copy.comparison).toBe("matches");
+    expect(JSON.parse(copy.transfer!).files).toContainEqual(
+      expect.objectContaining({ path: "run.sh", executable: true }),
+    );
   }, 60_000);
 });

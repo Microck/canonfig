@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { createServer, type Socket } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { Schema } from "effect";
-import { GuiProfileFile, GuiProfileSnapshot, GuiRevisions, GuiSkills, GuiSkillChecks, type GuiSkillCheck } from "../../src/gui/contract/profile.ts";
+import { GuiSkillImport, GuiSkillTransfer, GuiProfileValidation, GuiProfileFile, GuiProfileSnapshot, GuiRevisions, GuiSkills, GuiSkillChecks, type GuiSkillCheck } from "../../src/gui/contract/profile.ts";
 import { ToolUpdateReport } from "../../src/domain/recipe-versions.ts";
 import { GuiLocalChange } from "../../src/gui/contract/synchronization.ts";
 import { GuiOperation, GuiOperationTicket } from "../../src/gui/contract/operations.ts";
@@ -176,6 +176,41 @@ describe("profile GUI endpoints", () => {
     expect(readFileSync(configPath, "utf8")).toBe(original.replace("13.0.0-2", "14.1.0-1"));
     expect((await raise()).value).toMatchObject({ category: "conflict-or-drift", exitCode: 4 });
   }, 60_000);
+  it("previews a local skill through the browser and leaves the reviewed import unpublished", async () => {
+    const machine = fixture();
+    expect(machine.invoke(["source", "init"]).status).toBe(0);
+    writeFileSync(join(machine.folder, "canonfig.jsonc"), '{"version":1,"profile":{"id":"desk","name":"Desk"},"harnesses":[]}');
+    const text = "---\nname: review\ndescription: Check changes\n---\nRead the diff.\n";
+    const gui = await server(machine.env);
+    const saved = await gui.request("/api/local/items", "PUT", { changes: [{
+      path: "skills/review", expectedDigest: null, files: [
+        { path: "skills/review/SKILL.md", executable: false, base64: base64(text) },
+        { path: "skills/review/run.sh", executable: true, base64: base64("#!/bin/sh\n") },
+      ],
+    }] });
+    expect(saved.status, JSON.stringify(saved.value)).toBe(200);
+    writeFileSync(join(machine.folder, "local", "AGENTS.md"), "Unrelated local notes.");
+    const exported = await gui.request("/api/local/skills/transfer", "POST", { name: "review", exporting: true });
+    const transfer = Schema.decodeUnknownSync(GuiSkillTransfer)(exported.value).transfer!;
+    expect(transfer).not.toContain("Unrelated local notes.");
+    const importing = "/api/profile/skills/import";
+    const preview = Schema.decodeUnknownSync(GuiSkillImport)((await gui.request(importing, "POST", { transfer })).value);
+    expect(preview).toMatchObject({ applied: false, conflict: null, warning: expect.stringContaining("overrides") });
+    expect(preview.files).toContainEqual(expect.objectContaining({ path: "skills/review/run.sh", executable: true }));
+    expect(existsSync(join(machine.folder, "skills", "review"))).toBe(false);
+    const reviewedDigest = preview.reviewDigest;
+    expect((await gui.request(importing, "POST", { transfer: transfer.replace("Read", "Write"), reviewedDigest })).value).toMatchObject({ exitCode: 4 });
+    expect((await gui.request(importing, "POST", { transfer, reviewedDigest })).value).toMatchObject({ applied: true });
+    expect(readFileSync(join(machine.folder, "skills", "review", "SKILL.md"), "utf8")).toBe(text);
+    expect((await gui.request(importing, "POST", { transfer })).value).toMatchObject({ conflict: expect.stringContaining("already exists") });
+    const items = (await gui.snapshot()).items.map(({ path, digest }) => ({ path, digest }));
+    const validation = Schema.decodeUnknownSync(GuiProfileValidation)((await gui.request("/api/profile/validate", "POST", { items })).value);
+    expect(validation).toMatchObject({ valid: true, changes: { previousRevision: null, added: expect.arrayContaining(["skills:review"]) } });
+    expect((await gui.request("/api/revisions")).value).toEqual({ revisions: [] });
+    // Publication rereads the folder from disk. Its executable flags must match the browser's review.
+    expect((await gui.operation("/api/publications", { reviewer: "GUI test", reviewDigest: validation.reviewDigest })).state).toBe("succeeded");
+  }, 60_000);
+
   it("authors files and JSONC with digest conflicts, validates, scans and publishes real revisions", async () => {
     const machine = fixture();
     const initialized = machine.invoke(["source", "init"]); expect(initialized.status, initialized.stderr).toBe(0);

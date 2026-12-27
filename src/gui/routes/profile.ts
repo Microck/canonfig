@@ -7,8 +7,9 @@ import type { ProfileRevision } from "../../domain/profile.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
 import { MachineState } from "../../machine/machine-state.service.ts";
 import { asJson } from "../../profile/profile-codec.ts";
-import { compileReviewedFolder } from "../../profile/publication.ts";
+import { previewPublication, revisionChanges } from "../../profile/publication.ts";
 import { InvalidPublicationResourcesError } from "../../profile/profile-catalog.errors.ts";
+import { importSkill, localSkill } from "../../projection/skill-transfer.ts";
 import { decodeFolderConfig } from "../../projection/folder.ts";
 import { readAuthoringItems, writeAuthoringItems, editAuthoringConfig, type AuthoringChange } from "../../projection/authoring.ts";
 import { emptyModel } from "../../projection/detect.ts";
@@ -16,7 +17,7 @@ import { rootContext } from "../../projection/plan.ts";
 import { projectionProfileMetadata } from "../../projection/layout-metadata.ts";
 import { describeSkillFailure } from "../../skills/errors.ts";
 import { listSkills, trackSkill, checkSkills, updateSkills, skillUpdateOperations } from "../../skills/manager.ts";
-import { GuiProfileConfigWrite, GuiProfileValidationRequest, GuiProfileWrite, GuiPublicationRequest, GuiRevisionSelection, GuiScanAcceptance, GuiSkillSelection, GuiSkillTrack, GuiSkillUpdate, profileEndpoints } from "../contract/profile.ts";
+import { GuiSkillImportRequest, GuiSkillTransferRequest, GuiProfileConfigWrite, GuiProfileValidationRequest, GuiProfileWrite, GuiPublicationRequest, GuiRevisionSelection, GuiScanAcceptance, GuiSkillSelection, GuiSkillTrack, GuiSkillUpdate, profileEndpoints } from "../contract/profile.ts";
 import { EmptyBody, commandFailure, maximumAuthoringBodyBytes, mutationRoute, queryRoute, type GuiRoute, type GuiRouteDependencies } from "../routing.ts";
 
 const changesFrom = (changes: typeof GuiProfileWrite.Type.changes): AuthoringChange[] => changes.map((change) => ({ ...change, files: change.files.map((file) => ({ path: file.path, executable: file.executable, content: Buffer.from(file.base64, "base64") })) }));
@@ -57,25 +58,30 @@ export const profileRoutes = ({ source, queries, operations }: GuiRouteDependenc
     return yield* Effect.forEach([...stored].sort((a, b) => a.profileId.localeCompare(b.profileId) || a.sequence - b.sequence), (revision) => Effect.gen(function*() {
       const before = previous.get(revision.profileId);
       previous.set(revision.profileId, revision);
-      const beforeResources = new Map(before?.resources.map((resource) => [resource.id, resource]));
-      const remaining = new Set(beforeResources.keys());
-      const added: string[] = [], changed: string[] = [];
-      for (const resource of revision.resources) {
-        const old = beforeResources.get(resource.id);
-        if (old === undefined) added.push(resource.id);
-        else if (JSON.stringify(old) !== JSON.stringify(resource)) changed.push(resource.id);
-        remaining.delete(resource.id);
-      }
       const approval = yield* repository.loadRevisionApproval(revision.id).pipe(Effect.mapError(commandFailure));
       return {
         id: revision.id, profileId: revision.profileId, sequence: revision.sequence, digest: revision.digest, publishedAt: revision.publishedAt,
         approval: approval ?? null,
-        resourceChanges: { previousRevision: before?.id ?? null, added, changed, removed: [...remaining] },
+        resourceChanges: revisionChanges(before, revision),
       };
     }));
   }).pipe(Effect.map((revisions) => ({ revisions })));
   const routes: GuiRoute[] = [
     queryRoute(profileEndpoints.items, snapshot),
+    mutationRoute("POST", profileEndpoints.localSkill, GuiSkillTransferRequest, ({ name, exporting }) => Effect.gen(function*() {
+      const session = yield* queries.session();
+      if (session.role === "unconfigured") return yield* Effect.fail(new CliCommandFailure({ category: "usage-or-configuration", message: "Configure this machine first." }));
+      return yield* localSkill(join(session.folderPath, "state.sqlite"), name, exporting).pipe(
+        Effect.provideService(MachineState, machine), Effect.provideService(StateRepository, repository),
+        Effect.mapError(commandFailure), Effect.map(asJson),
+      );
+    })),
+    mutationRoute("POST", profileEndpoints.importSkill, GuiSkillImportRequest, ({ transfer, reviewedDigest }) => target.pipe(
+      Effect.flatMap(({ statePath }) => importSkill(statePath, transfer, reviewedDigest).pipe(
+        Effect.provideService(MachineState, machine), Effect.provideService(StateRepository, repository),
+        Effect.mapError(commandFailure), Effect.map(asJson),
+      )),
+    ), 200, { maximumBodyBytes: maximumAuthoringBodyBytes }),
     mutationRoute("PUT", profileEndpoints.items, GuiProfileWrite, (input) => target.pipe(Effect.flatMap((location) => writeAuthoringItems(location, changesFrom(input.changes)).pipe(Effect.provideService(MachineState, machine), Effect.mapError(commandFailure))), Effect.as({ saved: true })), 200, { maximumBodyBytes: maximumAuthoringBodyBytes }),
     mutationRoute("PUT", profileEndpoints.config, GuiProfileConfigWrite, (input) => target.pipe(Effect.flatMap((location) => editAuthoringConfig(location, input.expectedDigest, input.edits.map((edit) => ({ path: edit.path, value: edit.value })), changesFrom(input.changes)).pipe(Effect.provideService(MachineState, machine), Effect.mapError(commandFailure))), Effect.as({ saved: true })), 200, { maximumBodyBytes: maximumAuthoringBodyBytes }),
     // Applying reviewed pins goes through the config route with this report's digest.
@@ -94,8 +100,8 @@ export const profileRoutes = ({ source, queries, operations }: GuiRouteDependenc
           return yield* Effect.fail(new CliCommandFailure({ category: "conflict-or-drift", message: "The Canonical Folder changed. Review the refreshed Profile items and validate again." }));
         }
         const files = new Map(observed.flatMap((item) => item.files.map((file) => [file.path, file] as const)));
-        const { profile, reviewDigest } = yield* compileReviewedFolder(location.folder, files);
-        return { valid: true, errors: [], reviewDigest, profile: asJson(profile) };
+        const { profile, reviewDigest, changes } = yield* previewPublication(location.folder, repository, files);
+        return { valid: true, errors: [], reviewDigest, changes, profile: asJson(profile) };
       })),
       Effect.catch((error) => error instanceof CliCommandFailure
         ? Effect.fail(error)

@@ -230,13 +230,15 @@ export const archivePathProblem = (value: string): string | undefined => {
 };
 
 /** File names that hold credentials by convention; neither export nor import accepts one. */
-const credentialFileName = (name: string): boolean => {
+export const credentialFileName = (name: string): boolean => {
   const lower = name.toLowerCase();
   return lower === ".env" || lower.startsWith(".env.") || lower === "auth.json" || lower === "credentials.json";
 };
 
 /** Standalone token formats that carry credentials even under non-secret variable names. */
 const KNOWN_TOKEN_LITERAL = /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-(?:ant-|proj-|live-|test-)[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{20,}|sk_(?:live|test)_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|apify_api_[A-Za-z0-9]{10,}|npm_[A-Za-z0-9]{16,}|pypi-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?![A-Za-z0-9_-])/u;
+
+export const containsArchiveCredential = (text: string): boolean => containsLiteralCredential(text) || KNOWN_TOKEN_LITERAL.test(text);
 
 /** The folder entry (`skills`, `AGENTS.md`) a path below `folder/` belongs to, if the allowlist admits it. */
 export const folderEntryOf = (folderPath: string): string | undefined => {
@@ -565,7 +567,7 @@ const collectFolder = (folder: string, budget: ContentBudget, skip: (path: strin
           return yield* new ArchiveRequestError({ path: absolute, message: "disappeared while the export read the folder; run the export again" });
         }
         const text = new TextDecoder().decode(content);
-        if (!allowLiteralCredentials && (containsLiteralCredential(text) || KNOWN_TOKEN_LITERAL.test(text))) {
+        if (!allowLiteralCredentials && containsArchiveCredential(text)) {
           return yield* literalCredentialError(absolute, "");
         }
         if (file.path === "canonfig.jsonc" || file.path === "local/local.jsonc") {

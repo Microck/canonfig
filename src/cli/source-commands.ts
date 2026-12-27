@@ -36,7 +36,7 @@ export interface SourceScanInput {
 
 export interface SourcePublishInput {
   readonly reviewer: string;
-  /** The validated content digest a browser review approved; see PublishFolderInput. */
+  /** The compiled content digest the reviewer approved; see PublishFolderInput. */
   readonly reviewedDigest?: string | undefined;
 }
 
@@ -63,6 +63,8 @@ export interface SourceCommandsService {
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
   /** Compare tool pins with their registries and, with `apply`, raise them. Unanswered registries are in the report. */
   readonly updateTools: (input: ToolUpdateInput) => Effect.Effect<ToolUpdateReport, CliCommandFailure>;
+  readonly importSkill: (file: string, reviewedDigest?: string) => Effect.Effect<CliPayload, CliCommandFailure>;
+  readonly preview: () => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly publish: (
     input: SourcePublishInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;

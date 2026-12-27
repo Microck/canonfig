@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { lstat, readdir, rename, rm, rmdir } from "node:fs/promises";
+import { lstat, readdir, readFile, rename, rm, rmdir } from "node:fs/promises";
 import type { posix, win32 } from "node:path";
 
 import { Schema } from "effect";
@@ -29,6 +29,20 @@ export const stagedContentName = "content";
 
 /** Windows records a path's semantic mode in this alternate data stream. */
 export const permissionIntentStream = ":canonfig.mode";
+
+/** MachineState and the folder reader must agree when publishing a reviewed Windows file. */
+export const readWindowsMode = async (path: string, fallback: number): Promise<number> => {
+  let encoded: string;
+  try {
+    encoded = await readFile(path + permissionIntentStream, "utf8");
+  } catch (cause) {
+    if (errorCode(cause) === "ENOENT") return fallback;
+    throw cause;
+  }
+  const mode = Number.parseInt(encoded, 8);
+  if (!Number.isSafeInteger(mode) || mode < 0 || mode > 0o7777) throw new Error("stored permission intent is invalid");
+  return mode;
+};
 
 /** What a planned mutation does at one path. */
 export type PathMutationKind = "write" | "directory" | "remove";

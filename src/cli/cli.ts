@@ -70,7 +70,11 @@ export type CliCommand =
   }
   | { readonly _tag: "ToolsCheck"; readonly names: ReadonlyArray<string> }
   | { readonly _tag: "ToolsUpdate"; readonly names: ReadonlyArray<string>; readonly apply: boolean }
-  | { readonly _tag: "SourcePublish"; readonly reviewer: string }
+  | { readonly _tag: "SourceImportSkill"; readonly file: string; readonly reviewedDigest?: string }
+  | { readonly _tag: "LocalSkillExport"; readonly name: string; readonly output: string }
+  | { readonly _tag: "LocalSkillCompare"; readonly name: string }
+  | { readonly _tag: "SourcePreview" }
+  | { readonly _tag: "SourcePublish"; readonly reviewer: string; readonly reviewedDigest?: string }
   | {
     readonly _tag: "SourceServe";
     readonly hostname: "127.0.0.1" | "::1" | "tailnet";
@@ -265,7 +269,11 @@ const executeCommand = <Requirements = never>(
     SourceScan: ({ write }) => source.scan({ write }),
     ToolsCheck: ({ names }) => updateTools(source, { names, apply: false }),
     ToolsUpdate: ({ names, apply }) => updateTools(source, { names, apply }),
-    SourcePublish: ({ reviewer }) => source.publish({ reviewer }),
+    SourceImportSkill: ({ file, reviewedDigest }) => source.importSkill(file, reviewedDigest),
+    LocalSkillExport: ({ name, output }) => follower.localSkill(name, output),
+    LocalSkillCompare: ({ name }) => follower.localSkill(name),
+    SourcePreview: () => source.preview(),
+    SourcePublish: ({ reviewer, reviewedDigest }) => source.publish({ reviewer, reviewedDigest }),
     SourceServe: ({ hostname, port }) => source.serve({ hostname, port }),
     SourceServiceInstall: ({ hostname, port }) => source.installService({ hostname, port }),
     SourceServiceStatus: () => source.serviceStatus(),

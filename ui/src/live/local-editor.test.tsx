@@ -15,6 +15,7 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 // These modules register browser listeners, so the test DOM must exist before module evaluation.
 const { createRoot } = await import("react-dom/client");
 const { LocalAuthoringEditor } = await import("../workspace/follower-authoring");
+const { SimulatedWorkspaceProvider } = await import("../workspace/simulated-store");
 const { TooltipProvider } = await import("../components/ui/tooltip");
 const { navigate } = await import("../workspace/routes");
 after(async () => { await GlobalRegistrator.unregister(); });
@@ -55,13 +56,20 @@ async function fixture(category: LocalCategory = "skills", existing = false) {
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  await act(async () => { root.render(<TooltipProvider><LocalAuthoringEditor live={live} item={item} onClose={() => { closed++; }} /></TooltipProvider>); });
+  const render = () => act(async () => {
+    root.render(<TooltipProvider>
+      <SimulatedWorkspaceProvider route={{ kind: "workspace", role: "follower", view: "local", focus: null, profileTab: "items", machinesMode: "map" }} navigate={() => {}}>
+        <LocalAuthoringEditor live={live} item={item} onClose={() => { closed++; }} />
+      </SimulatedWorkspaceProvider>
+    </TooltipProvider>);
+  });
+  await render();
   if (!existing && category !== "instructions") await input("local-kind", category);
   return {
     container, writes, pending, get closed() { return closed; },
     async refresh(local: NonNullable<FollowerLive["local"]>) {
       live.local = local;
-      await act(async () => { root.render(<TooltipProvider><LocalAuthoringEditor live={live} item={item} onClose={() => { closed++; }} /></TooltipProvider>); });
+      await render();
     },
     async close() {
       await act(async () => { root.unmount(); });

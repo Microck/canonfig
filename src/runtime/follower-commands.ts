@@ -38,6 +38,7 @@ import type { WatchPass } from "../gui/contract/synchronization.ts";
 import { CredentialStorageError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { exportFolder } from "../projection/archive.ts";
+import { localSkillFile } from "../projection/skill-transfer.ts";
 import { localPreservation } from "../projection/authoring.ts";
 import { authoredEntries } from "../projection/folder.ts";
 import {
@@ -966,6 +967,10 @@ export const makeFollowerCommands = (
           Effect.provideService(MachineState, machine),
         )).pipe(Effect.map(payload)),
 
+      localSkill: (name, output) => mapFailure(localSkillFile(statePath, name, output).pipe(
+        Effect.provideService(MachineState, machine),
+        Effect.provideService(StateRepository, repository),
+      )).pipe(Effect.map(payload)),
       localPreservation: (change) => mapFailure(localPreservation({
         folder: dirname(statePath), scope: "local", statePath,
       }, change).pipe(Effect.provideService(MachineState, machine))).pipe(Effect.map(payload)),
