@@ -20,6 +20,7 @@ import {
   cleanupAbandonedStagingEntries,
   defaultSynchronizationExecutionLimits,
 } from "../synchronization/executor.ts";
+import { CurrentSyncProgress, trackSync } from "../synchronization/sync-progress.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { synchronizationReviewDigest } from "../synchronization/planner.ts";
 import { SynchronizationPlanChangedError } from "../synchronization/synchronization.errors.ts";
@@ -323,6 +324,7 @@ export interface ProjectionRunInput {
 export const runProjection = (input: ProjectionRunInput) =>
   Effect.gen(function*() {
     const repository = yield* StateRepository;
+    (yield* CurrentSyncProgress)?.enter("snapshotting");
     const planned = input.planned;
     const backups = backupsOf(input.statePath);
     const run = newRunId();
@@ -516,6 +518,8 @@ export const applyLocalProjection = Effect.fn("LocalProjection.synchronize")(fun
 ) {
   const repository = yield* StateRepository;
   const folder = folderOf(statePath);
+  const progress = yield* CurrentSyncProgress;
+  progress?.enter("planning");
   const history = mode === "apply" && (yield* machineIdentity).role === "standalone"
     ? yield* readHistorySettings(folder) : undefined;
   // One read feeds both the projection and History, so an edit made during the run is never recorded as applied.
@@ -592,12 +596,12 @@ export const applyLocalProjection = Effect.fn("LocalProjection.synchronize")(fun
   const recorded = history !== undefined && authored !== undefined && result.outcome.outcome === "Converged"
     ? yield* captureApply(folder, history, recordedAuthoringFiles(admission.files ?? captured?.files ?? authored.files, declared))
     : undefined;
-  return { ...base, snapshot: result.snapshot, outcome: result.outcome, warnings: result.warnings, history: recorded };
+  return { ...base, snapshot: result.snapshot, outcome: result.outcome, warnings: result.warnings, history: recorded, syncStats: progress?.snapshot() };
 });
 
 export const synchronizeLocal = (statePath: string, mode: "plan" | "apply", options: LocalSyncOptions) => {
   const projection = applyLocalProjection(statePath, mode, options);
-  return mode === "plan" ? projection : withRunLock(statePath, "sync --apply", projection);
+  return mode === "plan" ? projection : trackSync(withRunLock(statePath, "sync --apply", projection));
 };
 
 /**

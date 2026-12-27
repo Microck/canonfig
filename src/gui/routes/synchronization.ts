@@ -19,6 +19,7 @@ import { listSnapshots } from "../../projection/takeover.ts";
 import { synchronizeSharedSecrets } from "../../secrets/secret-client.ts";
 import { listSecrets, storeSecret, removeSecret, type SecretTransferError } from "../../secrets/secret-store.ts";
 import { withTunnel } from "../../enrollment/tunnel.ts";
+import { CurrentSyncProgress, SyncProgress } from "../../synchronization/sync-progress.ts";
 import { StateRepository } from "../../state/state-repository.service.ts";
 import {
   GuiScheduleRequest, GuiSynchronizationResult, GuiHarnessRequest, GuiRestoreRequest,
@@ -89,10 +90,14 @@ export const synchronizationRoutes = ({ follower: commands, queries, operations 
 
 
   // Capture identity from this command's result or typed failure details, never a mutable "latest run".
-  // Planning has no run journal. Before an apply returns its identity the journal is explicitly unknown.
+  // Until an apply returns its run identity, its ticket can report only its own in-memory counters.
   // Sync, recovery and restore run for every role (#351); callers that need fewer roles, such as imports, pass `allowed`.
-  const start = (operation: Effect.Effect<CliPayload, CliCommandFailure>, allowed: ReadonlyArray<"source" | "follower" | "unconfigured"> = ["source", "follower", "unconfigured"]) => Effect.gen(function*() {
-    yield* role(allowed);
+  const start = (
+    operation: Effect.Effect<CliPayload, CliCommandFailure>,
+    options: { allowed?: Parameters<typeof role>[0]; progress?: SyncProgress } = {},
+  ) => Effect.gen(function*() {
+    yield* role(options.allowed ?? ["source", "follower", "unconfigured"]);
+    let progress = options.progress;
     let details: Schema.Json = null;
     let run: typeof RunId.Type | undefined;
     const capture = (value: CliPayload | undefined) => {
@@ -102,10 +107,13 @@ export const synchronizationRoutes = ({ follower: commands, queries, operations 
       if (decoded._tag === "Some") run = decoded.value.run ?? decoded.value.outcome?.run;
     };
     return yield* operations.start(operation.pipe(
+      Effect.provideService(CurrentSyncProgress, progress),
       Effect.tap((value) => Effect.sync(() => capture(value))),
       Effect.tapError((error) => Effect.sync(() => capture(error.details))),
       Effect.map(printable),
+      Effect.ensuring(Effect.sync(() => { progress = undefined; })),
     ), () => Effect.gen(function*() {
+      if (progress) return printable({ syncStats: progress.snapshot() });
       if (run === undefined) return details;
       const evidence = yield* repository.loadRunEvidence(run).pipe(Effect.mapError(commandFailure));
       return printable({ run, details, evidence: evidence ?? null });
@@ -136,7 +144,9 @@ export const synchronizationRoutes = ({ follower: commands, queries, operations 
   const archiveBody = { maximumBodyBytes: 4 * Math.ceil(MAXIMUM_ARCHIVE_BYTES / 3) + 1024 * 1024 };
   return [
     mutationRoute("POST", "/api/sync/plan", EmptyBody, () => start(commands.synchronize({ mode: "plan", noInput: false })), 202),
-    mutationRoute("POST", "/api/sync/apply", GuiSyncApplyRequest, ({ planDigest }) => start(commands.synchronize({ mode: "apply", noInput: false, expectedPlanDigest: planDigest })), 202),
+    mutationRoute("POST", "/api/sync/apply", GuiSyncApplyRequest, ({ planDigest }) => start(
+      commands.synchronize({ mode: "apply", noInput: false, expectedPlanDigest: planDigest }), { progress: new SyncProgress() },
+    ), 202),
     mutationRoute("POST", "/api/sync/reviews", EmptyBody, () => start(commands.synchronize({ mode: "plan", noInput: false, reviewLocal: true })), 202),
     queryRoute("/api/schedule", () => follower(commands.scheduleStatus()).pipe(
       Effect.map((status) => ({ ...Schema.decodeUnknownSync(GuiSynchronizationResult)(status), machineTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone })),
@@ -200,7 +210,7 @@ export const synchronizationRoutes = ({ follower: commands, queries, operations 
       role(["source", "unconfigured"]).pipe(Effect.andThen(importArchive(input, true))),
     200, archiveBody), "Invalid archive upload or signing fingerprint."),
     privateRequest(mutationRoute("POST", "/api/imports", GuiArchiveImportApply, (input) => start(
-      importArchive(input, false, input.sha256), ["source", "unconfigured"],
+      importArchive(input, false, input.sha256), { allowed: ["source", "unconfigured"] },
     ), 202, archiveBody), "Invalid verified archive upload."),
     mutationRoute("POST", "/api/exports", GuiExportRequest, ({ includeHarnesses }) => Effect.gen(function*() {
       yield* role(["source", "follower"]);

@@ -46,7 +46,7 @@ import {
 } from "../synchronization/observation.ts";
 import { planSynchronization } from "../synchronization/planner.ts";
 import { SynchronizationPlanChangedError } from "../synchronization/synchronization.errors.ts";
-import { holdItems, planResource, relativePathAncestors } from "../synchronization/resource-plans.ts";
+import { holdItems, planResource, relativePathAncestors, withPendingItem } from "../synchronization/resource-plans.ts";
 import { assertAuthoredTargetPath } from "../synchronization/resource-executors.ts";
 import type {
   DesiredResource,
@@ -1333,7 +1333,12 @@ export const planRestore = (
       const resource = { ...state.resource, policy: shared ? "append-local" as const : "replace-if-unmodified" as const };
       const verification = removedResourceVerification(applied, state.desired);
       const observed = yield* observeFollowerResource({ resource }, state.desired, verification, applied);
-      const drafts = planResource({ resource, desired: state.desired, observed, applied, platform });
+      // Restore compares the observed tree to what landed, including a write interrupted before acknowledgment.
+      const checked = applied.ownership === "DirectoryEntries" && observed.state === "directory"
+        ? withPendingItem(applied, observed) : applied;
+      if (checked !== applied) appliedById.set(id, checked);
+      const desired = checked === applied ? state.desired : removedResourceState(checked)!.desired;
+      const drafts = planResource({ resource, desired, observed, applied: checked, platform });
       if (drafts.some((draft) => draft.kind !== "no-op")) {
         problems.push(`${target}: it changed since Canonfig last applied it`);
       }
@@ -1492,7 +1497,7 @@ export const planRestore = (
       originDigest: manifestDigest,
       built,
       retired,
-      appliedResources,
+      appliedResources: [...appliedById.values()],
       endsOwnership: restored,
     });
     const owners = [...new Set(snapshot.manifest.entries.map((entry) => entry.harness))];

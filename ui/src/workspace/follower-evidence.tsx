@@ -1,4 +1,5 @@
-import type { Schema } from "effect";
+import { Schema } from "effect";
+import { describeSyncProgress, describeSyncStats, SyncStats } from "../../../src/synchronization/sync-progress";
 import type { GuiStatus } from "../../../src/gui/contract/session";
 import { CliText, Mono, StateBand, StatusMark, type StatusKind } from "../shared/shared";
 import { Button } from "../components/ui/button";
@@ -170,6 +171,11 @@ export function FollowerOperationEvidence() {
       <StateBand tone={status === "ok" ? "ok" : "warn"} mode={operation.state === "running" ? "running" : "idle"} className="-z-10 opacity-70" />
       <h2 className="flex items-center gap-2 font-medium"><StatusMark kind={status} />{live.operationName}: {outcomeName ? stateLabels[outcomeName] ?? "Result received" : stateLabels[operation.state]}</h2>
       {observationLost}
+      {Schema.is(SyncStats)(report.syncStats) && !observationLost && (
+        <p className="mt-2 text-sm text-muted-foreground tabular-nums">
+          {operation.state === "running" ? describeSyncProgress(report.syncStats) : describeSyncStats(report.syncStats)}
+        </p>
+      )}
       {text(outcome.reason) && <p className="mt-2 text-sm text-muted-foreground">{text(outcome.reason)}</p>}
       {operation.state === "failed" && <p className="mt-2 text-sm text-bad">{operation.failure.message}</p>}
     </div>

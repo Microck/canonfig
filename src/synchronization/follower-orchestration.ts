@@ -93,6 +93,7 @@ import {
   cleanupAbandonedStagingEntries,
   preflightPathLengths,
 } from "./executor.ts";
+import { CurrentSyncProgress, trackSync } from "./sync-progress.ts";
 import { withRunLock } from "./run-lock.ts";
 import { synchronizationReviewDigest } from "./planner.ts";
 import { SynchronizationPlanChangedError } from "./synchronization.errors.ts";
@@ -1037,6 +1038,8 @@ export const applyFollowerSynchronization = Effect.fn(
   if (overrides?.expectedFollower !== undefined && configuration.follower.id !== overrides.expectedFollower) {
     return yield* configurationError("stale", "Follower enrollment changed before the watcher could sync.");
   }
+  const progress = yield* CurrentSyncProgress;
+  progress?.enter("fetching");
   const selected = yield* selectedRevision(configuration, undefined, signal, endpointOverride);
   const fetched = yield* fetchRevision({
     ...transportInput(configuration, signal, endpointOverride),
@@ -1046,6 +1049,7 @@ export const applyFollowerSynchronization = Effect.fn(
       configuration.scheduledInvocation.maximumMetadataBytes,
     maximumBundleBytes: configuration.scheduledInvocation.maximumBundleBytes,
   }).pipe(Effect.provideService(MachineState, machine));
+  progress?.enter("planning");
   const appliedResources = yield* repository.loadAppliedResources(
     configuration.follower.id,
   );
@@ -1170,6 +1174,7 @@ export const applyFollowerSynchronization = Effect.fn(
   return {
     ...base,
     agentResolutions: appliedAgentResolutions,
+    syncStats: progress?.snapshot(),
     snapshot: result.snapshot,
     delivery: yield* followerPlan.delivery,
     outcome,
@@ -1182,5 +1187,5 @@ export const applyFollowerSynchronization = Effect.fn(
 /** {@link applyFollowerSynchronization} for a caller that does not hold the run lock. */
 export const synchronizeFollower = (...args: Parameters<typeof applyFollowerSynchronization>) => {
   const synchronization = applyFollowerSynchronization(...args);
-  return args[1] === "plan" ? synchronization : withRunLock(args[0], "sync --apply", synchronization);
+  return args[1] === "plan" ? synchronization : trackSync(withRunLock(args[0], "sync --apply", synchronization));
 };

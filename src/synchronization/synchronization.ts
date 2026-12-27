@@ -1,5 +1,6 @@
 import { Clock, Effect } from "effect";
 
+import { CurrentSyncProgress } from "./sync-progress.ts";
 import { makeAgentResolverWithSecrets } from "../agent/agent-resolution.ts";
 import type { SynchronizationOutcome } from "../domain/synchronization.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
@@ -33,6 +34,9 @@ export const runSynchronization = (
     const agentResolution = input.agentResolution ?? (yield* makeAgentResolverWithSecrets());
     const follower = yield* executionFollower(input);
     const revision = yield* executionRevision(input);
+    const progress = yield* CurrentSyncProgress;
+    if (progress) progress.totalActions = input.plan.actions.length;
+    progress?.enter("preflight");
     const startedAt = new Date(yield* Clock.currentTimeMillis).toISOString();
 
     yield* preflightPathLengths(input.plan.actions, input.revision.desired).pipe(
@@ -43,6 +47,7 @@ export const runSynchronization = (
       Effect.provideService(MachineState, machine),
     );
 
+    progress?.enter("applying");
     const result = yield* executeSynchronizationPlan(
       {
         ...input,
@@ -51,6 +56,7 @@ export const runSynchronization = (
       (change) => repository.recordAppliedResourceChange(follower, input.id, change),
     ).pipe(Effect.provideService(MachineState, machine));
 
+    progress?.enter("finishing");
     const completedAt = new Date(yield* Clock.currentTimeMillis).toISOString();
     const archiveRun = "origin" in input.revision && (input.revision.origin === "archive" || input.revision.origin === "snapshot");
     const preserveFailure = archiveRun && result.outcome.outcome !== "Converged";
@@ -68,6 +74,7 @@ export const runSynchronization = (
         outcome: result.outcome.outcome,
         completedAt,
         totalActions: input.plan.actions.length,
+        syncStats: progress?.snapshot(),
         mutatingActions: input.plan.actions.filter((action) =>
           action.kind === "write-file"
           || action.kind === "write-config"

@@ -692,6 +692,25 @@ the entire existing file as local text" and names `canonfig sync --plan
 --review-local`. The plan, the journal and the command output never contain
 that text.
 
+### Sync progress
+
+During `sync --apply`, the terminal and the browser show the current phase,
+elapsed time and file counts. `--json` and `--no-input` keep progress out of
+the output stream. A completed apply reports `data.syncStats` in JSON.
+The timer starts when the command dispatches the apply and ends when the
+projection returns, excluding process startup and later schedule cleanup.
+Run evidence stores the measurements through verification.
+
+Times are in milliseconds. Time before execution includes waiting for the
+run lock, fetching the revision on a Follower, planning and preparing the
+takeover snapshot. Execution includes preflight checks, writes and verification.
+One directory action can write many files. Counts include files and symlinks
+written in mirrors, with removals counted separately as entries. Recovery
+checkpoints are durable writes to the ownership record. In a tracked
+folder, Canonfig records each pending file before writing it and confirms
+the write before starting the next file. Progress contains no file names,
+paths, command arguments or file contents.
+
 ### Takeover snapshots
 
 The first time a projection writes a harness surface (a file, a directory, or
@@ -749,6 +768,9 @@ resources to `exclusions.resources`) in `~/.canonfig/local/local.jsonc` so the n
 sync leaves them alone. A surface Canonfig shares with the machine
 (append-local) is not overwritten from the snapshot: restore removes only
 Canonfig's section or entries, which leaves what the machine had and added.
+If an update stopped while writing a tracked file, restore checks the
+pending write against the file on disk. You can restore the snapshot
+directly when the folder still matches what Canonfig wrote.
 Snapshot ids are the directory names under `~/.canonfig/.backups/`. See
 [Restore a harness from a backup](/docs/how-to/restore-from-a-backup).
 

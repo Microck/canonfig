@@ -1,0 +1,43 @@
+name: Tracked directory sync
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/sync-benchmark.yml"
+      - "scripts/benchmark-sync.mjs"
+      - "src/synchronization/resource-executors.ts"
+      - "src/synchronization/sync-progress.ts"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Sync benchmark (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --workspaces=false
+      - name: Check out base source with the same dependencies
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          sparse-checkout: src
+          persist-credentials: false
+      - name: Measure base
+        working-directory: baseline
+        run: node --import tsx ../scripts/benchmark-sync.mjs
+      - name: Measure proposed change
+        run: node --import tsx scripts/benchmark-sync.mjs
