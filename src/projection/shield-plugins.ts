@@ -1,13 +1,14 @@
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { Schema } from "effect";
-import { formatConfigPath } from "../domain/config-path.ts";
+import { configPathsOverlap, formatConfigPath } from "../domain/config-path.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
+import { editNativeConfigText, getNativeConfigPath, parseNativeConfigDocument } from "../synchronization/config-codec.ts";
 import type { AuthoringChange } from "./authoring.ts";
 import { isCodexOwnMarketplace } from "../domain/runtime-artifacts.ts";
 import { adapterFor } from "./adapters/index.ts";
 import type { RootContext } from "./harness.ts";
-import type { CanonicalModel, SkillFile } from "./model.ts";
+import { modelFor, type CanonicalModel, type SkillFile } from "./model.ts";
 import { NATIVE_PLUGIN_HARNESSES, nativeManifestPath, nativePluginDigest, nativePluginIssue, type NativePluginManifest, type NativePluginVariant } from "./native-plugin.ts";
 
 export class LinkedPluginDependency extends Error {}
@@ -71,6 +72,29 @@ export const nativeInstallId = async (install: NativeInstall): Promise<string | 
     return nativePluginId(install.harness, Schema.decodeUnknownSync(packageIdentity)(JSON.parse(manifest)).name);
   } catch {
     return undefined;
+  }
+};
+
+/**
+ * Whether this cached plugin is switched off now and still is after the sync, so none of its code runs. The sync gives
+ * up the keys it wrote before and writes the settings this harness takes from the profile. An unreadable file counts as on.
+ */
+export const staysSwitchedOff = async (
+  { harness, disable }: NativeInstall,
+  model: CanonicalModel,
+  applied: ReadonlyArray<AppliedResourceRecord>,
+): Promise<boolean> => {
+  if (disable === undefined) return false;
+  const isOff = (text: string) => getNativeConfigPath(parseNativeConfigDocument(disable.format, text), disable.key) === false;
+  const sets = modelFor(model, harness).settings[harness] ?? [];
+  // As in planning, a key the new settings overlap is rewritten rather than given up.
+  const removes = applied.flatMap((record) => record.ownership === "ConfigKeys" && record.target === disable.path ? record.ownedKeys : [])
+    .filter((key) => !sets.some(({ path }) => configPathsOverlap(path, key)));
+  try {
+    const text = await readFile(disable.path, "utf8");
+    return isOff(text) && isOff(editNativeConfigText(disable.format, text, { removes, sets }));
+  } catch {
+    return false;
   }
 };
 

@@ -709,13 +709,34 @@ describe("local projection", () => {
     editFolderConfig(value, { hooks: [] });
     const runtime = join(value.folder, ".runtime");
     const before = tree(runtime);
-    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    const held = (await sync(value, "apply")).outcome;
+    expect(held).toMatchObject({ outcome: "FollowerDrift", conflicts: [expect.objectContaining({ target: plugin })] });
+    // The runtime waits for the plugin, which is the only thing to settle.
+    expect("actions" in held ? held.actions : undefined).toBeUndefined();
     expect(readFileSync(plugin, "utf8")).toBe(edited);
     expect(tree(runtime)).toEqual(before);
     write(plugin, original);
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     expect(readFileSync(plugin, "utf8")).not.toContain('runCanonfig("format"');
     expect(tree(runtime)).toEqual(new Map());
+  });
+
+  it("reports only the held file while an old hook runtime waits for it", async () => {
+    const value = fixture(["codex"]);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const runtime = join(value.folder, ".runtime");
+    const old = [...tree(runtime).keys()];
+    const config = join(value.home, ".codex", "config.toml");
+    const synced = readFileSync(config, "utf8");
+    write(config, synced.replace(/command = "[^"]*"/u, 'command = "local-edit"'));
+    editFolderConfig(value, { hooks: [{ id: "new-format", event: "after_tool", run: ["hooks/format.sh"], timeoutMs: 5000 }] });
+    const { outcome } = await sync(value, "apply");
+    expect(outcome).toMatchObject({ outcome: "FollowerDrift", conflicts: [expect.objectContaining({ target: config })] });
+    expect("actions" in outcome ? outcome.actions : undefined).toBeUndefined();
+    expect([...tree(runtime).keys()]).toEqual(expect.arrayContaining(old));
+    write(config, synced);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect([...tree(runtime).keys()].filter((path) => old.includes(path))).toEqual([]);
   });
 
   it("keeps restored shared skills across the next sync", async () => {

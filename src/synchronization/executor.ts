@@ -949,7 +949,10 @@ export const executeSynchronizationPlan = (
       if (isRemoval && result.resource !== undefined) {
         removedResources.add(result.resource);
       }
-      progress = yield* reduceActionResult(progress, result);
+      // Nobody can settle Canonfig's own hook runtime, and the item it waits for is reported already.
+      if (result !== waiting || !state.action.resource.startsWith("runtime:")) {
+        progress = yield* reduceActionResult(progress, result);
+      }
       if (
         result.kind === "verified"
         && result.resource !== undefined

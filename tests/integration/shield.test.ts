@@ -689,7 +689,7 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(join(denied.folder, "local", "skills", "sample", "SKILL.md"), "utf8")).toBe(skill + "Local edit.");
   });
 
-  it("keeps Codex node_repl local while updating and checking managed servers", async () => {
+  it.each(["node_repl", "cua_repl"])("keeps Codex %s local while updating and checking managed servers", async (server) => {
     const f = fixture();
     const config = join(f.folder, "canonfig.jsonc");
     const local = join(f.folder, "local", "local.jsonc");
@@ -700,7 +700,7 @@ describe("Shield admission and projection", () => {
     write(config, profile("docs-v1"));
     write(local, "{}");
     await f.sync();
-    const native = '[mcp_servers.node_repl]\ncommand = "codex-app"\nstartup_timeout_sec = 120\n';
+    const native = `[mcp_servers.${server}]\ncommand = "codex-app"\nstartup_timeout_sec = 120\n`;
     write(codex, readFileSync(codex, "utf8") + "\n" + native);
     write(local, JSON.stringify({ shield: { enabled: true, hard: false } }));
     write(config, profile("docs-v2"));
@@ -710,7 +710,7 @@ describe("Shield admission and projection", () => {
     expect(applied.outcome.outcome).toBe("Converged");
     expect(readFileSync(config, "utf8")).toBe(profile("docs-v2"));
     expect(parseToml(readFileSync(codex, "utf8")).mcp_servers).toEqual({
-      docs: { command: "docs-v2" }, node_repl: { command: "codex-app", startup_timeout_sec: 120 },
+      docs: { command: "docs-v2" }, [server]: { command: "codex-app", startup_timeout_sec: 120 },
     });
     write(codex, readFileSync(codex, "utf8").replace("120", "180"));
     expect((await f.sync()).outcome.outcome).toBe("Converged");
@@ -718,21 +718,37 @@ describe("Shield admission and projection", () => {
     expect((await f.sync()).outcome.outcome).toBe("FollowerDrift");
   });
 
-  it("retires only servers Canonfig owned, including an explicitly declared node_repl", async () => {
+  it.each(["node_repl", "cua_repl"])("retires only servers Canonfig owned, including an explicitly declared %s", async (server) => {
     const f = fixture();
     const config = join(f.folder, "canonfig.jsonc");
     const codex = join(f.home, ".codex", "config.toml");
     const docs = { transport: "stdio", command: "docs" };
     const profile = { version: 1, harnesses: ["codex"] };
-    write(config, JSON.stringify({ ...profile, mcp: { docs, node_repl: { ...docs, command: "managed" } } }));
+    write(config, JSON.stringify({ ...profile, mcp: { docs, [server]: { ...docs, command: "managed" } } }));
     await f.sync();
     write(config, JSON.stringify({ ...profile, mcp: { docs } }));
     expect((await f.sync()).outcome.outcome).toBe("Converged");
     expect(parseToml(readFileSync(codex, "utf8")).mcp_servers).toEqual({ docs: { command: "docs" } });
-    write(codex, readFileSync(codex, "utf8") + '\n[mcp_servers.node_repl]\ncommand = "codex-app"\n');
+    write(codex, readFileSync(codex, "utf8") + `\n[mcp_servers.${server}]\ncommand = "codex-app"\n`);
     write(config, JSON.stringify(profile));
     expect((await f.sync()).outcome.outcome).toBe("Converged");
-    expect(parseToml(readFileSync(codex, "utf8")).mcp_servers).toEqual({ node_repl: { command: "codex-app" } });
+    expect(parseToml(readFileSync(codex, "utf8")).mcp_servers).toEqual({ [server]: { command: "codex-app" } });
+  });
+
+  it("manages one Codex app server while the app keeps the other", async () => {
+    const f = fixture();
+    const config = join(f.folder, "canonfig.jsonc");
+    const codex = join(f.home, ".codex", "config.toml");
+    const docs = { transport: "stdio", command: "docs" };
+    write(config, JSON.stringify({ version: 1, harnesses: ["codex"], mcp: { docs } }));
+    await f.sync();
+    write(codex, readFileSync(codex, "utf8") + '\n[mcp_servers.node_repl]\ncommand = "app"\n\n[mcp_servers.cua_repl]\ncommand = "app"\nenabled = false\n');
+    write(config, JSON.stringify({ version: 1, harnesses: ["codex"], mcp: { docs, node_repl: { ...docs, command: "managed" } } }));
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
+    expect(parseToml(readFileSync(codex, "utf8")).mcp_servers).toEqual({
+      docs: { command: "docs" }, node_repl: { command: "managed" }, cua_repl: { command: "app", enabled: false },
+    });
+    expect((await f.sync()).outcome.outcome).toBe("Converged");
   });
 
   it("accepts identical MCP settings in a different key order", async () => {
@@ -850,6 +866,56 @@ describe("Shield admission and projection", () => {
     // Neither copy of the plugin changes, and the new code is never admitted without a review.
     expect(existsSync(cached("26.1218.42203"))).toBe(true);
     expect(readFileSync(canonical, "utf8")).toBe(admitted);
+  });
+
+  it.each([
+    { market: "team-a", enabled: false, outcome: "Converged" },
+    { market: "team-a", enabled: true, outcome: "HumanActionRequired" },
+    { market: "canonfig", enabled: false, outcome: "HumanActionRequired" },
+  ])("settles a cached plugin it cannot import only if $market has it switched off: $enabled", async ({ market, enabled, outcome }) => {
+    const f = fixture();
+    const manifest = join(f.home, ".claude", "plugins", "cache", market, "example", "1.0.0", ".claude-plugin", "plugin.json");
+    write(manifest, JSON.stringify({ name: "Not A Safe Name" }));
+    write(join(f.home, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { [`example@${market}`]: enabled } }));
+    const applied = await f.sync();
+    expect(applied.outcome).toMatchObject({ outcome });
+    expect(applied.diagnostics).toContainEqual(expect.objectContaining({ message: expect.stringContaining("unsafe native package name") }));
+    expect(existsSync(manifest)).toBe(true);
+  });
+
+  it("judges a cached plugin it cannot import by the switch the sync leaves behind", async () => {
+    const f = fixture();
+    const settings = join(f.home, ".claude", "settings.json");
+    const key = "enabledPlugins.example@team-a";
+    const declare = (declared: Record<string, boolean | Record<string, boolean>>, surfaces?: ReadonlyArray<string>) => write(join(f.folder, "canonfig.jsonc"), JSON.stringify({
+      version: 1, harnesses: ["claude-code"], settings: { "claude-code": declared }, surfaces: surfaces && { "claude-code": surfaces },
+    }));
+    const set = (enabled: boolean) => write(settings, JSON.stringify({ enabledPlugins: { "example@team-a": enabled } }));
+    const held = () => f.holds("unsafe native package name");
+    const settled = async () => expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    write(join(f.home, ".claude", "plugins", "cache", "team-a", "example", "1.0.0", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "Not A Safe Name" }));
+    set(false);
+    declare({ [key]: true });
+    await held();
+    expect(JSON.parse(readFileSync(settings, "utf8")).enabledPlugins["example@team-a"]).toBe(true);
+    // The sync switches it off, so the one after has nothing left to hold.
+    declare({ [key]: false });
+    await held();
+    await settled();
+    // Dropping the setting removes the switch, so the harness decides again.
+    declare({});
+    await held();
+    // One key can hold the whole map.
+    set(false);
+    declare({ enabledPlugins: { "example@team-a": false } });
+    await settled();
+    // Narrowing to another plugin's key leaves this one's switch in the file.
+    declare({ "enabledPlugins.other@team-a": true });
+    await settled();
+    // Settings this harness does not take say nothing about its file.
+    set(true);
+    declare({ [key]: false }, ["plugins"]);
+    await held();
   });
 
   it("keeps a changed plugin that the sync would delete", async () => {

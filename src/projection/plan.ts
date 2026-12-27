@@ -830,7 +830,8 @@ export const planBuilt = (input: PlanBuiltInput) =>
       const retiresRuntime = record.resource.startsWith("runtime:");
       const resource = {
         ...state.resource,
-        // A held consumer still needs it, and earlier deletions are never rolled back.
+        // A held consumer still needs it, and earlier deletions are never rolled back. Any harness output may be one:
+        // after an interrupted run neither its record nor its new version says whether the file on disk calls hooks.
         dependsOn: retiresRuntime ? [...new Set([...prerequisites, ...runtimeConsumers])] : prerequisites,
       };
       const verification = removedResourceVerification(record, state.desired);

@@ -208,8 +208,9 @@ sync with a configuration error instead of allowing a whole-directory takeover.
 
 ## Keep native MCP options
 
-Codex manages its own `node_repl` server unless you declare it for Codex in
-your profile. Shield leaves that entry in place, including its startup timeout.
+The Codex and ChatGPT apps manage their own `node_repl` and `cua_repl` servers
+unless you declare them for Codex in your profile. Canonfig leaves those entries
+in place, including their startup timeouts.
 You can still sync other MCP servers to Codex, and Canonfig reports local
 changes to servers it manages.
 

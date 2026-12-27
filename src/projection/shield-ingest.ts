@@ -5,7 +5,7 @@ import { formatConfigPath } from "../domain/config-path.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { asJson, canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
-import { editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
+import { codexAppServers, editConfigText, getConfigPath, parseConfigDocument } from "../synchronization/config-codec.ts";
 import { adapterFor } from "./adapters/index.ts";
 import { authoringItemsOf, previewAuthoringItems, readAuthoringSnapshot, writeAuthoringItemsLocked, type AuthoringChange, type AuthoringTarget } from "./authoring.ts";
 import { CanonicalFolderError, type FolderFile, type LoadedFolder } from "./folder.ts";
@@ -14,7 +14,7 @@ import { scanImports, readImportContent, type ImportCandidate } from "./import.t
 import type { TargetId } from "./model.ts";
 import type { KeptPath } from "./plan.ts";
 import { NativePluginManifest, nativePluginDigest } from "./native-plugin.ts";
-import { AmbiguousPiExtension, LinkedPluginDependency, nativeInstallChange, nativeInstallId, scanNativeInstalls } from "./shield-plugins.ts";
+import { AmbiguousPiExtension, LinkedPluginDependency, nativeInstallChange, nativeInstallId, scanNativeInstalls, staysSwitchedOff } from "./shield-plugins.ts";
 import { homeRelative, recordShieldLog } from "./shield-log.ts";
 
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message: `Shield: ${message}` });
@@ -89,7 +89,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   // A machine's excludeSkills and preserveMcp keep those items native on purpose, so Shield leaves them where they are
   // rather than moving them into the folder and deleting the native copy.
   const keptLocal = (candidate: ImportCandidate) => (candidate.category === "skills" && loaded.local.excludeSkills.includes(candidate.name))
-    || (candidate.category === "mcp" && (!input.installer && candidate.source === "codex" && candidate.name === "node_repl"
+    || (candidate.category === "mcp" && (!input.installer && candidate.source === "codex" && codexAppServers.includes(candidate.name)
       || candidate.harnesses.some((id) => loaded.local.preserveMcp.has(id))));
   const insidePlugin = (path: string) => native.roots.some(root => path === root || path.startsWith(root + sep));
   const warnings = [...native.warnings, ...scan.skipped.filter(entry => !insidePlugin(entry.path)).map((entry) => `${entry.path}: ${entry.reason}`)];
@@ -139,11 +139,16 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
         continue;
       }
     }
+    // Sync writes to no marketplace cache but Codex's `canonfig` one, so a plugin in the others can't be in its way.
+    const mayBeReplaced = install.disable === undefined || basename(dirname(dirname(install.path))) === "canonfig";
+    // One that also stays switched off runs no code either, so there is nothing for a person to settle.
+    const switchedOff = !mayBeReplaced && (yield* Effect.promise(() => staysSwitchedOff(install, loaded.model, input.applied)));
     const admission = yield* Effect.tryPromise({
       try: () => nativeInstallChange(install, context.platform, "move").catch((error) => {
         // Only marketplace caches sit outside the directories projection can replace.
         const cached = !input.installer && install.disable !== undefined;
-        if (!(error instanceof AmbiguousPiExtension) && !(cached && error instanceof LinkedPluginDependency)) throw error;
+        if (!(error instanceof AmbiguousPiExtension) && !(cached && error instanceof LinkedPluginDependency)
+          && !(input.projection !== undefined && switchedOff)) throw error;
         warnings.push(error.message);
         return undefined;
       }),
@@ -163,10 +168,8 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       }).pipe(Effect.catch((error) => refuse(install.path, error.message)));
       if (priorDigest === undefined) continue;
       if (priorDigest !== admission.digest) {
-        // Projection writes to no marketplace cache but Codex's `canonfig` one, so a stale plugin in the others can't
-        // stop a sync. Any other install may sit where its reviewed copy projects to, and an installer was run to get
-        // this result: both still refuse.
-        const mayBeReplaced = install.disable === undefined || basename(dirname(dirname(install.path))) === "canonfig";
+        // A stale plugin that sync never writes over can't stop it. Any other install may sit where its reviewed copy
+        // projects to, and an installer was run to get this result: both still refuse.
         if (input.installer || mayBeReplaced) {
           yield* refuse(install.path, `${admission.change.path} has different canonical code; review a deliberate update, nothing was replaced`);
           continue;
