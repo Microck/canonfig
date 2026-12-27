@@ -611,6 +611,7 @@ const buildPlan = (
   const activeResources = orderedResources.filter((resource) => !removedResources.has(resource.id));
   const removedPaths = new Set<string>();
   const retirementActions: Array<ActionId> = [];
+  const heldRetirements: Array<{ readonly action: ActionId; readonly target: string }> = [];
   for (const resource of orderedResources) {
     const desired = indexed.desired.get(resource.id);
     const observed = indexed.observed.get(resource.id);
@@ -659,7 +660,10 @@ const buildPlan = (
         } }];
       }
     }
-    const resourcePrerequisites: Array<ActionId> = retired ? [] : [...retirementActions];
+    const resourcePrerequisites: Array<ActionId> = retired ? [] : [
+      ...retirementActions,
+      ...heldRetirements.flatMap((held) => isFilesystemResource(resource) && targetPathsOverlap(target, held.target) ? [held.action] : []),
+    ];
     for (const dependency of sortedUnique(resource.dependsOn)) {
       const terminal = terminalByResource.get(dependency);
       if (terminal !== undefined) resourcePrerequisites.push(terminal);
@@ -685,8 +689,9 @@ const buildPlan = (
     }
     if (previous !== undefined) {
       terminalByResource.set(resource.id, previous);
-      // Replacements wait for removals, except a removal held for drift: nothing replaces its target, or it would need a person above.
-      if (retired && drafts.at(-1)?.kind !== "drift-conflict") retirementActions.push(previous);
+      // Replacements wait for removals. A removal that is held for a person makes only what overlaps it wait.
+      if (retired && (settleFirst !== undefined || drafts.at(-1)?.kind === "drift-conflict")) heldRetirements.push({ action: previous, target });
+      else if (retired) retirementActions.push(previous);
     }
     if (retired) for (const draft of drafts) {
       if (draft.detail.kind !== "remove-resource") continue;

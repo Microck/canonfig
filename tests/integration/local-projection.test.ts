@@ -14,7 +14,7 @@ import { MachineState } from "../../src/machine/machine-state.service.ts";
 import { adapterFor } from "../../src/projection/adapters/index.ts";
 import { loadCanonicalFolder } from "../../src/projection/folder.ts";
 import { TARGET_IDS, type TargetId } from "../../src/projection/model.ts";
-import { planFolder, rootContext } from "../../src/projection/plan.ts";
+import { fileResource, planBuilt, planFolder, rootContext } from "../../src/projection/plan.ts";
 import {
   harnessesLocal,
   restoreLocal,
@@ -22,7 +22,8 @@ import {
   writeAdoptionReviews,
 } from "../../src/projection/sync.ts";
 import { discardSnapshotStaging, dropSnapshotEntries, listSnapshots, pruneSnapshots, readSnapshot, writeTakeoverSnapshot, type TakeoverUnit } from "../../src/projection/takeover.ts";
-import { RunId } from "../../src/domain/brand.ts";
+import { ResourceId, RunId } from "../../src/domain/brand.ts";
+import { runSynchronization } from "../../src/synchronization/synchronization.ts";
 import { dropHeldItem, listHeldItems } from "../../src/projection/held-items.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
@@ -1223,8 +1224,11 @@ describe("local projection", () => {
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
 
     // A file that no longer parses still waits, but nothing can be taken out of it.
-    write(config, `${edited}\n[broken`);
-    expect(await run(listHeldItems)).toMatchObject([{ path: "~/.codex/config.toml", droppable: false, reason: expect.stringContaining("cannot be read as TOML") }]);
+    write(config, `${edited}\ntoken = "sk-never-shown"\n[broken`);
+    const broken = await run(listHeldItems);
+    expect(broken).toMatchObject([{ path: "~/.codex/config.toml", droppable: false, reason: expect.stringContaining("cannot be read as TOML") }]);
+    // A parser quotes the lines around the fault.
+    expect(JSON.stringify(broken)).not.toContain("sk-never-shown");
     write(config, edited);
     const [item] = await run(listHeldItems);
     await expect(run(dropHeldItem(target, item!.path, "another"))).rejects.toThrow("newer sync");
@@ -1235,6 +1239,29 @@ describe("local projection", () => {
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     expect(readFileSync(config, "utf8")).toContain("docs-server");
     expect(readFileSync(config, "utf8")).toContain("node-repl");
+  });
+
+  it("makes a write wait for a held item behind one that needs no change", async () => {
+    const value = fixture(["claude-code"]);
+    const path = (name: string) => join(value.home, "chain", name);
+    const apply = (contents: Readonly<Record<string, string>>) => Effect.runPromise(Effect.gen(function*() {
+      const id = (name: string) => Schema.decodeUnknownSync(ResourceId)(`resources:${name}`);
+      const names = Object.keys(contents);
+      const built = names.map((name, index) => {
+        const item = fileResource(id(name), path(name), "replace-if-unmodified", new TextEncoder().encode(contents[name]), false);
+        return { ...item, resource: { ...item.resource, dependsOn: index === 0 ? [] : [id(names[index - 1]!)] } };
+      });
+      const appliedResources = yield* (yield* StateRepository).loadAppliedResources(localProjectionFollower);
+      const planned = yield* planBuilt({ follower: localProjectionFollower, origin: "folder", originDigest: "a".repeat(64), built, retired: [], appliedResources, hold: { kept: [] } });
+      yield* (yield* StateRepository).recordLocalRevision(planned.revision, new Date().toISOString());
+      return yield* runSynchronization({ id: Schema.decodeUnknownSync(RunId)(`run-${contents.first}-${contents.last}`), ...planned });
+    }).pipe(Effect.provide(layer(value))));
+    expect(await apply({ first: "one", middle: "same", last: "one" })).toMatchObject({ outcome: "Converged" });
+    write(path("first"), "mine");
+    expect(await apply({ first: "two", middle: "same", last: "two" })).toMatchObject({
+      outcome: "FollowerDrift", conflicts: [{ target: path("first") }], actions: [{ resource: "resources:last", target: path("last") }],
+    });
+    expect(readFileSync(path("last"), "utf8")).toBe("one");
   });
 
   it("still lists what it held when a later write fails", async () => {

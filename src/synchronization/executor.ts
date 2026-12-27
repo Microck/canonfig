@@ -927,14 +927,16 @@ export const executeSynchronizationPlan = (
 
     for (let index = 0; index < states.length; index += 1) {
       const state = states[index]!;
-      // An action with nothing to do cannot start using what is held, so it need not wait for it.
-      const waiting = state.action.detail.kind === "drift-conflict" || state.action.detail.kind === "no-op"
+      const waiting = state.action.detail.kind === "drift-conflict"
         ? undefined
         : blockedByPrerequisite(state.action, blocked, targetPathOf(state));
-      const result: ActionResult = waiting === undefined
+      // An action with nothing to do cannot start using what is held, so it goes ahead. What comes after it still waits.
+      const upstream = waiting === undefined ? undefined : state.action.before.find((id) => blocked.has(id));
+      if (upstream !== undefined) blocked.set(state.action.id, blocked.get(upstream)!);
+      const result: ActionResult = waiting === undefined || state.action.detail.kind === "no-op"
         ? yield* executeSynchronizationAction(input, state)
         : waiting;
-      if (result.kind === "human" || (result.kind === "drift" && input.held?.blocksNothing.has(state.action.resource) !== true)) {
+      if ((result.kind === "human" && waiting === undefined) || (result.kind === "drift" && input.held?.blocksNothing.has(state.action.resource) !== true)) {
         blocked.set(state.action.id, state.action.resource);
       }
       if ("verification" in result && result.verification !== undefined) {

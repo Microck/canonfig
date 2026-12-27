@@ -49,8 +49,9 @@ const current = async (entry: HeldEntry): Promise<ReadonlyArray<HeldEntry>> => {
   if (entry.record?.ownership !== "ConfigKeys") return [entry];
   try {
     return configKeysIn(entry.record, await readFile(entry.absolute, "utf8")).length > 0 ? [entry] : [];
-  } catch (error) {
-    return [{ ...entry, droppable: false, reason: `It cannot be read as ${entry.record.configFormat.toUpperCase()}, so fix that first. ${String(error)}` }];
+  } catch {
+    // The parser's own message quotes the lines around the fault, and those can hold a credential.
+    return [{ ...entry, droppable: false, reason: `It cannot be read as ${entry.record.configFormat.toUpperCase()}. Fix its syntax first.` }];
   }
 };
 
@@ -127,9 +128,14 @@ export const dropHeldItem = (target: AuthoringTarget, path: string, reviewed?: s
     const machine = yield* MachineState;
     // One read serves the backup and the edit, so nothing leaves the file without being in the backup.
     const { text, mode, edited } = yield* attempt(async () => {
-      const found = await readFile(absolute, "utf8");
-      return { text: found, mode: (await lstat(absolute)).mode & 0o777,
-        edited: editNativeConfigText(record.configFormat, found, { removes: configKeysIn(record, found), sets: [] }, { resource: record.resource, applied: record }) };
+      const [found, { mode: permissions }] = await Promise.all([readFile(absolute, "utf8"), lstat(absolute)]);
+      try {
+        const edited = editNativeConfigText(record.configFormat, found, { removes: configKeysIn(record, found), sets: [] }, { resource: record.resource, applied: record });
+        return { text: found, mode: permissions & 0o777, edited };
+      } catch {
+        // Not the parser's message: it quotes lines of the file.
+        throw failure(path, `Nothing was changed: Canonfig's settings could not be taken out of this ${record.configFormat.toUpperCase()} file.`);
+      }
     });
     const write = (file: string, content: string) => Effect.gen(function*() {
       yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: file }), content: new TextEncoder().encode(content), mode });

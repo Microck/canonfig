@@ -147,6 +147,23 @@ describe("Shield admission and projection", () => {
     expect(readFileSync(file, "utf8")).toBe(skill);
   });
 
+  it("holds an old folder with something new in it, and syncs everything else", async () => {
+    const f = fixture();
+    const agent = join(f.folder, "agents", "reviewer.md");
+    write(agent, "---\ndescription: Reviewer\n---\nReview it.\n");
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    // The last agent goes away while the machine has one that cannot be imported.
+    rmSync(agent);
+    const native = join(f.home, ".claude", "agents", "limited.md");
+    write(native, "---\ndescription: Limited\ntools: Read\n---\nRead only.\n");
+    write(join(f.folder, "AGENTS.md"), "# Newer\n");
+    write(join(f.folder, "skills", "sample", "SKILL.md"), skill);
+    await f.holds("tools");
+    expect(readFileSync(native, "utf8")).toContain("tools: Read");
+    expect(readFileSync(join(f.home, ".claude", "CLAUDE.md"), "utf8")).toContain("# Newer");
+    expect(existsSync(join(f.home, ".claude", "skills", "sample", "SKILL.md"))).toBe(true);
+  });
+
   it("holds a plugin with an object no file can stand for, and syncs the rest", async () => {
     const f = fixture();
     const plugin = join(f.home, ".claude", "skills", "example");
