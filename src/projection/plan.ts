@@ -818,8 +818,12 @@ export const planBuilt = (input: PlanBuiltInput) =>
     }
     const removedResources: Array<ResourceIdType> = [];
     // An old hook runtime stays only while an output that calls it does. Any other held item has nothing to do with it.
+    // An interrupted run can write an output and not record it, so one that is to call hooks now counts as well.
     const planned = new Set([...resources.map((resource) => resource.id), ...input.retired.map((record) => record.resource)]);
-    const runtimeConsumers = input.appliedResources.flatMap((record) => planned.has(record.resource) && calledHooks(record) ? [record.resource] : []);
+    const runtimeConsumers = [
+      ...input.appliedResources.flatMap((record) => planned.has(record.resource) && calledHooks(record) ? [record.resource] : []),
+      ...resources.flatMap(({ id, dependsOn }) => parseSurfaceResourceId(id) !== undefined && dependsOn.some((other) => other.startsWith("runtime:")) ? [id] : []),
+    ];
     for (const record of input.retired) {
       const state = removedResourceState(record);
       if (state === undefined) {
