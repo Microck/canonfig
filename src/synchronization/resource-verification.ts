@@ -399,6 +399,8 @@ const verifyCommand = (
       maximumOutputBytes: context.limits.maximumProcessOutputBytes,
     }).pipe(Effect.catchTag("ProcessTimeoutError", (error) => Effect.succeed(error)));
     if (result instanceof ProcessTimeoutError) {
+      // The agent executor holds this resource on process errors and continues independent work.
+      if (context.action.kind === "agent-task") return yield* result;
       return { passed: false, method, reason: `verification command timed out after ${result.timeoutMilliseconds} ms` };
     }
     const exitCode = result.exitCode ?? undefined;

@@ -845,6 +845,18 @@ process.exit(1);
       }).pipe(Effect.provide(machineLayer(root))),
     );
     expect(timedOut).toEqual({ passed: false, method: "command:/bin/sleep", reason: "verification command timed out after 200 ms" });
+
+    // The agent executor holds just this item on a process error. A negative
+    // verification result would instead stop the rest of the run.
+    const agent = await Effect.runPromise(verifyResource({
+      ...context,
+      action: {
+        ...context.action, kind: "agent-task",
+        detail: { kind: "agent-task", taskId: decode(AgentTaskId)("agent:slow-tool:0"), summary: "Install slow-tool" },
+      },
+      limits: { ...defaultSynchronizationExecutionLimits, processTimeoutMilliseconds: 200 },
+    }).pipe(Effect.flip, Effect.provide(machineLayer(root))));
+    expect(agent).toMatchObject({ _tag: "ProcessTimeoutError", timeoutMilliseconds: 200 });
   });
 
   it("verifies a standard Windows npm native shim without a shell and preserves argument boundaries", async () => {

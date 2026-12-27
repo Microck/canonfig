@@ -490,7 +490,10 @@ export const isSafeSourceRevision = (value: string): boolean =>
 /** Match a complete version in a banner such as "tool v1.2.3", never a prefix of 1.2.30. */
 export const assertionNamesPin = (expected: string | undefined, pin: string | undefined): boolean =>
   pin !== undefined && expected !== undefined
-  && expected.split(/[^A-Za-z0-9._+!~:-]+/u).some((word) => word === pin || word === `v${pin}`);
+  && expected.split(/[^A-Za-z0-9._+!~:-]+/u).some((word) => {
+    const version = word.replace(/^[a-z][a-z0-9_-]*:/iu, "");
+    return version === pin || version === `v${pin}`;
+  });
 
 /** One recipe's pin compared with its registry. The CLI and the browser UI read the same report. */
 export const ToolRecipeCheck = Schema.Struct({

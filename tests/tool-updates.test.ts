@@ -7,7 +7,7 @@ import { Effect, Schema } from "effect";
 import { afterEach, expect, it } from "vitest";
 import { renderHumanSummary } from "../src/cli/human-summary.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
-import type { ToolUpdateInput } from "../src/domain/recipe-versions.ts";
+import { assertionNamesPin, type ToolUpdateInput } from "../src/domain/recipe-versions.ts";
 import { updateToolPins } from "../src/profile/tool-updates.ts";
 
 const cleanups: Array<() => void> = [];
@@ -113,6 +113,13 @@ it("raises one tool's pin on every platform, asks once, and changes nothing else
   expect(requests).toEqual(["/tool/latest"]);
   let raised = 0;
   expect(config()).toBe(before.replaceAll('"version": "1.0.0"', (pin) => raised++ < 2 ? '"version": "2.0.0"' : pin));
+});
+
+it("recognizes versions after a label without matching inside a different release", () => {
+  expect(assertionNamesPin("Version:1.2.3", "1.2.3")).toBe(true);
+  for (const other of ["1:1.2.3", "1.2.30", "1.2.3-rc", "Version:1:1.2.3"]) {
+    expect(assertionNamesPin(other, "1.2.3")).toBe(false);
+  }
 });
 
 it("warns before and after raising only pins named in the verification, without editing it", async () => {

@@ -138,6 +138,7 @@ const FIELDS: Record<ItemCategory, FieldSpec[]> = {
     { label: "macOS", key: "recipes", placeholder: "brew install gh" },
     { label: "Linux", key: "recipes", placeholder: "apt install gh" },
     { label: "Windows", key: "recipes", placeholder: "winget install GitHub.cli" },
+    { label: "verify.expectContains", key: "verify.expectContains", shown: (detail) => detail["verify.expectContains"] !== undefined, hint: "Text the verification command must print. Review it when changing a pinned version." },
     { label: "Login", key: "login", placeholder: "gh auth login", hint: "A sign-in step only a person can do, if the tool needs one." },
   ],
   credentials: [{ label: "Reference", key: "reference", required: true, placeholder: "github-token", hint: "The name this machine's credential store keeps it under." }],
