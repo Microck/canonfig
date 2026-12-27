@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
-import { constants as filesystemConstants, type BigIntStats, type Stats } from "node:fs";
+import { constants as filesystemConstants, type BigIntStats, type Dirent, type Stats } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
-import { join } from "node:path";
 
 import type { MachineDirectoryEntry, MachineObject } from "./machine-state.types.ts";
 import { FileSizeLimitError } from "./machine-state.errors.ts";
@@ -11,7 +10,7 @@ export const sameIdentity = (
   right: { readonly dev: number | bigint; readonly ino: number | bigint },
 ): boolean => left.dev === right.dev && left.ino === right.ino;
 
-export const objectKind = (metadata: Stats | BigIntStats): MachineObject["kind"] => {
+export const objectKind = (metadata: Stats | BigIntStats | Dirent): MachineObject["kind"] => {
   if (metadata.isSymbolicLink()) return "symlink";
   if (metadata.isFile()) return "regular";
   if (metadata.isDirectory()) return "directory";
@@ -19,14 +18,16 @@ export const objectKind = (metadata: Stats | BigIntStats): MachineObject["kind"]
 };
 
 export const directoryEntries = async (path: string): Promise<ReadonlyArray<MachineDirectoryEntry>> => {
-  const names = await readdir(path).catch((cause: unknown) => {
-    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return [];
+  const children = await readdir(path, { withFileTypes: true }).catch((cause: unknown) => {
+    // On filesystems without entry types, readdir can fail while inspecting a child.
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT"
+      && "path" in cause && cause.path === path) return [];
     throw cause;
   });
-  names.sort((left, right) => left.localeCompare(right));
+  children.sort((left, right) => left.name.localeCompare(right.name));
   const entries: Array<MachineDirectoryEntry> = [];
-  for (const name of names) {
-    entries.push({ path: name, kind: objectKind(await lstat(join(path, name))) });
+  for (const child of children) {
+    entries.push({ path: child.name, kind: objectKind(child) });
   }
   return entries;
 };

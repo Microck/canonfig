@@ -125,7 +125,7 @@ const detectOne = (adapter: HarnessAdapter, context: RootContext, folder: string
 
 /** Detect every harness, in TARGET_IDS order. Nothing is run or written. */
 export const detectHarnesses = (context: RootContext, folder: string) =>
-  Effect.forEach(TARGET_IDS, (harness) => detectOne(adapterFor(harness), context, folder));
+  Effect.forEach(TARGET_IDS, (harness) => detectOne(adapterFor(harness), context, folder), { concurrency: 4 });
 
 /**
  * - `selected`: listed, installed and not excluded; sync projects it.
