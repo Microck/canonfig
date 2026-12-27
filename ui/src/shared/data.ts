@@ -190,7 +190,7 @@ export const resources: Resource[] = [
     path: "canonfig.jsonc tools.biome",
     groups: [],
     summary: "npm, pinned",
-    detail: { Executable: "biome", macOS: "npm install -g @biomejs/biome@2.2.0", Linux: "npm install -g @biomejs/biome@2.2.0", Windows: "npm install -g @biomejs/biome@2.2.0" },
+    detail: { Executable: "biome", "verify.expectContains": "2.2.0", macOS: "npm install -g @biomejs/biome@2.2.0", Linux: "npm install -g @biomejs/biome@2.2.0", Windows: "npm install -g @biomejs/biome@2.2.0" },
   },
   {
     id: "tools/typescript",

@@ -1285,6 +1285,7 @@ const planEnsure = (context: ResourcePlanningContext): ReadonlyArray<ResourceAct
       kind: "no-op",
       detail: {
         kind: "no-op",
+        keptNewerThan: order > 0 ? recipe.version : undefined,
         versionNotice: `Keeps ${recipe.package} ${installed}, which is ${order > 0 ? "newer than" : "equivalent to"} the pinned ${recipe.version} (versionPolicy "at-least"). Set versionPolicy to "exact" to install ${recipe.version} instead.`,
       },
     }];

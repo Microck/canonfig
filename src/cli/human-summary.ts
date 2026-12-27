@@ -554,7 +554,7 @@ const summarizeTools = (data: PayloadRecord, outline: Outline): boolean => {
       add(byHand, detail ?? "", tool);
       continue;
     }
-    const notes = [recipe.breaking === true ? "may break things" : undefined, detail].filter((note) => note !== undefined).join("; ");
+    const notes = [recipe.breaking === true ? "may break things" : undefined, detail, textOf(recipe.verificationWarning)].filter((note) => note !== undefined).join("; ");
     add(
       rows,
       `  ${column(labels.get(status), 9)} ${column(tool, 24)} ${textOf(recipe.pinned) ?? "no version"}`

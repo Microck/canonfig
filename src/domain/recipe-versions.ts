@@ -487,6 +487,11 @@ export const isSafeRecipe = (input: {
 export const isSafeSourceRevision = (value: string): boolean =>
   isSafeScalar(value, unsafeVersionCharacter) && sourceRevision.test(value);
 
+/** Match a complete version in a banner such as "tool v1.2.3", never a prefix of 1.2.30. */
+export const assertionNamesPin = (expected: string | undefined, pin: string | undefined): boolean =>
+  pin !== undefined && expected !== undefined
+  && expected.split(/[^A-Za-z0-9._+!~:-]+/u).some((word) => word === pin || word === `v${pin}`);
+
 /** One recipe's pin compared with its registry. The CLI and the browser UI read the same report. */
 export const ToolRecipeCheck = Schema.Struct({
   tool: Schema.String,
@@ -508,8 +513,19 @@ export const ToolRecipeCheck = Schema.Struct({
   /** The first version number changed, or the second one of a 0.x version. */
   breaking: Schema.Boolean,
   detail: Schema.NullOr(Schema.String),
+  /** Raising this recipe leaves a command assertion that names its old pin. */
+  verificationWarning: Schema.optional(Schema.String),
 });
 export type ToolRecipeCheck = Schema.Schema.Type<typeof ToolRecipeCheck>;
+
+export const toolVerificationWarning = (
+  status: ToolRecipeCheck["status"],
+  pin: string | undefined,
+  expected: string | undefined,
+): string | undefined =>
+  (status === "outdated" || status === "held") && assertionNamesPin(expected, pin)
+    ? "verify.expectContains names this pin and stays unchanged. Review it in canonfig.jsonc before publishing."
+    : undefined;
 
 export const ToolUpdateReport = Schema.Struct({
   /** Digest of the `canonfig.jsonc` these checks describe; an edit must name it. */

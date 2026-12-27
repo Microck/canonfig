@@ -2,7 +2,7 @@
 // versions, in the shape /api/profile/tools/check returns, so the same dialog renders live and demo data.
 import { useState } from "react";
 import type { Resource } from "@/shared/data";
-import type { ToolRecipeCheck, ToolUpdateReport } from "../../../src/domain/recipe-versions";
+import { toolVerificationWarning, type ToolRecipeCheck, type ToolUpdateReport } from "../../../src/domain/recipe-versions";
 import type { ProfileSlice } from "./workspace-types";
 
 type Answer = Pick<ToolRecipeCheck, "latest" | "status" | "breaking" | "detail">;
@@ -30,7 +30,9 @@ function checkPins(resources: readonly Resource[]): ToolUpdateReport {
       const install = INSTALL.exec(detail[platform] ?? "");
       if (!install) return [];
       const [, method, name, pinned] = install;
-      return [{ tool: id.slice("tools/".length), index, platform: platform.toLowerCase(), method, package: name, pinned: pinned ?? null, ...answer(method, name, pinned) }];
+      const check = answer(method, name, pinned);
+      const verificationWarning = toolVerificationWarning(check.status, pinned, detail["verify.expectContains"]);
+      return [{ tool: id.slice("tools/".length), index, platform: platform.toLowerCase(), method, package: name, pinned: pinned ?? null, ...check, verificationWarning }];
     }));
   return { digest: "demo", applied: false, recipes };
 }

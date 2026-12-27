@@ -154,6 +154,13 @@ action fails:
 
 Presence alone is not proof that a tool works. After apply, Canonfig runs the
 declared verification on every tool, including ones it left in place.
+A command must exit with code 0 and its output must contain the literal
+`verify.expectContains` text, if set. For example, a Follower can keep
+`0.14.0` under `at-least` and still fail a check for `0.13.0`. Sync and
+scheduled runs report the failure without printing the output or the
+assertion. If the check names the older pin, review the tool's recipe
+and verification together on the Source, publish the correction, and sync
+again. Retrying alone can keep the same newer version.
 
 ## Raise pinned versions
 
@@ -177,6 +184,12 @@ canonfig tools update --name codex --apply
 `update --apply` changes only `version` fields in `canonfig.jsonc`, on every
 platform it can look up. It installs nothing and publishes nothing: review the
 change, then [publish a revision](/docs/how-to/publish-from-the-folder).
+
+If `verify.expectContains` names a pin you can raise, the preview, the
+update result, and **Profile > Tools > Tool updates** flag the affected
+recipes. The check stays unchanged because it might describe a feature
+or an API version. Before publishing, open the tool on the Source and
+edit the check if needed. One check applies to all of the tool's platforms.
 
 A recipe with `"versionPolicy": "exact"` changes only when you name its tool.
 Canonfig never raises a recipe that also pins the download with a digest or
@@ -359,6 +372,9 @@ Action Required. See
 | "`mcp.<name>` requires `tools/<id>`, which "tools" does not declare" | `requires` names a tool that is not under `tools`. | Declare the tool, or remove it from `requires`. |
 | "installer `<method>` exited with `<code>`; its last output lines: …" | The package manager failed. Up to 20 lines of its output follow, with secrets removed. | Fix the cause the output names, then run `canonfig sync --apply` again. |
 | "installer `<method>` exited successfully but reports `<package>` `<installed>` installed, not the pinned `<version>`" | The package manager installed a different version. | Check that the pinned version exists for that package manager. |
+| "verification command exited with code `<code>`" | The command failed. | Check the command and its exit code on the affected machine. |
+| "verification command timed out" | The command exceeded its time limit. | Check whether it waits for input or a service. |
+| "output did not contain the expected text" | The command exited with code 0 but failed its output check. | Review `verify.expectContains` on the Source against the versions each platform can run. |
 | "verification executable `<name>` was not found (searched: …)" | The tool is not in any searched directory. | Check the recipe's install location, or verify with an absolute path. |
 
 On Windows, Canonfig resolves `.cmd` shims such as `npm.cmd` and `pnpm.cmd`

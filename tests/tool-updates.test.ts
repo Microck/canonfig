@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Schema } from "effect";
 import { afterEach, expect, it } from "vitest";
+import { renderHumanSummary } from "../src/cli/human-summary.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import type { ToolUpdateInput } from "../src/domain/recipe-versions.ts";
 import { updateToolPins } from "../src/profile/tool-updates.ts";
@@ -15,13 +16,13 @@ afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 type JsonFixture = Record<string, Schema.Json>;
 
 /** A Canonical Folder whose tools are looked up in a local registry that serves `answers` by path. */
-async function fixture(tools: Record<string, ReadonlyArray<JsonFixture>>, answers: JsonFixture, onRequest: (configPath: string) => void = () => {}) {
+async function fixture(tools: Record<string, ReadonlyArray<JsonFixture> | { recipes: ReadonlyArray<JsonFixture>; verify: JsonFixture }>, answers: JsonFixture, onRequest: (configPath: string) => void = () => {}) {
   const home = mkdtempSync(join(tmpdir(), "canonfig-tool-updates-"));
   cleanups.push(() => rmSync(home, { recursive: true, force: true }));
   const folder = join(home, ".canonfig");
   mkdirSync(folder);
   const configPath = join(folder, "canonfig.jsonc");
-  const entries = Object.fromEntries(Object.entries(tools).map(([id, recipes]) => [id, { executable: id, recipes }]));
+  const entries = Object.fromEntries(Object.entries(tools).map(([id, tool]) => [id, { executable: id, ..."recipes" in tool ? tool : { recipes: tool } }]));
   writeFileSync(configPath, `{\n  // Keep this comment.\n  "version": 1,\n  "harnesses": [],\n  "tools": ${JSON.stringify(entries, null, 4)}\n}\n`);
 
   const requests: string[] = [];
@@ -112,6 +113,37 @@ it("raises one tool's pin on every platform, asks once, and changes nothing else
   expect(requests).toEqual(["/tool/latest"]);
   let raised = 0;
   expect(config()).toBe(before.replaceAll('"version": "1.0.0"', (pin) => raised++ < 2 ? '"version": "2.0.0"' : pin));
+});
+
+it("warns before and after raising only pins named in the verification, without editing it", async () => {
+  const { run, config } = await fixture({
+    tool: {
+      recipes: [
+        npm("tool", "5.4.2"),
+        npm("tool", "5.4.2", { platform: "windows", versionPolicy: "exact" }),
+        npm("tool", "5.4.20", { platform: "macos" }),
+      ],
+      verify: { method: "command", command: ["tool", "--version"], expectContains: "5.4.2" },
+    },
+    other: {
+      recipes: [npm("other", "5.4.2")],
+      verify: { method: "command", command: ["other", "check"], expectContains: "private assertion 15.4.2" },
+    },
+  }, { "/tool/latest": { version: "7.1.2" }, "/other/latest": { version: "7.1.2" } });
+  const before = config();
+  const preview = await Effect.runPromise(run());
+  const warning = expect.stringMatching(/verify\.expectContains.*unchanged.*before publishing/u);
+  expect(preview.recipes.map(({ verificationWarning }) => verificationWarning)).toEqual([warning, warning, undefined, undefined]);
+  expect(preview.recipes[1]?.status).toBe("held");
+  expect(JSON.stringify(preview)).not.toContain("private assertion");
+  expect(renderHumanSummary("tools.check", "", 0, preview)).toContain("verify.expectContains");
+  expect(config()).toBe(before);
+
+  const applied = await Effect.runPromise(run({ names: ["tool"], apply: true }));
+  expect(applied.recipes.map(({ verificationWarning }) => verificationWarning)).toEqual([warning, warning, undefined]);
+  expect(renderHumanSummary("tools.update", "", 0, applied)).toContain("before publishing");
+  expect(config()).toBe(before.replace('"version": "5.4.2"', '"version": "7.1.2"')
+    .replace('"version": "5.4.2"', '"version": "7.1.2"').replace('"version": "5.4.20"', '"version": "7.1.2"'));
 });
 
 it("holds exact pins until named and never raises a version whose bytes are pinned too", async () => {
