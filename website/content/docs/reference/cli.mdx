@@ -526,8 +526,8 @@ canonfig local mcp project --harness codex --harness claude-code
 instructions, with the lines that differ. `drop` goes back to the published
 version, `keep` settles a conflict with this machine's version, and `detach`
 turns a skill into this machine's own copy. On a Source too, `held` lists the
-items the last sync left alone, by path, with the reason. `drop <path>` moves
-this machine's version of one to `~/.canonfig/.backups/held/`. Run
+items the last sync left alone, by path, with the reason. For a `droppable` one, `drop <path>` moves this machine's
+version to `~/.canonfig/.backups/held/`. Run
 `canonfig sync --apply` afterwards. See
 [Edit a published skill or instruction on one machine](/docs/how-to/keep-local-content#edit-a-published-skill-or-instruction-on-one-machine).
 

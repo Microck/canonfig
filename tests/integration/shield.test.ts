@@ -495,7 +495,9 @@ describe("Shield admission and projection", () => {
     const config = join(f.folder, "canonfig.jsonc");
     const shared = readFileSync(config, "utf8");
     write(config, JSON.stringify({ ...JSON.parse(shared), local: { appendLocal: ["skills"] } }));
-    await f.holds("links into a plugin");
+    const kept = await f.holds("links into a plugin");
+    expect(JSON.stringify(kept.outcome)).toContain(JSON.stringify(cache).slice(1, -1));
+    expect(existsSync(join(cache, ".claude-plugin", "plugin.json"))).toBe(true);
     write(config, shared);
     expect(readFileSync(join(alias, "SKILL.md"), "utf8")).toBe(skill);
     expect(existsSync(join(f.folder, "plugins", "claude-code-notes"))).toBe(false);

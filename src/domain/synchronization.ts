@@ -309,6 +309,9 @@ export type SynchronizationOutcome =
      * after planning; that write published nothing and left the file alone.
      */
     readonly occupiedTarget?: string;
+    /** What the run had already set aside when it failed. */
+    readonly conflicts?: ReadonlyArray<DriftConflict> | undefined;
+    readonly actions?: ReadonlyArray<HumanAction> | undefined;
   }
   | { readonly outcome: "Interrupted"; readonly run: RunId; readonly completedActions: ReadonlyArray<ActionId> };
 
@@ -596,6 +599,8 @@ export const SynchronizationOutcomeSchema = Schema.Union([
     run: RunId,
     reason: Schema.NonEmptyString,
     occupiedTarget: Schema.optional(Schema.NonEmptyString),
+    conflicts: Schema.optional(Schema.Array(DriftConflictSchema)),
+    actions: Schema.optional(Schema.Array(HumanActionSchema)),
   }),
   Schema.Struct({
     outcome: Schema.Literal("Interrupted"),

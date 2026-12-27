@@ -53,7 +53,7 @@ const forOutcome = (outcome: PayloadRecord | undefined): ReadonlyArray<NextStep>
   }
   if (outcome?.outcome === "FollowerDrift") {
     return [
-      agent("local changes", "Some items were changed here in a way sync cannot save, so it left them alone. See each one, move what you want to keep into the file it comes from, then run 'canonfig local changes drop <path>' and sync again."),
+      agent("local changes", "Some items were changed here in a way sync cannot save, so it left them alone. See each one, move what you want to keep into the file it comes from, then run 'canonfig local changes drop <path>' for an item marked droppable, or settle the others as their reason says, and sync again."),
       ...recordsOf(outcome.actions).flatMap(({ instructions, reason }) => human(instructions, reason)),
     ];
   }

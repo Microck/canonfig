@@ -1211,6 +1211,44 @@ describe("local projection", () => {
     expect(readFileSync(config, "utf8")).toContain('personality = "calm"');
   });
 
+  it("goes back to the synced keys of a config file without touching the machine's part of it", async () => {
+    const value = fixture(["codex"], { mcp: { docs: { transport: "stdio", command: "docs-server" } } });
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const run = <A, E>(effect: Effect.Effect<A, E, StateRepository | MachineState>) => Effect.runPromise(effect.pipe(Effect.provide(layer(value))));
+    const target = { folder: value.folder, statePath: value.statePath, scope: "local" } as const;
+    const config = join(value.home, ".codex", "config.toml");
+    const node = '\n[mcp_servers.node_repl]\ncommand = "node-repl"\n';
+    write(config, readFileSync(config, "utf8").replace('"docs-server"', '"mine"') + node);
+    const edited = readFileSync(config, "utf8");
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+
+    // A file that no longer parses still waits, but nothing can be taken out of it.
+    write(config, `${edited}\n[broken`);
+    expect(await run(listHeldItems)).toMatchObject([{ path: "~/.codex/config.toml", droppable: false, reason: expect.stringContaining("cannot be read as TOML") }]);
+    write(config, edited);
+    const [item] = await run(listHeldItems);
+    await expect(run(dropHeldItem(target, item!.path, "another"))).rejects.toThrow("newer sync");
+    const { backup } = await run(dropHeldItem(target, item!.path, item!.digest));
+    expect(readFileSync(backup, "utf8")).toBe(edited);
+    expect(readFileSync(config, "utf8")).toContain("node-repl");
+    expect(await run(listHeldItems)).toEqual([]);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(config, "utf8")).toContain("docs-server");
+    expect(readFileSync(config, "utf8")).toContain("node-repl");
+  });
+
+  it("still lists what it held when a later write fails", async () => {
+    const value = fixture(["claude-code"]);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const agent = join(value.home, ".claude", "agents", "reviewer.md");
+    write(agent, "Mine.\n");
+    chmodSync(join(value.home, ".claude"), 0o500);
+    write(join(value.folder, "AGENTS.md"), "Newer.\n");
+    const failed = await sync(value, "apply").finally(() => chmodSync(join(value.home, ".claude"), 0o700));
+    expect(failed.outcome).toMatchObject({ outcome: "Failed" });
+    expect(await Effect.runPromise(listHeldItems.pipe(Effect.provide(layer(value))))).toMatchObject([{ path: "~/.claude/agents/reviewer.md" }]);
+  });
+
   it("lists a file it holds because it can no longer share it", async () => {
     const value = fixture(["claude-code"], { local: { appendLocal: ["instructions"] } });
     const file = join(value.home, ".claude", "CLAUDE.md");

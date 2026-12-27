@@ -90,7 +90,9 @@ held item and why, open **Shield > Needs review** in the browser or run
 
 - **The synced version:** choose **Use synced version**, or run
   `canonfig local changes drop <path>`. Your version moves to
-  `~/.canonfig/.backups/held/`, and the next sync writes its own.
+  `~/.canonfig/.backups/held/`, and the next sync writes its own. An
+  instructions file you share with Canonfig has no such choice: undo the change
+  between the markers, or move it below the closing one.
 - **Your local change, on every machine:** copy it into `~/.canonfig/` on the
   Source Machine, publish there, then run `canonfig sync --apply`.
 - **Your local change, on this machine only:** move it into

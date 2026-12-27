@@ -359,7 +359,7 @@ export type ActionResult =
 
 export type ActionProgress =
   | { readonly _tag: "Running"; readonly verified: Set<ResourceId>; readonly human: Array<HumanAction>; readonly conflicts: Array<DriftConflict> }
-  | { readonly _tag: "Failed"; readonly reason: string; readonly occupiedTarget?: string | undefined };
+  | { readonly _tag: "Failed"; readonly reason: string; readonly occupiedTarget?: string | undefined; readonly human: ReadonlyArray<HumanAction>; readonly conflicts: ReadonlyArray<DriftConflict> };
 
 /** `held` holds what planning already set aside, so the outcome reports it with what the actions find. */
 export const startActionProgress = (verified: Set<ResourceId>, held?: HeldBack): ActionProgress =>
@@ -385,7 +385,7 @@ export const reduceActionResult = (
           progress.conflicts.push(result.drift);
           return progress;
         case "failed":
-          return { _tag: "Failed", reason: result.reason, occupiedTarget: result.occupiedTarget };
+          return { _tag: "Failed", reason: result.reason, occupiedTarget: result.occupiedTarget, human: progress.human, conflicts: progress.conflicts };
       }
     });
 
@@ -396,7 +396,11 @@ export const actionProgressOutcome = (run: RunId, progress: ActionProgress): Syn
       : progress.human.length > 0
       ? { outcome: "HumanActionRequired", run, actions: progress.human }
       : { outcome: "Converged", run, verified: [...progress.verified].sort() };
-    case "Failed": return { outcome: "Failed", run, reason: progress.reason, occupiedTarget: progress.occupiedTarget };
+    case "Failed": return {
+      outcome: "Failed", run, reason: progress.reason, occupiedTarget: progress.occupiedTarget,
+      conflicts: progress.conflicts.length > 0 ? progress.conflicts : undefined,
+      actions: progress.human.length > 0 ? progress.human : undefined,
+    };
   }
 };
 
@@ -918,8 +922,6 @@ export const executeSynchronizationPlan = (
     for (let index = 0; index < states.length; index += 1) {
       lastActionIndex.set(states[index]!.action.resource, index);
     }
-    let failedReason: string | undefined;
-    let occupiedTarget: string | undefined;
     let progress: ActionProgress = startActionProgress(verified, input.held);
     const blocked = new Map<ActionId, ResourceId>();
 
@@ -968,17 +970,11 @@ export const executeSynchronizationPlan = (
           }
         }
       }
-      if (result.kind === "failed") {
-        failedReason = result.reason;
-        occupiedTarget = result.occupiedTarget;
-      }
       // Drift holds one item and what depends on it. Only a failure stops the run, since the machine may be the cause.
       if (result.kind === "failed") break;
     }
 
-    const outcome: SynchronizationOutcome = failedReason !== undefined
-      ? { outcome: "Failed", run: input.id, reason: failedReason, occupiedTarget }
-      : actionProgressOutcome(input.id, progress);
+    const outcome = actionProgressOutcome(input.id, progress);
 
     return {
       outcome,

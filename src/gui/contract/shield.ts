@@ -51,6 +51,8 @@ export const GuiHeldItem = Schema.Struct({
   reason: Schema.String,
   /** Whether this machine can go back to the synced version. */
   droppable: Schema.Boolean,
+  /** Sent back with a decision, which is refused if a newer sync found something else here. */
+  digest: Schema.String,
 });
 export type GuiHeldItem = typeof GuiHeldItem.Type;
 
@@ -73,7 +75,7 @@ export const GuiShieldRequest = Schema.Union([
   /** The digest the person saw; the command refuses it if the plugin's files changed since. */
   Schema.Struct({ action: Schema.Literal("review"), id: Schema.String, digest: Schema.String }),
   Schema.Struct({ action: Schema.Literals(["exclude", "include"]), id: Schema.String }),
-  Schema.Struct({ action: Schema.Literal("drop-held"), path: Schema.String }),
+  Schema.Struct({ action: Schema.Literal("drop-held"), path: Schema.String, digest: Schema.String }),
   Schema.Struct({
     action: Schema.Literal("decide-change"),
     decision: Schema.Literals(["drop", "keep", "detach"]),

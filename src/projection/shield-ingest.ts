@@ -224,10 +224,14 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       const owner = plugins.find(({ install }) => path === install.path || path.startsWith(install.path + sep));
       if (owner) {
         if (!admitted.has(candidate.path)) {
-          // Moving the plugin would break the link, so both stay.
+          // Moving the plugin would break the link, so both stay, with any other link into the plugin.
           yield* refuse(candidate.path, "This skill is kept on this machine but links into a plugin. Replace the link with an independent copy so the plugin can be imported.");
+          for (const path of [owner.install.path, ...owner.aliases.keys()]) {
+            yield* refuse(path, `${candidate.path} links into this plugin and is kept on this machine, so the plugin stays too.`);
+          }
           plugins.splice(plugins.indexOf(owner), 1);
-          changes.delete(owner.target);
+          // An identical install elsewhere is still imported through the same change.
+          if (!plugins.some((plugin) => plugin.target === owner.target)) changes.delete(owner.target);
           continue;
         }
         owner.aliases.set(candidate.path, path);

@@ -108,7 +108,7 @@ it("goes back to the synced version of a held item", async () => {
     try {
       const [item] = ws.shield.data?.held ?? [];
       assert.ok(item?.droppable);
-      await act(async () => { await ws.shield.run({ action: "drop-held", path: item.path }); });
+      await act(async () => { await ws.shield.run({ action: "drop-held", path: item.path, digest: item.digest }); });
       assert.deepEqual(ws.shield.data?.held, []);
     } finally { await close(); }
   }

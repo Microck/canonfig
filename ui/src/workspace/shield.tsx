@@ -253,7 +253,7 @@ export function ShieldView() {
   };
 
   const dropHeld = async (item: GuiHeldItem) => {
-    if (await ws.shield.run({ action: "drop-held", path: item.path })) setHeld(null);
+    if (await ws.shield.run({ action: "drop-held", path: item.path, digest: item.digest })) setHeld(null);
   };
 
   return (

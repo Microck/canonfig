@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, cp, lstat, mkdir, readFile, rename, rm } from "node:fs/promises";
+import { cp, lstat, mkdir, readFile, rename, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { Effect } from "effect";
 
 import { localProjectionFollower, type AppliedResourceRecord, type SynchronizationOutcome } from "../domain/synchronization.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
+import { sha256Hex } from "../profile/profile-codec.ts";
 import { StateRepository } from "../state/state-repository.service.ts";
-import { editNativeConfigText, getNativeConfigPath, parseNativeConfigDocument } from "../synchronization/config-codec.ts";
+import { editNativeConfigText, getNativeConfigPath, managedNativeConfig, parseNativeConfigDocument } from "../synchronization/config-codec.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import type { AuthoringTarget } from "./authoring.ts";
 import { CanonicalFolderError } from "./folder.ts";
@@ -25,23 +26,31 @@ export interface HeldItem {
   readonly reason: string;
   /** Whether `drop` can put the synced version back. False when there is none, or the file also holds other text. */
   readonly droppable: boolean;
+  /** Names what the last sync found here, so a decision is refused once a newer sync has found something else. */
+  readonly digest: string;
 }
 
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message });
 
-/** Config files hold other settings too, so only Canonfig's keys count as the item. */
-const configKeysIn = async (record: Extract<AppliedResourceRecord, { readonly ownership: "ConfigKeys" }>): Promise<ReadonlyArray<string>> => {
-  const document = parseNativeConfigDocument(record.configFormat, await readFile(record.target, "utf8"));
+/** Config files hold other settings too, so only Canonfig's keys count as the item. An MCP server Codex runs for itself is not among them. */
+const configKeysIn = (record: Extract<AppliedResourceRecord, { readonly ownership: "ConfigKeys" }>, text: string): ReadonlyArray<string> => {
+  const document = managedNativeConfig(record.resource, parseNativeConfigDocument(record.configFormat, text), record);
   return record.ownedKeys.filter((key) => getNativeConfigPath(document, key) !== undefined);
 };
 
-/** An item moved away or fixed since the last sync no longer waits, though its outcome still names it. */
-const stillThere = async (path: string, record: AppliedResourceRecord | undefined): Promise<boolean> => {
+/** The entry as it stands now. One that was moved away or fixed since the last sync no longer waits, though its outcome still names it. */
+const current = async (entry: HeldEntry): Promise<ReadonlyArray<HeldEntry>> => {
   try {
-    await lstat(path);
-    return record?.ownership !== "ConfigKeys" || (await configKeysIn(record)).length > 0;
-  } catch {
-    return false;
+    await lstat(entry.absolute);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")) return [];
+    return [{ ...entry, droppable: false, reason: `It cannot be read: ${String(error)}` }];
+  }
+  if (entry.record?.ownership !== "ConfigKeys") return [entry];
+  try {
+    return configKeysIn(entry.record, await readFile(entry.absolute, "utf8")).length > 0 ? [entry] : [];
+  } catch (error) {
+    return [{ ...entry, droppable: false, reason: `It cannot be read as ${entry.record.configFormat.toUpperCase()}, so fix that first. ${String(error)}` }];
   }
 };
 
@@ -51,26 +60,25 @@ interface HeldEntry extends HeldItem {
 }
 
 const entriesOf = async (outcome: SynchronizationOutcome | undefined, applied: ReadonlyArray<AppliedResourceRecord>, home: string): Promise<ReadonlyArray<HeldEntry>> => {
-  if (outcome?.outcome !== "FollowerDrift" && outcome?.outcome !== "HumanActionRequired") return [];
-  const conflicts = outcome.outcome === "FollowerDrift" ? outcome.conflicts : [];
+  if (outcome?.outcome !== "FollowerDrift" && outcome?.outcome !== "HumanActionRequired" && outcome?.outcome !== "Failed") return [];
+  const conflicts = outcome.outcome === "HumanActionRequired" ? [] : outcome.conflicts ?? [];
   const entries = [
-    ...conflicts.map(({ resource, target }) => {
+    ...conflicts.map(({ resource, target, observedDigest }) => {
       const record = applied.find((candidate) => candidate.resource === resource);
       const shared = record?.ownership === "SourceSection";
       // A whole folder of items also holds the machine's own, and going back would take those away too.
       const folder = record !== undefined && target === record.target && holdsItems(resource);
-      return { absolute: target, record, droppable: !shared && !folder, reason: folder
+      return { absolute: target, record, digest: observedDigest, droppable: !shared && !folder, reason: folder
         ? "Something in this folder was changed in a way sync cannot save, and it cannot tell which item."
         : shared
         ? "The Canonfig section of this file was changed in a way sync cannot save. Undo that part, or move it below the closing marker."
         : "It was changed on this machine in a way sync cannot save." };
     }),
-    ...(outcome.actions ?? []).flatMap(({ target, reason }) => target === undefined ? [] : [{ absolute: target, record: undefined, droppable: false, reason }]),
+    ...(outcome.actions ?? []).flatMap(({ target, reason }) => target === undefined ? [] : [{ absolute: target, record: undefined, digest: sha256Hex(reason), droppable: false, reason }]),
   ].map((entry) => ({ ...entry, path: homeRelative(entry.absolute, home) }));
   // Several outputs can wait in one file. The first entry says why.
   const unique = entries.filter((entry, index) => entries.findIndex(({ absolute }) => absolute === entry.absolute) === index);
-  const present = await Promise.all(unique.map((entry) => stillThere(entry.absolute, entry.record)));
-  return unique.filter((_, index) => present[index]);
+  return (await Promise.all(unique.map(current))).flat();
 };
 
 const readHeld = Effect.fn("HeldItems.read")(function*() {
@@ -83,7 +91,7 @@ const readHeld = Effect.fn("HeldItems.read")(function*() {
 });
 
 export const listHeldItems = readHeld().pipe(Effect.map((entries): ReadonlyArray<HeldItem> =>
-  entries.map(({ path, reason, droppable }) => ({ path, reason, droppable }))));
+  entries.map(({ path, reason, droppable, digest }) => ({ path, reason, droppable, digest }))));
 
 /** Move to the backup folder. A rename keeps links and modes, and never leaves half an item in either place. */
 const moveTo = async (path: string, destination: string): Promise<void> => {
@@ -91,8 +99,11 @@ const moveTo = async (path: string, destination: string): Promise<void> => {
     await rename(path, destination);
   } catch (error) {
     if (!(error instanceof Error && "code" in error && error.code === "EXDEV")) throw error;
+    // The backup folder is on another disk. From here on a failure can leave part of the item behind, so say where it all is.
     await cp(path, destination, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
-    await rm(path, { recursive: true });
+    await rm(path, { recursive: true }).catch((cause) => {
+      throw failure(path, `It is complete in ${destination}, but could not be removed here: ${String(cause)}. Remove what is left, then sync.`);
+    });
   }
 };
 
@@ -100,31 +111,33 @@ const moveTo = async (path: string, destination: string): Promise<void> => {
  * `canonfig local changes drop <path>`: go back to the synced version of a held item. This machine's version moves to
  * `.backups/held/`, and the next sync puts its own back, as it does for any item that is missing.
  */
-export const dropHeldItem = (target: AuthoringTarget, path: string) => withRunLock(target.statePath, "local changes", Effect.gen(function*() {
+export const dropHeldItem = (target: AuthoringTarget, path: string, reviewed?: string) => withRunLock(target.statePath, "local changes", Effect.gen(function*() {
   const entry = (yield* readHeld()).find((candidate) => candidate.path === path || candidate.absolute === path);
   if (entry === undefined) return yield* failure(path, "This path is not held. 'canonfig local changes' lists what is.");
+  if (reviewed !== undefined && reviewed !== entry.digest) return yield* failure(path, "A newer sync found something else here. Open it again to see it.");
   if (!entry.droppable) return yield* failure(path, `There is no synced version to go back to here. ${entry.reason}`);
   const { absolute, record } = entry;
   const directory = join(target.folder, ".backups", "held", `${new Date().toISOString().replace(/[:.]/gu, "-")}-${randomUUID().slice(0, 8)}`);
   const backup = join(directory, basename(absolute));
-  yield* Effect.tryPromise({
-    try: async () => {
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      if (record?.ownership !== "ConfigKeys") await moveTo(absolute, backup);
-      else await copyFile(absolute, backup);
-    },
-    catch: (error) => failure(path, `Nothing was changed: ${String(error)}`),
-  });
-  if (record?.ownership === "ConfigKeys") {
+  const nothingChanged = (error: Error | string) => error instanceof CanonicalFolderError ? error : failure(path, `Nothing was changed: ${String(error)}`);
+  const attempt = <A>(work: () => Promise<A>) => Effect.tryPromise({ try: work, catch: (error) => nothingChanged(error instanceof Error ? error : String(error)) });
+  yield* attempt(() => mkdir(directory, { recursive: true, mode: 0o700 }));
+  if (record?.ownership !== "ConfigKeys") yield* attempt(() => moveTo(absolute, backup));
+  else {
     const machine = yield* MachineState;
-    const { mode, text } = yield* Effect.tryPromise({
-      try: async () => ({
-        mode: (await lstat(absolute)).mode & 0o777,
-        text: editNativeConfigText(record.configFormat, await readFile(absolute, "utf8"), { removes: await configKeysIn(record), sets: [] }),
-      }),
-      catch: (error) => failure(path, `Nothing was changed: ${String(error)}`),
+    // One read serves the backup and the edit, so nothing leaves the file without being in the backup.
+    const { text, mode, edited } = yield* attempt(async () => {
+      const found = await readFile(absolute, "utf8");
+      return { text: found, mode: (await lstat(absolute)).mode & 0o777,
+        edited: editNativeConfigText(record.configFormat, found, { removes: configKeysIn(record, found), sets: [] }, { resource: record.resource, applied: record }) };
     });
-    yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: absolute }), content: new TextEncoder().encode(text), mode });
+    const write = (file: string, content: string) => Effect.gen(function*() {
+      yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: file }), content: new TextEncoder().encode(content), mode });
+    });
+    yield* write(backup, text);
+    // Harnesses write these files while they run.
+    if ((yield* attempt(() => readFile(absolute, "utf8"))) !== text) return yield* failure(path, "Nothing was changed: the file changed while it was read. Try again.");
+    yield* write(absolute, edited);
   }
   return { item: entry.path, action: "drop" as const, backup, next: "canonfig sync --apply" };
 }));
