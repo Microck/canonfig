@@ -883,22 +883,38 @@ describe("Shield admission and projection", () => {
     expect(existsSync(manifest)).toBe(true);
   });
 
-  it("holds a cached plugin it cannot import when the profile would switch it on", async () => {
+  it("judges a cached plugin it cannot import by the switch the sync leaves behind", async () => {
     const f = fixture();
     const settings = join(f.home, ".claude", "settings.json");
-    const declare = (enabled?: boolean) => write(join(f.folder, "canonfig.jsonc"), JSON.stringify({
-      version: 1, harnesses: ["claude-code"], settings: enabled === undefined ? undefined : { "claude-code": { "enabledPlugins.example@team-a": enabled } },
+    const key = "enabledPlugins.example@team-a";
+    const declare = (declared: Record<string, boolean | Record<string, boolean>>, surfaces?: ReadonlyArray<string>) => write(join(f.folder, "canonfig.jsonc"), JSON.stringify({
+      version: 1, harnesses: ["claude-code"], settings: { "claude-code": declared }, surfaces: surfaces && { "claude-code": surfaces },
     }));
+    const set = (enabled: boolean) => write(settings, JSON.stringify({ enabledPlugins: { "example@team-a": enabled } }));
+    const held = () => f.holds("unsafe native package name");
+    const settled = async () => expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
     write(join(f.home, ".claude", "plugins", "cache", "team-a", "example", "1.0.0", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "Not A Safe Name" }));
-    write(settings, JSON.stringify({ enabledPlugins: { "example@team-a": false } }));
-    declare(true);
-    await f.holds("unsafe native package name");
+    set(false);
+    declare({ [key]: true });
+    await held();
     expect(JSON.parse(readFileSync(settings, "utf8")).enabledPlugins["example@team-a"]).toBe(true);
-    declare(false);
-    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    // The sync switches it off, so the one after has nothing left to hold.
+    declare({ [key]: false });
+    await held();
+    await settled();
     // Dropping the setting removes the switch, so the harness decides again.
-    declare();
-    await f.holds("unsafe native package name");
+    declare({});
+    await held();
+    // One key can hold the whole map.
+    set(false);
+    declare({ enabledPlugins: { "example@team-a": false } });
+    await settled();
+    // Settings this harness does not take say nothing about its file.
+    declare({}, ["plugins"]);
+    await held();
+    set(true);
+    declare({ [key]: false }, ["plugins"]);
+    await held();
   });
 
   it("keeps a changed plugin that the sync would delete", async () => {
