@@ -44,35 +44,42 @@ type ConfigRecord = Extract<AppliedResourceRecord, { readonly ownership: "Config
 const ownedKeysDigest = (record: ConfigRecord, text: string): string | undefined =>
   nativeConfigKeysDigest(record.configFormat, managedNativeConfig(record.resource, parseNativeConfigDocument(record.configFormat, text), record), record.ownedKeys);
 
-/** Whether an item holds exactly what Canonfig last wrote again, so there is nothing left to settle. */
+/** Whether an item holds exactly what Canonfig last wrote again, permissions included, so there is nothing left to settle. */
 const putBack = async (absolute: string, record: AppliedResourceRecord): Promise<boolean> => {
-  const holds = async (path: string, digest: string, executable: boolean) => {
-    const [status, content] = await Promise.all([lstat(path), readFile(path)]);
-    return status.isFile() && sha256BytesHex(content) === digest && (process.platform === "win32" || ((status.mode & 0o100) !== 0) === executable);
+  // The kind comes first: reading a pipe would wait for a writer.
+  const isA = async (path: string, kind: "regular" | "directory", mode: number) => {
+    const status = await lstat(path);
+    return (kind === "directory" ? status.isDirectory() : status.isFile()) && (process.platform === "win32" || (status.mode & 0o7777) === mode);
   };
-  if (record.ownership === "WholeFile") return holds(absolute, record.digest, record.executable);
-  if (record.ownership === "SourceSection") {
-    const composition = parseTextComposition(await readFile(absolute));
+  if (record.ownership === "WholeFile" || record.ownership === "SourceSection") {
+    if (!await isA(absolute, "regular", record.mode)) return false;
+    const content = await readFile(absolute);
+    if (record.ownership === "WholeFile") return sha256BytesHex(content) === record.digest;
+    const composition = parseTextComposition(content);
     return composition.kind === "managed" && sha256BytesHex(new TextEncoder().encode(composition.source)) === record.digest;
   }
   if (record.ownership !== "DirectoryEntries") return false;
-  const recorded = record.ownedFiles.filter(({ path, objectKind }) => {
-    const owned = join(record.target, path);
-    return objectKind !== "directory" && (owned === absolute || owned.startsWith(absolute + sep));
-  });
-  const present: Array<string> = [];
+  const recorded = new Map(record.ownedFiles.flatMap((entry) => {
+    const path = join(record.target, entry.path);
+    return path === absolute || path.startsWith(absolute + sep) ? [[path, entry] as const] : [];
+  }));
+  const present: Array<string> = absolute === record.target ? [] : [absolute];
   const list = async (directory: string): Promise<void> => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const kind = entry.isDirectory() ? "directory" : entry.isFile() ? "regular" : "special";
-      if (isRuntimeArtifact(entry.name, kind)) continue;
-      if (kind === "directory") await list(join(directory, entry.name));
-      else present.push(join(directory, entry.name));
+      if (isRuntimeArtifact(entry.name, entry.isDirectory() ? "directory" : entry.isFile() ? "regular" : "special")) continue;
+      present.push(join(directory, entry.name));
+      if (entry.isDirectory()) await list(join(directory, entry.name));
     }
   };
   if ((await lstat(absolute)).isDirectory()) await list(absolute);
-  else present.push(absolute);
-  return recorded.length > 0 && present.length === recorded.length
-    && (await Promise.all(recorded.map((file) => holds(join(record.target, file.path), file.digest, file.executable)))).every(Boolean);
+  if (recorded.size === 0 || present.length !== recorded.size) return false;
+  if (absolute === record.target && !await isA(absolute, "directory", record.mode)) return false;
+  for (const path of present) {
+    const entry = recorded.get(path);
+    if (entry === undefined || entry.objectKind === "symlink" || !await isA(path, entry.objectKind, entry.mode)) return false;
+    if (entry.objectKind === "regular" && sha256BytesHex(await readFile(path)) !== entry.digest) return false;
+  }
+  return true;
 };
 
 /** The entry as it stands now. One that was moved away, fixed or dropped since the last sync no longer waits, though its outcome still names it. */

@@ -1312,6 +1312,28 @@ describe("local projection", () => {
     expect(held).toMatchObject([{ path: "~/.claude/CLAUDE.md", droppable: false, reason: expect.stringContaining("own text") }]);
   });
 
+  it("keeps listing an item whose permissions or kind changed", async () => {
+    const value = fixture(["claude-code"]);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
+    const listed = async () => (await Effect.runPromise(listHeldItems.pipe(Effect.provide(layer(value))))).map(({ path }) => path);
+    const instructions = join(value.home, ".claude", "CLAUDE.md");
+    const agent = join(value.home, ".claude", "agents", "reviewer.md");
+    const skill = join(value.home, ".claude", "skills", "deploy");
+    const text = readFileSync(instructions, "utf8");
+    chmodSync(agent, 0o644);
+    chmodSync(skill, 0o755);
+    rmSync(instructions);
+    // Nothing writes to the pipe, so reading it would never end.
+    execFileSync("mkfifo", [instructions]);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    expect((await listed()).sort()).toEqual(["~/.claude/CLAUDE.md", "~/.claude/agents/reviewer.md", "~/.claude/skills/deploy"]);
+    chmodSync(agent, 0o600);
+    chmodSync(skill, 0o700);
+    rmSync(instructions);
+    writeFileSync(instructions, text, { mode: 0o600 });
+    expect(await listed()).toEqual([]);
+  });
+
   it("does not offer to drop a shared instructions file, which also holds the machine's own text", async () => {
     const value = fixture(["claude-code"], { local: { appendLocal: ["instructions"] } });
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
