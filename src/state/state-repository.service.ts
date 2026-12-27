@@ -180,6 +180,11 @@ export class StateRepository extends Context.Service<StateRepository, {
       | { readonly kind: "applied"; readonly record: AppliedResourceRecord }
       | { readonly kind: "removed"; readonly resource: ResourceId },
   ) => Effect.Effect<void, StateRepositoryError>;
+  /** Rewrite what is known of a resource outside a run. Its revision and history stay. */
+  readonly replaceAppliedResource: (
+    follower: FollowerId,
+    record: AppliedResourceRecord,
+  ) => Effect.Effect<void, StateRepositoryError>;
   readonly recordCompletedRun: (
     input: RecordCompletedRunInput,
   ) => Effect.Effect<void, StateRepositoryError>;

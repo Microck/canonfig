@@ -296,7 +296,7 @@ export const makeFollowerCommands = (
         return Effect.fail(new CliCommandFailure({
           category: "conflict-or-drift",
           code: outcome,
-          message: withDiagnostics("follower drift conflicts with the selected revision"),
+          message: withDiagnostics("some items were changed on this machine and are held; everything that does not depend on them is synced"),
           details: payload(value),
         }));
       }

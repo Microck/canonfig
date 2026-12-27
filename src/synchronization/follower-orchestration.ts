@@ -51,6 +51,8 @@ import {
   buildProjection,
   fileResource,
   planBuilt,
+  heldDiagnostics,
+  plannedTakeovers,
   releaseExcludedSkillRecords,
   renderedFiles,
   rootContext,
@@ -386,15 +388,15 @@ const captureEdits = Effect.fn("FollowerOrchestration.captureEdits")(function*(
  * 1. The managed mirror: every authorized file and skill item at the same
  *    place in this machine's `~/.canonfig/`, plus a `canonfig.jsonc` rendered
  *    from the authorized JSON items. Mirror items use the three-way
- *    `replace-if-unmodified` rule, so a local edit is Follower Drift: kept,
- *    reported, and the run stops before anything projected from it changes.
+ *    `replace-if-unmodified` rule, so a local edit is Follower Drift: kept
+ *    and reported. It holds up nothing else, since 3 never reads it.
  * 2. Tools and credentials, applied as published.
  * 3. The projection of the mirror (as this run writes it, read from memory)
  *    plus `local/` into the listed, installed and not excluded harnesses.
  *    Every projected resource depends on the mirror and on the tools its MCP
  *    servers require, so those apply first. Every retirement outside the
- *    folder (a projected output or tool the revision no longer has) depends
- *    on the mirror too, so mirror drift stops the run before it as well.
+ *    folder (a projected output or tool the revision no longer has) runs
+ *    after the mirror too, so a failed mirror write stops the run before it.
  *    Retirements inside the folder stay first: a mirror path handed from one
  *    item to another is removed before it is written.
  */
@@ -518,10 +520,18 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   const requiredTools = [...projection.requiredMcpTools].filter((id) => authorized.has(id));
   const pluginTools = projection.requiredPluginTools;
   for (const id of pluginTools) if (!authorized.has(id)) return yield* configurationError("invalid-profile", `Native Plugin requires ${id}, which this follower is not authorized to receive`);
-  const prerequisites = [...new Set([...mirrored, ...[...requiredTools, ...pluginTools].map((id) => Schema.decodeUnknownSync(ResourceId)(id))])].sort();
+  // Harnesses run hook scripts from the mirror itself, so new hooks wait for an edited script. Everything else is
+  // projected from the revision, and rules a harness links to stay readable where they are.
+  const hookScripts = built.flatMap(({ resource }) => {
+    const path = relative(folderPath.absolute, resource.target);
+    return path.startsWith(`hooks${sep}`) ? [resource.id] : [];
+  });
+  const callsHooks = (item: BuiltResource) => item.resource.id.startsWith("runtime:") || item.resource.dependsOn.some((id) => id.startsWith("runtime:"));
+  const published = mirrored.filter((id) => !hookScripts.includes(id));
+  const prerequisites = [...new Set([...published, ...[...requiredTools, ...pluginTools].map((id) => Schema.decodeUnknownSync(ResourceId)(id))])].sort();
   built.push(...projection.built.map((item) => ({
     ...item,
-    resource: { ...item.resource, dependsOn: [...new Set([...item.resource.dependsOn, ...prerequisites])] },
+    resource: { ...item.resource, dependsOn: [...new Set([...item.resource.dependsOn, ...prerequisites, ...callsHooks(item) ? hookScripts : []])] },
   })));
   const current = new Set(built.map((item) => item.resource.id));
   const heldConsumers = appliedResources.some((record) => parseSurfaceResourceId(record.resource) !== undefined && projection.isHeld(record));
@@ -543,15 +553,16 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     originDigest: fetched.metadata.metadataDigest,
     removedByShield: [...admission?.removed ?? [], ...(captured?.links ?? []).map((link) => link.path)],
     storedEdits: captured?.stored,
+    hold: { kept: admission?.held ?? [], blocksNothing: published },
     sourceRevision: Schema.decodeUnknownSync(ProfileRevisionId)(fetched.metadata.id),
     built,
     retired,
     retiredDependsOn: (record) => {
       if (isLinkedFile(record.target)) return consumers;
-      if (record.target === undefined || !isAbsolute(record.target)) return mirrored;
+      if (record.target === undefined || !isAbsolute(record.target)) return published;
       const fromFolder = relative(folderPath.absolute, record.target);
       const inside = fromFolder !== ".." && !fromFolder.startsWith(`..${sep}`) && !isAbsolute(fromFolder);
-      return inside ? [] : mirrored;
+      return inside ? [] : published;
     },
     appliedResources: projectionApplied,
   });
@@ -559,9 +570,10 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
     ...planned,
     // Rollback restores current ownership; see planFolder.
     appliedResources,
-    takeovers: projection.takeovers,
+    takeovers: plannedTakeovers(projection.takeovers, planned),
     diagnostics: [
       ...projection.diagnostics,
+      ...heldDiagnostics(planned),
       ...(captured?.items ?? []).map((item) => ({ code: "LOCAL_CHANGE_STORED", level: "info" as const,
         message: `Stored this machine's edit to ${item === "instructions" ? "the global instructions" : item}` })),
       ...(admission?.warnings ?? []).map(message => ({ code: "SHIELD_WARNING", level: "warning" as const, message })),

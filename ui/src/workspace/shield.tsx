@@ -18,7 +18,7 @@ import { HARNESS_NAMES, type HarnessId } from "@/shared/metadata";
 import { CliText, Mono, StatusMark } from "@/shared/shared";
 import { usePrefersReducedMotion } from "@/lib/dither";
 import { cn, SNAP } from "@/lib/utils";
-import type { GuiLocalChange, GuiShield, GuiShieldPlugin, GuiShieldRequest } from "../../../src/gui/contract/shield";
+import type { GuiHeldItem, GuiLocalChange, GuiShield, GuiShieldPlugin, GuiShieldRequest } from "../../../src/gui/contract/shield";
 import { ErrorNotice } from "../live/session";
 import { Body, PageHeader, useDialogReturnFocus } from "./kit";
 import type { ResourceState } from "./workspace-types";
@@ -43,7 +43,7 @@ function itemLabel(item: string) {
   return noun === undefined || rest.length === 0 ? item : `${noun} ${rest.join("/")}`;
 }
 
-/** A refused write names the skill when the path says so, otherwise the file. */
+/** A path names the skill when it holds one, otherwise the file. */
 function blockedLabel(path: string) {
   const skill = /[/\\]skills[/\\]([^/\\]+)/u.exec(path)?.[1];
   return skill !== undefined ? `skill ${skill}` : path.split(/[/\\]/u).pop() ?? path;
@@ -52,7 +52,7 @@ function blockedLabel(path: string) {
 const INSTALLER_LABEL = { skills: "skills add", mcp: "mcp add", plugin: "plugin install" } as const;
 
 /** A log row has a time; a "Needs review" row is a plugin's current state, so it has none. */
-interface Row { key: string; at?: Date; what: string; who: string; where?: string; pluginId?: string; change?: GuiLocalChange }
+interface Row { key: string; at?: Date; what: string; who: string; where?: string; pluginId?: string; change?: GuiLocalChange; held?: GuiHeldItem }
 
 const pluginIdOf = (item: string) => item.startsWith("plugins/") ? item.slice("plugins/".length) : undefined;
 
@@ -107,7 +107,7 @@ function Outcome({ pluginId, shield, onReview }: { pluginId: string | undefined;
   );
 }
 
-function LogRow({ row, index, reduced, shield, onReview, onChange }: { row: Row; index: number; reduced: boolean; shield: GuiShield; onReview: (plugin: GuiShieldPlugin) => void; onChange: (change: GuiLocalChange) => void }) {
+function LogRow({ row, index, reduced, shield, onReview, onChange, onHeld }: { row: Row; index: number; reduced: boolean; shield: GuiShield; onReview: (plugin: GuiShieldPlugin) => void; onChange: (change: GuiLocalChange) => void; onHeld: (item: GuiHeldItem) => void }) {
   return (
     <motion.li layout={reduced ? false : "position"}
       initial={{ opacity: 0, transform: reduced ? "none" : "translateY(4px)" }}
@@ -121,6 +121,8 @@ function LogRow({ row, index, reduced, shield, onReview, onChange }: { row: Row;
       </div>
       {row.change !== undefined
         ? <Button size="xs" variant="outline" className={ROW_HIT} onClick={() => onChange(row.change!)}>Review</Button>
+        : row.held !== undefined
+        ? <Button size="xs" variant="outline" className={ROW_HIT} onClick={() => onHeld(row.held!)}>Review</Button>
         : <Outcome pluginId={row.pluginId} shield={shield} onReview={onReview} />}
     </motion.li>
   );
@@ -185,20 +187,45 @@ function ChangeDialog({ change, busy, error, onClose, onDecide }: { change: GuiL
   );
 }
 
+function HeldDialog({ item, busy, error, onClose, onDrop }: { item: GuiHeldItem; busy: boolean; error: ResourceState["error"]; onClose: () => void; onDrop: () => void }) {
+  const returnFocus = useDialogReturnFocus(focusPageHeading);
+  return (
+    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
+      <DialogContent className="grid-cols-[minmax(0,1fr)] gap-5 sm:max-w-[520px]" {...returnFocus}>
+        <DialogHeader>
+          <DialogTitle>Sync left {blockedLabel(item.path)} alone</DialogTitle>
+          <DialogDescription>{item.reason}</DialogDescription>
+        </DialogHeader>
+        {error && <ErrorNotice error={error} />}
+        <Mono className="text-sm [overflow-wrap:anywhere]">{item.path}</Mono>
+        <p className="text-sm text-muted-foreground">{item.droppable
+          ? "If you use the synced version, your version moves to ~/.canonfig/.backups/held and the next sync writes its own."
+          : "Settle it at this path, then sync again."}</p>
+        <DialogFooter>
+          <Button variant="ghost" className={DIALOG_HIT} disabled={busy} onClick={onClose}>{item.droppable ? "Leave it" : "Close"}</Button>
+          {item.droppable && <Button variant="outline" className={DIALOG_HIT} disabled={busy} onClick={onDrop}>{busy ? "Saving…" : "Use synced version"}</Button>}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function ShieldView() {
   const ws = useWorkspace();
   const reduced = usePrefersReducedMotion();
   const [filter, setFilter] = useState<"all" | "review">("all");
   const [reviewing, setReviewing] = useState<GuiShieldPlugin | null>(null);
   const [deciding, setDeciding] = useState<GuiLocalChange | null>(null);
+  const [held, setHeld] = useState<GuiHeldItem | null>(null);
   const shield = ws.shield.data;
   const busy = ws.shield.action.loading;
   if (shield === null) return <PageHeader crumbs={["Shield"]} />;
   const { status } = shield;
   const pending = shield.plugins.filter((plugin) => !plugin.reviewed);
   const conflicts = shield.changes.filter((change) => change.state === "conflict");
-  const waiting = pending.length + conflicts.length;
+  const waiting = pending.length + conflicts.length + shield.held.length;
   const rows: Row[] = filter === "all" ? logRows(shield) : [
+    ...shield.held.map((item) => ({ key: `held:${item.path}`, what: blockedLabel(item.path), who: "left alone by sync", where: item.path, held: item })),
     ...conflicts.map((change) => ({ key: `change:${change.item}`, what: itemLabel(change.item), who: "changed here and on the Source", change })),
     ...pending.map((plugin) => ({ key: `plugin:${plugin.id}`, what: `plugin ${plugin.id}`, who: plugin.harnesses.map(harnessName).join(", "), pluginId: plugin.id })),
   ];
@@ -223,6 +250,10 @@ export function ShieldView() {
   };
   const decideChange = async (change: GuiLocalChange, decision: ChangeDecision) => {
     if (await ws.shield.run({ action: "decide-change", decision, item: change.item, digest: change.digest })) setDeciding(null);
+  };
+
+  const dropHeld = async (item: GuiHeldItem) => {
+    if (await ws.shield.run({ action: "drop-held", path: item.path, digest: item.digest })) setHeld(null);
   };
 
   return (
@@ -272,7 +303,7 @@ export function ShieldView() {
                     <ul className="grid divide-y divide-border/70">
                       <AnimatePresence initial={false} mode="popLayout">
                         {dayRows.map((row, index) => (
-                          <LogRow key={`${filter}-${row.key}`} row={row} index={index} reduced={reduced} shield={shield} onReview={setReviewing} onChange={setDeciding} />
+                          <LogRow key={`${filter}-${row.key}`} row={row} index={index} reduced={reduced} shield={shield} onReview={setReviewing} onChange={setDeciding} onHeld={setHeld} />
                         ))}
                       </AnimatePresence>
                     </ul>
@@ -341,6 +372,7 @@ export function ShieldView() {
           </aside>
         </div>
         {deciding && <ChangeDialog change={deciding} busy={busy} error={ws.shield.action.error} onClose={() => setDeciding(null)} onDecide={(decision) => void decideChange(deciding, decision)} />}
+        {held && <HeldDialog item={held} busy={busy} error={ws.shield.action.error} onClose={() => setHeld(null)} onDrop={() => void dropHeld(held)} />}
         {reviewing && <ReviewDialog plugin={reviewing} busy={busy} error={ws.shield.action.error} onClose={() => setReviewing(null)} onDecide={(approve) => void decide(reviewing, approve)} />}
       </Body>
     </>

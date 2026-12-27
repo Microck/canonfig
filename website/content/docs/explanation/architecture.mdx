@@ -105,14 +105,14 @@ is on disk, what Canonfig last applied, and what the folder asks for.
 - If the file already matches the desired content, nothing happens.
 - If the file still matches what Canonfig last applied, Canonfig updates it.
 - Otherwise the file is **Follower Drift**. Canonfig keeps your edit, reports
-  it in the plan, and stops the run with exit 4.
+  it, applies everything that does not depend on it, and exits 4.
 
 The same rule covers projected harness files and the mirror. A file you add to
 an owned directory after takeover is drift too: kept and reported, never
-deleted by a scheduled run. An edited mirror file keeps its projections as
-they were last applied, so a local edit never spreads into the harnesses.
-Move the change to the Source Machine and publish it, or put it in `local/`
-and undo the edit, then run `canonfig sync --apply` again.
+deleted by a scheduled run. An edited mirror file never spreads into the
+harnesses: they get the published version. Move the change to the Source
+Machine and publish it, or put it in `local/`, then go back to the synced
+version with `canonfig local changes drop <path>` and sync again.
 
 ## What stays local
 
@@ -169,8 +169,8 @@ files into a Takeover Snapshot under `~/.canonfig/.backups/`:
   installed tool and leaves it in place.
 - **Human Action Required does not stop unrelated items.** The blocked item is
   left as it is, items that depend on it wait, and every other item is applied
-  and verified. Follower Drift stops at the drifted item without overwriting
-  local changes. `canonfig sync --plan` lists both kinds in advance.
+  and verified. Follower Drift works the same way, and never overwrites the
+  local change. `canonfig sync --plan` lists both kinds in advance.
 
 If a run is killed partway (a crash, reboot, or full disk), re-running
 `canonfig sync --apply` picks up cleanly from the verified state already on

@@ -224,7 +224,7 @@ export type ActionDetail =
   | { readonly kind: "remove-resource"; readonly target: string; readonly paths: ReadonlyArray<string>; readonly keys: ReadonlyArray<string>; readonly requireAbsent?: true | undefined }
   | { readonly kind: "install-tool"; readonly toolId: string; readonly method: AutomaticRecipeMethod; readonly package: string; readonly version?: string | undefined; readonly replaces?: string | undefined; readonly indexPolicy?: RecipeIndexPolicy | undefined; readonly source?: RecipeSource | undefined; readonly buildPolicy?: BuildPolicy | undefined; readonly platform?: "linux" | "macos" | "windows" | undefined; readonly architecture?: string | undefined; readonly entrypoint?: string | undefined }
   | { readonly kind: "verify-only"; readonly method: string }
-  | { readonly kind: "human-action"; readonly reason: string; readonly instructions: string }
+  | { readonly kind: "human-action"; readonly reason: string; readonly instructions: string; readonly target?: string | undefined }
   | { readonly kind: "agent-task"; readonly taskId: AgentTaskId; readonly summary: string }
   | {
     readonly kind: "drift-conflict";
@@ -284,13 +284,22 @@ export interface HumanAction {
   readonly reason: string;
   readonly instructions: string;
   readonly resource?: ResourceId | undefined;
+  /** The path of an item sync left alone, when the action is about one. */
+  readonly target?: string | undefined;
 }
 
 /** Run outcome union. */
 export type SynchronizationOutcome =
   | { readonly outcome: "Converged"; readonly run: RunId; readonly verified: ReadonlyArray<ResourceId> }
   | { readonly outcome: "HumanActionRequired"; readonly run: RunId; readonly actions: ReadonlyArray<HumanAction> }
-  | { readonly outcome: "FollowerDrift"; readonly run: RunId; readonly conflicts: ReadonlyArray<DriftConflict> }
+  | {
+    /** Some items were edited here and are held. Everything that does not depend on them was applied. */
+    readonly outcome: "FollowerDrift";
+    readonly run: RunId;
+    readonly conflicts: ReadonlyArray<DriftConflict>;
+    /** What else the same run left for a person. */
+    readonly actions?: ReadonlyArray<HumanAction> | undefined;
+  }
   | {
     readonly outcome: "Failed";
     readonly run: RunId;
@@ -300,6 +309,9 @@ export type SynchronizationOutcome =
      * after planning; that write published nothing and left the file alone.
      */
     readonly occupiedTarget?: string;
+    /** What the run had already set aside when it failed. */
+    readonly conflicts?: ReadonlyArray<DriftConflict> | undefined;
+    readonly actions?: ReadonlyArray<HumanAction> | undefined;
   }
   | { readonly outcome: "Interrupted"; readonly run: RunId; readonly completedActions: ReadonlyArray<ActionId> };
 
@@ -478,6 +490,7 @@ export const ActionDetailSchema = Schema.Union([
     kind: Schema.Literal("human-action"),
     reason: Schema.NonEmptyString,
     instructions: Schema.NonEmptyString,
+    target: Schema.optional(Schema.NonEmptyString),
   }),
   Schema.Struct({
     kind: Schema.Literal("agent-task"),
@@ -546,6 +559,7 @@ export const HumanActionSchema = Schema.Struct({
   reason: Schema.NonEmptyString,
   instructions: Schema.NonEmptyString,
   resource: Schema.optional(ResourceIdSchema),
+  target: Schema.optional(Schema.NonEmptyString),
 });
 
 export const HumanActionRequiredSchema = Schema.Struct({
@@ -578,12 +592,15 @@ export const SynchronizationOutcomeSchema = Schema.Union([
     outcome: Schema.Literal("FollowerDrift"),
     run: RunId,
     conflicts: Schema.Array(DriftConflictSchema),
+    actions: Schema.optional(Schema.Array(HumanActionSchema)),
   }),
   Schema.Struct({
     outcome: Schema.Literal("Failed"),
     run: RunId,
     reason: Schema.NonEmptyString,
     occupiedTarget: Schema.optional(Schema.NonEmptyString),
+    conflicts: Schema.optional(Schema.Array(DriftConflictSchema)),
+    actions: Schema.optional(Schema.Array(HumanActionSchema)),
   }),
   Schema.Struct({
     outcome: Schema.Literal("Interrupted"),

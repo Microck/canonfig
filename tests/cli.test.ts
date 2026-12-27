@@ -157,6 +157,10 @@ describe("typed CLI command boundary", () => {
     expect(evaluateCli(["local", "changes", "keep", "skills/review"])).toMatchObject({
       command: { _tag: "Shield", input: { action: "decide-change", decision: "keep", item: "skills/review" } },
     });
+    for (const path of ["~/.claude/agents/reviewer.md", "/home/me/.claude/CLAUDE.md", "C:\\Users\\me\\.claude\\CLAUDE.md"]) {
+      expect(evaluateCli(["local", "changes", "drop", path])).toMatchObject({ command: { _tag: "Shield", input: { action: "drop-held", path } } });
+      expect(evaluateCli(["local", "changes", "keep", path])).not.toMatchObject({ _tag: "Command" });
+    }
     for (const item of ["../escape", "skills/a/b", "rules/x"]) {
       expect(evaluateCli(["local", "changes", "drop", item])).not.toMatchObject({ _tag: "Command" });
     }

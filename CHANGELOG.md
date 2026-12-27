@@ -4,10 +4,19 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 ## Unreleased
 
+### Sync
+
+- One item that cannot sync no longer stops the others: `canonfig sync --apply` leaves that item as it is, applies everything that does not depend on it, and still exits 4 (or 3) so scripts notice.
+- In a folder of skills, agents, rules or commands, only the changed entry is held; the other entries in it are updated.
+- An item Shield cannot import, such as an agent with settings that would be lost or an MCP server with a credential in it, is left where it is with the reason, where it used to abort the sync.
+- `canonfig local changes` and **Needs review** on the Shield page list every held item with its path and the reason.
+- `canonfig local changes drop <path>`, or **Use synced version** in the browser, goes back to the synced version and keeps this machine's version in `~/.canonfig/.backups/held/`.
+- An edited file in a Follower's mirror no longer keeps the harnesses from getting the published version.
+
 ### Shield
 
 - With Shield on, agents can edit synced skills and the global instructions where the harness reads them, and `npx skills add` and `claude mcp add` run normally; the next `canonfig sync --apply` saves what changed.
-- On a Source or standalone machine, `canonfig sync --apply` saves such an edit in `~/.canonfig` as an unpublished change and gives it to every harness; if the folder and the harness both changed the same file, sync stops with drift and changes neither.
+- On a Source or standalone machine, `canonfig sync --apply` saves such an edit in `~/.canonfig` as an unpublished change and gives it to every harness; if the folder and the harness both changed the same file, sync changes neither and holds that item.
 - Shield still stops plugin code until you review it, and edits to files Canonfig generates from another file, such as a synced agent, rule, command or `hooks.json`; the message now names the exact file to edit instead.
 - Updating a synced skill with `npx skills add`, which replaces the harness folder with a link, no longer stops sync.
 

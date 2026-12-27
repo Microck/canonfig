@@ -23,6 +23,7 @@ function seed(role: "source" | "follower", folder: string): GuiShield {
     status: { enabled: true, hard: false, scope: role === "source" ? "canonical" : "local", destination: role === "source" ? folder : `${folder}/local`,
       projected: ["amp", "claude-code", "codex", "copilot-cli", "opencode"], excludedPlugins: ["scrape-everything"], note: NOTE },
     changes: role === "follower" ? CHANGES : [],
+    held: [{ path: "~/.claude/agents/reviewer.md", reason: "It was changed on this machine in a way sync cannot save.", droppable: true, digest: "3" }],
     log: [
       { at: ago(1.5), kind: "blocked", harness: "claude-code", path: "~/.claude/agents/reviewer.md" },
       { at: ago(2.1), kind: "ingested", path: "~/.claude.json", item: "mcp/linear" },
@@ -58,6 +59,7 @@ function apply(shield: GuiShield, request: GuiShieldRequest): GuiShield {
     case "include": return {
       ...shield, status: { ...status, excludedPlugins: status.excludedPlugins.filter((id) => id !== request.id) },
     };
+    case "drop-held": return { ...shield, held: shield.held.filter(({ path }) => path !== request.path) };
     // A settled or merged change stays listed; the other choices end it.
     case "decide-change": return {
       ...shield, changes: request.decision === "keep"

@@ -12,6 +12,7 @@ import { CanonicalFolderError, type FolderFile, type LoadedFolder } from "./fold
 import type { RootContext } from "./harness.ts";
 import { scanImports, readImportContent, type ImportCandidate } from "./import.ts";
 import type { TargetId } from "./model.ts";
+import type { KeptPath } from "./plan.ts";
 import { NativePluginManifest, nativePluginDigest } from "./native-plugin.ts";
 import { AmbiguousPiExtension, LinkedPluginDependency, nativeInstallChange, nativeInstallId, scanNativeInstalls } from "./shield-plugins.ts";
 import { homeRelative, recordShieldLog } from "./shield-log.ts";
@@ -55,7 +56,8 @@ interface ShieldInput {
   readonly files?: ReadonlyMap<string, FolderFile> | undefined;
 }
 
-const emptyAdmission = (warnings: string[] = []) => ({
+const emptyAdmission = (warnings: string[] = [], held: ReadonlyArray<KeptPath> = []) => ({
+  held,
   digest: undefined,
   preview: undefined,
   files: undefined,
@@ -93,6 +95,15 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
   const warnings = [...native.warnings, ...scan.skipped.filter(entry => !insidePlugin(entry.path)).map((entry) => `${entry.path}: ${entry.reason}`)];
   const selected = (candidate: ImportCandidate) => input.installer || candidate.harnesses.some(id =>
     loaded.model.surfaces[id]?.includes(candidate.category) ?? true);
+  const held = new Map<string, KeptPath>();
+  /**
+   * An item sync can neither import nor write over. A sync leaves it exactly as it is and goes on; an installer or
+   * `shield ingest` was run for this very item, so there it is the result.
+   */
+  const refuse = (path: string, message: string, keep = path) => input.projection === undefined ? Effect.fail(failure(path, message))
+    : Effect.sync(() => {
+      if (!held.has(keep)) held.set(keep, { path: keep, reason: message });
+    });
   const candidates = [...new Map(scan.candidates.filter((candidate) =>
     selected(candidate) && !insidePlugin(candidate.path)
     && (!wasManaged(candidate) || input.installer)
@@ -101,10 +112,13 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     .map((candidate) => [`${candidate.path}\0${candidate.name}`, candidate])).values()];
   for (const candidate of candidates) {
     if (candidate.notes.length === 0) continue;
-    if (input.projection) return yield* failure(candidate.path, `Review this native item and move it outside the managed directory before syncing. ${candidate.notes.join(" ")}`);
+    if (input.projection) {
+      yield* refuse(candidate.path, `Canonfig cannot import this without losing something. ${candidate.notes.join(" ")} Import it by hand, or move it out of the harness folder.`);
+      continue;
+    }
     warnings.push(`${candidate.path}: left in place for manual import. ${candidate.notes.join(" ")}`);
   }
-  if (input.projection === "inspect" || (candidates.length === 0 && native.installs.length === 0)) return emptyAdmission(warnings);
+  if (input.projection === "inspect" || (candidates.length === 0 && native.installs.length === 0)) return emptyAdmission(warnings, [...held.values()]);
   const { items, files: currentFiles } = input.files === undefined ? yield* readAuthoringSnapshot(target)
     : { items: authoringItemsOf(target, input.files), files: input.files };
   const changes = new Map<string, AuthoringChange>();
@@ -134,7 +148,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
         return undefined;
       }),
       catch: (error) => failure(install.path, String(error)),
-    });
+    }).pipe(Effect.catch((error) => input.projection === undefined ? Effect.fail(error) : refuse(install.path, String(error.message).replace(/^Shield: /u, ""))));
     if (!admission) continue;
     const previous = changes.get(admission.change.path) ?? items.find((item) => item.path === admission.change.path);
     if (previous !== undefined) {
@@ -146,13 +160,17 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
           const manifest = Schema.decodeUnknownSync(NativePluginManifest)(parseConfigDocument("json", new TextDecoder().decode(manifestFile.content)));
           return nativePluginDigest(manifest, files);
         }, catch: (error) => failure(install.path, String(error)),
-      });
+      }).pipe(Effect.catch((error) => refuse(install.path, error.message)));
+      if (priorDigest === undefined) continue;
       if (priorDigest !== admission.digest) {
         // Projection writes to no marketplace cache but Codex's `canonfig` one, so a stale plugin in the others can't
         // stop a sync. Any other install may sit where its reviewed copy projects to, and an installer was run to get
         // this result: both still refuse.
         const mayBeReplaced = install.disable === undefined || basename(dirname(dirname(install.path))) === "canonfig";
-        if (input.installer || mayBeReplaced) return yield* failure(install.path, `${admission.change.path} has different canonical code; review a deliberate update, nothing was replaced`);
+        if (input.installer || mayBeReplaced) {
+          yield* refuse(install.path, `${admission.change.path} has different canonical code; review a deliberate update, nothing was replaced`);
+          continue;
+        }
         warnings.push(`${admission.change.path} has different canonical code; both copies stay as they are. Exclude ${basename(admission.change.path)} in Shield to keep the installed one, or update ${admission.change.path} and review it. Installed copy: ${install.path}`);
         continue;
       }
@@ -186,11 +204,15 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     return false;
   };
   // An excluded package is never copied into the folder, so a projection that replaces its parent directory, such
-  // as Claude's skills folder at takeover, would delete the only copy. Refuse only when this run projects: a plain
+  // as Claude's skills folder at takeover, would delete the only copy. Hold it when this run projects: a plain
   // `shield ingest` replaces nothing.
-  const doomed = input.projection === undefined ? undefined
-    : excludedInstalls.find((path) => [...replacedDirectories].some((root) => path.startsWith(root + sep)));
-  if (doomed !== undefined) return yield* failure(doomed, "Move this excluded plugin outside the managed directory before syncing. Canonfig does not keep a copy, so the projection would remove it.");
+  if (input.projection !== undefined) {
+    for (const path of excludedInstalls) {
+      if ([...replacedDirectories].some((root) => path.startsWith(root + sep))) {
+        yield* refuse(path, "This excluded plugin sits in a directory Canonfig manages. Move it outside that directory to keep using it.");
+      }
+    }
+  }
   // A skill linked into a package must stay behind the package's review gate.
   if (native.roots.length) {
     const admitted = new Set(candidates.map(candidate => candidate.path));
@@ -201,14 +223,25 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       packageSkills.add(candidate.path);
       const owner = plugins.find(({ install }) => path === install.path || path.startsWith(install.path + sep));
       if (owner) {
-        if (!admitted.has(candidate.path)) return yield* failure(candidate.path, "Replace this machine-kept skill link with an independent copy before syncing");
+        if (!admitted.has(candidate.path)) {
+          // Moving the plugin would break the link, so both stay, with any other link into the plugin.
+          yield* refuse(candidate.path, "This skill is kept on this machine but links into a plugin. Replace the link with an independent copy so the plugin can be imported.");
+          for (const path of [owner.install.path, ...owner.aliases.keys()]) {
+            yield* refuse(path, `${candidate.path} links into this plugin and is kept on this machine, so the plugin stays too.`);
+          }
+          plugins.splice(plugins.indexOf(owner), 1);
+          // An identical install elsewhere is still imported through the same change.
+          if (!plugins.some((plugin) => plugin.target === owner.target)) changes.delete(owner.target);
+          continue;
+        }
         owner.aliases.set(candidate.path, path);
       } else if (input.projection !== undefined && !loaded.model.appendLocal.includes("skills") && inProjection(candidate.path)) {
-        return yield* failure(candidate.path, "Move this skill link outside the managed directory before syncing. It points into a skipped plugin and would be removed.");
+        yield* refuse(candidate.path, "This skill link points into a plugin that was not imported. Move the link outside the managed directory.");
       }
     }
   }
   const retained = new Set<string>();
+  const linkedParents = new Set<string>();
   const sharedSkills = new Set(nativeSkills.filter(item => item.source === "agents").map(item => item.path));
   const configPath = target.scope === "local" ? "local.jsonc" : "canonfig.jsonc";
   const configItem = items.find((item) => item.path === configPath);
@@ -227,16 +260,27 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
           if (!writesSharedSkills || sharedPath !== join(sharedRoot, candidate.name)) retained.add(sharedPath);
           continue;
         }
-        return yield* failure(candidate.path, "the native path has a linked parent; replace it with a real directory before ingestion");
+        // The directory leads somewhere else, so writing or removing anything through it would change that place.
+        yield* refuse(candidate.path, `it has a linked parent, ${dirname(candidate.path)}; replace that link with a real directory`, dirname(candidate.path));
+        linkedParents.add(parent);
+        continue;
       }
     }
-    if (candidate.secrets.length > 0) return yield* failure(candidate.path, `move ${candidate.name}'s credentials to the named environment references before ingestion; no credential literal was copied`);
-    const content = yield* Effect.tryPromise({ try: () => readImportContent(candidate, context, target.folder), catch: (error) => failure(candidate.path, String(error)) });
+    if (candidate.secrets.length > 0) {
+      yield* refuse(candidate.path, `move ${candidate.name}'s credentials to the named environment references before ingestion; no credential literal was copied`);
+      continue;
+    }
+    const content = yield* Effect.tryPromise({ try: () => readImportContent(candidate, context, target.folder), catch: (error) => failure(candidate.path, String(error)) })
+      .pipe(Effect.catch((error) => refuse(candidate.path, error.message)));
+    if (content === undefined) continue;
     if (content.kind === "mcp") {
       const key = formatConfigPath(["mcp", candidate.name]);
       const previous = getConfigPath(parseConfigDocument("json", config), key);
       const server = Schema.decodeUnknownSync(Schema.MutableJson)(content.server);
-      if (previous !== undefined && canonicalJson(asJson(previous)) !== canonicalJson(server)) return yield* failure(configPath, `${candidate.name} collides with an existing MCP entry; review it or choose a different name`);
+      if (previous !== undefined && canonicalJson(asJson(previous)) !== canonicalJson(server)) {
+        yield* refuse(input.projection === undefined ? configPath : candidate.path, `${candidate.name} collides with an existing MCP entry; review it or choose a different name`);
+        continue;
+      }
       config = editConfigText("json", config, { sets: [{ path: key, value: server }] });
     } else {
       const files = content.kind === "tree" ? content.files.map((file) => ({ ...file, path: `${candidate.target}/${file.path}` }))
@@ -249,7 +293,10 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
       }))) {
         const message = `${candidate.target} has different canonical content; nothing was replaced`;
         // Codex reads its private skills but Canonfig projects only to the shared directory.
-        if (input.installer || candidate.category !== "skills" || candidate.source !== "codex") return yield* failure(candidate.path, message);
+        if (input.installer || candidate.category !== "skills" || candidate.source !== "codex") {
+          yield* refuse(candidate.path, message);
+          continue;
+        }
         warnings.push(`${candidate.path}: ${message}`);
         continue;
       }
@@ -261,8 +308,10 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     changes.set(configPath, { path: configPath, expectedDigest: configItem?.digest ?? null,
       files: [{ path: configPath, content: new TextEncoder().encode(config), executable: false }] });
   }
+  // A harness still reads these through its linked directory, so they are copied, not moved.
+  for (const { path } of candidatesToAdmit) if (linkedParents.has(dirname(path))) retained.add(path);
   const sources = candidatesToAdmit.filter(item => !retained.has(item.path) || changes.has(item.target));
-  if (!sources.length && !plugins.length) return emptyAdmission(warnings);
+  if (!sources.length && !plugins.length) return emptyAdmission(warnings, [...held.values()]);
   const pending = [...sources.map(({ path, target, digest }) => ({ path, target, digest })), ...plugins.map(({ install, target, digest }) => ({ path: install.path, target, digest }))];
   const aliases = plugins.flatMap(plugin => [...plugin.aliases]);
   const preview = input.projection && changes.size > 0
@@ -359,7 +408,7 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     };
   });
   // `files` is the complete folder this admission projects, so History can record exactly those bytes.
-  return { digest, preview: preview?.loaded, files: preview?.files, removed, warnings, apply };
+  return { digest, preview: preview?.loaded, files: preview?.files, removed, warnings, held: [...held.values()], apply };
 });
 
 export const ingestShield = (input: ShieldInput) => prepareShield(input).pipe(Effect.flatMap(admission => admission.apply));

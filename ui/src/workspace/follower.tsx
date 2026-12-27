@@ -98,7 +98,7 @@ function useSyncBlocks() {
   return { stopped, blocked: stopped, unreachable };
 }
 
-/** A drifted item: its mirror file keeps your edit, and every run leaves it and its projections as they are. */
+/** A drifted item: its mirror file keeps your edit, and every run leaves that file as it is. */
 const isHeld = (p: PlanItem) => p.action === "skip-drift";
 
 export function ActionTag({ action }: { action: PlanAction }) {
@@ -732,7 +732,7 @@ function DriftPanel({ item, onClose }: { item: PlanItem; onClose: () => void }) 
       }
     >
       <p className="px-4 py-3 text-base text-pretty text-muted-foreground">
-        You changed <Mono className="text-foreground">{item.target}</Mono>. Canonfig keeps your edit in the Canonfig folder. In this demo, the copy of {item.resource} in your apps stays at revision {applied}.
+        You changed <Mono className="text-foreground">{item.target}</Mono>. Canonfig keeps your edit in the Canonfig folder, and your harnesses still get the published {item.resource}.
       </p>
       <div className="px-4">
         <div className="flex items-center gap-4 pb-1.5 font-mono text-xs text-faint">

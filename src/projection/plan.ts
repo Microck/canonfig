@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 
 import { Effect, Redacted, Schema } from "effect";
 
@@ -16,6 +16,8 @@ import { ConfigValue } from "../domain/resource.ts";
 import {
   localProjectionFollower,
   type AppliedResourceRecord,
+  type DriftConflict,
+  type HumanAction,
   type ObservedResourceState,
 } from "../domain/synchronization.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
@@ -44,11 +46,13 @@ import {
 } from "../synchronization/observation.ts";
 import { planSynchronization } from "../synchronization/planner.ts";
 import { SynchronizationPlanChangedError } from "../synchronization/synchronization.errors.ts";
-import { planResource, relativePathAncestors } from "../synchronization/resource-plans.ts";
+import { holdItems, planResource, relativePathAncestors } from "../synchronization/resource-plans.ts";
 import { assertAuthoredTargetPath } from "../synchronization/resource-executors.ts";
 import type {
   DesiredResource,
   DesiredResourceEntry,
+  HeldBack,
+  HeldDirectoryItems,
   ObservedResourceEntry,
   PlannedSynchronization,
   PlanningLocalRevision,
@@ -63,13 +67,14 @@ import { acknowledgeStored, type StoredEdits } from "./local-change-capture.ts";
 import { diagnoseMcpConfiguration } from "./mcp-diagnostics.ts";
 import { mcpProxyBindingFile, projectWindowsNpmCommand, proxyMcpServer, readMcpProxyBinding } from "./mcp-launcher.ts";
 import { pathsFor, reservedResourcePaths, settingsSurfaceOf, supportedCategories, within } from "./layout-metadata.ts";
-import type {
-  ConfigFormat,
-  Diagnostic,
-  HarnessLayout,
-  OwnedSurface,
-  RootContext,
-  SurfaceContent,
+import {
+  type ConfigFormat,
+  type Diagnostic,
+  documentSurfaces,
+  type HarnessLayout,
+  type OwnedSurface,
+  type RootContext,
+  type SurfaceContent,
 } from "./harness.ts";
 import { type CanonicalModel, modelFor, type SettingsKey, type SkillTree, type SurfaceCategory, TARGET_IDS, type TargetId } from "./model.ts";
 import { hookRegistryJson, hookRunnerSource } from "./templates/runtime.ts";
@@ -642,6 +647,14 @@ export interface LocalRevisionPlan {
   readonly plan: PlannedSynchronization;
   readonly artifacts: ReadonlyArray<SynchronizationArtifact>;
   readonly appliedResources: ReadonlyArray<AppliedResourceRecord>;
+  /** What this run leaves for a person while it syncs the rest. */
+  readonly held?: HeldBack | undefined;
+}
+
+/** A harness path sync must leave exactly as it is, and why. */
+export interface KeptPath {
+  readonly path: string;
+  readonly reason: string;
 }
 
 export interface PlanBuiltInput {
@@ -669,7 +682,34 @@ export interface PlanBuiltInput {
   readonly removedByShield?: ReadonlyArray<string> | undefined;
   /** Edits this run stores as local changes before it writes over them. */
   readonly storedEdits?: StoredEdits | undefined;
+  /**
+   * Set by a sync, which holds single items and carries on. `kept` names what an earlier check wants left alone.
+   * Import and restore leave it out: they are one deliberate step, all or nothing.
+   */
+  readonly hold?: {
+    readonly kept: ReadonlyArray<KeptPath>;
+    readonly blocksNothing?: ReadonlyArray<ResourceIdType> | undefined;
+  } | undefined;
 }
+
+/** The harness folders that hold one item per entry. A native plugin or an authored resource is one item as a whole. */
+export const holdsItems = (id: ResourceIdType): boolean => {
+  const surface = parseSurfaceResourceId(id);
+  return surface !== undefined && surface.harness !== resourcesOwner && (surface.surface === "skills" || documentSurfaces.has(surface.surface));
+};
+
+/** What a plan holds, for people: the outcome of a run lists the same items. */
+export const heldDiagnostics = (planned: Pick<LocalRevisionPlan, "plan" | "held">): ReadonlyArray<Diagnostic> => [
+  ...[
+    ...(planned.held?.actions ?? []),
+    ...planned.plan.actions.flatMap(({ detail }) => detail.kind === "human-action" && detail.target !== undefined ? [detail] : []),
+  ].map(({ target, reason }) => ({ level: "warning" as const, code: "ITEM_HELD", message: `Left as it is: ${target}: ${reason}` })),
+  ...[
+    ...(planned.held?.conflicts ?? []).map(({ target }) => target),
+    ...planned.plan.actions.flatMap(({ detail }) => detail.kind === "drift-conflict" ? [detail.target] : []),
+  ].map((target) => ({ level: "warning" as const, code: "ITEM_HELD",
+    message: `Left as it is: ${target} was changed on this machine in a way sync cannot save. Everything else syncs. 'canonfig local changes' shows how to settle it.` })),
+];
 
 /**
  * Observe and plan a set of built resources, plus removal of every retired
@@ -685,6 +725,24 @@ export const planBuilt = (input: PlanBuiltInput) =>
     const desired: Array<DesiredResourceEntry> = [];
     const observations: Array<ObservedResourceEntry> = [];
     const removed = new Set(input.removedByShield);
+    const kept = input.hold?.kept ?? [];
+    const heldConflicts: Array<DriftConflict> = [];
+    const heldItems = new Map<ResourceIdType, HeldDirectoryItems>();
+    const below = (path: string, root: string) => path === root || path.startsWith(root + sep);
+    // Resources with a kept path in the way. They stay in the plan, so a plugin's registration waits for its files.
+    const settleFirst = new Map<ResourceIdType, HumanAction>();
+    const actionFor = ({ path, reason }: KeptPath): HumanAction =>
+      ({ target: path, reason, instructions: `Settle ${path} as described, then sync again. Only what depends on it waits.` });
+    const holdWhole = (item: { readonly resource: PublishedResource; readonly entry: DesiredResourceEntry }, inTheWay: KeptPath) => Effect.gen(function*() {
+      settleFirst.set(item.resource.id, actionFor(inTheWay));
+      resources.push(item.resource);
+      desired.push(item.entry);
+      observations.push({
+        resource: item.resource.id,
+        resolvedTarget: (yield* machine.normalizePath({ path: item.resource.target })).absolute,
+        observed: { state: "unverifiable", reason: inTheWay.reason },
+      });
+    });
     const disappears = (path: string): boolean => {
       while (!removed.has(path)) {
         const parent = dirname(path);
@@ -719,21 +777,47 @@ export const planBuilt = (input: PlanBuiltInput) =>
             effective = { ...observed, files: observed.files.filter(file => kept(file.path)), runtimeArtifacts: observed.runtimeArtifacts?.filter(kept) };
           }
         }
-        observations.push({ resource: resource.id, resolvedTarget, observed: effective });
         const record = appliedById.get(resource.id);
         if (record !== undefined && input.storedEdits !== undefined) {
           const known = acknowledgeStored(record, observed, input.storedEdits);
           if (known === undefined) return yield* new SynchronizationPlanChangedError({});
           acknowledged.set(resource.id, known);
         }
+        return { resource: resource.id, resolvedTarget, observed: effective };
       });
     for (const item of input.built) {
-      resources.push(item.resource);
-      desired.push(item.entry);
-      yield* observe(item.resource, item.entry.desired, item.entry.verification);
+      const { resource } = item;
+      const around = kept.find(({ path }) => below(resource.target, path));
+      if (around !== undefined) {
+        yield* holdWhole(item, around);
+        continue;
+      }
+      const observation = yield* observe(resource, item.entry.desired, item.entry.verification);
+      const { observed } = observation;
+      const split = input.hold === undefined || !holdsItems(resource.id) ? undefined
+        : holdItems({ resource, desired: item.entry.desired, observed, applied: acknowledged.get(resource.id) },
+          (name) => kept.some(({ path }) => below(path, join(resource.target, name))));
+      if (split === undefined) {
+        // Something kept lies inside a tree that cannot be written around it.
+        const inside = observed.state === "absent" ? undefined : kept.find(({ path }) => below(path, resource.target));
+        if (inside !== undefined) {
+          yield* holdWhole(item, inside);
+          continue;
+        }
+        resources.push(resource);
+        observations.push(observation);
+        desired.push(item.entry);
+        continue;
+      }
+      resources.push(resource);
+      observations.push({ ...observation, observed: split.observed });
+      desired.push({ ...item.entry, desired: split.desired, verification: { method: "digest", digest: directoryVerificationDigest(split.desired.files) } });
+      if (split.applied !== undefined) acknowledged.set(resource.id, split.applied);
+      if (split.items.names.size > 0) heldItems.set(resource.id, split.items);
+      heldConflicts.push(...split.conflicts);
     }
     const removedResources: Array<ResourceIdType> = [];
-    const runtimeConsumers = [...input.built.map((item) => item.resource.id), ...input.retired.map((record) => record.resource)]
+    const runtimeConsumers = [...resources.map((resource) => resource.id), ...input.retired.map((record) => record.resource)]
       .filter((id) => parseSurfaceResourceId(id) !== undefined);
     for (const record of input.retired) {
       const state = removedResourceState(record);
@@ -746,14 +830,20 @@ export const planBuilt = (input: PlanBuiltInput) =>
       const retiresRuntime = record.resource.startsWith("runtime:");
       const resource = {
         ...state.resource,
-        // Drift and human-action stops do not roll back earlier deletions.
+        // A held consumer still needs it, and earlier deletions are never rolled back.
         dependsOn: retiresRuntime ? [...new Set([...prerequisites, ...runtimeConsumers])] : prerequisites,
       };
       const verification = removedResourceVerification(record, state.desired);
+      const inTheWay = kept.find(({ path }) => below(resource.target, path) || below(path, resource.target));
+      if (inTheWay !== undefined) {
+        yield* holdWhole({ resource, entry: { resource: resource.id, desired: state.desired, verification } }, inTheWay);
+        removedResources.push(resource.id);
+        continue;
+      }
       resources.push(resource);
       desired.push({ resource: resource.id, desired: state.desired, verification });
       removedResources.push(resource.id);
-      yield* observe(resource, state.desired, verification);
+      observations.push(yield* observe(resource, state.desired, verification));
     }
     // The run's revision lists every resource whose ownership it ends; the
     // planner sees only the retired ones, so the others are planned as writes.
@@ -783,9 +873,17 @@ export const planBuilt = (input: PlanBuiltInput) =>
       },
       appliedResources: [...acknowledged.values()],
       noReplace: input.noReplace,
+      settleFirst,
     });
     const artifacts = [...new Map(input.built.flatMap((item) => item.artifacts).map((artifact) => [artifact.digest, artifact])).values()];
-    return { revision, plan, artifacts, appliedResources: input.appliedResources } satisfies LocalRevisionPlan;
+    const held: HeldBack | undefined = input.hold === undefined ? undefined : {
+      conflicts: heldConflicts,
+      // The plan's own actions report the others.
+      actions: kept.filter(({ path }) => ![...settleFirst.values()].some(({ target }) => target === path)).map(actionFor),
+      items: heldItems,
+      blocksNothing: new Set(input.hold.blocksNothing),
+    };
+    return { revision, plan, artifacts, appliedResources: input.appliedResources, held } satisfies LocalRevisionPlan;
   });
 
 export interface FolderPlan extends LocalRevisionPlan {
@@ -849,6 +947,11 @@ const heldResource = (
     return parsed !== undefined && harnesses.has(parsed.harness);
   };
 };
+
+/** Whether a harness output calls the hook runtime. Everything else in a harness works without it. */
+const runsHooks = (surface: OwnedSurface, content: SurfaceContent): boolean => content.kind === "config"
+  ? content.keys.some(({ path }) => path === "hooks" || path.startsWith("hooks."))
+  : ["hooks", "plugin", "prompt-plugin", "extension"].includes(surface.id);
 
 /** What a projection run writes: built resources plus the takeovers they perform. */
 export interface Projection {
@@ -1043,25 +1146,30 @@ export const buildProjection = (
       if (covered.size === 0) continue;
       built.push(configResource(record.resource, record.target, "replace-if-unmodified", record.configFormat, [], [...covered]));
     }
-    // A native loader must never see registration before its reviewed package.
+    // A native loader must never see registration before its reviewed package. Only these two things register one: a
+    // module harness's loader file, and Codex's config. Nothing else in the harness has to wait for a plugin.
     const payloads = projected.surfaces.filter(({ surface }) => surface.id.startsWith("native-plugin-") && surface.kind === "directory");
+    const registers = (surface: string, harness: string, payload: string) => harness === "codex" ? surface === "config"
+      : surface === payload.replace("native-plugin-", "native-loader-");
     for (let index = 0; index < built.length; index++) {
       const item = built[index]!;
       const owner = parseSurfaceResourceId(item.resource.id);
       if (owner === undefined) continue;
-      const dependencies = payloads.filter((payload) => payload.harness === owner.harness)
+      const dependencies = payloads.filter((payload) => payload.harness === owner.harness && registers(owner.surface, owner.harness, payload.surface.id))
         .map((payload) => surfaceResourceId(payload.harness, payload.surface.id));
       if (!dependencies.includes(item.resource.id)) built[index] = { ...item, resource: { ...item.resource, dependsOn: [...item.resource.dependsOn, ...dependencies] } };
     }
     const diagnostics = [...projected.diagnostics];
     if (loaded.model.hooks.length > 0) {
-      // Install the runtime before any harness output can begin referring to it.
+      // Install the runtime before a harness output that calls it.
       const version = projected.runtimeVersion;
       const runtimeDependencies = [`runtime:hook-runner:${version}`, `runtime:hooks:${version}`].map((id) => Schema.decodeUnknownSync(ResourceId)(id));
       const guardId = guard && Schema.decodeUnknownSync(ResourceId)(`runtime:shield:${guard.digest}`);
       if (guardId) runtimeDependencies.push(guardId);
+      const callers = new Set(projected.surfaces.flatMap(({ harness, surface, content }) => runsHooks(surface, content) ? [surfaceResourceId(harness, surface.id)] : []));
       for (let index = 0; index < built.length; index += 1) {
         const item = built[index]!;
+        if (!callers.has(item.resource.id)) continue;
         built[index] = { ...item, resource: { ...item.resource, dependsOn: [...item.resource.dependsOn, ...runtimeDependencies] } };
       }
       built.push(
@@ -1082,6 +1190,15 @@ export const buildProjection = (
     } satisfies Projection;
   });
 
+/** The takeovers a plan really makes: a surface it leaves for a person is not taken over, nor copied beforehand. */
+export const plannedTakeovers = (takeovers: ReadonlyArray<TakeoverUnit>, planned: LocalRevisionPlan): ReadonlyArray<TakeoverUnit> => {
+  const held = new Set(planned.plan.actions.flatMap(({ kind, resource }) => kind === "human-action" ? [resource] : []));
+  return takeovers.flatMap((unit) => {
+    const resource = surfaceResourceId(unit.harness, unit.surface.split("#", 1)[0]!);
+    return held.has(resource) ? [] : [{ ...unit, untouched: planned.held?.items.get(resource)?.names }];
+  });
+};
+
 /** Plan a projection of this machine's own folder as a local run. */
 export const planFolder = (
   loaded: LoadedFolder,
@@ -1091,6 +1208,7 @@ export const planFolder = (
   held: ReadonlyArray<TargetId> = [],
   removedByShield?: ReadonlyArray<string>,
   storedEdits?: StoredEdits,
+  kept: ReadonlyArray<KeptPath> = [],
 ) =>
   Effect.gen(function*() {
     const projectionApplied = releaseExcludedSkillRecords(appliedResources, loaded.local.excludeSkills);
@@ -1102,13 +1220,14 @@ export const planFolder = (
       originDigest: loaded.digest,
       removedByShield,
       storedEdits,
+      hold: { kept },
       built: projection.built,
       retired: projectionApplied.filter((record) => !current.has(record.resource) && !projection.isHeld(record)),
       appliedResources: projectionApplied,
     });
     // Planning uses the released view, but the run's rollback must restore what is owned now:
     // excluded skills leave ownership only through records a converged run writes.
-    return { ...planned, appliedResources, takeovers: projection.takeovers, diagnostics: projection.diagnostics, harnesses: projection.harnesses };
+    return { ...planned, appliedResources, takeovers: plannedTakeovers(projection.takeovers, planned), diagnostics: [...projection.diagnostics, ...heldDiagnostics(planned)], harnesses: projection.harnesses };
   });
 
 /** Group takeover units per harness for plan output. */

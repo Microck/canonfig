@@ -610,7 +610,7 @@ const buildPlan = (
   const normalize = (path: string) => normalizedTargetPath(path, input.observedState.platform);
   const activeResources = orderedResources.filter((resource) => !removedResources.has(resource.id));
   const removedPaths = new Set<string>();
-  const retirementActions: Array<ActionId> = [];
+  const retirements: Array<{ readonly action: ActionId; readonly target: string }> = [];
   for (const resource of orderedResources) {
     const desired = indexed.desired.get(resource.id);
     const observed = indexed.observed.get(resource.id);
@@ -641,7 +641,10 @@ const buildPlan = (
       platform: input.observedState.platform,
       noReplace: input.noReplace,
     };
-    let drafts = removeTargets.has(resource.id) ? planRemoveTarget(context) : retired ? planRemoved(context) : planResource(context);
+    const settleFirst = input.settleFirst?.get(resource.id);
+    let drafts: ReadonlyArray<ResourceActionDraft> = settleFirst !== undefined
+      ? [{ kind: "human-action", detail: { kind: "human-action", reason: settleFirst.reason, instructions: settleFirst.instructions, target: settleFirst.target } }]
+      : removeTargets.has(resource.id) ? planRemoveTarget(context) : retired ? planRemoved(context) : planResource(context);
     const successors = retired && isFilesystemResource(resource) ? activeResources.filter((next) =>
       isFilesystemResource(next) && targetPathsOverlap(target, normalize(indexed.resolvedTargets.get(next.id) ?? next.target))) : [];
     if (successors.length > 0) {
@@ -656,7 +659,10 @@ const buildPlan = (
         } }];
       }
     }
-    const resourcePrerequisites: Array<ActionId> = retired ? [] : [...retirementActions];
+    // A path handed from one resource to another is removed before it is written. Other removals are independent: one
+    // that a person has to settle holds up nothing else.
+    const resourcePrerequisites: Array<ActionId> = retired || !isFilesystemResource(resource) ? []
+      : retirements.flatMap((retirement) => targetPathsOverlap(target, retirement.target) ? [retirement.action] : []);
     for (const dependency of sortedUnique(resource.dependsOn)) {
       const terminal = terminalByResource.get(dependency);
       if (terminal !== undefined) resourcePrerequisites.push(terminal);
@@ -682,7 +688,7 @@ const buildPlan = (
     }
     if (previous !== undefined) {
       terminalByResource.set(resource.id, previous);
-      if (retired) retirementActions.push(previous);
+      if (retired && isFilesystemResource(resource)) retirements.push({ action: previous, target });
     }
     if (retired) for (const draft of drafts) {
       if (draft.detail.kind !== "remove-resource") continue;

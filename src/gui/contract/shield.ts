@@ -45,6 +45,17 @@ export const GuiLocalChange = Schema.Struct({
 });
 export type GuiLocalChange = typeof GuiLocalChange.Type;
 
+/** An item the last sync left alone while it synced the rest. */
+export const GuiHeldItem = Schema.Struct({
+  path: Schema.String,
+  reason: Schema.String,
+  /** Whether this machine can go back to the synced version. */
+  droppable: Schema.Boolean,
+  /** Sent back with a decision, which is refused if a newer sync found something else here. */
+  digest: Schema.String,
+});
+export type GuiHeldItem = typeof GuiHeldItem.Type;
+
 export const GuiShield = Schema.Struct({
   hookHarnesses: Schema.Array(Schema.String),
   status: GuiShieldStatus,
@@ -53,6 +64,7 @@ export const GuiShield = Schema.Struct({
   plugins: Schema.Array(GuiShieldPlugin),
   /** This machine's edits to published skills and instructions, as `canonfig local changes` lists them. */
   changes: Schema.Array(GuiLocalChange),
+  held: Schema.Array(GuiHeldItem),
 });
 export type GuiShield = typeof GuiShield.Type;
 
@@ -63,6 +75,7 @@ export const GuiShieldRequest = Schema.Union([
   /** The digest the person saw; the command refuses it if the plugin's files changed since. */
   Schema.Struct({ action: Schema.Literal("review"), id: Schema.String, digest: Schema.String }),
   Schema.Struct({ action: Schema.Literals(["exclude", "include"]), id: Schema.String }),
+  Schema.Struct({ action: Schema.Literal("drop-held"), path: Schema.String, digest: Schema.String }),
   Schema.Struct({
     action: Schema.Literal("decide-change"),
     decision: Schema.Literals(["drop", "keep", "detach"]),

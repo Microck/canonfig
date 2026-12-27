@@ -102,6 +102,18 @@ it("moves a detached change into this machine's own skills", async () => {
   } finally { await close(); }
 });
 
+it("goes back to the synced version of a held item", async () => {
+  for (const role of ["source", "follower"] as const) {
+    const close = await fixture(role);
+    try {
+      const [item] = ws.shield.data?.held ?? [];
+      assert.ok(item?.droppable);
+      await act(async () => { await ws.shield.run({ action: "drop-held", path: item.path, digest: item.digest }); });
+      assert.deepEqual(ws.shield.data?.held, []);
+    } finally { await close(); }
+  }
+});
+
 it("blocks a Source backup restore while local apply is running", async () => {
   const close = await fixture("source");
   try {

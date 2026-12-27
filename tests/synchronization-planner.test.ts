@@ -264,10 +264,25 @@ describe("retirement order", () => {
       ["output", "remove-resource"],
       ["projected", "write-file"],
     ]);
-    const [removeOldMirror, writeMirror, removeOutput] = plan.actions.map((action) => action.id);
-    expect(plan.actions[1]!.before).toEqual([removeOldMirror]);
-    expect(plan.actions[2]!.before).toEqual([writeMirror]);
-    expect(plan.actions[3]!.before).toEqual(expect.arrayContaining([removeOldMirror, removeOutput, writeMirror]));
+    // Only what a write needs can hold it up, so a removal left for a person stops nothing unrelated.
+    const [, writeMirror] = plan.actions.map((action) => action.id);
+    expect(plan.actions.map((action) => action.before)).toEqual([[], [], [writeMirror], [writeMirror]]);
+  });
+
+  it("makes a write wait for the removal at the same place", () => {
+    const old = resource("old", "file", "replace");
+    const next = { ...resource("next", "file", "replace"), target: `${old.target}/nested` };
+    const other = resource("other", "file", "replace");
+    const present = { state: "present", digest: digestA, executable: false, mode: 0o600, objectKind: "regular" } as const;
+    const input = plannerInput([old, next, other], {
+      observed: [present, { state: "absent" }, { state: "absent" }],
+      applied: [{ resource: old.id, revision: "previous", digest: digestA, appliedAt: "2026-08-15T00:00:00Z",
+        ownership: "WholeFile", kind: "file", policy: "replace", target: old.target, executable: false, mode: 0o600 }],
+    });
+    const plan = runPlan({ ...input, revision: { ...input.revision, removedResources: [old.id] } });
+    const removal = plan.actions.find((action) => action.resource === old.id)!.id;
+    expect(plan.actions.find((action) => action.resource === next.id)!.before).toEqual([removal]);
+    expect(plan.actions.find((action) => action.resource === other.id)!.before).toEqual([]);
   });
 
   it("respects declared dependsOn across alternating active and retired chains", () => {

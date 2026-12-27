@@ -155,7 +155,7 @@ export const renderMirrorConfig = (entries: ReadonlyArray<MirrorEntry>): string 
   const sorted: unknown = JSON.parse(canonicalJson(JSON.parse(JSON.stringify(config))));
   return [
     "// Managed by Canonfig: what this machine's Source publishes to it. Edits",
-    "// here are Follower Drift and stop synchronization; add your own items under local/.",
+    "// here are kept but not used; add your own items under local/.",
     JSON.stringify(sorted, undefined, 2),
     "",
   ].join("\n");

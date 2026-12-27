@@ -85,7 +85,7 @@ export function nextStep(f: Follower): { title: string; body: ReactNode; command
         title: `Settle the local edit on ${f.name}`,
         body: (
           <>
-            Someone edited skills/code-review in ~/.canonfig on {f.name}. Canonfig keeps that edit and holds the skill there at its last revision. Publish the change from here
+            Someone edited skills/code-review in ~/.canonfig on {f.name}. Canonfig keeps that edit, and the harnesses there still get the published version. Publish the change from here
             to share it, or move it into {f.name}'s local folder to keep it there only. Run this on {f.name} to see what it holds.
           </>
         ),
