@@ -1,3 +1,5 @@
+import type { CliCommand } from "../cli/cli.ts";
+
 /**
  * Which dispatcher owns a command line, decided from the argv tokens alone.
  *
@@ -135,4 +137,93 @@ export const parseToolRunArguments = (args: ReadonlyArray<string>) => {
   if (action !== "run" || id === undefined || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(id)
     || (separator !== undefined && separator !== "--")) return undefined;
   return { id, forwarded };
+};
+
+type DynamicNameTag = "Shield" | "History" | "Backup" | "Synchronize" | "Overlays" | "Import" | "Harnesses";
+
+export const staticCommandNames = {
+  Ui: "ui",
+  SourceInit: "source.init",
+  SourceScan: "source.scan",
+  ToolsCheck: "tools.check",
+  ToolsUpdate: "tools.update",
+  SourcePublish: "source.publish",
+  SourceServe: "source.serve",
+  SourceServiceInstall: "source.service.install",
+  SourceServiceStatus: "source.service.status",
+  SourceServiceRemove: "source.service.remove",
+  SourceInvite: "source.invite",
+  SourceRevoke: "source.revoke",
+  SourceUpdate: "source.update",
+  SourceUpdateStatus: "source.update.status",
+  SourceUpdateStop: "source.update.stop",
+  FollowerEnroll: "follower.enroll",
+  FollowerUnenroll: "follower.unenroll",
+  Watch: "watch",
+  WatchEnable: "watch.enable",
+  WatchDisable: "watch.disable",
+  WatchStatus: "watch.status",
+  LocalPreservation: "local.preservation",
+  Restore: "restore",
+  Export: "export",
+  Status: "status",
+  Doctor: "doctor",
+  ProfileList: "profile.list",
+  ProfileShow: "profile.show",
+  AgentPolicyGet: "agent.policy.get",
+  AgentPolicySet: "agent.policy.set",
+  TunnelConfigure: "tunnel.configure",
+  TunnelStatus: "tunnel.status",
+  TunnelRemove: "tunnel.remove",
+  SetupPlan: "setup.plan",
+  SetupApply: "setup.apply",
+  SetupStatus: "setup.status",
+  AgentHarnessGet: "agent.harness.get",
+  AgentHarnessSet: "agent.harness.set",
+  ScheduleSet: "schedule.set",
+  ScheduleSetDefault: "schedule.set",
+  ScheduleStatus: "schedule.status",
+  ScheduleRun: "schedule.run",
+  ScheduleRemove: "schedule.remove",
+} as const satisfies Record<Exclude<CliCommand["_tag"], DynamicNameTag>, string>;
+
+export const updateActions = ["status", "check", "apply", "preflight"];
+
+// Keep early startup independent of the command graph. Fixed commands use
+// their CLI names. A dynamic or separately dispatched route must opt in here.
+const operations = new Set<string>([
+  ...Object.values(staticCommandNames),
+  ...updateActions.map((action) => `update.${action}`),
+  "sync", "import", "report-issue", "tool.run", "mcp.run", "mcp.proxy",
+  "secrets.set", "secrets.list", "secrets.remove", "secrets.sync",
+  "skills.track", "skills.list", "skills.check", "skills.update", "skills.auto",
+  "shield.status", "shield.enable", "shield.disable", "shield.ingest", "shield.install", "shield.run",
+  "shield.add-plugin", "shield.review", "shield.include", "shield.exclude",
+  "history", "history.enable", "history.disable", "history.push", "history.diff", "history.restore",
+  "backup.status", "backup.configure", "backup.check", "backup.password", "backup.run", "backup.owners",
+  "backup.list", "backup.verify", "backup.drill", "backup.restore", "backup.prune", "backup.disable",
+  "backup.enable", "backup.allow-credentials", "backup.deny-credentials", "backup.schedule",
+  "harnesses", "harnesses.include", "harnesses.exclude", "agent.harness", "agent.policy",
+  "local.changes", "local.changes.drop", "local.changes.keep", "local.changes.detach",
+  "local.skills.list", "local.skills.add", "local.skills.remove", "local.mcp.status", "local.mcp.preserve", "local.mcp.project",
+]);
+
+/** Match whole argv tokens only. A path, ID or forwarded argument can never supply an operation name. */
+export const commandOperation = (tokens: readonly string[]): string => {
+  const [area, action, subcommand] = tokens;
+  if (!area || area.includes(".")) return "unknown";
+  if (area === "local") {
+    const words = tokens.filter((word, i) => word !== "--harness" && tokens[i - 1] !== "--harness");
+    if (words[1] === "changes" && (words[2] === undefined || words[2] === "list")) return "local.changes";
+    const route = words.slice(0, 3);
+    return route.length === 3 && !route.some((word) => word.includes(".")) && operations.has(route.join("."))
+      ? route.join(".") : "unknown";
+  }
+  if (area === "source" && (action === "service" || action === "update") && subcommand && !subcommand.startsWith("-")) {
+    const route = `source.${action}.${subcommand}`;
+    return operations.has(route) ? route : "unknown";
+  }
+  if (action && !action.includes(".") && operations.has(`${area}.${action}`)) return `${area}.${action}`;
+  if (action && (area === "watch" || area === "history" || area === "harnesses")) return "unknown";
+  return operations.has(area) ? area : "unknown";
 };

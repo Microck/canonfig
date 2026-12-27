@@ -14,7 +14,7 @@ import { runGui } from "../gui/server.ts";
 import type { MachineState } from "../machine/machine-state.service.ts";
 import type { LocalPreservationChange } from "../projection/authoring.ts";
 import type { TargetId } from "../projection/model.ts";
-import { noninteractiveArguments, scanGlobalTokens } from "../runtime/command-routing.ts";
+import { noninteractiveArguments, scanGlobalTokens, staticCommandNames } from "../runtime/command-routing.ts";
 import {
   finishFleetSync,
   prepareFleetSync,
@@ -227,54 +227,6 @@ export const evaluateCli = (arguments_: ReadonlyArray<string>): CliOutcome => {
     : evaluateCommand(args, format, noInput);
   return outcome._tag === "InvalidInput" ? { ...outcome, format } : outcome;
 };
-
-type DynamicNameTag = "Shield" | "History" | "Backup" | "Synchronize" | "Overlays" | "Import" | "Harnesses";
-
-const staticCommandNames = {
-  Ui: "ui",
-  SourceInit: "source.init",
-  SourceScan: "source.scan",
-  ToolsCheck: "tools.check",
-  ToolsUpdate: "tools.update",
-  SourcePublish: "source.publish",
-  SourceServe: "source.serve",
-  SourceServiceInstall: "source.service.install",
-  SourceServiceStatus: "source.service.status",
-  SourceServiceRemove: "source.service.remove",
-  SourceInvite: "source.invite",
-  SourceRevoke: "source.revoke",
-  SourceUpdate: "source.update",
-  SourceUpdateStatus: "source.update.status",
-  SourceUpdateStop: "source.update.stop",
-  FollowerEnroll: "follower.enroll",
-  FollowerUnenroll: "follower.unenroll",
-  Watch: "watch",
-  WatchEnable: "watch.enable",
-  WatchDisable: "watch.disable",
-  WatchStatus: "watch.status",
-  LocalPreservation: "local.preservation",
-  Restore: "restore",
-  Export: "export",
-  Status: "status",
-  Doctor: "doctor",
-  ProfileList: "profile.list",
-  ProfileShow: "profile.show",
-  AgentPolicyGet: "agent.policy.get",
-  AgentPolicySet: "agent.policy.set",
-  TunnelConfigure: "tunnel.configure",
-  TunnelStatus: "tunnel.status",
-  TunnelRemove: "tunnel.remove",
-  SetupPlan: "setup.plan",
-  SetupApply: "setup.apply",
-  SetupStatus: "setup.status",
-  AgentHarnessGet: "agent.harness.get",
-  AgentHarnessSet: "agent.harness.set",
-  ScheduleSet: "schedule.set",
-  ScheduleSetDefault: "schedule.set",
-  ScheduleStatus: "schedule.status",
-  ScheduleRun: "schedule.run",
-  ScheduleRemove: "schedule.remove",
-} as const satisfies Record<Exclude<CliCommand["_tag"], DynamicNameTag>, string>;
 
 export const commandName = (value: CliCommand): string => {
   switch (value._tag) {

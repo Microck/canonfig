@@ -9,6 +9,15 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Sync now tells you when a verification command times out, exits with an error, or succeeds without the expected text, and points you to `verify.expectContains` if a newer tool conflicts with the pin it names.
 - `canonfig tools check`, `canonfig tools update`, and **Tool updates** now warn when raising a recipe would leave `verify.expectContains` checking for the old version.
 
+### Hooks
+
+- Generated plugins now honor the hook's `onFailure` setting if the runner fails or times out, while explicit denials still block the event.
+
+### Diagnostics
+
+- Sync now explains which part of an `append-local` instructions file needs repair, including a missing blank line after the Source end marker.
+- The command log now identifies operations such as `mcp run`, `watch` and `local changes` without recording their arguments.
+
 ## v9.5.1 - 2026-12-27
 
 ### Sync

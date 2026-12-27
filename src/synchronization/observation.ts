@@ -4,7 +4,7 @@ import { ContentDigest, CredentialReference, parseSurfaceResourceId, resourcesOw
 import type { ProfileRevision, VerificationInput } from "../domain/profile.ts";
 import { claudeAccountSkills, isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
 import type { AppliedResourceRecord, ObservedResourceState } from "../domain/synchronization.ts";
-import { parseTextComposition } from "../domain/text-composition.ts";
+import { parseTextComposition, TextCompositionError } from "../domain/text-composition.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { MachineFilesystemError } from "../machine/machine-state.errors.ts";
 import type { MachineDirectoryEntry } from "../machine/machine-state.types.ts";
@@ -124,7 +124,10 @@ const observeFile = (
     }
     if (composed) {
       const bytes = yield* machine.readFile({ path, maximumBytes: defaultSynchronizationExecutionLimits.maximumFileBytes });
-      const composition = yield* Effect.try(() => parseTextComposition(bytes));
+      const composition = yield* Effect.try({
+        try: () => parseTextComposition(bytes),
+        catch: (cause) => cause instanceof TextCompositionError ? cause.message : "Cannot parse append-local text",
+      });
       const permissions = yield* machine.permissions(path);
       const observation = {
         state: "present",

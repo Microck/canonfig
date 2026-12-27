@@ -554,24 +554,34 @@ describe("adapter goldens", () => {
       import type { PluginAPI } from "@ampcode/plugin";
 
       const runner = "/home/user/.canonfig/.runtime/hook-runner.mjs";
-      function runCanonfig(hookId, event, payload, timeoutMs) {
+      function runCanonfig(hookId, event, payload, timeoutMs, onFailure) {
         return new Promise((resolve) => {
-          const child = execFile(
-            "node",
-            [runner, "--hook", hookId, "--target", "amp", "--event", event],
-            {
-              cwd: process.cwd(),
-              encoding: "utf8",
-              timeout: Math.max(1, timeoutMs + 1000),
-              maxBuffer: 16 * 1024 * 1024,
-              windowsHide: true,
-            },
-            (error, stdout, stderr) => {
-              const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              if (error === null && stderr.trim()) console.warn(stderr.trim());
-              resolve({ blocked: error !== null, reason, stdout });
-            },
-          );
+          const failed = (timedOut) => {
+            const reason = "Canonfig hook " + hookId + " runner " + (timedOut ? "timed out" : "failed");
+            if (onFailure === "warn") console.warn(reason);
+            resolve({ blocked: onFailure === "block", reason, stdout: "" });
+          };
+          let child;
+          try {
+            child = execFile(
+              "node",
+              [runner, "--hook", hookId, "--target", "amp", "--event", event],
+              {
+                cwd: process.cwd(),
+                encoding: "utf8",
+                timeout: Math.max(1, timeoutMs + 1000),
+                maxBuffer: 16 * 1024 * 1024,
+                windowsHide: true,
+              },
+              (error, stdout, stderr) => {
+                if (error && error.code !== 2) return failed(error.killed);
+                if (!error && stderr.trim()) console.warn(stderr.trim());
+                resolve({ blocked: !!error, reason: stderr.trim() || "Blocked by Canonfig hook", stdout });
+              },
+            );
+          } catch {
+            return failed(false);
+          }
           child.stdin?.on("error", () => {});
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
@@ -581,8 +591,8 @@ describe("adapter goldens", () => {
       }
 
       export default function canonfig(amp: PluginAPI) {
-        amp.on("tool.call", async (payload) => { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) return { action: "reject-and-continue", message: result.reason }; });
-        amp.on("session.start", async (payload) => { const result = await runCanonfig("greet", "session_start", payload, 2000); if (result.blocked) throw new Error(result.reason); });
+        amp.on("tool.call", async (payload) => { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000, "block"); if (result.blocked) return { action: "reject-and-continue", message: result.reason }; });
+        amp.on("session.start", async (payload) => { const result = await runCanonfig("greet", "session_start", payload, 2000, "warn"); if (result.blocked) throw new Error(result.reason); });
         const canonfigAgent_reviewer = amp.createAgent({
           name: "reviewer",
           instructions: "Return severity-ranked findings.",
@@ -694,24 +704,34 @@ describe("adapter goldens", () => {
       import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
       const runner = "/home/user/.canonfig/.runtime/hook-runner.mjs";
-      function runCanonfig(hookId, event, payload, timeoutMs) {
+      function runCanonfig(hookId, event, payload, timeoutMs, onFailure) {
         return new Promise((resolve) => {
-          const child = execFile(
-            "node",
-            [runner, "--hook", hookId, "--target", "oh-my-pi", "--event", event],
-            {
-              cwd: process.cwd(),
-              encoding: "utf8",
-              timeout: Math.max(1, timeoutMs + 1000),
-              maxBuffer: 16 * 1024 * 1024,
-              windowsHide: true,
-            },
-            (error, stdout, stderr) => {
-              const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              if (error === null && stderr.trim()) console.warn(stderr.trim());
-              resolve({ blocked: error !== null, reason, stdout });
-            },
-          );
+          const failed = (timedOut) => {
+            const reason = "Canonfig hook " + hookId + " runner " + (timedOut ? "timed out" : "failed");
+            if (onFailure === "warn") console.warn(reason);
+            resolve({ blocked: onFailure === "block", reason, stdout: "" });
+          };
+          let child;
+          try {
+            child = execFile(
+              "node",
+              [runner, "--hook", hookId, "--target", "oh-my-pi", "--event", event],
+              {
+                cwd: process.cwd(),
+                encoding: "utf8",
+                timeout: Math.max(1, timeoutMs + 1000),
+                maxBuffer: 16 * 1024 * 1024,
+                windowsHide: true,
+              },
+              (error, stdout, stderr) => {
+                if (error && error.code !== 2) return failed(error.killed);
+                if (!error && stderr.trim()) console.warn(stderr.trim());
+                resolve({ blocked: !!error, reason: stderr.trim() || "Blocked by Canonfig hook", stdout });
+              },
+            );
+          } catch {
+            return failed(false);
+          }
           child.stdin?.on("error", () => {});
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
@@ -721,8 +741,8 @@ describe("adapter goldens", () => {
       }
 
       export default function canonfig(pi: ExtensionAPI) {
-        pi.on("tool_call", async (payload) => { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) return { block: true, reason: result.reason }; const advice = adviceOf(result); if (advice) return { additionalContext: advice }; });
-        pi.on("session_start", async (payload) => { const result = await runCanonfig("greet", "session_start", payload, 2000); if (result.blocked) throw new Error(result.reason); });
+        pi.on("tool_call", async (payload) => { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000, "block"); if (result.blocked) return { block: true, reason: result.reason }; const advice = adviceOf(result); if (advice) return { additionalContext: advice }; });
+        pi.on("session_start", async (payload) => { const result = await runCanonfig("greet", "session_start", payload, 2000, "warn"); if (result.blocked) throw new Error(result.reason); });
       }
     == config mcp
       mcpServers = {
@@ -798,24 +818,34 @@ describe("adapter goldens", () => {
       import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
       const runner = "/home/user/.canonfig/.runtime/hook-runner.mjs";
-      function runCanonfig(hookId, event, payload, timeoutMs) {
+      function runCanonfig(hookId, event, payload, timeoutMs, onFailure) {
         return new Promise((resolve) => {
-          const child = execFile(
-            "node",
-            [runner, "--hook", hookId, "--target", "pi", "--event", event],
-            {
-              cwd: process.cwd(),
-              encoding: "utf8",
-              timeout: Math.max(1, timeoutMs + 1000),
-              maxBuffer: 16 * 1024 * 1024,
-              windowsHide: true,
-            },
-            (error, stdout, stderr) => {
-              const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              if (error === null && stderr.trim()) console.warn(stderr.trim());
-              resolve({ blocked: error !== null, reason, stdout });
-            },
-          );
+          const failed = (timedOut) => {
+            const reason = "Canonfig hook " + hookId + " runner " + (timedOut ? "timed out" : "failed");
+            if (onFailure === "warn") console.warn(reason);
+            resolve({ blocked: onFailure === "block", reason, stdout: "" });
+          };
+          let child;
+          try {
+            child = execFile(
+              "node",
+              [runner, "--hook", hookId, "--target", "pi", "--event", event],
+              {
+                cwd: process.cwd(),
+                encoding: "utf8",
+                timeout: Math.max(1, timeoutMs + 1000),
+                maxBuffer: 16 * 1024 * 1024,
+                windowsHide: true,
+              },
+              (error, stdout, stderr) => {
+                if (error && error.code !== 2) return failed(error.killed);
+                if (!error && stderr.trim()) console.warn(stderr.trim());
+                resolve({ blocked: !!error, reason: stderr.trim() || "Blocked by Canonfig hook", stdout });
+              },
+            );
+          } catch {
+            return failed(false);
+          }
           child.stdin?.on("error", () => {});
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
@@ -825,8 +855,8 @@ describe("adapter goldens", () => {
       }
 
       export default function canonfig(pi: ExtensionAPI) {
-        pi.on("tool_call", async (payload) => { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) return { block: true, reason: result.reason }; });
-        pi.on("session_start", async (payload) => { const result = await runCanonfig("greet", "session_start", payload, 2000); if (result.blocked) throw new Error(result.reason); });
+        pi.on("tool_call", async (payload) => { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000, "block"); if (result.blocked) return { block: true, reason: result.reason }; });
+        pi.on("session_start", async (payload) => { const result = await runCanonfig("greet", "session_start", payload, 2000, "warn"); if (result.blocked) throw new Error(result.reason); });
       }
     == config mcp
       mcpServers = {
@@ -1176,24 +1206,34 @@ describe("adapter goldens", () => {
       import { execFile } from "node:child_process";
 
       const runner = "/home/user/.canonfig/.runtime/hook-runner.mjs";
-      function runCanonfig(hookId, event, payload, timeoutMs) {
+      function runCanonfig(hookId, event, payload, timeoutMs, onFailure) {
         return new Promise((resolve) => {
-          const child = execFile(
-            "node",
-            [runner, "--hook", hookId, "--target", "opencode", "--event", event],
-            {
-              cwd: process.cwd(),
-              encoding: "utf8",
-              timeout: Math.max(1, timeoutMs + 1000),
-              maxBuffer: 16 * 1024 * 1024,
-              windowsHide: true,
-            },
-            (error, stdout, stderr) => {
-              const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              if (error === null && stderr.trim()) console.warn(stderr.trim());
-              resolve({ blocked: error !== null, reason, stdout });
-            },
-          );
+          const failed = (timedOut) => {
+            const reason = "Canonfig hook " + hookId + " runner " + (timedOut ? "timed out" : "failed");
+            if (onFailure === "warn") console.warn(reason);
+            resolve({ blocked: onFailure === "block", reason, stdout: "" });
+          };
+          let child;
+          try {
+            child = execFile(
+              "node",
+              [runner, "--hook", hookId, "--target", "opencode", "--event", event],
+              {
+                cwd: process.cwd(),
+                encoding: "utf8",
+                timeout: Math.max(1, timeoutMs + 1000),
+                maxBuffer: 16 * 1024 * 1024,
+                windowsHide: true,
+              },
+              (error, stdout, stderr) => {
+                if (error && error.code !== 2) return failed(error.killed);
+                if (!error && stderr.trim()) console.warn(stderr.trim());
+                resolve({ blocked: !!error, reason: stderr.trim() || "Blocked by Canonfig hook", stdout });
+              },
+            );
+          } catch {
+            return failed(false);
+          }
           child.stdin?.on("error", () => {});
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
@@ -1205,7 +1245,7 @@ describe("adapter goldens", () => {
       const sessionAdviceBySession = new Map();
       export const CanonfigPlugin = async () => ({
         "tool.execute.before": async (input, output) => {
-          { const payload = { ...input, ...output }; const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) throw new Error(result.reason); }
+          { const payload = { ...input, ...output }; const result = await runCanonfig("guard-shell", "before_tool", payload, 5000, "block"); if (result.blocked) throw new Error(result.reason); }
         },
         "experimental.chat.system.transform": async (input, output) => {
           const sessionAdvice = await sessionAdviceBySession.get(input.sessionID);
@@ -1222,8 +1262,8 @@ describe("adapter goldens", () => {
               try {
                 const payload = { ...event, session_id: sessionID };
                 const advice = [];
-                for (const hook of [{"id":"greet","timeoutMs":2000}]) {
-                  const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
+                for (const hook of [{"id":"greet","timeoutMs":2000,"onFailure":"warn"}]) {
+                  const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs, hook.onFailure);
                   if (result.blocked) { console.warn(result.reason); continue; }
                   const text = adviceOf(result);
                   if (text !== undefined) advice.push(text);
@@ -1246,24 +1286,34 @@ describe("adapter goldens", () => {
       import { execFile } from "node:child_process";
 
       const runner = "/home/user/.canonfig/.runtime/hook-runner.mjs";
-      function runCanonfig(hookId, event, payload, timeoutMs) {
+      function runCanonfig(hookId, event, payload, timeoutMs, onFailure) {
         return new Promise((resolve) => {
-          const child = execFile(
-            "node",
-            [runner, "--hook", hookId, "--target", "opencode", "--event", event],
-            {
-              cwd: payload.cwd,
-              encoding: "utf8",
-              timeout: Math.max(1, timeoutMs + 1000),
-              maxBuffer: 16 * 1024 * 1024,
-              windowsHide: true,
-            },
-            (error, stdout, stderr) => {
-              const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              if (error === null && stderr.trim()) console.warn(stderr.trim());
-              resolve({ blocked: error !== null, reason, stdout });
-            },
-          );
+          const failed = (timedOut) => {
+            const reason = "Canonfig hook " + hookId + " runner " + (timedOut ? "timed out" : "failed");
+            if (onFailure === "warn") console.warn(reason);
+            resolve({ blocked: onFailure === "block", reason, stdout: "" });
+          };
+          let child;
+          try {
+            child = execFile(
+              "node",
+              [runner, "--hook", hookId, "--target", "opencode", "--event", event],
+              {
+                cwd: payload.cwd,
+                encoding: "utf8",
+                timeout: Math.max(1, timeoutMs + 1000),
+                maxBuffer: 16 * 1024 * 1024,
+                windowsHide: true,
+              },
+              (error, stdout, stderr) => {
+                if (error && error.code !== 2) return failed(error.killed);
+                if (!error && stderr.trim()) console.warn(stderr.trim());
+                resolve({ blocked: !!error, reason: stderr.trim() || "Blocked by Canonfig hook", stdout });
+              },
+            );
+          } catch {
+            return failed(false);
+          }
           child.stdin?.on("error", () => {});
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
@@ -1278,7 +1328,7 @@ describe("adapter goldens", () => {
           const sessionAdviceBySession = new Map();
           await tool.hook("execute.before", async (item) => {
             const payload = { ...item, tool_name: item.tool, tool_input: item.input, session_id: item.sessionID, cwd: location.directory };
-            { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) throw new Error(result.reason); }
+            { const result = await runCanonfig("guard-shell", "before_tool", payload, 5000, "block"); if (result.blocked) throw new Error(result.reason); }
           });
           await session.hook("context", async (item) => {
             const sessionAdvice = await sessionAdviceBySession.get(item.sessionID);
@@ -1308,8 +1358,8 @@ describe("adapter goldens", () => {
                     try {
                       const payload = { ...item, session_id: sessionID, cwd: location.directory };
                       const advice = [];
-                      for (const hook of [{"id":"greet","timeoutMs":2000}]) {
-                        const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
+                      for (const hook of [{"id":"greet","timeoutMs":2000,"onFailure":"warn"}]) {
+                        const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs, hook.onFailure);
                         if (result.blocked) { console.warn(result.reason); continue; }
                         const text = adviceOf(result);
                         if (text !== undefined) advice.push(text);
@@ -1768,24 +1818,34 @@ describe("adapter goldens", () => {
       import { execFile } from "node:child_process";
 
       const runner = "/home/user/.canonfig/.runtime/hook-runner.mjs";
-      function runCanonfig(hookId, event, payload, timeoutMs) {
+      function runCanonfig(hookId, event, payload, timeoutMs, onFailure) {
         return new Promise((resolve) => {
-          const child = execFile(
-            "node",
-            [runner, "--hook", hookId, "--target", "kilo", "--event", event],
-            {
-              cwd: process.cwd(),
-              encoding: "utf8",
-              timeout: Math.max(1, timeoutMs + 1000),
-              maxBuffer: 16 * 1024 * 1024,
-              windowsHide: true,
-            },
-            (error, stdout, stderr) => {
-              const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-              if (error === null && stderr.trim()) console.warn(stderr.trim());
-              resolve({ blocked: error !== null, reason, stdout });
-            },
-          );
+          const failed = (timedOut) => {
+            const reason = "Canonfig hook " + hookId + " runner " + (timedOut ? "timed out" : "failed");
+            if (onFailure === "warn") console.warn(reason);
+            resolve({ blocked: onFailure === "block", reason, stdout: "" });
+          };
+          let child;
+          try {
+            child = execFile(
+              "node",
+              [runner, "--hook", hookId, "--target", "kilo", "--event", event],
+              {
+                cwd: process.cwd(),
+                encoding: "utf8",
+                timeout: Math.max(1, timeoutMs + 1000),
+                maxBuffer: 16 * 1024 * 1024,
+                windowsHide: true,
+              },
+              (error, stdout, stderr) => {
+                if (error && error.code !== 2) return failed(error.killed);
+                if (!error && stderr.trim()) console.warn(stderr.trim());
+                resolve({ blocked: !!error, reason: stderr.trim() || "Blocked by Canonfig hook", stdout });
+              },
+            );
+          } catch {
+            return failed(false);
+          }
           child.stdin?.on("error", () => {});
           child.stdin?.end(JSON.stringify(payload ?? {}));
         });
@@ -1797,7 +1857,7 @@ describe("adapter goldens", () => {
       const sessionAdviceBySession = new Map();
       export const CanonfigPlugin = async () => ({
         "tool.execute.before": async (input, output) => {
-          { const payload = { ...input, ...output }; const result = await runCanonfig("guard-shell", "before_tool", payload, 5000); if (result.blocked) throw new Error(result.reason); }
+          { const payload = { ...input, ...output }; const result = await runCanonfig("guard-shell", "before_tool", payload, 5000, "block"); if (result.blocked) throw new Error(result.reason); }
         },
         "experimental.chat.system.transform": async (input, output) => {
           const sessionAdvice = await sessionAdviceBySession.get(input.sessionID);
@@ -1814,8 +1874,8 @@ describe("adapter goldens", () => {
               try {
                 const payload = { ...event, session_id: sessionID };
                 const advice = [];
-                for (const hook of [{"id":"greet","timeoutMs":2000}]) {
-                  const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs);
+                for (const hook of [{"id":"greet","timeoutMs":2000,"onFailure":"warn"}]) {
+                  const result = await runCanonfig(hook.id, "session_start", payload, hook.timeoutMs, hook.onFailure);
                   if (result.blocked) { console.warn(result.reason); continue; }
                   const text = adviceOf(result);
                   if (text !== undefined) advice.push(text);

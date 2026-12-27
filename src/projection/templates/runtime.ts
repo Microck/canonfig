@@ -129,15 +129,17 @@ import { spawnSync } from "node:child_process";
 
 const runtimeDir = path.dirname(fileURLToPath(import.meta.url));
 const folder = path.dirname(runtimeDir);
-let registry;
-try { registry = JSON.parse(fs.readFileSync(path.join(runtimeDir, ${JSON.stringify(registryFile)}), "utf8")); }
-catch (error) { console.error("Cannot read Canonfig hook registry: " + error.message); process.exit(2); }
-const hooks = Array.isArray(registry?.hooks) ? registry.hooks : [];
 const args = process.argv.slice(2);
 const arg = (name) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
 const hookId = arg("--hook");
 const target = arg("--target") || "unknown";
 const event = arg("--event") || "unknown";
+const pluginTargets = new Set(["amp", "pi", "oh-my-pi", "kilo", "opencode"]);
+const runnerFailure = pluginTargets.has(target) ? 1 : 2;
+let registry;
+try { registry = JSON.parse(fs.readFileSync(path.join(runtimeDir, ${JSON.stringify(registryFile)}), "utf8")); }
+catch (error) { console.error("Cannot read Canonfig hook registry: " + error.message); process.exit(runnerFailure); }
+const hooks = Array.isArray(registry?.hooks) ? registry.hooks : [];
 const hook = hooks.find((candidate) => candidate.id === hookId);
 if (!hook) process.exit(0);
 
@@ -170,7 +172,7 @@ const matchesCapability = !hook.matcher?.capabilities?.length || hook.matcher.ca
 let matchesInput = true;
 if (hook.matcher?.inputRegex) {
   try { matchesInput = new RegExp(hook.matcher.inputRegex).test(serialized); }
-  catch (error) { console.error(\`Invalid inputRegex for hook \${hook.id}: \${error.message}\`); process.exit(2); }
+  catch (error) { console.error(\`Invalid inputRegex for hook \${hook.id}: \${error.message}\`); process.exit(runnerFailure); }
 }
 if (!matchesTool || !matchesCapability || !matchesInput) process.exit(0);
 
@@ -209,7 +211,6 @@ const outputReason = output?.reason !== undefined && output?.reason !== null && 
 const reason = outputReason || result.stderr?.trim() || result.error?.message || \`Canonfig hook \${hook.id} failed\`;
 const denied = result.status === 2 || output?.decision === "deny" || output?.permission === "deny" || output?.block === true;
 const failed = result.error || result.status === null || (result.status !== 0 && result.status !== 2);
-const pluginTargets = new Set(["amp", "pi", "oh-my-pi", "kilo", "opencode"]);
 const modelEvent = event === "prompt_submit" || event === "before_agent";
 const stopEvent = event === "stop" || event === "subagent_stop";
 const deny = (response) => { console.log(JSON.stringify(response)); process.exit(0); };
@@ -269,24 +270,34 @@ function pluginPreamble(target: string, runner: string, imports: ReadonlyArray<s
 import { execFile } from "node:child_process";${imports.map((line) => `\n${line}`).join("")}
 
 const runner = ${JSON.stringify(runner)};
-function runCanonfig(hookId, event, payload, timeoutMs) {
+function runCanonfig(hookId, event, payload, timeoutMs, onFailure) {
   return new Promise((resolve) => {
-    const child = execFile(
-      "node",
-      [runner, "--hook", hookId, "--target", ${JSON.stringify(target)}, "--event", event],
-      {
-        cwd: ${payloadCwd ? "payload.cwd" : "process.cwd()"},
-        encoding: "utf8",
-        timeout: Math.max(1, timeoutMs + 1000),
-        maxBuffer: 16 * 1024 * 1024,
-        windowsHide: true,
-      },
-      (error, stdout, stderr) => {
-        const reason = String(stderr || stdout || error?.message || "Blocked by Canonfig hook").trim();
-        if (error === null && stderr.trim()) console.warn(stderr.trim());
-        resolve({ blocked: error !== null, reason, stdout });
-      },
-    );
+    const failed = (timedOut) => {
+      const reason = "Canonfig hook " + hookId + " runner " + (timedOut ? "timed out" : "failed");
+      if (onFailure === "warn") console.warn(reason);
+      resolve({ blocked: onFailure === "block", reason, stdout: "" });
+    };
+    let child;
+    try {
+      child = execFile(
+        "node",
+        [runner, "--hook", hookId, "--target", ${JSON.stringify(target)}, "--event", event],
+        {
+          cwd: ${payloadCwd ? "payload.cwd" : "process.cwd()"},
+          encoding: "utf8",
+          timeout: Math.max(1, timeoutMs + 1000),
+          maxBuffer: 16 * 1024 * 1024,
+          windowsHide: true,
+        },
+        (error, stdout, stderr) => {
+          if (error && error.code !== 2) return failed(error.killed);
+          if (!error && stderr.trim()) console.warn(stderr.trim());
+          resolve({ blocked: !!error, reason: stderr.trim() || "Blocked by Canonfig hook", stdout });
+        },
+      );
+    } catch {
+      return failed(false);
+    }
     child.stdin?.on("error", () => {});
     child.stdin?.end(JSON.stringify(payload ?? {}));
   });
@@ -298,7 +309,7 @@ function adviceOf(result) {
 }
 
 function runCall(hook: Hook): string {
-  return `const result = await runCanonfig(${JSON.stringify(hook.id)}, ${JSON.stringify(hook.event)}, payload, ${hook.timeoutMs});`;
+  return `const result = await runCanonfig(${JSON.stringify(hook.id)}, ${JSON.stringify(hook.event)}, payload, ${hook.timeoutMs}, ${JSON.stringify(hook.onFailure)});`;
 }
 
 /**
@@ -312,11 +323,11 @@ function contextHookLoop(
   onBlock: string,
   indent: string,
 ): string {
-  const list = JSON.stringify(hooks.map(({ id, timeoutMs }) => ({ id, timeoutMs })));
+  const list = JSON.stringify(hooks.map(({ id, timeoutMs, onFailure }) => ({ id, timeoutMs, onFailure })));
   return [
     "const advice = [];",
     `for (const hook of ${list}) {`,
-    `  const result = await runCanonfig(hook.id, ${JSON.stringify(event)}, payload, hook.timeoutMs);`,
+    `  const result = await runCanonfig(hook.id, ${JSON.stringify(event)}, payload, hook.timeoutMs, hook.onFailure);`,
     `  if (result.blocked) ${onBlock}`,
     "  const text = adviceOf(result);",
     "  if (text !== undefined) advice.push(text);",
