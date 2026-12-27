@@ -146,6 +146,7 @@ export interface FollowerCommandsService {
     input: HarnessesInput,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;
 
+  readonly localSkill: (name: string, output?: string) => Effect.Effect<CliPayload, CliCommandFailure>;
   readonly localPreservation: (
     change?: LocalPreservationChange,
   ) => Effect.Effect<CliPayload, CliCommandFailure>;

@@ -358,6 +358,29 @@ reported. See
 | `the scan input is not valid: <folder> holds no authored files; scaffold it with 'canonfig setup plan --role source'` | The folder is empty. |
 | `the scan input is not valid: <folder>/canonfig.jsonc does not exist; --write adds tools to it` | `--write` with no `canonfig.jsonc`. |
 
+### `source preview`
+
+`canonfig source preview` compiles the entire publishable folder without
+signing or storing a revision. It lists added, changed and removed item IDs
+against the last signed Profile Revision, including changes unrelated to
+the item you just edited. `profile` represents profile metadata such as
+the name, groups and default schedule. No file contents appear in the report.
+
+With `--json`, read `data.previousRevision` (null before the first publication),
+`data.profileId`, `data.added`, `data.changed`, `data.removed` and
+`data.reviewDigest`. Three empty lists mean there are no unpublished changes.
+The digest covers the compiled snapshot. Comments and formatting in
+`canonfig.jsonc` do not affect it.
+
+### `source import-skill`
+
+`canonfig source import-skill <file>` previews one local skill export and
+reports its files, executable flags, conflicts and `reviewDigest`.
+Add `--apply --reviewed-digest <digest>` to create the reviewed skill in
+`skills/<name>/`. An existing skill or changed transfer stops the import
+with exit 4. Only a Source can import, and publication is a separate step.
+See [Share one local skill](/docs/how-to/add-machine-local-items#share-one-local-skill).
+
 ### `source publish`
 
 ```bash
@@ -367,6 +390,7 @@ canonfig source publish --reviewer dana
 | Option | Value |
 | --- | --- |
 | `--reviewer <name>` | Required. Recorded with the revision. |
+| `--reviewed-digest <digest>` | Require the compiled content reviewed with `source preview`. If it changed, publication exits 2 before signing. Review the new preview first. |
 
 Compiles the authoring allowlist of `~/.canonfig/` (`canonfig.jsonc`,
 `AGENTS.md`, `rules/`, `skills/`, `agents/`, `commands/`, `hooks/`, `files/`)
@@ -503,6 +527,17 @@ canonfig history restore 6 --reviewer Maria
 A revision selector is a positive Profile Revision number or a reachable Git
 commit prefix of at least seven hex characters. Followers cannot use these
 commands. See [Keep version history](/docs/how-to/keep-version-history).
+
+## Local skill transfer
+
+`canonfig local skills export <name> --output <file>` writes just
+`local/skills/<name>/` to a new, unsigned JSON file. It never sends it.
+`canonfig local skills compare <name>` compares the local skill with the
+Follower's last applied shared copy and leaves both intact. A `matches`
+result requires the mirror to agree with sync's record and no stored
+edits to the skill. If the files agree but removing the local copy would
+reactivate an older edit, the result is `shadowed`. Review the edit with
+`canonfig local changes` and compare again after resolving it.
 
 ## Machine-local preservation
 

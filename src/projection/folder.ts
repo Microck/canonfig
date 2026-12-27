@@ -12,6 +12,7 @@ import { AgentInstallBounds, ConfigValue, EnvironmentName, LoginRequirement, Pla
 import { mergeChange, type LocalChange, type MergedChange } from "./local-changes.ts";
 import { isRuntimeArtifact } from "../domain/runtime-artifacts.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
+import { readWindowsMode } from "../machine/temporary-entries.ts";
 import { canonicalJson, sha256BytesHex, sha256Hex } from "../profile/profile-codec.ts";
 import { isConfigScalar } from "../synchronization/config-value.ts";
 import { parseMarkdownDocument } from "./frontmatter.ts";
@@ -383,24 +384,22 @@ export const diskSource = (folder: string): FolderSource => {
       throw error;
     }
   };
-  const regularFile = async (path: string) => {
+  const executable = async (path: string) => {
     const found = await status(path);
     if (found === undefined) return undefined;
     if (!found.isFile()) throw failure(path, "is not a regular file; links and special files are not authoring input");
     await insideFolder(path);
-    return found;
+    const mode = process.platform === "win32" ? await readWindowsMode(path, 0o600) : found.mode;
+    return (mode & 0o100) !== 0;
   };
   return {
     folder,
     holdsEntries,
     file: async (path) => {
-      const found = await regularFile(path);
-      return found === undefined ? undefined : { content: await readFile(path), executable: (found.mode & 0o100) !== 0 };
+      const intent = await executable(path);
+      return intent === undefined ? undefined : { content: await readFile(path), executable: intent };
     },
-    executable: async (path) => {
-      const found = await regularFile(path);
-      return found === undefined ? undefined : (found.mode & 0o100) !== 0;
-    },
+    executable,
     entries: async (directory) => {
       const found = await status(directory);
       if (found === undefined) return [];

@@ -6,6 +6,7 @@ import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react
 import { toast } from "sonner";
 import { ArrowRight, CaretRight, Check, DotsThree, HourglassMedium, Plus, X } from "@/components/icons";
 import { cn, removeKeepingFocus } from "@/lib/utils";
+import { LocalSkillTransfer } from "./skill-transfer";
 import { Button } from "@/components/ui/button";
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -1301,9 +1302,10 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
     detail,
     ...(category === "settings" ? { keys } : {}),
   };
+  const savedDetail = JSON.stringify(initial.detail ?? {});
   const dirty =
     trimmed !== (item && item.category !== "instructions" ? item.id.slice(item.category.length + 1) : "") ||
-    JSON.stringify(detail) !== JSON.stringify(initial.detail ?? {}) ||
+    JSON.stringify(detail) !== savedDetail ||
     JSON.stringify(rows.map((r) => [r.key, r.value])) !== JSON.stringify(Object.entries(initial.keys ?? {}));
   const { dialog: leaveDialog, leaveWithoutAsking } = useLeaveGuard(dirty, isNew ? "the new local item" : item.id);
 
@@ -1362,6 +1364,7 @@ function LocalEditor({ item, onClose }: { item: LocalItem | null; onClose: () =>
       }
     >
       <div className="grid gap-4 px-4 py-4">
+        {item?.category === "skills" && <LocalSkillTransfer key={savedDetail} item={item} dirty={dirty} />}
         <Field label="Kind" htmlFor="local-category">
           <Select
             value={category}

@@ -81,6 +81,66 @@ canonfig sync --apply
 | `exclusions.mcp` | `true` or a list of harness ids whose native MCP maps stay outside projection. |
 | `backups` | `false` takes over harnesses on this machine without a Takeover Snapshot. See [Restore a harness from a backup](/docs/how-to/restore-from-a-backup). |
 
+## Share one local skill
+
+A skill under `local/skills/` is active only in the harnesses this machine
+syncs it to. No other machine gets it. To propose sharing the example above,
+open the local skill and choose **Export skill**, or run on the Follower:
+
+```bash
+canonfig local skills export deploy-staging --output deploy-staging.skill.json
+```
+
+Inspect the file before sending it privately to the Source operator. The
+unsigned JSON contains the files of this one skill, including scripts,
+executable flags and binary assets encoded as base64. It is limited to 16 MiB.
+Canonfig refuses links, unsafe paths and recognizable credentials. Check for
+private material yourself. The export does not authenticate its sender.
+
+On the Source, choose **Import skill** in **Profile** and review the file.
+The CLI equivalent is:
+
+```bash
+canonfig source import-skill deploy-staging.skill.json
+```
+
+Read the transferred files and check the reported paths and executable
+flags. If a skill with that name already exists, resolve the conflict by
+hand. Import never overwrites it. To approve the transfer, use the digest
+from this preview as `SKILL_DIGEST`:
+
+```bash
+canonfig source import-skill deploy-staging.skill.json --apply --reviewed-digest "$SKILL_DIGEST"
+canonfig source preview
+```
+
+The skill is now an unpublished change. By default all Followers receive it
+on sync after publication. Restrict it to groups first if needed. Review
+[the whole publication](/docs/how-to/publish-from-the-folder) separately,
+using the new publication digest.
+
+After publication, sync the Follower and choose **Compare shared copy** on
+the local skill, or run:
+
+```bash
+canonfig sync --apply
+canonfig local skills compare deploy-staging
+```
+
+Check the reported revision. Comparison never removes a file. If the copy
+is `unavailable`, check group access and sync again. Resolve `mirror-drift`
+or `different` before removing any local copy.
+
+If the result is `shadowed`, the files match but the local copy hides an
+older edit that would take effect again if you removed the copy. Review it
+in **Shield** under **Changed on this machine** or run `canonfig local changes`.
+Only if you no longer need the edit, choose **Discard unused change** or run
+`canonfig local changes drop skills/deploy-staging`. Compare again.
+
+Only `matches` confirms that the paths, contents and executable flags agree
+and no stored edit remains. You can then remove the duplicate in the local
+editor and sync again to use the shared copy.
+
 ## Move a machine's own items before it becomes a Follower Machine
 
 On a Follower Machine, `~/.canonfig/canonfig.jsonc`, `AGENTS.md`, `rules/`,

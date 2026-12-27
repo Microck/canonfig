@@ -12,6 +12,8 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const { SimulatedWorkspaceProvider } = await import("./simulated-store");
 const { WorkspaceContext, useWorkspace } = await import("./store");
 const { createRoot } = await import("react-dom/client");
+const { SkillImportButton } = await import("./skill-transfer");
+const { LocalView } = await import("./follower");
 const { PublishDialog } = await import("./source");
 const { TooltipProvider } = await import("../components/ui/tooltip");
 after(async () => { await GlobalRegistrator.unregister(); });
@@ -20,16 +22,21 @@ let ws: Workspace;
 function Controls({ reviewerDefault }: { reviewerDefault: string }) {
   const current = useWorkspace();
   useLayoutEffect(() => { ws = current; }, [current]);
+  if (current.role === "follower") return <LocalView />;
   return <WorkspaceContext value={{ ...current, publicationReviewer: reviewerDefault }}>
     <button onClick={() => current.setPublishOpen(true)}>Open Publish</button>
+    <SkillImportButton />
     <PublishDialog />
   </WorkspaceContext>;
 }
-async function fixture(reviewerDefault: string) {
+async function fixture(reviewerDefault: string, role: "source" | "follower" = "source") {
   const container = document.createElement("div"); document.body.append(container);
   const root = createRoot(container);
   const render = async (currentDefault: string) => {
-    await act(async () => root.render(<TooltipProvider><SimulatedWorkspaceProvider route={{ kind: "workspace", role: "source", view: "overview", focus: null, profileTab: "items", machinesMode: "map" }} navigate={() => {}}><Controls reviewerDefault={currentDefault} /></SimulatedWorkspaceProvider></TooltipProvider>));
+    const page: Pick<Workspace, "view" | "focus"> = role === "follower"
+      ? { view: "local", focus: "skills/code-review" }
+      : { view: "overview", focus: null };
+    await act(async () => root.render(<TooltipProvider><SimulatedWorkspaceProvider route={{ kind: "workspace", role, ...page, profileTab: "items", machinesMode: "map" }} navigate={() => {}}><Controls reviewerDefault={currentDefault} /></SimulatedWorkspaceProvider></TooltipProvider>));
   };
   await render(reviewerDefault);
   return { render, close: async () => { await act(async () => root.unmount()); container.remove(); } };
@@ -122,5 +129,48 @@ it("failed reviewer validation keeps the draft open until it is corrected and su
     await until(() => !ws.publishOpen, "Publication did not complete");
     assert.equal(ws.revisions[0]?.sequence, sequence);
     assert.equal(ws.revisions[0]?.reviewer, "Corrected reviewer");
+  } finally { await app.close(); }
+});
+
+it("reviews one demo skill as a pending addition and refuses a second import", async () => {
+  const app = await fixture("maria");
+  try {
+    const revisions = ws.revisions;
+    await click("Import skill");
+    await click("Preview skills/pdf-tools from the demo Follower");
+    assert.ok(document.body.textContent?.includes("skills/pdf-tools/SKILL.md"));
+    assert.equal(ws.resources.some((item) => item.id === "skills/pdf-tools"), false);
+    await click("Add unpublished skill");
+    assert.ok(ws.pending.some((item) => item.id === "skills/pdf-tools" && item.change === "added"));
+    assert.deepEqual(ws.revisions, revisions);
+    await click("Import skill");
+    await click("Preview skills/pdf-tools from the demo Follower");
+    assert.ok(document.body.textContent?.includes("already exists"));
+    assert.equal(button("Add unpublished skill").disabled, true);
+  } finally { await app.close(); }
+});
+
+it("withholds removal advice for a matching demo skill with a hidden change or a new saved edit", async () => {
+  const app = await fixture("maria", "follower");
+  try {
+    const shared = ws.resources.find(({ id }) => id === "skills/code-review")!;
+    await act(async () => { ws.setLocal([{ ...shared, category: "skills" }]); });
+    await click("Compare shared copy");
+    assert.match(document.body.textContent ?? "", /Shield/u);
+    assert.doesNotMatch(document.body.textContent ?? "", /You can remove/u);
+    const change = ws.shield.data?.changes.find(({ item }) => item === shared.id);
+    assert.equal(change?.state, "shadowed");
+    await act(async () => { await ws.shield.run({ action: "decide-change", item: shared.id, decision: "drop", digest: change.digest }); });
+    await click("Compare shared copy");
+    assert.match(document.body.textContent ?? "", /You can remove/u);
+    const body = document.getElementById("local-body");
+    assert.ok(body instanceof HTMLTextAreaElement);
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(body, "My changed instructions");
+    await act(async () => { body.dispatchEvent(new Event("input", { bubbles: true })); });
+    await click("Save");
+    assert.equal(ws.local.find(({ id }) => id === shared.id)?.detail?.Body, "My changed instructions");
+    assert.doesNotMatch(document.body.textContent ?? "", /You can remove/u);
+    await click("Compare shared copy");
+    assert.match(document.body.textContent ?? "", /The copies differ/u);
   } finally { await app.close(); }
 });

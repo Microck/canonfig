@@ -160,15 +160,14 @@ type ChangeDecision = Extract<GuiShieldRequest, { action: "decide-change" }>["de
 function ChangeDialog({ change, busy, error, onClose, onDecide }: { change: GuiLocalChange; busy: boolean; error: ResourceState["error"]; onClose: () => void; onDecide: (decision: ChangeDecision) => void }) {
   const returnFocus = useDialogReturnFocus(focusPageHeading);
   const conflict = change.state === "conflict";
-  // Its own copy of the skill replaces this change, so there is nothing to go back to.
-  const unused = change.state === "shadowed";
+  const shadowed = change.state === "shadowed";
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
       <DialogContent className="grid-cols-[minmax(0,1fr)] gap-5 sm:max-w-[620px]" {...returnFocus}>
         <DialogHeader>
           <DialogTitle>Your change to {itemLabel(change.item)}</DialogTitle>
-          <DialogDescription>{unused
-            ? "This machine has its own copy of this skill, so this older change does nothing. To get the published skill back, remove the copy in Local settings."
+          <DialogDescription>{shadowed
+            ? "Removing the local copy would reactivate this older edit. Review the differences and discard the edit only if you no longer need it."
             : conflict && !change.published
             ? "The Source no longer publishes this. This machine keeps its own version until you choose. Your choice applies at the next sync."
             : conflict
@@ -178,8 +177,8 @@ function ChangeDialog({ change, busy, error, onClose, onDecide }: { change: GuiL
         {error && <ErrorNotice error={error} />}
         <pre tabIndex={0} aria-label="Published lines (-) and this machine's lines (+)" className="max-h-80 overflow-auto rounded-lg border p-3 font-mono text-xs">{change.difference || "No difference from the published version."}</pre>
         <DialogFooter>
-          {change.item !== "instructions" && !unused && <Button variant="ghost" className={DIALOG_HIT} disabled={busy} onClick={() => onDecide("detach")}>Keep mine, stop updates</Button>}
-          <Button variant="outline" className={DIALOG_HIT} disabled={busy} onClick={() => onDecide("drop")}>{unused ? "Discard unused change" : change.published ? "Use published version" : "Remove it here"}</Button>
+          {change.item !== "instructions" && !shadowed && <Button variant="ghost" className={DIALOG_HIT} disabled={busy} onClick={() => onDecide("detach")}>Keep mine, stop updates</Button>}
+          <Button variant="outline" className={DIALOG_HIT} disabled={busy} onClick={() => onDecide("drop")}>{shadowed ? "Discard unused change" : change.published ? "Use published version" : "Remove it here"}</Button>
           {conflict && change.published && <Button variant="primary" className={DIALOG_HIT} disabled={busy} onClick={() => onDecide("keep")}>{busy ? "Saving…" : "Keep mine"}</Button>}
         </DialogFooter>
       </DialogContent>

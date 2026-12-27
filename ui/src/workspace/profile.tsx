@@ -38,6 +38,7 @@ import { TARGET_IDS } from "../../../src/projection/model";
 import { GuiRequestError } from "../gui-client";
 import { ToolUpdatesDialog } from "./tool-updates";
 import { ExactItemFields, ProfileActionNotice } from "./profile-authoring-controls";
+import { SkillImportButton } from "./skill-transfer";
 import { ArchiveExportButton, ArchiveImportButton } from "./archive-transfer";
 import { ScheduleFields, WEEK, scheduleError, scheduleSummary, type Schedule } from "./schedule";
 import { HarnessTable } from "./harnesses";
@@ -464,6 +465,7 @@ export function ProfileView() {
           <>
             {/* Import writes authored entries only. Publication remains an explicit, separate review. */}
             {ws.enrollmentBackend && <ArchiveImportButton backend={ws.enrollmentBackend} onImported={ws.reload} />}
+            <SkillImportButton />
             <ArchiveExportButton onExport={ws.exportArchive} disabled={ws.profileLive?.busy} />
             <Button variant="outline" size="sm" disabled={!ws.capabilities.profileWrite || ws.profileLive?.busy} onClick={() => { setDiscoverOpen(true); if (ws.profileLive) void ws.profileLive.scan(); }} data-tour="profile-add">
               Discover tools

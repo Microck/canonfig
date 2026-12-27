@@ -330,10 +330,21 @@ const evaluateSourceCommand = ({ action, rest, format }: AreaContext): CliOutcom
       if (options.positionals.length > 0) return invalid("source scan reads ~/.canonfig/ and accepts only --write");
       return command({ _tag: "SourceScan", write: options.switches.has("--write") }, format);
     }
+    case "import-skill": {
+      const options = parseOptions(rest, new Set(["--reviewed-digest"]), new Set(["--apply"]));
+      const reviewedDigest = one(options, "--reviewed-digest");
+      if (options.positionals.length !== 1 || options.switches.has("--apply") !== (reviewedDigest !== undefined)) {
+        return invalid("Usage: canonfig source import-skill <file> [--apply --reviewed-digest <digest>]");
+      }
+      return command({ _tag: "SourceImportSkill", file: options.positionals[0]!, reviewedDigest }, format);
+    }
+    case "preview":
+      if (rest.length > 0) return invalid("source preview accepts no arguments");
+      return command({ _tag: "SourcePreview" }, format);
     case "publish": {
-      const options = parseOptions(rest, new Set(["--reviewer"]), new Set());
-      if (options.positionals.length > 0) return invalid("source publish accepts only --reviewer");
-      return command({ _tag: "SourcePublish", reviewer: one(options, "--reviewer", true)! }, format);
+      const options = parseOptions(rest, new Set(["--reviewer", "--reviewed-digest"]), new Set());
+      if (options.positionals.length > 0) return invalid("source publish accepts only --reviewer and --reviewed-digest");
+      return command({ _tag: "SourcePublish", reviewer: one(options, "--reviewer", true)!, reviewedDigest: one(options, "--reviewed-digest") }, format);
     }
     case "update": return evaluateSourceUpdate(rest, format);
     case "serve": {
@@ -448,6 +459,15 @@ const evaluateWatchCommand = ({ arguments_, format }: AreaContext): CliOutcome =
 
 
 const evaluateLocalCommand = ({ arguments_, format }: AreaContext): CliOutcome => {
+  if (arguments_[1] === "skills" && (arguments_[2] === "export" || arguments_[2] === "compare")) {
+    const exporting = arguments_[2] === "export";
+    const options = parseOptions(arguments_.slice(3), new Set(exporting ? ["--output"] : []), new Set());
+    const [name] = options.positionals;
+    if (!name || options.positionals.length !== 1 || !keptLocalSkillName.test(name)) return invalid("Specify one local skill name.");
+    return command(exporting
+      ? { _tag: "LocalSkillExport", name, output: one(options, "--output", true)! }
+      : { _tag: "LocalSkillCompare", name }, format);
+  }
   const options = parseOptions(arguments_.slice(1), new Set(["--harness"]), new Set());
   const [policy, action, name, ...extra] = options.positionals;
   const selected = options.values.get("--harness");

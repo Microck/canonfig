@@ -21,7 +21,7 @@ import type { ConfigValue } from "../src/domain/resource.ts";
 import { sourceTextEnd } from "../src/domain/text-composition.ts";
 import { InvalidPublicationInputError, PublicationSourceError } from "../src/profile/profile-catalog.errors.ts";
 import { publicationCredentialIssue } from "../src/profile/publication-credentials.ts";
-import { compileFolder, compileReviewedFolder, makePublication, type ProfileRevisionSigner } from "../src/profile/publication.ts";
+import { compileFolder, previewPublication, makePublication, type ProfileRevisionSigner } from "../src/profile/publication.ts";
 import { StateRepository } from "../src/state/state-repository.service.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
 import { readAuthoringItems } from "../src/projection/authoring.ts";
@@ -410,6 +410,32 @@ describe("publishing the Canonical Folder", () => {
     expect(restored.id).toBe(`${first.id}:3`);
   });
 
+  it("previews the complete delta against the latest signed revision without publishing", async () => {
+    const fixture = workspace();
+    const { signer, calls } = makeSigner();
+    const base = await publishAt(fixture, signer);
+    const preview = () => Effect.runPromise(Effect.gen(function*() {
+      return yield* previewPublication(fixture.folder, yield* StateRepository);
+    }).pipe(Effect.provide(stateRepositoryLayer(fixture.database))));
+    expect((await preview()).changes).toEqual({ previousRevision: base.id, added: [], changed: [], removed: [] });
+    write(join(fixture.folder, "skills", "deploy", "scripts", "run.sh"), "#!/bin/sh\necho changed\n", 0o755);
+    write(join(fixture.folder, "AGENTS.md"), "Unrelated change");
+    write(join(fixture.folder, "skills", "extra", "SKILL.md"), "---\nname: extra\ndescription: Extra\n---\n");
+    rmSync(join(fixture.folder, "rules", "style.md"));
+    const review = await preview();
+    expect(review.changes.previousRevision).toBe(base.id);
+    expect(review.changes.added).toEqual(["skills:extra"]);
+    expect(review.changes.changed.sort()).toEqual(["instructions", "skills:deploy"]);
+    expect(review.changes.removed).toEqual(["rules:style"]);
+    expect(calls.signed).toBe(1);
+    expect(persisted(fixture.database)).toMatchObject({ revisions: 1, approvals: 1 });
+    const next = await publishAt(fixture, signer);
+    expect(next.digest).toBe(review.reviewDigest);
+    expect((await preview()).changes).toEqual({ previousRevision: next.id, added: [], changed: [], removed: [] });
+    writeConfig(fixture.folder, { ...baseConfig, scheduleDefault: "daily@12:00" });
+    expect((await preview()).changes.changed).toEqual(["profile"]);
+  });
+
   it("publishes only the content a review named", async () => {
     const fixture = workspace();
     const signing = makeSigner();
@@ -484,8 +510,13 @@ describe("publishing the Canonical Folder", () => {
     const current = await Effect.runPromise(compileFolder(folder));
     expect(current.encoded.digest).not.toBe(original.encoded.digest);
 
-    const reviewed = await Effect.runPromise(compileReviewedFolder(folder, files));
-    expect(reviewed).toEqual({ profile: original.profile, reviewDigest: original.encoded.digest });
+    const reviewed = await Effect.runPromise(Effect.gen(function*() {
+      return yield* previewPublication(folder, yield* StateRepository, files);
+    }).pipe(Effect.provide(stateRepositoryLayer(database))));
+    expect(reviewed.profile).toEqual(original.profile);
+    expect(reviewed.reviewDigest).toBe(original.encoded.digest);
+    expect(reviewed.changes.previousRevision).toBeNull();
+    expect(persisted(database)).toMatchObject({ revisions: 0, approvals: 0, blobs: 0 });
   });
 
   it.each([

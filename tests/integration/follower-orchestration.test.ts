@@ -321,6 +321,105 @@ const asJson = <Value>(value: Value) =>
   decode(Schema.MutableJson)(JSON.parse(JSON.stringify(value)));
 
 describe("production follower orchestration", () => {
+  it("hands one local skill to the Source for separate import and whole-profile reviews", async () => {
+    const root = realpathSync(temporaryRoot("handoff"));
+    const source = await startSource(root, (folder) => authorFolder(folder, {}, {
+      "AGENTS.md": "Base instructions",
+      "skills/deploy/SKILL.md": "---\nname: deploy\ndescription: Deploy\n---\n",
+    }));
+    const follower = await enroll(root, source, { name: "Laptop", harnesses: ["claude-code"] });
+    const revisions = () => source.run(Effect.flatMap(StateRepository, (repository) => repository.listRevisions()));
+    const cliResult = async (machine: typeof source | typeof follower, args: string[], status = 0) => {
+      let output = "";
+      const writeOutput = (text: string) => { output += text; };
+      const run = Effect.gen(function*() {
+        const commands = yield* createRuntimeCommands({ statePath: join(machine.folder, "state.sqlite") });
+        return yield* runCliWithCommands([...args, "--json"], {
+          writeStdout: writeOutput, writeStderr: writeOutput, setExitCode: () => undefined,
+        }, commands);
+      });
+      const code = "run" in machine ? await machine.run(run) : await Effect.runPromise(run.pipe(Effect.provide(machine.application)));
+      expect(code, output).toBe(status);
+      return JSON.parse(output);
+    };
+    const cli = async (...input: Parameters<typeof cliResult>) => (await cliResult(...input)).data;
+    const path = join("skills", "release");
+    const local = join(follower.folder, "local", path);
+    const manifest = "---\nname: release\ndescription: Release\n---\nCheck first.\n";
+    write(join(local, "SKILL.md"), manifest);
+    write(join(local, "scripts", "run.sh"), "#!/bin/sh\nexit 0\n", 0o700);
+    writeFileSync(join(local, "image.bin"), Buffer.from([255, 0, 100]));
+    write(join(follower.folder, "local", "AGENTS.md"), "Private notes");
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(read(join(follower.home, ".claude", path, "SKILL.md"))).toBe(manifest);
+    const file = join(follower.home, "release.skill.json");
+    const exported = await cli(follower, ["local", "skills", "export", "release", "--output", file]);
+    expect(exported).toMatchObject({ comparison: "unavailable", scope: expect.stringContaining("This machine only") });
+    expect(JSON.stringify(exported)).not.toContain("Check first.");
+    const transfer = read(file);
+    expect(JSON.parse(transfer).files).toContainEqual(expect.objectContaining({ path: "scripts/run.sh", executable: true }));
+    expect(transfer).not.toContain("Private notes");
+    expect(transfer).not.toContain("deploy");
+    const importing = ["source", "import-skill", file];
+    await cli(follower, importing, 2);
+    const preview = await cli(source, importing);
+    expect(preview).toMatchObject({ path: "skills/release", applied: false, conflict: null });
+    expect(existsSync(join(source.folder, path))).toBe(false);
+    const apply = [...importing, "--apply", "--reviewed-digest", String(preview?.reviewDigest)];
+    for (const unsafe of ["../outside", "nested/../../outside", ".env", "C:/private", ".git/config", "skill.md"]) {
+      write(file, transfer.replace("scripts/run.sh", unsafe));
+      await cli(source, importing, 2);
+    }
+    expect(existsSync(join(source.folder, "skills", "outside"))).toBe(false);
+    write(file, transfer.replace("Check first.", "Changed."));
+    await cli(source, apply, 4);
+    expect(existsSync(join(source.folder, path))).toBe(false);
+    write(file, transfer);
+    await cli(source, apply);
+    expect(read(join(source.folder, path, "SKILL.md"))).toBe(manifest);
+    expect(readFileSync(join(source.folder, path, "image.bin"))).toEqual(Buffer.from([255, 0, 100]));
+    if (process.platform !== "win32") expect(lstatSync(join(source.folder, path, "scripts", "run.sh")).mode & 0o100).toBe(0o100);
+    expect((await cli(source, importing)).conflict).toContain("already exists");
+    await cli(source, apply, 4);
+    expect(await revisions()).toHaveLength(1);
+
+    const publication = () => cli(source, ["source", "preview"]);
+    const publish = (digest: string, status = 0) => cli(source, ["source", "publish", "--reviewer", "Dana", "--reviewed-digest", digest], status);
+    const before = await publication();
+    write(join(source.folder, "AGENTS.md"), "Unrelated change");
+    await publish(before.reviewDigest, 2);
+    expect(await revisions()).toHaveLength(1);
+    const reviewed = await publication();
+    expect(reviewed).toMatchObject({ added: ["skills:release"], changed: ["instructions"], removed: [] });
+    expect(JSON.stringify(reviewed)).not.toContain("Unrelated change");
+    expect(JSON.stringify(reviewed)).not.toContain("Check first.");
+    const published = await publish(reviewed.reviewDigest);
+    expect(published.sequence).toBe(2);
+    expect(await publication()).toMatchObject({ previousRevision: published.id, added: [], changed: [], removed: [] });
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    const compare = () => cli(follower, ["local", "skills", "compare", "release"]);
+    expect(await compare()).toMatchObject({ comparison: "matches", revision: published.id });
+    const stored = join(follower.folder, "local", "changes", path);
+    write(join(stored, "base", "SKILL.md"), manifest);
+    write(join(stored, "edited", "SKILL.md"), manifest + "Older private edit.");
+    expect(await listLocalChanges(follower.folder)).toContainEqual(expect.objectContaining({ item: "skills/release", state: "shadowed" }));
+    expect(await cliResult(follower, ["local", "skills", "compare", "release"])).toMatchObject({
+      data: { comparison: "shadowed", revision: published.id },
+      next: [{ command: "canonfig local changes", mutates: false, why: expect.stringContaining("older edit") }],
+    });
+    const copy = join(follower.home, "second.skill.json");
+    expect((await cli(follower, ["local", "skills", "export", "release", "--output", copy])).comparison).toBe("shadowed");
+    expect(read(copy)).toBe(transfer);
+    expect(read(join(stored, "edited", "SKILL.md"))).toBe(manifest + "Older private edit.");
+    await cli(follower, ["local", "changes", "drop", "skills/release"]);
+    expect((await compare()).comparison).toBe("matches");
+    write(join(local, "SKILL.md"), manifest + "Edited.");
+    expect((await compare()).comparison).toBe("different");
+    write(join(follower.folder, path, "SKILL.md"), manifest + "Edited.");
+    expect((await compare()).comparison).toBe("mirror-drift");
+    expect(read(join(local, "SKILL.md"))).toBe(manifest + "Edited.");
+  }, 60_000);
+
   it("keeps Shield ingestion and plugin exclusion local to an enrolled follower", async () => {
     const root = realpathSync(temporaryRoot("shield-local"));
     const declaration = { version: 1, variants: [{

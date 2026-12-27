@@ -2,6 +2,7 @@ import type { HistoryError } from "../history/history-config.ts";
 import type { HistoryCapture, HistoryFile } from "../history/history-repository.ts";
 import { validateBackupPolicy } from "../backup/backup-config.ts";
 import { assertProfileMetadataBudget } from "./metadata-budget.ts";
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
@@ -23,6 +24,7 @@ import {
   type ProfileResourceInput,
   type ProfileRevision,
   type PublishedResource,
+  type PublishedMachineProfileSchema,
   type ScheduleDefault,
   validateMachineProfile,
 } from "../domain/profile.ts";
@@ -84,8 +86,7 @@ export interface PublishFolderInput {
   /**
    * The compiled content digest the reviewer approved.
    * When set, publication refuses any other content, so an edit made after
-   * the review needs a new review. The CLI leaves it unset: its reviewer
-   * vouches for the folder as it is when the command runs.
+   * the review needs a new review.
    */
   readonly reviewedDigest?: string | undefined;
   readonly publishedAt: string;
@@ -589,9 +590,38 @@ export const preparePublication = (
     return compiled;
   });
 
-/** Validate the exact files that supplied the reviewed item digests. */
-export const compileReviewedFolder = (folder: string, files: ReadonlyMap<string, FolderFile>) =>
-  compileFolderInputs(folder, files).pipe(Effect.map(({ profile, encoded }) => ({ profile, reviewDigest: encoded.digest })));
+/** The signed representation includes verification rules omitted from the revision's resource index. */
+export const revisionChanges = (
+  previous: ProfileRevision | undefined,
+  next: Pick<ProfileRevision, "digest" | "canonicalBytes">,
+) => {
+  const previousRevision = previous?.id ?? null;
+  if (previous?.digest === next.digest) return { previousRevision, added: [], changed: [], removed: [] };
+  const decode = (bytes: string): typeof PublishedMachineProfileSchema.Type => JSON.parse(bytes);
+  const { resources, ...metadata } = decode(next.canonicalBytes);
+  if (!previous) return { previousRevision, added: [...resources.map(({ id }) => id), "profile"], changed: [], removed: [] };
+
+  const { resources: before, ...oldMetadata } = decode(previous.canonicalBytes);
+  const remaining = new Map(before.map((item) => [item.id, item]));
+  const added: string[] = [], changed: string[] = [];
+  for (const resource of resources) {
+    const old = remaining.get(resource.id);
+    if (!old) added.push(resource.id);
+    else if (!isDeepStrictEqual(old, resource)) changed.push(resource.id);
+    remaining.delete(resource.id);
+  }
+  if (!isDeepStrictEqual(metadata, oldMetadata)) changed.push("profile");
+  return { previousRevision, added, changed, removed: [...remaining.keys()] };
+};
+
+/** Use captured browser bytes when supplied, and never expose compiled values in a CLI review. */
+export const previewPublication = (
+  folder: string, repository: StateRepository["Service"], files?: ReadonlyMap<string, FolderFile>,
+) => Effect.gen(function*() {
+  const { profile, encoded } = yield* preparePublication(folder, repository, files);
+  const previous = yield* repository.getLatestRevision(profile.id);
+  return { profile, reviewDigest: encoded.digest, changes: revisionChanges(previous, encoded) };
+});
 
 /** The authored files behind a revision, named by the digests it signs. */
 const publishedFiles = (

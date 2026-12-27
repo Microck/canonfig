@@ -60,7 +60,7 @@ export const GuiProfileValidationRequest = Schema.Struct({ items: Schema.Array(S
   path: Schema.String, digest: Schema.NullOr(Schema.String),
 })) });
 export const GuiProfileValidation = Schema.Union([
-  Schema.Struct({ valid: Schema.Literal(true), errors: Schema.Array(Schema.String), reviewDigest: Schema.NonEmptyString, profile: Schema.Json }),
+  Schema.Struct({ valid: Schema.Literal(true), errors: Schema.Array(Schema.String), reviewDigest: Schema.NonEmptyString, profile: Schema.Json, changes: GuiRevisionChanges }),
   Schema.Struct({ valid: Schema.Literal(false), errors: Schema.Array(Schema.String), reviewDigest: Schema.Null, profile: Schema.Null }),
 ]);
 export type GuiProfileValidation = Schema.Schema.Type<typeof GuiProfileValidation>;
@@ -76,4 +76,15 @@ export const GuiSkillUpdate = Schema.Struct({ expected: Schema.NonEmptyArray(Gui
 export const GuiSkillCheck = Schema.Struct({ ...GuiSkillExpectation.fields, status: Schema.Literals(["unchanged", "update-available", "local-edits"]), added: Schema.Array(Schema.String), changed: Schema.Array(Schema.String), removed: Schema.Array(Schema.String) });
 export const GuiSkillChecks = Schema.Array(GuiSkillCheck);
 export interface GuiSkillCheck extends Schema.Schema.Type<typeof GuiSkillCheck> {}
-export const profileEndpoints = { items: "/api/profile/items", config: "/api/profile/config", validate: "/api/profile/validate", toolUpdates: "/api/profile/tools/check", scan: "/api/profile/scan", acceptScan: "/api/profile/scan/accept", publications: "/api/publications", revisions: "/api/revisions", revision: "/api/revisions/inspect", skills: "/api/skills", track: "/api/skills/track", check: "/api/skills/check", update: "/api/skills/update" } as const;
+export const GuiSkillTransferRequest = Schema.Struct({ name: Schema.NonEmptyString, exporting: Schema.Boolean });
+export const GuiSkillTransfer = Schema.Struct({
+  path: Schema.String, scope: Schema.String, comparison: Schema.Literals(["unavailable", "mirror-drift", "different", "shadowed", "matches"]),
+  revision: Schema.NullOr(Schema.String), transfer: Schema.optionalKey(Schema.String),
+});
+export const GuiSkillImportRequest = Schema.Struct({ transfer: Schema.NonEmptyString, reviewedDigest: Schema.optionalKey(Schema.NonEmptyString) });
+export const GuiSkillImport = Schema.Struct({
+  path: Schema.String, reviewDigest: Schema.NonEmptyString, conflict: Schema.NullOr(Schema.String),
+  applied: Schema.Boolean, scope: Schema.String, warning: Schema.NullOr(Schema.String),
+  files: Schema.Array(Schema.Struct({ path: Schema.String, executable: Schema.Boolean, bytes: Schema.Number })),
+});
+export const profileEndpoints = { localSkill: "/api/local/skills/transfer", importSkill: "/api/profile/skills/import", items: "/api/profile/items", config: "/api/profile/config", validate: "/api/profile/validate", toolUpdates: "/api/profile/tools/check", scan: "/api/profile/scan", acceptScan: "/api/profile/scan/accept", publications: "/api/publications", revisions: "/api/revisions", revision: "/api/revisions/inspect", skills: "/api/skills", track: "/api/skills/track", check: "/api/skills/check", update: "/api/skills/update" } as const;

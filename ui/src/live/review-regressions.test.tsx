@@ -319,7 +319,7 @@ it("revision inspection cancels superseded reads and does not share the mutation
     await until(() => pending.has("revision-3"), "Mutation blocked revision inspection");
     await act(async () => { pending.get("revision-3")?.end(JSON.stringify({ signature: "third revision" })); });
     await until(() => app.container.textContent?.includes("third revision") === true, "Third revision not displayed");
-    await act(async () => { validation?.end(JSON.stringify({ valid: true, errors: [], reviewDigest: "reviewed-digest", profile: {} })); });
+    await act(async () => { validation?.end(JSON.stringify({ valid: true, errors: [], changes: { previousRevision: "workstation:published", added: ["skills:extra"], changed: ["instructions"], removed: [] }, reviewDigest: "reviewed-digest", profile: {} })); });
   } finally { await app.close(); }
 });
 
@@ -424,6 +424,26 @@ for (const category of ["mcp", "settings"]) {
     } finally { await app.close(); }
   });
 }
+
+it("warns before removing a matching local skill that hides an older change", async () => {
+  const path = "skills/review";
+  const app = await fixture(`/follower/local-settings?focus=${path}`, {
+    "/api/status": { ...sourceResponses()["/api/status"], machineRole: { role: "follower" } },
+    "/api/harnesses": { folder: "/tmp/review-fixture", configured: true, listed: [], excluded: [], detected: [], notInstalled: [], snapshots: 0, harnesses: [] },
+    "/api/local/items": { items: [{ path, digest: "skill", files: [
+      { path: `${path}/SKILL.md`, base64: btoa("Read the diff."), executable: false, digest: "manifest" },
+    ] }], config: {}, settingsFiles: {}, canonicalConfig: {} },
+    "/api/local/skills/transfer": { path, comparison: "shadowed", revision: "desk:shared", scope: "Local" },
+  });
+  try {
+    await until(() => !!document.querySelector("#local-content-0"), "Local skill did not load");
+    await click("Compare shared copy");
+    await until(() => !!document.body.textContent?.includes("desk:shared"), "Comparison did not load");
+    assert.match(document.body.textContent ?? "", /older edit.+Shield/u);
+    assert.doesNotMatch(document.body.textContent ?? "", /You can remove/u);
+    assert.deepEqual(app.mutations, [{ path: "/api/local/skills/transfer", body: { name: "review", exporting: false } }]);
+  } finally { await app.close(); }
+});
 
 for (const resolution of ["Discard my edits", "Re-apply my edits"]) {
   it(`profile conflict reload preserves the draft until ${resolution}`, async () => {
@@ -697,7 +717,7 @@ it("counts and labels additions from each reviewed scan instead of cached Profil
 
 
 it("a changed folder snapshot invalidates publication review evidence", async () => {
-  const responses: Record<string, unknown> = { ...sourceResponses(), "/api/profile/validate": { valid: true, errors: [], reviewDigest: "reviewed-digest", profile: {} } };
+  const responses: Record<string, unknown> = { ...sourceResponses(), "/api/profile/validate": { valid: true, errors: [], changes: { previousRevision: "workstation:published", added: ["skills:extra"], changed: ["instructions"], removed: [] }, reviewDigest: "reviewed-digest", profile: {} } };
   const app = await fixture("/source/profile", responses);
   try {
     await until(() => !app.container.querySelector('[aria-busy="true"]'), "Profile did not load");
@@ -712,7 +732,7 @@ it("a changed folder snapshot invalidates publication review evidence", async ()
 
 it("publication names the digest its validation reviewed", async () => {
   const reviewDigest = randomUUID();
-  const responses: Record<string, unknown> = { ...sourceResponses(), "/api/profile/validate": { valid: true, errors: [], reviewDigest, profile: {} } };
+  const responses: Record<string, unknown> = { ...sourceResponses(), "/api/profile/validate": { valid: true, errors: [], changes: { previousRevision: "workstation:published", added: ["skills:extra"], changed: ["instructions"], removed: [] }, reviewDigest, profile: {} } };
   const app = await fixture("/source/profile", responses);
   try {
     await until(() => !app.container.querySelector('[aria-busy="true"]'), "Profile did not load");

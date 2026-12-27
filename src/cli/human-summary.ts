@@ -686,12 +686,24 @@ const summarizeHarnesses = (data: PayloadRecord, outline: Outline): boolean => {
   return true;
 };
 
+const summarizePreview = (data: PayloadRecord, outline: Outline): boolean => {
+  outline.lines.push(`Base revision: ${textOf(data.previousRevision) ?? "none (first publication)"}`);
+  const changes = ["added", "changed", "removed"].flatMap((kind) => {
+    const ids = data[kind];
+    return isList(ids) ? ids.map((id) => `${kind}: ${textOf(id)}`) : [];
+  });
+  outline.lines.push(...(changes.length ? changes : ["No unpublished changes."]));
+  outline.lines.push(`Review digest: ${textOf(data.reviewDigest)}`);
+  return true;
+};
+
 const summaries: ReadonlyArray<readonly [(command: string) => boolean, (data: PayloadRecord, outline: Outline) => boolean]> = [
   [(command) => command.startsWith("history."), summarizeHistory],
   [(command) => command === "doctor", summarizeDoctor],
   [(command) => command === "status", summarizeStatus],
   [(command) => command.startsWith("sync.") || command === "restore" || command.startsWith("import"), summarizeSync],
   [(command) => command === "harnesses" || command.startsWith("harnesses."), summarizeHarnesses],
+  [(command) => command === "source.preview", summarizePreview],
   [(command) => command === "source.publish" || command === "profile.show", summarizeRevision],
   [(command) => command === "profile.list", summarizeProfileList],
   [(command) => command === "source.digest", summarizeDigests],

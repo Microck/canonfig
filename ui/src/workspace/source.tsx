@@ -558,6 +558,7 @@ function PublishForm() {
     return () => window.clearInterval(t);
   }, [open, ws.capabilities.profileWrite, live]);
 
+  const changes = ws.profileLive?.validation?.valid ? ws.profileLive.validation.changes : null;
   const checked = ws.profileLive ? ws.profileLive.publication.kind === "Validated" : check >= 100;
   const reviewerError = tried && !reviewer.trim() ? "Enter the name of the person who reviewed these changes." : null;
 
@@ -601,6 +602,13 @@ function PublishForm() {
           </DialogHeader>
 
           <ProfileActionNotice />
+          {changes && <section className="grid gap-2 text-sm">
+            <SectionLabel>{changes.previousRevision ? "Changes since the last publication" : "First publication"}</SectionLabel>
+            {changes.previousRevision && <code className="break-all text-muted-foreground">{changes.previousRevision}</code>}
+            {changes.added.length + changes.changed.length + changes.removed.length === 0 && <p>No unpublished changes.</p>}
+            {(["added", "changed", "removed"] as const).map((kind) => changes[kind].length > 0 &&
+              <p key={kind} className="break-words"><span className="capitalize">{kind}</span> · {changes[kind].join(", ")}</p>)}
+          </section>}
           {ws.capabilities.simulatedTelemetry && <section>
             <SectionLabel>
               {ws.pending.length} {ws.pending.length === 1 ? "change" : "changes"}
