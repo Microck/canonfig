@@ -38,11 +38,10 @@ plan before applying:
 canonfig sync --plan --json
 ```
 
-A plan exits 0 even when it holds blockers. Read
-`data.plan.actions[].detail.kind`: `drift-conflict`, `human-action`, and
-`agent-task` actions, and `ITEM_HELD` diagnostics, hold single items and what
-depends on them (section 4). An apply still does the rest. Show
-the user every affected harness surface, Takeover Snapshot, MCP list change,
+A plan exits 0 even when it holds blockers. `drift-conflict`, `human-action`, and
+`agent-task` in `data.plan.actions[].detail.kind`, and `ITEM_HELD` diagnostics,
+hold single items and what depends on them (section 4); an apply does the rest.
+Show the user every affected harness surface, Takeover Snapshot, MCP list change,
 tool install, and blocker. Apply only after approval, using the reviewed `data.planDigest`:
 
 ```bash
@@ -118,9 +117,9 @@ Read `next` on success too. An empty array says nothing about convergence.
 Show recorded human instructions to the user. Get approval for commands that
 write, and keep the digest from the plan the user approved.
 
-- Follower Drift holds single items; the rest synced. List them with
-  `canonfig local changes`, move wanted text into the file it comes from, then,
-  with the user's approval, `drop <path>` a `droppable` one or fix it as its reason says.
+- Follower Drift holds single items; the rest synced. `canonfig local changes`
+  lists them. Move wanted text into the file it comes from, then `drop <path>` a
+  `droppable` one with approval, or do as its reason says. Never force-overwrite drift.
 - If a previous apply stopped partway or was killed, re-run `canonfig sync --plan`
   and `canonfig sync --apply` to finish converging, or restore pre-Canonfig files from
   the Takeover Snapshot with `canonfig restore [snapshot]`.
