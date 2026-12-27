@@ -2,9 +2,11 @@ import { Effect, Schema } from "effect";
 import { dirname, isAbsolute, resolve, win32 } from "node:path";
 
 import { CredentialReference } from "../domain/brand.ts";
+import { assertionNamesPin } from "../domain/recipe-versions.ts";
 import { parseTextComposition } from "../domain/text-composition.ts";
 import {
   ExecutableNotFoundError,
+  ProcessTimeoutError,
   type MachineStateError,
 } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
@@ -395,13 +397,31 @@ const verifyCommand = (
       ...invocation,
       timeoutMilliseconds: context.limits.processTimeoutMilliseconds,
       maximumOutputBytes: context.limits.maximumProcessOutputBytes,
-    });
+    }).pipe(Effect.catchTag("ProcessTimeoutError", (error) => Effect.succeed(error)));
+    if (result instanceof ProcessTimeoutError) {
+      // The agent executor holds this resource on process errors and continues independent work.
+      if (context.action.kind === "agent-task") return yield* result;
+      return { passed: false, method, reason: `verification command timed out after ${result.timeoutMilliseconds} ms` };
+    }
+    const exitCode = result.exitCode ?? undefined;
+    if (exitCode !== 0) {
+      const reason = exitCode === undefined
+        ? "verification command terminated without an exit code"
+        : `verification command exited with code ${exitCode}`;
+      return { passed: false, method, exitCode, reason };
+    }
+    const success = { passed: true, method, exitCode };
+    if (expectContains === undefined) return success;
     const output = `${decoder.decode(result.standardOutput)}${decoder.decode(result.standardError)}`;
+    if (output.includes(expectContains)) return success;
+
+    const detail = context.action.detail;
+    const review = detail.kind === "no-op" && assertionNamesPin(expectContains, detail.keptNewerThan)
+      ? " Canonfig kept a newer version, but verify.expectContains names the older pin. Review this tool in canonfig.jsonc on the Source before publishing again."
+      : "";
     return {
-      passed: result.exitCode === 0
-        && (expectContains === undefined || output.includes(expectContains)),
-      method,
-      exitCode: result.exitCode ?? undefined,
+      passed: false, method, exitCode,
+      reason: `verification command exited with code 0 but its output did not contain the expected text.${review}`,
     };
   });
 

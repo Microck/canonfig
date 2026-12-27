@@ -736,6 +736,20 @@ process.exit(1);
       expect(verification).toMatchObject({ passed: true, method: "command:ruff", exitCode: 0 });
     });
 
+    it("keeps an unrelated output assertion private when a newer tool stays installed", async () => {
+      const root = temporaryDirectory();
+      const context = ruffContext(root);
+      const verification = await Effect.runPromise(verifyResource({
+        ...context,
+        action: { ...context.action, kind: "no-op", detail: { kind: "no-op", keptNewerThan: "0.6.9" } },
+        verification: { method: "command", command: ["/bin/echo", "private-output"], expectContains: "private-check" },
+      }).pipe(Effect.provide(machineWithoutLocalBin(root))));
+      expect(verification).toEqual({
+        passed: false, method: "command:/bin/echo", exitCode: 0,
+        reason: "verification command exited with code 0 but its output did not contain the expected text.",
+      });
+    });
+
     it("names every directory it searched when the tool is missing", async () => {
       const root = temporaryDirectory();
 
@@ -824,13 +838,25 @@ process.exit(1);
     expect(passed.passed).toBe(true);
 
     // The limit is genuinely what bounds it: a limit below the runtime fails.
-    const timedOut = await Effect.runPromise(Effect.flip(
+    const timedOut = await Effect.runPromise(
       verifyResource({
         ...context,
         limits: { ...defaultSynchronizationExecutionLimits, processTimeoutMilliseconds: 200 },
       }).pipe(Effect.provide(machineLayer(root))),
-    ));
-    expect(timedOut._tag).toBe("ProcessTimeoutError");
+    );
+    expect(timedOut).toEqual({ passed: false, method: "command:/bin/sleep", reason: "verification command timed out after 200 ms" });
+
+    // The agent executor holds just this item on a process error. A negative
+    // verification result would instead stop the rest of the run.
+    const agent = await Effect.runPromise(verifyResource({
+      ...context,
+      action: {
+        ...context.action, kind: "agent-task",
+        detail: { kind: "agent-task", taskId: decode(AgentTaskId)("agent:slow-tool:0"), summary: "Install slow-tool" },
+      },
+      limits: { ...defaultSynchronizationExecutionLimits, processTimeoutMilliseconds: 200 },
+    }).pipe(Effect.flip, Effect.provide(machineLayer(root))));
+    expect(agent).toMatchObject({ _tag: "ProcessTimeoutError", timeoutMilliseconds: 200 });
   });
 
   it("verifies a standard Windows npm native shim without a shell and preserves argument boundaries", async () => {

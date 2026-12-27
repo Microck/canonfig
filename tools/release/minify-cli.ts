@@ -22,30 +22,7 @@ await build({
     })),
   },
   format: "esm",
-  minifyIdentifiers: false,
-  minifySyntax: true,
-  minifyWhitespace: true,
-  platform: "node",
-  target: "node24",
-});
-
-// Compress internal CLI, decoder, setup, skills and projection identifiers while retaining
-// exports and Function.name values. This keeps the corrective work within
-// the existing package-size budgets without removing checks or features.
-await build({
-  entryPoints: [
-    "dist/cli/cli.js",
-    "dist/cli/parse.js",
-    "dist/cli/human-summary.js",
-    "dist/machine/installed-scheduler-command.js",
-    ...globSync("dist/runtime/update/**/*.js"),
-    ...globSync("dist/{projection,setup,skills}/**/*.js"),
-  ].sort(),
-  outbase: "dist",
-  outdir: "dist",
-  allowOverwrite: true,
-  bundle: false,
-  format: "esm",
+  // Compress local identifiers without changing exports or Function.name.
   minify: true,
   keepNames: true,
   platform: "node",
@@ -55,7 +32,7 @@ await build({
 // Declarations retain every type and exported name, but do not ship
 // duplicated source comments.
 const printer = ts.createPrinter({ removeComments: true, newLine: ts.NewLineKind.LineFeed });
-for (const file of globSync("dist/{projection,setup,skills,machine,runtime,enrollment,cli,schedule,synchronization}/**/*.d.ts").sort()) {
+for (const file of globSync("dist/**/*.d.ts").sort()) {
   const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
   writeFileSync(file, printer.printFile(source));
 }

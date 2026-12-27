@@ -6,6 +6,7 @@ import {
   effectiveVersionPolicy,
   recipeSourceDetails,
   recipeValidationIssue,
+  toolVerificationWarning,
   type ToolRecipeCheck,
   type ToolUpdateInput,
   type ToolUpdateReport,
@@ -177,7 +178,7 @@ export const updateToolPins = Effect.fn("ToolUpdates.update")(function*(
 
   const selected = Object.entries(tools)
     .filter(([tool]) => names.length === 0 || names.includes(tool))
-    .flatMap(([tool, { recipes }]) => recipes.map((recipe, index) => ({ tool, index, recipe, lookup: lookupFor(recipe, registries) })));
+    .flatMap(([tool, { recipes, verify }]) => recipes.map((recipe, index) => ({ tool, index, recipe, verify, lookup: lookupFor(recipe, registries) })));
   // One tool usually has the same package on several platforms: ask once.
   const lookups = new Map(selected.flatMap(({ lookup }) => "url" in lookup ? [[lookup.url, lookup] as const] : []));
   const deadline = AbortSignal.timeout(60_000);
@@ -189,15 +190,19 @@ export const updateToolPins = Effect.fn("ToolUpdates.update")(function*(
     { concurrency: 8 },
   ));
 
-  const recipes = selected.map(({ tool, index, recipe, lookup }): ToolRecipeCheck => ({
-    tool,
-    index,
-    platform: recipe.platform,
-    method: recipe.method,
-    package: recipe.package,
-    pinned: recipe.version ?? null,
-    ...compareRecipe(recipe, "url" in lookup ? answers.get(lookup.url)! : lookup, names.includes(tool)),
-  }));
+  const recipes = selected.map(({ tool, index, recipe, verify, lookup }): ToolRecipeCheck => {
+    const check = compareRecipe(recipe, "url" in lookup ? answers.get(lookup.url)! : lookup, names.includes(tool));
+    return {
+      tool,
+      index,
+      platform: recipe.platform,
+      method: recipe.method,
+      package: recipe.package,
+      pinned: recipe.version ?? null,
+      ...check,
+      verificationWarning: toolVerificationWarning(check.status, recipe.version, verify?.method === "command" ? verify.expectContains : undefined),
+    };
+  });
   const edits = recipes.filter(({ status }) => status === "outdated")
     .map(({ tool, index, latest }) => ({ path: ["tools", tool, "recipes", index, "version"], value: latest }));
   // The digest refuses the edit if canonfig.jsonc changed while the registries answered.

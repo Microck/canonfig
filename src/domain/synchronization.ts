@@ -181,6 +181,8 @@ export type ActionDetail =
      * which version it kept instead of reading as an exact match.
      */
     readonly versionNotice?: string | undefined;
+    /** The selected recipe's pin only when the installed version is strictly newer. */
+    readonly keptNewerThan?: string | undefined;
   }
   | {
     readonly kind: "write-file";
@@ -446,7 +448,8 @@ const InstallToolActionDetailSchema = Schema.Struct({
 export const ActionDetailSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("no-op"),
-        versionNotice: Schema.optional(Schema.NonEmptyString),
+    versionNotice: Schema.optional(Schema.NonEmptyString),
+    keptNewerThan: Schema.optional(Schema.NonEmptyString),
   }),
   Schema.Struct({
     kind: Schema.Literal("write-file"),

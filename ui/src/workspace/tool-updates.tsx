@@ -16,9 +16,15 @@ const TARGET = "h-10 pointer-coarse:h-11";
 const pins = (count: number) => `${count} ${count === 1 ? "pin" : "pins"}`;
 
 /** Joins recipes whose text is the same, so one version pinned on three platforms reads as one line. */
-function joined(recipes: readonly ToolRecipeCheck[], text: (recipe: ToolRecipeCheck) => string, member: (recipe: ToolRecipeCheck) => string) {
+function joined(recipes: readonly ToolRecipeCheck[], text: (recipe: ToolRecipeCheck) => string | undefined, member: (recipe: ToolRecipeCheck) => string) {
   const groups = new Map<string, Set<string>>();
-  for (const recipe of recipes) groups.set(text(recipe), new Set([...groups.get(text(recipe)) ?? [], member(recipe)]));
+  for (const recipe of recipes) {
+    const key = text(recipe);
+    if (key === undefined) continue;
+    const members = groups.get(key) ?? new Set<string>();
+    members.add(member(recipe));
+    groups.set(key, members);
+  }
   return [...groups].map(([key, members]) => ({ key, members: [...members].join(", ") }));
 }
 
@@ -67,6 +73,8 @@ function ToolReview({ report, onClose }: { report: ToolUpdateReport; onClose: ()
             <Mono className="break-all font-medium">{tool}</Mono>
             {joined(recipes, ({ pinned, latest, breaking, status }) => `${pinned} → ${latest}${breaking ? ". May break things" : ""}${status === "held" ? ". Pinned to an exact version" : ""}`, ({ platform }) => platform)
               .map(({ key, members }) => <span key={key} className="text-muted-foreground">{key} <span className="text-faint">({members})</span></span>)}
+            {joined(recipes, ({ verificationWarning }) => verificationWarning, ({ platform }) => platform)
+              .map(({ key, members }) => <span key={key} className="text-warn">{key} <span className="text-muted-foreground">({members})</span></span>)}
           </span>
         </label>)}
       </fieldset>}
@@ -86,7 +94,11 @@ function ToolReview({ report, onClose }: { report: ToolUpdateReport; onClose: ()
       {behind.length > 0 && <Button type="button" className={TARGET} variant="primary" disabled={updates.busy || chosen.length === 0} onClick={async () => {
         if (!await updates.raise(report.digest, chosen)) return;
         onClose();
-        toast.success(`Raised ${pins(chosen.length)}`, { description: "Publish to send the new versions to your machines." });
+        toast.success(`Raised ${pins(chosen.length)}`, {
+          description: chosen.some(({ verificationWarning }) => verificationWarning)
+            ? "Review the unchanged verify.expectContains checks in canonfig.jsonc before publishing."
+            : "Publish to send the new versions to your machines.",
+        });
       }}>{updates.busy ? "Raising…" : `Raise ${pins(chosen.length)}`}</Button>}
     </DialogFooter>
   </>;

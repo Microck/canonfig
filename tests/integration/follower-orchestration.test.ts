@@ -9,6 +9,9 @@ import { Effect, Fiber, Layer, ManagedRuntime, Redacted, Schema } from "effect";
 import { parse as parseJsonc } from "jsonc-parser";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { runCliWithCommands } from "../../src/cli/cli.ts";
+import { CliExitCode } from "../../src/cli/exit-codes.ts";
+import { createRuntimeCommands } from "../../src/runtime/layers.ts";
 import type { AgentResolver } from "../../src/agent/agent-resolution.ts";
 import { DeniedAgentCapabilityError } from "../../src/agent/agent-resolution.errors.ts";
 import {
@@ -717,7 +720,7 @@ describe("production follower orchestration", () => {
     expect(planned).toEqual([expected === "no-op"
       ? expect.objectContaining({
         kind: "no-op",
-        detail: { kind: "no-op", versionNotice: expect.stringContaining("Keeps isort 6.0.1, which is newer than the pinned 5.13.2") },
+        detail: { kind: "no-op", keptNewerThan: "5.13.2", versionNotice: expect.stringContaining("Keeps isort 6.0.1, which is newer than the pinned 5.13.2") },
       })
       : expect.objectContaining({ kind: "install-tool", detail: expect.objectContaining({ version: "5.13.2", replaces: installed }) })]);
 
@@ -726,6 +729,46 @@ describe("production follower orchestration", () => {
     expect(await readFile(state, "utf8")).toBe(after);
     const installs = (await readFile(calls, "utf8")).split("\n").filter((call) => call.startsWith("tool install"));
     expect(installs).toHaveLength(expected === "no-op" ? 0 : 1);
+  });
+
+  it("explains a kept newer tool's failed assertion in CLI, JSON and scheduled runs", async () => {
+    const root = temporaryRoot("tool-assertion");
+    const source = await startSource(root, (folder) => authorFolder(folder, {
+      tools: { isort: {
+        executable: "isort",
+        recipes: [{ platform: "linux", method: "uv", package: "isort", version: "5.13.2" }],
+        verify: { method: "command", command: ["isort", "--version"], expectContains: "5.13.2" },
+      } },
+    }));
+    const follower = await enroll(root, source, { name: "Assertion follower" });
+    const state = join(root, "installed-version");
+    write(state, "6.0.1");
+    write(join(follower.bin, "uv"), versionKeepingUv(state, join(root, "uv-calls"), true), 0o755);
+    const tool = join(follower.home, ".local", "bin", "isort");
+    write(tool, "#!/bin/sh\necho 'isort 6.0.1 private-stdout'\necho private-stderr >&2\n", 0o755);
+
+    const apply = (...flags: string[]) => Effect.runPromise(Effect.gen(function*() {
+      const commands = yield* createRuntimeCommands({ statePath: follower.state });
+      const output: string[] = [];
+      const exit = yield* runCliWithCommands(["sync", "--apply", ...flags], {
+        writeStdout: (text) => output.push(text), writeStderr: (text) => output.push(text), setExitCode: () => {},
+      }, commands);
+      expect(exit).toBe(CliExitCode.verificationOrApplyFailure);
+      expect(output.join("")).not.toContain("private-");
+      return output.join("");
+    }).pipe(Effect.provide(follower.application)));
+
+    const reason = /tools:isort.*exited with code 0.*expected text.*newer version.*verify\.expectContains.*Source/u;
+    expect(await apply()).toMatch(reason);
+    expect(JSON.parse(await apply("--scheduled", "--json")).data.outcome.reason).toMatch(reason);
+    const fires = await follower.withRepository(Effect.flatMap(StateRepository, (repository) => repository.listScheduledInvocations()));
+    expect(fires).toMatchObject([{ _tag: "Failed", reason: expect.stringMatching(reason) }]);
+    expect(JSON.stringify(fires)).not.toContain("private-");
+
+    write(tool, "#!/bin/sh\necho private-stderr >&2\nexit 23\n", 0o755);
+    const failure = await apply();
+    expect(failure).toContain("exited with code 23");
+    expect(failure).not.toContain("verify.expectContains");
   });
 
   // A profile's `agentInstall.paths` is written once for every follower, so it

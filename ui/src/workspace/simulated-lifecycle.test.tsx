@@ -61,9 +61,11 @@ it("checks the demo's pinned tools and raises only the chosen ones", async () =>
     await wait(750);
     const checked = ws.toolUpdates.report?.recipes ?? [];
     assert.deepEqual(new Set(checked.map(({ tool, status }) => `${tool} ${status}`)), new Set(["gh manual", "biome outdated", "typescript held", "cuda-toolkit manual"]));
+    assert.deepEqual(checked.filter(({ verificationWarning }) => verificationWarning).map(({ tool }) => tool), ["biome", "biome", "biome"]);
     await act(async () => { await ws.toolUpdates.raise("demo", checked.filter(({ tool }) => tool === "biome")); });
     const biome = ws.resources.find(({ id }) => id === "tools/biome");
     assert.equal(biome?.detail.Linux, "npm install -g @biomejs/biome@2.3.8");
+    assert.equal(biome?.detail["verify.expectContains"], "2.2.0");
     assert.ok(ws.pending.some(({ id, change }) => id === "tools/biome" && change === "modified"));
     assert.equal(ws.pending.some(({ id }) => id === "tools/typescript"), false);
     await act(async () => ws.toolUpdates.check());

@@ -1295,6 +1295,10 @@ With `--json`, each entry in `data.recipes` has one of these `status` values:
 | `manual` | Check it by hand. `detail` says why. |
 | `unanswered` | The registry could not be read. |
 
+An `outdated` or `held` recipe also has a `verificationWarning` when the
+tool's `verify.expectContains` names that recipe's pin. Raising the pin
+leaves the check unchanged. Review it on the Source before publishing.
+
 If any registry could not be read, the command exits 6. The other results are
 still shown, and `--apply` still writes them. If `canonfig.jsonc` changes while
 the registries answer, `--apply` writes nothing and exits 4.

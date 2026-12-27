@@ -1882,7 +1882,7 @@ describe("stable planning and bounded resolution", () => {
     it.each([undefined, "at-least"] as const)("keeps a newer installed version and says so (versionPolicy %s)", (versionPolicy) => {
       const plan = planFor(codex(versionPolicy), { state: "tool", installedVersion: "0.172.0" });
       const notice = 'Keeps @openai/codex 0.172.0, which is newer than the pinned 0.167.1 (versionPolicy "at-least"). Set versionPolicy to "exact" to install 0.167.1 instead.';
-      expect(plan.actions.map((action) => action.detail)).toEqual([{ kind: "no-op", versionNotice: notice }]);
+      expect(plan.actions.map((action) => action.detail)).toEqual([{ kind: "no-op", versionNotice: notice, keptNewerThan: "0.167.1" }]);
       expect(JSON.parse(plan.encoded).actions[0].detail.versionNotice).toBe(notice);
     });
 
@@ -1918,6 +1918,7 @@ describe("stable planning and bounded resolution", () => {
     it("says an equivalent version is kept rather than newer", () => {
       const plan = planFor(codex(), { state: "tool", installedVersion: "0.167.1+build.7" });
       expect(plan.actions[0]?.detail).toMatchObject({ kind: "no-op", versionNotice: expect.stringContaining("equivalent to the pinned 0.167.1") });
+      expect(JSON.parse(plan.encoded).actions[0].detail.keptNewerThan).toBeUndefined();
     });
 
     it("installs the pin when the installed version cannot be ordered", () => {
