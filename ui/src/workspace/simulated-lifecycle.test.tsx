@@ -163,6 +163,30 @@ it("matches live globstar filters in demo previews and inspections", async () =>
       const checked = await ws.backup.run({ action: "inspect", name: "nightly", paths });
       assert.deepEqual(checked?.inspection?.matches.map(file => file.path), paths);
     });
+    const { extraDirectory: _, ...nightlyBase } = ws.backup.status!.policies.nightly!;
+    const sessionsOnly = {
+      ...nightlyBase,
+      folder: false,
+      harnesses: { mode: "selected" as const, targets: ["codex" as const], categories: ["sessions" as const] },
+      include: ["harnesses/codex/.codex/sessions/**"],
+      exclude: [],
+    };
+    await act(async () => {
+      const checked = await ws.backup.run({ action: "preview", policy: sessionsOnly });
+      assert.deepEqual(checked?.preview?.roots, [{ prefix: "harnesses/codex/", files: 1 }]);
+      assert.deepEqual(checked?.preview?.unmatched, []);
+    });
+    await act(async () => { await ws.backup.run({ action: "configure", name: "nightly", policy: sessionsOnly, paused: true, allowCredentials: false }); });
+    await act(async () => { await ws.backup.run({ action: "run", name: "nightly" }); });
+    await act(async () => {
+      const checked = await ws.backup.run({
+        action: "inspect",
+        name: "nightly",
+        paths: ["harnesses/codex/.codex/sessions/recent.jsonl", "harnesses/codex/.codex/AGENTS.md"],
+      });
+      assert.deepEqual(checked?.inspection?.matches.map(file => file.path), ["harnesses/codex/.codex/sessions/recent.jsonl"]);
+      assert.deepEqual(checked?.inspection?.missing, ["harnesses/codex/.codex/AGENTS.md"]);
+    });
   } finally { await close(); }
 });
 

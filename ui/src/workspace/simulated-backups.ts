@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Schema } from "effect";
 import { minimatch } from "minimatch";
 import { GuiBackupStatus } from "../../../src/gui/contract/backup";
-import { BackupSnapshot, retainedSnapshots, validInspectionPaths, type LocalBackupPolicy } from "../../../src/backup/backup.types";
+import { BackupSnapshot, retainedSnapshots, sessionStores, validInspectionPaths, type BackupCategory, type LocalBackupPolicy } from "../../../src/backup/backup.types";
 import type { BackupSlice } from "./workspace-types";
 import { GuiRequestError } from "../gui-client";
 
@@ -26,12 +26,42 @@ const POLICIES = {
 // Node's path.matchesGlob uses minimatch with these options for POSIX paths.
 const matches = minimatch.defaults({ windowsPathsNoEscape: true, nonegate: true, nocomment: true, optimizationLevel: 2 });
 
+function demoHarnessFiles(id: LocalBackupPolicy["harnesses"]["targets"][number], policy: LocalBackupPolicy): string[] {
+  const root = `.${id}`;
+  const sessionEntry = sessionStores[id][0];
+  const sessionBase = id === "amp" || id === "opencode" || id === "kilo" ? `.local/share/${id}` : root;
+  const sessionFile = sessionEntry === undefined ? undefined
+    : /.(?:db|jsonl|sqlite)$/u.test(sessionEntry) ? `${sessionBase}/${sessionEntry}` : `${sessionBase}/${sessionEntry}/recent.jsonl`;
+  if (policy.harnesses.mode === "managed") return [`${root}/AGENTS.md`];
+  if (policy.harnesses.mode === "full") {
+    return [
+      `${root}/AGENTS.md`,
+      ...(sessionFile ? [sessionFile] : []),
+      ...(policy.includeCredentials ? [`${root}/auth.json`] : []),
+    ];
+  }
+  const byCategory: Record<BackupCategory, string[]> = {
+    configuration: [`${root}/AGENTS.md`],
+    skills: [`${root}/skills/review/SKILL.md`],
+    agents: [`${root}/agents/reviewer.md`],
+    mcp: [`${root}/mcp.json`],
+    plugins: [`${root}/plugins/guard/index.js`],
+    sessions: sessionFile ? [sessionFile] : [],
+    memory: [`${root}/memories/notes.md`],
+    history: [`${root}/history.jsonl`],
+    caches: [id === "amp" || id === "opencode" || id === "kilo" ? `.cache/${id}/index.json` : `${root}/cache/index.json`],
+  };
+  const files = (policy.harnesses.categories ?? []).flatMap((category) => byCategory[category]);
+  if (policy.includeCredentials) files.push(`${root}/auth.json`);
+  return files;
+}
+
 /** A small set of example files for preview and inspection. Freeze the selection when a demo copy is made. */
 function demoFiles(policy: LocalBackupPolicy) {
   const sources = new Map<string, string[]>();
   if (policy.folder) sources.set("folder/", ["AGENTS.md", "canonfig.jsonc", "skills/review/SKILL.md"]);
   if (policy.harnesses.mode !== "none") {
-    for (const id of policy.harnesses.targets) sources.set(`harnesses/${id}/`, [`.${id}/AGENTS.md`]);
+    for (const id of policy.harnesses.targets) sources.set(`harnesses/${id}/`, demoHarnessFiles(id, policy));
   }
   if (policy.extraDirectory) sources.set(`extra/${policy.extraDirectory.name}/`, ["note.md", "archive/old.md"]);
   const excluded = (prefix: string, file: string, walked: boolean) => {
