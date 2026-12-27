@@ -60,6 +60,7 @@ import {
 import type { JsonValue } from "../../src/profile/profile-codec.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
 import { StateRepository } from "../../src/state/state-repository.service.ts";
+import { observeFollowerResource } from "../../src/synchronization/observation.ts";
 import { planSynchronization } from "../../src/synchronization/planner.ts";
 import { RollbackCleanupError } from "../../src/synchronization/synchronization.errors.ts";
 import {
@@ -1040,6 +1041,32 @@ process.exit(1);
       }).pipe(Effect.provide(machineLayer(root))),
     );
     expect(cyclic.passed).toBe(false);
+  });
+
+  it("observes sibling files in order without reading through a symlink ancestor", async () => {
+    const root = temporaryDirectory();
+    const managed = join(root, "managed");
+    const outside = join(root, "outside");
+    mkdirSync(managed);
+    mkdirSync(join(outside, "nested"), { recursive: true });
+    writeFileSync(join(outside, "nested", "private"), "outside");
+    symlinkSync(outside, join(managed, "linked"));
+    writeFileSync(join(managed, "first"), "one");
+    writeFileSync(join(managed, "last"), "two");
+    const context = mirrorContext(root, managed, "linked/nested/private", "expected");
+    const observed = await Effect.runPromise(observeFollowerResource(
+      { resource: { ...context.resource, policy: "replace" } }, context.desired, context.verification,
+    ).pipe(Effect.provide(machineLayer(root))));
+    expect(observed).toMatchObject({
+      state: "directory",
+      files: [
+        { path: "linked", objectKind: "symlink", symlinkTo: outside },
+        { path: "linked/nested", state: "absent" },
+        { path: "first", digest: sha256Hex("one") },
+        { path: "last", digest: sha256Hex("two") },
+        { path: "linked/nested/private", state: "absent" },
+      ],
+    });
   });
 
   it("does not follow an intermediate mirror symlink outside the managed root", async () => {

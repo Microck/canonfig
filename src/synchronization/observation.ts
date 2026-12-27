@@ -28,7 +28,7 @@ import {
 import { defaultSynchronizationExecutionLimits } from "./executor.ts";
 import { toolInstallMethods } from "./tool-installer.ts";
 import { installedToolVersion } from "./installed-tool-version.ts";
-import { relativePathAncestors, selectToolRecipe } from "./resource-plans.ts";
+import { directoryDigest, relativePathAncestors, selectToolRecipe } from "./resource-plans.ts";
 import type { DesiredResource } from "./synchronization.types.ts";
 import { binaryDestination, binaryFormatProblem, binaryRecipeProblem, verifyIntegrity } from "./binary-artifact.ts";
 import { recipeSourceDetails } from "../domain/recipe-versions.ts";
@@ -263,6 +263,36 @@ const runtimeArtifactsIn = (listed: ReadonlyArray<MachineDirectoryEntry>, manage
   return artifacts;
 };
 
+const hasAncestorIn = (path: string, paths: ReadonlySet<string>) =>
+  paths.size > 0 && [...relativePathAncestors([path])].some((ancestor) => paths.has(ancestor));
+
+// Candidates are parent-first. Finish each parent before starting any child
+// so a missing directory or a symlink still blocks its entire subtree.
+function* observationBatches(candidates: Iterable<string>) {
+  let batch = new Set<string>();
+  for (const path of candidates) {
+    if (batch.size === defaultSynchronizationExecutionLimits.verificationConcurrency || hasAncestorIn(path, batch)) {
+      yield batch;
+      batch = new Set();
+    }
+    batch.add(path);
+  }
+  if (batch.size > 0) yield batch;
+}
+
+const observePaths = <A, E>(paths: Iterable<string>, observe: (path: string) => Effect.Effect<A, E>) =>
+  Effect.gen(function*() {
+    const entries: Array<A> = [];
+    for (const batch of observationBatches(paths)) {
+      // Report the first error in path order, even when a later read fails sooner.
+      const observed = yield* Effect.validate(batch, observe, {
+        concurrency: defaultSynchronizationExecutionLimits.verificationConcurrency,
+      }).pipe(Effect.mapError(([first]) => first));
+      entries.push(...observed);
+    }
+    return entries;
+  });
+
 export const observeFollowerResource = (
   decoded: {
     // Observation lists the whole tree under replace and replace-if-unmodified,
@@ -330,7 +360,7 @@ export const observeFollowerResource = (
           : [];
         const listed = listsEverything
           ? yield* machine.listDirectory(root)
-          : yield* Effect.forEach(claimed, (name) =>
+          : yield* observePaths(claimed, (name) =>
             Effect.gen(function*() {
               const entry = yield* machine.normalizePath({ path: name, base: root });
               const kind = yield* machine.inspectPath(entry).pipe(
@@ -360,9 +390,9 @@ export const observeFollowerResource = (
           ...desiredPaths,
         ]);
         const blockedAncestors = new Set<string>();
-        const files = yield* Effect.forEach(candidates, (relativePath) =>
+        const files = yield* observePaths(candidates, (relativePath) =>
           Effect.gen(function*() {
-            if ([...relativePathAncestors([relativePath])].some((ancestor) => blockedAncestors.has(ancestor))) {
+            if (hasAncestorIn(relativePath, blockedAncestors)) {
               return { path: relativePath, state: "absent" } as const;
             }
             const path = yield* machine.normalizePath({ path: relativePath, base: root });
@@ -382,7 +412,7 @@ export const observeFollowerResource = (
               const permissions = yield* machine.permissions(path);
               return {
                 path: relativePath,
-                digest: sha256Hex("canonfig:directory"),
+                digest: directoryDigest,
                 executable: permissions.executableByOwner,
                 mode: permissions.mode,
                 objectKind: "directory" as const,
@@ -406,7 +436,7 @@ export const observeFollowerResource = (
                 objectKind: kind.kind,
               } as const;
             }
-            return yield* machine.digestFile({ path}).pipe(
+            return yield* machine.digestFile({ path }).pipe(
               Effect.flatMap((digest) =>
                 machine.permissions(path).pipe(
                   Effect.map((permissions) => ({
