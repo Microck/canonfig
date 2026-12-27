@@ -35,6 +35,7 @@ import {
   type SynchronizationExecutionInputError,
 } from "./synchronization.errors.ts";
 import { confirmInstalledVersion, installInvocation } from "./tool-installer.ts";
+import type { DesiredDirectory } from "./synchronization.types.ts";
 
 export {
   assertAuthoredTargetPath,
@@ -174,26 +175,23 @@ const prepareMirror = (
       file.path,
       file,
     ]));
-    const desiredDirectories = new Map((desired.directories ?? []).map((directory) => [
-      directory.path,
-      directory,
-    ]));
+    // Missing directories and mode changes are already in adds. Windows
+    // reports a semantic mode, so matching it still requires a private ACL.
+    const enforceAcl = root.platform === "windows";
+    const addedPaths = new Set(adds);
+    const preparedDirectories = new Map<string, DesiredDirectory>();
+    for (const directory of desired.directories) {
+      if (enforceAcl || addedPaths.has(directory.path)) preparedDirectories.set(directory.path, directory);
+    }
     const removedPaths = new Set(removes);
     const mutationAncestors = relativePathAncestors([...adds, ...removes]);
-    const allRelative = [
-      ...new Set([
-        ...adds,
-        ...removes,
-        ...desiredDirectories.keys(),
-        ...mutationAncestors,
-      ]),
-    ];
+    const allRelative = [...new Set([...adds, ...removes, ...preparedDirectories.keys(), ...mutationAncestors])];
     const paths = yield* Effect.forEach(allRelative, (path) => normalizeRelative(root, path));
     const byRelative = new Map(allRelative.map((path, index) => [path, paths[index]!]));
     const contentByPath = new Map<string, Uint8Array>();
     for (const relative of adds) {
       const desiredFile = desiredByPath.get(relative);
-      if (desiredFile === undefined && desiredDirectories.get(relative) === undefined) {
+      if (desiredFile === undefined && !preparedDirectories.has(relative)) {
         return yield* new InvalidExecutionPlanError({
           message: `mirror add is absent from desired content: ${relative}`,
         });
@@ -324,7 +322,7 @@ const prepareMirror = (
         yield* persistProgress();
       }
       const rootIdentity = (yield* activeMachine.inspectPath(root)).identity;
-      const orderedDirectories = [...desiredDirectories.values()].sort((left, right) =>
+      const orderedDirectories = [...preparedDirectories.values()].sort((left, right) =>
         left.path.split("/").length - right.path.split("/").length
         || left.path.localeCompare(right.path)
       );
@@ -347,11 +345,11 @@ const prepareMirror = (
         if (current?.kind === "directory") {
           if (current.identity !== undefined) directoryIdentities.set(relative, current.identity);
           const permissions = yield* activeMachine.permissions(path);
-          if (!desiredDirectories.has(relative) && !removedPaths.has(relative)
-            && !desiredByPath.has(relative)) {
+          const writableMode = permissions.mode | 0o700;
+          if ((enforceAcl || writableMode !== permissions.mode)
+            && !preparedDirectories.has(relative) && !removedPaths.has(relative) && !desiredByPath.has(relative)) {
             preservedAncestorModes.set(relative, permissions.mode);
           }
-          const writableMode = permissions.mode | 0o700;
           if (writableMode !== permissions.mode) {
             const existing = currentEntries?.get(relative);
             const nextEntry = existing !== undefined && existing.objectKind === "directory"
@@ -371,6 +369,8 @@ const prepareMirror = (
       const orderedRemoves = [...removes].sort((left, right) =>
         right.split("/").length - left.split("/").length
       );
+      // The next pending removal also commits the previous one. An interruption
+      // between the two leaves just one pending entry to reconcile.
       for (const relative of orderedRemoves) {
         if (currentEntries !== undefined) {
           yield* persistProgress({ kind: "entry", path: relative });
@@ -385,9 +385,9 @@ const prepareMirror = (
           for (const key of currentEntries.keys()) {
             if (key === relative || key.startsWith(prefix)) currentEntries.delete(key);
           }
-          yield* persistProgress();
         }
       }
+      if (currentEntries !== undefined && orderedRemoves.length > 0) yield* persistProgress();
       for (const directory of orderedDirectories) {
         const widenedMode = directory.mode | 0o700;
         const nextDirEntry: AppliedDirectoryEntry = {
@@ -397,7 +397,8 @@ const prepareMirror = (
           mode: widenedMode,
           objectKind: "directory",
         };
-        if (currentEntries !== undefined) {
+        const journal = currentEntries !== undefined && (addedPaths.has(directory.path) || widenedMode !== directory.mode);
+        if (journal) {
           yield* persistProgress({ kind: "entry", path: directory.path, next: nextDirEntry });
         }
         const prepared = yield* activeMachine.mutateWithinRoot({
@@ -406,13 +407,13 @@ const prepareMirror = (
           mutation: { kind: "directory", mode: widenedMode },
         });
         if (prepared) directoryIdentities.set(directory.path, prepared);
-        if (currentEntries !== undefined) {
+        if (journal) {
           currentEntries.set(directory.path, nextDirEntry);
           yield* persistProgress();
         }
       }
       const orderedAdds = adds
-        .filter((relative) => !desiredDirectories.has(relative))
+        .filter((relative) => !preparedDirectories.has(relative))
         .sort((left, right) =>
           left.split("/").length - right.split("/").length
           || left.localeCompare(right)
@@ -455,7 +456,7 @@ const prepareMirror = (
       );
       for (const directory of finalDirectoryModes) {
         const existing = currentEntries?.get(directory.path);
-        const nextEntry = existing !== undefined && existing.objectKind === "directory"
+        const nextEntry = existing?.objectKind === "directory" && existing.mode !== directory.mode
           ? {
             ...existing,
             executable: (directory.mode & 0o100) !== 0,

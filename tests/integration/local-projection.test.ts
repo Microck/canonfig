@@ -1541,6 +1541,48 @@ describe("takeover snapshots", () => {
     expect(JSON.parse(readFileSync(claudeJsonPath, "utf8"))).toEqual({ mcpServers: null, theme: "dark" });
   }, 60_000);
 
+  it("skips unchanged directories and commits consecutive removals with the next pending entry", async () => {
+    const value = fixture(["codex"], { surfaces: { codex: ["skills"] } });
+    const guide = join(value.folder, "skills", "deploy", "scripts", "run.sh");
+    write(join(value.folder, "skills", "other", "SKILL.md"), "---\nname: other\ndescription: Other skill\n---\nOther.\n");
+    const skill = join(value.folder, "skills", "deploy");
+    write(join(skill, "a.md"), "a");
+    write(join(skill, "b.md"), "b");
+    expect((await sync(value, "apply")).outcome.outcome).toBe("Converged");
+
+    // The final record alone cannot tell which entries were marked pending during the run.
+    const db = new DatabaseSync(value.statePath);
+    try {
+      db.exec(`
+        CREATE TABLE pending_paths (path TEXT, previous TEXT);
+        CREATE TRIGGER capture_pending AFTER UPDATE ON applied_resources
+        WHEN json_extract(NEW.record_json, '$.pendingEntry.kind') = 'entry'
+        BEGIN
+          INSERT INTO pending_paths VALUES (
+            json_extract(NEW.record_json, '$.pendingEntry.path'),
+            json_extract(OLD.record_json, '$.pendingEntry.path')
+          );
+        END;
+      `);
+      write(guide, "#!/bin/sh\necho updated\n", 0o755);
+      expect((await sync(value, "apply")).outcome.outcome).toBe("Converged");
+      const pending = db.prepare("SELECT path, previous FROM pending_paths ORDER BY rowid");
+      expect(pending.all()).toEqual([{ path: "deploy/scripts/run.sh", previous: null }]);
+      expect(readFileSync(join(value.home, ".agents", "skills", "deploy", "scripts", "run.sh"), "utf8")).toContain("updated");
+
+      rmSync(join(skill, "a.md"));
+      rmSync(join(skill, "b.md"));
+      db.exec("DELETE FROM pending_paths");
+      expect((await sync(value, "apply")).outcome.outcome).toBe("Converged");
+      expect(pending.all()).toEqual([
+        { path: "deploy/a.md", previous: null },
+        { path: "deploy/b.md", previous: "deploy/a.md" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("preserves original takeover snapshot when a multi-file first takeover fails partway and reuses it on retry", async () => {
     const value = fixture(["claude-code"], {
       surfaces: { "claude-code": ["skills"] },
