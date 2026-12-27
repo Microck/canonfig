@@ -54,6 +54,10 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 
 - On Linux, `canonfig schedule set` now names tools the timer cannot find and lets you add one trusted directory with `--tool-dir` or **Scheduled tool directory** in the browser.
 
+### Sync
+
+- When a Follower lacks a tool an MCP server requires, only the config files that register that server wait for it, so instructions, skills and unrelated files still sync.
+
 ## v9.5.1 - 2026-12-27
 
 ### Sync

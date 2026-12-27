@@ -110,6 +110,12 @@ a harness never starts a server whose command is missing. Each entry must name
 a tool `canonfig.jsonc` declares; otherwise publication fails with
 `mcp.<name> requires tools/<id>, which "tools" does not declare`.
 
+If a required tool needs your help, the Follower leaves each config file that
+would register the server unchanged, including any settings that share the
+file. Instructions, skills and unrelated files still sync. The run reports
+**Human Action Required**. Once you install the tool, sync again to register
+the server.
+
 ## When Canonfig installs, replaces, or leaves a tool
 
 A recipe's `version` is a minimum by default. Many CLIs update themselves, and

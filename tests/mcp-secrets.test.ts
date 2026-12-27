@@ -535,7 +535,7 @@ describe("canonfig mcp proxy", () => {
       };
       await expect(project()).rejects.toThrow("Start 'canonfig mcp proxy'");
       writeOverlay("/mcp?configured=true", true);
-      await expect(project()).resolves.toBeDefined();
+      expect((await project()).mcpToolsBySurface.size).toBe(0);
       writeOverlay("/mcp?configured=true");
       renameSync(configPath, pendingConfigPath);
       proxy = spawn(process.execPath, ["--import", loader, entry, "mcp", "proxy", "--port", String(port)], {
@@ -552,8 +552,8 @@ describe("canonfig mcp proxy", () => {
       const origin = `http://127.0.0.1:${port}`;
       expect(ready).toBe(`MCP proxy listening at ${origin}.\n`);
       renameSync(pendingConfigPath, configPath);
-      const { surfaces, requiredMcpTools } = await project();
-      expect([...requiredMcpTools]).toEqual(["tools:probe"]);
+      const { surfaces, mcpToolsBySurface } = await project();
+      expect([...mcpToolsBySurface]).toEqual([["harness:codex:config", ["tools:probe"]]]);
       const projection = JSON.stringify(surfaces);
       const binding = await readMcpProxyBinding(f.folder);
       expect(binding).toBeDefined();

@@ -318,8 +318,7 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
       profile: { id: "acceptance-profile", name: "Cross-platform acceptance profile" },
       harnesses: ["claude-code", "devin"],
       mcp: {
-        // Requiring the agent-installed tool makes every projected output
-        // wait for it, which the interrupted run below relies on.
+        // Only files registering this server wait for its tool during the interrupted run below.
         installer: {
           transport: "stdio",
           command: "agent-installed-tool",
@@ -735,21 +734,24 @@ describe(`cross-platform acceptance (${acceptancePlatform()})`, () => {
     expect(unchangedSchedule.change).toBe("unchanged");
     expect(scheduler.installs).toBe(1);
 
-    // An interrupted run: the tool the MCP server requires is gone, so the
-    // agent task to reinstall it runs before any projected output, and the
-    // run is stopped while the agent works. The hook runner (a `replace`
-    // output) was changed locally and the run never got to it.
+    // Interrupt the agent while it reinstalls the tool. The missing MCP
+    // config must wait, but the independent hook runner can be repaired.
+    const mcpConfig = join(devinRoot, "mcp_config.json");
+    const canonicalMcpConfig = await readFile(mcpConfig, "utf8");
     const runtimeDirectory = join(followerMachine.folder, ".runtime");
     const hookRunner = join(runtimeDirectory, (await readdir(runtimeDirectory)).find((name) => name.startsWith("hook-runner."))!);
     const canonicalHookRunner = await readFile(hookRunner, "utf8");
     await rm(agentInstalledExecutable);
+    await rm(mcpConfig);
     await writeFile(hookRunner, "interrupted local state\n");
     interruptNextResolution = true;
     await expect(sync("apply")).rejects.toThrow();
-    expect(await readFile(hookRunner, "utf8")).toBe("interrupted local state\n");
+    expect(existsSync(mcpConfig)).toBe(false);
+    expect(await readFile(hookRunner, "utf8")).toBe(canonicalHookRunner);
 
     const retried = await sync("apply");
     expect(retried.revision).toBe(revision.id);
+    expect(await readFile(mcpConfig, "utf8")).toBe(canonicalMcpConfig);
     expect(retried.outcome.outcome, JSON.stringify(retried.outcome)).toBe("Converged");
     expect(existsSync(agentInstalledExecutable)).toBe(true);
     expect(await readFile(hookRunner, "utf8")).toBe(canonicalHookRunner);

@@ -1820,42 +1820,98 @@ process.stdin.on("end", () => process.stdout.write(${JSON.stringify(JSON.stringi
     expect(read(claudeJson)).toBe(broken);
   });
 
-  it("takes over a harness with a snapshot once a tool that blocked the first run is installed", async () => {
+  it("syncs independent files and snapshots the waiting MCP map only when its tool is ready", async () => {
     const root = temporaryRoot("tool-blocked-takeover");
+    const skill = "---\nname: deploy\ndescription: Deploy\n---\nDeploy carefully.\n";
     const source = await startSource(root, (folder) => authorFolder(folder, {
-      // Cargo cannot install with build scripts disabled, so the tool is Human
-      // Action Required, and every projected resource waits for it because
-      // the MCP server requires it.
-      tools: { probe: { executable: "probe-tool", recipes: [{ platform: "linux", method: "cargo", package: "probe-tool", version: "1.0.0" }] } },
+      tools: { probe: { executable: "probe-tool", recipes: [{
+        platform: "linux", method: "binary", package: "probe-tool", version: "1.0.0",
+        architecture: process.arch === "arm64" ? "x64" : "arm64",
+        entrypoint: "probe-tool", source: { source: "https://example.invalid/probe", integrity: `sha256-${Buffer.alloc(32).toString("base64")}` },
+      }] } },
       mcp: { probe: { transport: "stdio", command: "probe-tool", requires: ["tools/probe"] } },
-    }, { "AGENTS.md": "Prefer small diffs.\n" }));
+      resources: { notes: { kind: "file", target: "~/notes.md", source: "files/notes.md" } },
+    }, {
+      "AGENTS.md": "Prefer small diffs.\n",
+      "skills/deploy/SKILL.md": skill,
+      "files/notes.md": "Shared notes.\n",
+    }));
     const follower = await enroll(root, source, { name: "Blocked follower", harnesses: ["claude-code"] });
     const instructions = join(follower.home, ".claude", "CLAUDE.md");
+    const config = join(follower.home, ".claude.json");
+    const original = { mcpServers: { previous: { command: "old-tool" } } };
+    write(config, JSON.stringify({ ...original, theme: "dark" }));
     write(instructions, "old instructions\n");
     const backups = join(follower.folder, ".backups");
-    const takeoverHarnesses = () => {
-      const database = new DatabaseSync(follower.state, { readOnly: true });
-      try {
-        return database.prepare("SELECT harness FROM harness_takeovers").all().map((row) => row.harness);
-      } finally {
-        database.close();
-      }
-    };
+    const takeovers = () => follower.withRepository(Effect.flatMap(StateRepository, (repository) => repository.loadHarnessTakeovers()));
 
     const blocked = await follower.apply();
-    expect(blocked.outcome).toMatchObject({ outcome: "HumanActionRequired" });
-    expect(read(instructions)).toBe("old instructions\n");
-    expect(takeoverHarnesses()).toEqual([]);
-    expect(existsSync(backups) ? readdirSync(backups) : []).toEqual([]);
+    expect(blocked.outcome).toMatchObject({
+      outcome: "HumanActionRequired",
+      actions: [
+        { resource: "tools:probe", reason: expect.stringContaining("No binary recipe matches") },
+        { resource: "harness:claude-code:mcp", target: config, reason: expect.stringContaining("waits for tools:probe") },
+      ],
+    });
+    expect(readJson(config)).toEqual({ ...original, theme: "dark" });
+    expect(read(instructions)).toContain("Prefer small diffs.");
+    expect(read(join(follower.home, ".claude", "skills", "deploy", "SKILL.md"))).toBe(skill);
+    expect(read(join(follower.home, "notes.md"))).toBe("Shared notes.\n");
+    expect(await takeovers()).not.toContainEqual(expect.objectContaining({ surface: "mcp#mcpServers" }));
+    const [first] = readdirSync(backups);
+    expect(read(join(backups, first!, "claude-code", "files", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
+    expect(existsSync(join(backups, first!, "claude-code", "keys.json"))).toBe(false);
 
     write(join(follower.bin, "probe-tool"), "#!/bin/sh\nexit 0\n", 0o755);
-    const resolved = await follower.apply();
-    expect(resolved.outcome).toMatchObject({ outcome: "Converged" });
-    expect(read(instructions)).toContain("Prefer small diffs.");
-    expect(takeoverHarnesses()).toContain("claude-code");
-    const [snapshot] = readdirSync(backups);
-    expect(read(join(backups, snapshot!, "claude-code", "files", ".claude", "CLAUDE.md"))).toBe("old instructions\n");
+    const retry = await follower.plan();
+    expect(retry.plan.actions.filter((action) => action.kind !== "no-op").map((action) => action.resource))
+      .toEqual(["harness:claude-code:mcp"]);
     expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readJson(config)).toMatchObject({ theme: "dark", mcpServers: { probe: { command: "probe-tool" } } });
+    expect(await takeovers()).toContainEqual(expect.objectContaining({ surface: "mcp#mcpServers", _tag: "Owned" }));
+    const second = readdirSync(backups).find((name) => name !== first);
+    expect(readJson(join(backups, second!, "claude-code", "keys.json"))).toEqual({ [config]: original });
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+  });
+
+  it("holds a shared config and its old hook runtime only where the adapter registers the server", async () => {
+    const root = temporaryRoot("mcp-shared-config");
+    const harnesses = ["pi", "qwen"] as const;
+    const source = await startSource(root, (folder) => authorFolder(folder, {
+      harnesses,
+      hooks: [{ id: "check", event: "before_tool", run: ["hooks/check.sh"], onFailure: "block" }],
+    }, { "hooks/check.sh": "#!/bin/sh\nexit 0\n" }));
+    const follower = await enroll(root, source, { name: "Shared config follower", harnesses });
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    const qwen = join(follower.home, ".qwen", "settings.json");
+    const previous = read(qwen);
+    const runtime = join(follower.folder, ".runtime");
+    const oldFiles = readdirSync(runtime);
+    expect(oldFiles.some((file) => previous.includes(file))).toBe(true);
+
+    writeConfig(source.folder, {
+      harnesses,
+      tools: { probe: { executable: "probe-tool", recipes: [] } },
+      mcp: {
+        // Pi skips SSE, so its native map can still register the other server.
+        legacy: { transport: "sse", url: "https://example.invalid/events", requires: ["tools/probe"] },
+        docs: { transport: "stdio", command: "docs-server" },
+      },
+      resources: { local: { kind: "config", target: "~/app.json", format: "json", keys: { mcpServers: { legacy: true } } } },
+    });
+    rmSync(join(source.folder, "hooks", "check.sh"));
+    await source.publish();
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "HumanActionRequired" });
+    expect(read(qwen)).toBe(previous);
+    expect(readdirSync(runtime)).toEqual(oldFiles);
+    expect(readJson(join(follower.home, ".pi", "agent", "mcp.json"))).toEqual({ mcpServers: { docs: { command: "docs-server", args: [] } } });
+    expect(readJson(join(follower.home, "app.json"))).toEqual({ mcpServers: { legacy: true } });
+
+    write(join(follower.bin, "probe-tool"), "#!/bin/sh\nexit 0\n", 0o755);
+    expect((await follower.apply()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readJson(qwen)).toHaveProperty("mcpServers.legacy");
+    expect(readJson(qwen)).not.toHaveProperty("hooks");
+    for (const file of oldFiles) expect(existsSync(join(runtime, file))).toBe(false);
   });
 
   it("projects a harness while a tool required only by an excluded MCP server needs action", async () => {
