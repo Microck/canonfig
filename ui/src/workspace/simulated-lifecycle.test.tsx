@@ -1,5 +1,6 @@
 /// <reference types="node" />
 import assert from "node:assert/strict";
+import { matchesGlob } from "node:path";
 import { after, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
@@ -136,6 +137,73 @@ it("goes back to the synced version of a held item", async () => {
       assert.deepEqual(ws.shield.data?.held, []);
     } finally { await close(); }
   }
+});
+
+it("matches live globstar filters in demo previews and inspections", async () => {
+  const close = await fixture("follower");
+  try {
+    const paths = ["extra/notes/note.md", "extra/notes/archive/old.md"];
+    const policy = { ...ws.backup.status!.policies.nightly!, extraDirectory: { name: "notes", path: "/Users/maria/.agent" },
+      include: ["extra/notes/**/*.md"] };
+    for (const exclude of [[], ["**/note.md"], ["extra/notes/**/old.md"]]) {
+      const selected = paths.filter(path => policy.include.some(glob => matchesGlob(path, glob)) && !exclude.some(glob => matchesGlob(path, glob)));
+      await act(async () => {
+        const checked = await ws.backup.run({ action: "preview", policy: { ...policy, exclude } });
+        assert.deepEqual(checked?.preview?.roots.at(-1), { prefix: "extra/notes/", files: selected.length });
+        assert.deepEqual(checked?.preview?.unmatched, []);
+      });
+    }
+    await act(async () => { await ws.backup.run({ action: "configure", name: "nightly", policy, paused: true, allowCredentials: false }); });
+    await act(async () => { await ws.backup.run({ action: "run", name: "nightly" }); });
+    await act(async () => {
+      const checked = await ws.backup.run({ action: "inspect", name: "nightly", paths });
+      assert.deepEqual(checked?.inspection?.matches.map(file => file.path), paths);
+    });
+  } finally { await close(); }
+});
+
+it("rejects invalid demo inspection paths before returning matches", async () => {
+  const close = await fixture("source");
+  try {
+    for (const path of ["folder/*", "folder/../recovery/credentials.json", "/absolute", "recovery/credentials.json", "extra/notes/CON"]) {
+      await act(async () => {
+        assert.equal(await ws.backup.run({ action: "inspect", name: "nightly", paths: ["folder/AGENTS.md", path] }), null);
+      });
+      assert.match(ws.backup.action.error!.message, /exact archive-relative/u);
+    }
+  } finally { await close(); }
+});
+
+it("previews a local extra folder and checks the chosen copy after a policy edit", async () => {
+  const close = await fixture("follower", { role: "follower", name: "My Follower", tunnel: false, schedule: false, excluded: [] });
+  try {
+    const policy = { ...ws.backup.status!.policies.nightly!, extraDirectory: { name: "notes", path: "/Users/maria/.agent" },
+      include: ["extra/**", "unknown/**"], exclude: ["extra/notes/archive/**"] };
+    await act(async () => {
+      const checked = await ws.backup.run({ action: "preview", policy });
+      assert.deepEqual(checked?.preview?.unmatched, ["unknown/**"]);
+      assert.deepEqual(checked?.preview?.roots.at(-1), { prefix: "extra/notes/", files: 1 });
+    });
+    const configure = { action: "configure", name: "nightly", policy, paused: true, allowCredentials: false } as const;
+    await act(async () => { await ws.backup.run(configure); });
+    assert.ok(ws.backup.status?.local.policies.nightly?.extraDirectory);
+    assert.equal(ws.backup.status?.declared.nightly?.folder, true);
+    await act(async () => { await ws.backup.run({ action: "run", name: "nightly" }); });
+    await act(async () => { await ws.backup.run({ action: "list", name: "nightly" }); });
+    const [latest, previous] = ws.backup.listings.nightly!.snapshots;
+    assert.ok(latest && previous);
+    assert.equal(latest.owner, previous.owner);
+    assert.equal(latest.owner, ws.backup.status?.owner);
+    await act(async () => { await ws.backup.run({ ...configure, policy: ws.backup.status!.declared.nightly! }); });
+    const paths = ["extra/notes/note.md", "extra/notes/archive/old.md", "folder/AGENTS.md"];
+    await act(async () => {
+      const check = (snapshot: string) => ws.backup.run({ action: "inspect", name: "nightly", snapshot, paths });
+      const current = (await check(latest.id))?.inspection;
+      assert.deepEqual(current?.matches.map(file => file.path), [paths[0]]);
+      assert.deepEqual(current?.missing, paths.slice(1));
+      assert.deepEqual((await check(previous.id))?.inspection?.missing, paths.slice(0, 2));
+    });
+  } finally { await close(); }
 });
 
 it("blocks a Source backup restore while local apply is running", async () => {

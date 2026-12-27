@@ -7,7 +7,7 @@ import { Effect, Exit, Redacted, Schema } from "effect";
 import { CredentialReference } from "../domain/brand.ts";
 import { SecretManifestSchema } from "../secrets/secret-store.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
-import type { ArchiveFile } from "../projection/archive.ts";
+import type { ArchiveFile, ManifestFile } from "../projection/archive.ts";
 import { stateFormatVersion } from "../state/state-schema.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { BackupError, backupWork, missingBackupFile } from "./backup-config.ts";
@@ -105,7 +105,8 @@ export const readRecovery = async (content: AsyncIterable<Uint8Array>): Promise<
     if (bytes > RECOVERY_LIMIT) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Recovery credentials exceed the metadata limit");
     chunks.push(chunk);
   }
-  return Schema.decodeUnknownSync(Recovery)(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))));
+  try { return Schema.decodeUnknownSync(Recovery)(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)))); }
+  catch { throw new BackupIoError("BACKUP_VERIFY_FAILED", "The backup contains invalid recovery metadata."); }
 };
 
 /** Own only newly generated references; rollback and drills remove them, never an existing credential. */
@@ -148,6 +149,16 @@ export const withRecoveryCredentials = <A, E, R>(
     return outcome.value;
   }));
 });
+
+/** Capture and offline restore must agree on where ordinary archive entries land. */
+export const homeRecoveryPath = (file: ManifestFile): string | undefined => {
+  if (file.path.startsWith("folder/")) return `.canonfig/${file.path.slice("folder/".length)}`;
+  if (file.path.startsWith("extra/")) return file.path;
+  if (!file.path.startsWith("harnesses/")) return undefined;
+  const expected = file.path.split("/").slice(2).join("/");
+  if (file.target !== `~/${expected}` || !expected) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Harness recovery target does not match its archived path");
+  return expected;
+};
 
 /** Publish only remapped references alongside the recovered Source state and secret manifest. */
 export const restoreRecovery = async (input: {

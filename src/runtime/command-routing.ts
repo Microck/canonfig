@@ -205,6 +205,7 @@ const operations = new Set<string>([
   "shield.add-plugin", "shield.review", "shield.include", "shield.exclude", "shield.duplicates", "shield.archive",
   "history", "history.enable", "history.disable", "history.push", "history.diff", "history.restore",
   "backup.status", "backup.configure", "backup.check", "backup.password", "backup.run", "backup.owners",
+  "backup.preview", "backup.inspect",
   "backup.list", "backup.verify", "backup.drill", "backup.restore", "backup.prune", "backup.disable",
   "backup.enable", "backup.allow-credentials", "backup.deny-credentials", "backup.schedule",
   "harnesses", "harnesses.include", "harnesses.exclude", "agent.harness", "agent.policy",

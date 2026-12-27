@@ -827,8 +827,9 @@ export const makeFollowerCommands = (
                 const refreshed = yield* refreshSecrets;
                 const result = yield* run;
                 if (input.mode === "apply") {
-                  yield* reconcileBackupSchedules(dirname(statePath)).pipe(
+                  yield* reconcileBackupSchedules(dirname(statePath), projection.environment).pipe(
                     Effect.provideService(MachineState, machine),
+                    Effect.provideService(StateRepository, repository),
                     Effect.mapError((error) => new CliCommandFailure({
                       category: commandFailure(error).category,
                       message: `File synchronization completed, but backup schedule reconciliation failed: ${commandFailure(error).message}`,

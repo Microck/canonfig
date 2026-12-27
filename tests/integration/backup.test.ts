@@ -9,12 +9,15 @@ import { Effect, Layer, Redacted, Schema } from "effect";
 import { transportEnvironment } from "../../src/git/git-transport.ts";
 import { afterEach, describe, expect, it } from "vitest";
 import { requireCapturePermission, validateBackupPolicy } from "../../src/backup/backup-config.ts";
+import { encodeBackup } from "../../src/backup/backup-codec.ts";
+import { hashBackupFile } from "../../src/backup/backup-io.ts";
 import { openBackupStorage } from "../../src/backup/backup-storage.ts";
 import { backupCommand } from "../../src/backup/backup.ts";
-import { defaultBackupPolicy, LocalBackups, retainedSnapshots, type BackupPolicy, type BackupRequest, BackupSnapshot } from "../../src/backup/backup.types.ts";
+import { defaultBackupPolicy, LocalBackups, retainedSnapshots, type BackupPolicy, type LocalBackupPolicy, type BackupRequest, BackupSnapshot } from "../../src/backup/backup.types.ts";
 import { GuiBackupList } from "../../src/gui/contract/backup.ts";
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
+import { encodeTar } from "../../src/projection/archive-tar.ts";
 import { synchronizeLocal } from "../../src/projection/sync.ts";
 
 const roots: string[] = [];
@@ -34,19 +37,217 @@ const fixture = (path = process.env.PATH ?? "") => {
     credentialDirectory: join(home, "credentials"),
   });
   const layer = Layer.merge(stateRepositoryLayer(statePath), machine);
+  const environment = new Map([["HOME", home], ["PATH", path]]);
   const command = (request: BackupRequest) => backupCommand({ statePath, sourceSigner: Effect.die("Standalone backups do not sign"),
-    environment: name => name === "HOME" ? home : undefined }, request).pipe(Effect.provide(layer));
+    environment: name => environment.get(name) }, request).pipe(Effect.provide(layer));
   const run = (request: BackupRequest) => Effect.runPromise(command(request));
   const fail = (request: BackupRequest) => Effect.runPromise(command(request).pipe(Effect.flip));
   const policy = defaultBackupPolicy({ kind: "local", path: join(root, "destination") });
-  const configure = (patch: Partial<BackupPolicy> = {}, allowCredentials = false) => run({ action: "configure", name: "daily", policy: { ...policy, ...patch }, allowCredentials });
+  const configure = (patch: Partial<LocalBackupPolicy> = {}, allowCredentials = false) => run({ action: "configure", name: "daily", policy: { ...policy, ...patch }, allowCredentials });
   const list = async () => Schema.decodeUnknownSync(GuiBackupList)(await run({ action: "list", name: "daily" }));
   // Apply the folder to this home's harnesses, so managed backups have applied records to collect.
-  const sync = () => Effect.runPromise(synchronizeLocal(statePath, "apply", { environment: (name) => name === "HOME" ? home : name === "PATH" ? path : undefined }).pipe(Effect.provide(layer)));
-  return { root, home, folder, original, run, fail, policy, configure, list, sync };
+  const sync = () => Effect.runPromise(synchronizeLocal(statePath, "apply", { environment: name => environment.get(name) }).pipe(Effect.provide(layer)));
+  return { root, home, folder, original, run, fail, policy, configure, list, sync, environment };
 };
 
 describe("portable backup recovery", () => {
+  it("previews filters, captures only the chosen local files and restores them offline byte for byte", async () => {
+    const machine = fixture();
+    const path = join(machine.home, ".agent-notes");
+    const extraDirectory = { name: "notes", path };
+    mkdirSync(join(path, "nested"), { recursive: true });
+    const bytes = Buffer.from([0, 10, 128, 255]);
+    writeFileSync(join(path, "nested", "memory.bin"), bytes);
+    writeFileSync(join(path, "auth.json"), "private");
+    writeFileSync(join(path, "ignored"), "excluded");
+    symlinkSync(machine.folder, join(path, "link"), "dir");
+    const policy = { ...machine.policy, include: ["extra/**"], exclude: ["extra/notes/ignored"] };
+    expect(await machine.run({ action: "preview", policy })).toMatchObject({
+      roots: [{ prefix: "folder/", files: 0 }], unmatched: ["extra/**"], warnings: [expect.stringContaining("matched no files")],
+    });
+    expect(existsSync(join(machine.folder, "backups.json"))).toBe(false);
+    expect(await machine.fail({ action: "configure", name: "daily", policy: { ...policy, extraDirectory } }))
+      .toMatchObject({ message: expect.stringContaining("encryption") });
+    await machine.run({ action: "password", name: "safe", value: Redacted.make("isolated password") });
+    const local = { ...policy, passwordReference: "safe", extraDirectory };
+    expect(await machine.run({ action: "preview", policy: local })).toMatchObject({
+      roots: [{ prefix: "folder/", files: 0 }, { prefix: "extra/notes/", files: 1 }],
+      include: policy.include, exclude: policy.exclude, unmatched: [], skippedLinks: 1, warnings: [],
+    });
+    await machine.configure(local);
+    expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { encrypted: true, files: 1 }, skippedLinks: 1 });
+    expect(await machine.run({ action: "inspect", name: "daily", paths: ["extra/notes/nested/memory.bin", "extra/notes/ignored"] }))
+      .toMatchObject({ matches: [{ path: "extra/notes/nested/memory.bin", size: 4, sha256: createHash("sha256").update(bytes).digest("hex") }], missing: ["extra/notes/ignored"] });
+    expect(await machine.run({ action: "drill", name: "daily" })).toMatchObject({ restoredFiles: 1 });
+    const output = join(machine.root, "restored");
+    await machine.run({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: false } });
+    expect(readFileSync(join(output, "extra", "notes", "nested", "memory.bin"))).toEqual(bytes);
+    expect(readdirSync(join(output, "extra", "notes"))).toEqual(["nested"]);
+    rmSync(join(path, "nested"), { recursive: true });
+    expect(await machine.fail({ action: "run", name: "daily" })).toMatchObject({ message: expect.stringContaining("extra directory selected no regular files") });
+    expect((await machine.list()).snapshots).toHaveLength(1);
+  }, 60_000);
+
+  it.each([
+    ["AGENTS.md", "AGENTS.md"],
+    ["Agents.md", "AGENTS.md"],
+    ["Archive/a", "archive/b"],
+    ["archive", "archive/b"],
+    ["archive/a", "archive"],
+  ])("refuses to publish overlapping HOME paths from Codex (%s) and an extra folder (%s)", async (codexFile, extraFile) => {
+    const machine = fixture();
+    const codex = join(machine.home, "extra", "notes");
+    const extraDirectory = { name: "notes", path: join(machine.home, "personal") };
+    machine.environment.set("CODEX_HOME", codex);
+    for (const [root, file] of [[codex, codexFile], [extraDirectory.path, extraFile]]) {
+      mkdirSync(join(root, file, ".."), { recursive: true });
+      writeFileSync(join(root, file), "fixture");
+    }
+    await machine.run({ action: "password", name: "safe", value: Redacted.make("isolated password") });
+    await machine.configure({ folder: false, passwordReference: "safe", harnesses: { mode: "full", targets: ["codex"] }, extraDirectory });
+    expect(await machine.fail({ action: "run", name: "daily" })).toMatchObject({ code: "BACKUP_INVALID", message: expect.stringContaining("restored HOME") });
+    expect((await machine.list()).snapshots).toHaveLength(0);
+  });
+
+  it("excludes credential sidecars from an extra folder even with harness consent", async () => {
+    const machine = fixture();
+    const codex = join(machine.home, "extra", "notes");
+    const extraDirectory = { name: "notes", path: join(machine.home, "personal") };
+    machine.environment.set("CODEX_HOME", codex);
+    mkdirSync(codex, { recursive: true });
+    mkdirSync(extraDirectory.path);
+    writeFileSync(join(codex, "AGENTS.md"), "instructions");
+    const privateFiles = ["auth", "auth-wal", "auth-shm", "auth-journal", "auth.json-wal"];
+    for (const name of privateFiles) writeFileSync(join(extraDirectory.path, name), "private fixture");
+    writeFileSync(join(extraDirectory.path, "notes-wal"), "ordinary file");
+    await machine.run({ action: "password", name: "safe", value: Redacted.make("isolated password") });
+    for (const includeCredentials of [false, true]) {
+      const policy = { ...machine.policy, folder: false, passwordReference: "safe", harnesses: { mode: "full", targets: ["codex"] }, extraDirectory, includeCredentials } as const;
+      const preview = await machine.run({ action: "preview", policy });
+      expect(preview).toMatchObject({ roots: expect.arrayContaining([{ prefix: "extra/notes/", files: 1 }]) });
+      await machine.configure(policy, includeCredentials);
+      expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ skippedCredentials: privateFiles.length, snapshot: { files: 2 } });
+      const paths = privateFiles.map(name => `extra/notes/${name}`);
+      expect(await machine.run({ action: "inspect", name: "daily", paths })).toMatchObject({ matches: [], missing: paths });
+    }
+    const output = join(machine.root, "restored");
+    await machine.run({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: false } });
+    expect(readdirSync(join(output, "extra", "notes")).sort()).toEqual(["AGENTS.md", "notes-wal"]);
+  }, 60_000);
+
+  it("refuses extra roots outside HOME, in machine state, across a link or containing the destination", async () => {
+    const machine = fixture();
+    const outside = join(machine.root, "private-target");
+    mkdirSync(join(outside, "notes"), { recursive: true });
+    symlinkSync(outside, join(machine.home, "redirect"), "dir");
+    const destination = join(machine.home, "subdir");
+    mkdirSync(destination);
+    for (const path of [machine.root, machine.home, machine.folder, join(machine.home, "redirect"), join(machine.home, "redirect", "notes"), destination]) {
+      const policy = { ...machine.policy, extraDirectory: { name: "memory", path }, passwordReference: "safe", destination: { kind: "local" as const, path: join(destination, "copies") } };
+      expect(await machine.fail({ action: "preview", policy })).toMatchObject({ code: "BACKUP_INVALID", message: expect.not.stringContaining("private-target") });
+    }
+  });
+
+  it("refuses the real Canonical Folder and its ancestors or children as an extra root", async () => {
+    const machine = fixture();
+    const parent = join(machine.home, "config");
+    const real = join(parent, "state");
+    mkdirSync(parent);
+    renameSync(machine.folder, real);
+    symlinkSync(real, machine.folder, "dir");
+    mkdirSync(join(real, "notes"));
+    for (const path of [real, parent, join(real, "notes")]) {
+      const policy = { ...machine.policy, folder: false, extraDirectory: { name: "notes", path }, passwordReference: "safe" };
+      expect(await machine.fail({ action: "preview", policy })).toMatchObject({ code: "BACKUP_INVALID", message: expect.stringContaining("Canonical Folder") });
+    }
+  });
+
+  it("limits provider settings to consenting harness captures, including relocated roots", async () => {
+    const machine = fixture();
+    const path = join(machine.home, "tools");
+    for (const [variable, name] of [["KIMI_CODE_HOME", "kimi"], ["GROK_HOME", "grok"]]) {
+      const root = join(path, name);
+      machine.environment.set(variable, root);
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(root, "config.toml"), 'api_key = "private fixture"\n');
+    }
+    writeFileSync(join(path, "public.md"), "public");
+    await machine.run({ action: "password", name: "safe", value: Redacted.make("isolated password") });
+    const policy = { folder: false, passwordReference: "safe", extraDirectory: { name: "tools", path },
+      harnesses: { mode: "full", targets: ["kimi", "grok-build"] } } as const;
+    await machine.configure(policy);
+    expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { files: 1 }, skippedCredentials: 4 });
+    await machine.configure({ ...policy, includeCredentials: true,
+      harnesses: { ...policy.harnesses, mode: "selected", categories: [] } }, true);
+    expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { files: 3 }, skippedCredentials: 2 });
+    const paths = ["extra/tools/kimi/config.toml", "extra/tools/grok/config.toml"];
+    expect(await machine.run({ action: "inspect", name: "daily", paths })).toMatchObject({ matches: [], missing: paths });
+  }, 60_000);
+
+  it("previews without resolving the destination but checks physical overlap before active setup", async () => {
+    const machine = fixture();
+    const path = join(machine.home, "notes");
+    mkdirSync(path);
+    writeFileSync(join(path, "note.md"), "fixture");
+    const alias = join(machine.home, "destination");
+    symlinkSync(path, alias, "dir");
+    const policy = { ...machine.policy, folder: false, passwordReference: "safe", extraDirectory: { name: "notes", path },
+      destination: { kind: "local", path: join(alias, "copies") } } as const;
+    expect(await machine.run({ action: "preview", policy })).toMatchObject({ roots: [{ prefix: "extra/notes/", files: 1 }] });
+    await machine.run({ action: "password", name: "safe", value: Redacted.make("isolated password") });
+    expect(await machine.fail({ action: "configure", name: "daily", policy })).toMatchObject({ message: expect.stringContaining("destination") });
+  });
+
+  it.skipIf(process.getuid?.() === 0)("checks access to selected regular files after filtering", async () => {
+    const machine = fixture();
+    const root = join(machine.home, ".config", "opencode");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "AGENTS.md"), "private", { mode: 0 });
+    const policy = { ...machine.policy, passwordReference: "safe", harnesses: { mode: "selected", targets: ["opencode"], categories: ["configuration"] } } as const;
+    await machine.run({ action: "password", name: "safe", value: Redacted.make("isolated password") });
+    const denied = { code: "BACKUP_INVALID", message: expect.stringMatching(/opencode.*configuration.*denied access/u) };
+    expect(await machine.fail({ action: "configure", name: "daily", policy })).toMatchObject(denied);
+    expect(await machine.fail({ action: "check", name: "daily", policy })).toMatchObject(denied);
+    await machine.configure({ ...policy, exclude: ["**/.config/opencode/AGENTS.md"] });
+  });
+
+  it("checks actual managed OpenCode targets before reading them or reconciling schedules", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "canonfig-backup-bin-"));
+    roots.push(bin);
+    writeFileSync(join(bin, "opencode"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const machine = fixture(bin);
+    const root = join(machine.home, ".config", "opencode");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(machine.folder, "canonfig.jsonc"), '{"version":1,"harnesses":["opencode"]}\n');
+    expect((await machine.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(root, "AGENTS.md"), "utf8")).toContain("Backup fixture");
+    const policy = { ...machine.policy, folder: false, harnesses: { mode: "managed", targets: ["opencode"] } } as const;
+    await machine.configure(policy);
+    renameSync(root, root + "-moved");
+    symlinkSync(root + "-moved", root, "dir");
+    const redirected = { message: expect.stringMatching(/opencode.*managed.*junction/u) };
+    expect(await machine.fail({ action: "check", name: "daily" })).toMatchObject(redirected);
+    expect(await machine.fail({ action: "configure", name: "daily", policy })).toMatchObject(redirected);
+    expect(await machine.fail({ action: "run", name: "daily" })).toMatchObject(redirected);
+    expect((await machine.list()).snapshots).toHaveLength(0);
+    const scheduled = { ...policy, schedule: { kind: "daily", localTime: "03:00" } };
+    writeFileSync(join(machine.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: ["opencode"], backupPolicies: { scheduled } }));
+    expect(await machine.run({ action: "schedule" })).toMatchObject({ installed: 0, refused: [{ name: "scheduled", ...redirected }] });
+  });
+
+  it.skipIf(process.getuid?.() === 0)("distinguishes an inaccessible OpenCode category from a redirected one", async () => {
+    const machine = fixture();
+    const root = join(machine.home, ".config", "opencode");
+    mkdirSync(root, { recursive: true });
+    chmodSync(root, 0);
+    try {
+      const policy = { ...machine.policy, passwordReference: "test", harnesses: { mode: "selected", targets: ["opencode"], categories: ["configuration"] } } as const;
+      const failure = await machine.fail({ action: "preview", policy });
+      expect(failure).toMatchObject({ message: expect.stringMatching(/opencode.*configuration.*denied access/u) });
+      expect(failure.message).not.toContain(root);
+    } finally { chmodSync(root, 0o700); }
+  });
+
   it("reads only the selected harness's managed files, so another harness's oversized file can't fail the backup", async () => {
     const bin = mkdtempSync(join(tmpdir(), "canonfig-backup-bin-"));
     roots.push(bin);
@@ -209,6 +410,31 @@ describe("portable backup recovery", () => {
     } finally { await storage.close(); }
   });
 
+  it("rejects malformed recovery metadata during inspection even when all file digests match", async () => {
+    const machine = fixture();
+    const password = Redacted.make("isolated password");
+    await machine.run({ action: "password", name: "safe", value: password });
+    await machine.configure({ passwordReference: "safe" });
+    const createdAt = new Date().toISOString();
+    const entry = (path: string, text: string) => ({ path, mode: 0o600, content: Buffer.from(text), size: Buffer.byteLength(text) });
+    const entries = [entry("folder/AGENTS.md", machine.original), entry("recovery/credentials.json", "{}")];
+    const files = entries.map(({ path, size, content }) => ({ path, size, mode: "0600", sha256: createHash("sha256").update(content).digest("hex") }));
+    const manifest = { format: "canonfig-export", version: 2, canonfigVersion: "1.0.0", createdAt, role: "standalone", files };
+    const archive = join(machine.root, "archive");
+    const signal = new AbortController().signal;
+    const codec = await encodeBackup({ preset: "fast", password, output: archive, scratch: machine.root, signal,
+      maximumBytes: machine.policy.maximumBytes, bytes: encodeTar([entry("manifest.json", JSON.stringify(manifest)), ...entries]) });
+    const { bytes, sha256 } = await hashBackupFile(archive);
+    const storage = await openBackupStorage({ destination: machine.policy.destination, owner: "fixture", policy: "daily", scratch: machine.root, signal, write: true });
+    try {
+      await storage.save({ version: 1, id: sha256, createdAt, policy: "daily", owner: "fixture",
+        compression: "fast", codec, encrypted: true, archiveSha256: sha256, bytes, files: entries.length }, archive);
+    } finally { await storage.close(); }
+    for (const action of ["inspect", "verify"] as const) {
+      expect(await machine.fail({ action, name: "daily", owner: "fixture", paths: ["folder/AGENTS.md"] })).toMatchObject({ code: "BACKUP_VERIFY_FAILED" });
+    }
+  }, 60_000);
+
   it("fails closed for a wrong password and a corrupted stored object", async () => {
     const machine = fixture();
     await machine.run({ action: "password", name: "recovery", value: Redacted.make("frost library maple canvas") });
@@ -221,12 +447,16 @@ describe("portable backup recovery", () => {
     await stranger.configure({ passwordReference: "recovery", destination: machine.policy.destination });
     const owner = (await machine.list()).owner;
     const output = join(machine.root, "wrong-password");
+    expect(await stranger.fail({ action: "inspect", name: "daily", owner, paths: ["folder/AGENTS.md"] }))
+      .toMatchObject({ code: "BACKUP_VERIFY_FAILED", message: expect.not.stringContaining("AGENTS.md") });
     expect(await stranger.fail({ action: "restore", name: "daily", owner, target: { kind: "home", path: output, recoverCredentials: false } })).toMatchObject({ code: "BACKUP_VERIFY_FAILED" });
     expect(existsSync(output)).toBe(false);
     const listing = await machine.list();
     const snapshot = listing.snapshots[0]!;
     const destination = join(machine.root, "destination", "canonfig-backup", "daily", listing.owner, "objects", snapshot.parts[0]!.sha256);
     writeFileSync(destination, "damaged");
+    expect(await machine.fail({ action: "inspect", name: "daily", owner, paths: ["folder/AGENTS.md"] }))
+      .toMatchObject({ code: "BACKUP_VERIFY_FAILED", message: expect.not.stringContaining("AGENTS.md") });
     expect(await machine.fail({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: false } })).toMatchObject({ code: "BACKUP_VERIFY_FAILED" });
     expect(existsSync(output)).toBe(false);
   }, 60_000);
@@ -404,6 +634,24 @@ describe("portable backup recovery", () => {
     finally { restored.close(); }
   }, 60_000);
 
+  it("refuses a new Source schedule for redirected OpenCode data without blocking a separate backup", async () => {
+    const machine = fixture();
+    const data = join(machine.home, ".local", "share");
+    mkdirSync(data, { recursive: true });
+    symlinkSync(machine.folder, join(data, "opencode"), "dir");
+    await machine.run({ action: "password", name: "recovery", value: Redacted.make("isolated password") });
+    const redirected = { ...machine.policy, passwordReference: "recovery", schedule: { kind: "daily", localTime: "03:00" },
+      harnesses: { mode: "selected", targets: ["opencode"], categories: ["sessions"] } };
+    writeFileSync(join(machine.folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: [], backupPolicies: { redirected } }));
+    expect(await machine.run({ action: "schedule" })).toMatchObject({
+      installed: 0, removed: 0, refused: [{ name: "redirected", message: expect.stringMatching(/opencode.*sessions.*junction/u) }],
+    });
+    expect(await machine.fail({ action: "inspect", name: "redirected", paths: ["folder/AGENTS.md"] })).toMatchObject({ code: "BACKUP_INVALID" });
+    expect(existsSync(join(machine.folder, ".backup-owner"))).toBe(false);
+    await machine.configure();
+    expect(await machine.run({ action: "run", name: "daily" })).toMatchObject({ snapshot: { files: 2 } });
+  });
+
   it("saves a scheduled policy that lacks consent and lists it as refused instead of failing reconciliation", async () => {
     const machine = fixture();
     await machine.run({ action: "password", name: "recovery", value: Redacted.make("frost library maple canvas") });
@@ -470,6 +718,13 @@ describe("portable backup recovery", () => {
     await machine.run({ action: "run", name: "daily" });
     const output = join(machine.root, "recovery");
     const credentialsBefore = readdirSync(join(machine.home, "credentials"));
+    for (const path of ["recovery/credentials.json", "folder/../recovery/credentials.json", "/absolute", "folder/*"]) {
+      expect(await machine.fail({ action: "inspect", name: "daily", paths: [path] })).toMatchObject({ code: "BACKUP_INVALID" });
+    }
+    const inspection = await machine.run({ action: "inspect", name: "daily", paths: ["folder/AGENTS.md"] });
+    expect(inspection).toMatchObject({ verified: true, matches: [{ path: "folder/AGENTS.md", sha256: createHash("sha256").update(machine.original).digest("hex") }], missing: [] });
+    expect(JSON.stringify(inspection)).not.toContain("recovery");
+    expect(readdirSync(join(machine.home, "credentials"))).toEqual(credentialsBefore);
     expect(await machine.fail({ action: "restore", name: "daily", target: { kind: "home", path: output, recoverCredentials: false } })).toMatchObject({ code: "BACKUP_INVALID" });
     expect(existsSync(output)).toBe(false);
     expect(readdirSync(join(machine.home, "credentials"))).toEqual(credentialsBefore);

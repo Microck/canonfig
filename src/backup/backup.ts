@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { constants, createReadStream, createWriteStream } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, matchesGlob, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
@@ -13,25 +13,22 @@ import { ContentDigest, CredentialReference, Timestamp } from "../domain/brand.t
 import { openAnchoredDirectory } from "../machine/anchored-directory.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import { prospectiveRealPath } from "../machine/real-path.ts";
-import { selectedRoots } from "./backup-categories.ts";
-import { adapterFor, BUILTIN_ADAPTERS } from "../projection/adapters/index.ts";
-import { caseCollision, ArchiveIntegrityError, collectArchiveConfiguration, MANIFEST_PATH, manifestSigningPayload, MAXIMUM_MANIFEST_BYTES, SIGNATURE_PATH, verifyArchiveStream, type ArchiveSigner, type ArchiveSignerError, type ExportManifest, type ManifestFile } from "../projection/archive.ts";
+import { caseCollision, ArchiveIntegrityError, MANIFEST_PATH, manifestSigningPayload, MAXIMUM_MANIFEST_BYTES, SIGNATURE_PATH, verifyArchiveStream, type ArchiveSigner, type ArchiveSignerError, type ExportManifest, type ManifestFile } from "../projection/archive.ts";
 import { encodeTar, type TarSource } from "../projection/archive-tar.ts";
-import { emptyModel } from "../projection/detect.ts";
-import { rootContext, sharedSkillsOwner } from "../projection/plan.ts";
 import { importLocal } from "../projection/sync.ts";
 import { sha256BytesHex } from "../profile/profile-codec.ts";
 import { packageVersion } from "../runtime/build-identity.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
-import { beginBackupCapture, captureBackupFiles, below } from "./backup-capture.ts";
+import { beginBackupCapture, captureBackupFiles } from "./backup-capture.ts";
+import { backupSelection, below, collectConfiguration, previewBackup } from "./backup-selection.ts";
 import { decodeBackup, encodeBackup } from "./backup-codec.ts";
 import { backupOwner, backupPassword, BackupError, backupWork, localBackupPath, readBackupOwner, readBackupPolicies, readBackupRuns, readLocalBackups, recordBackupOutcome, requireCapturePermission, validateBackupPolicy, writeLocalBackups } from "./backup-config.ts";
 import { BackupIoError } from "../git/tool-process.ts";
 import { hashBackupFile, readBackupMetadata } from "./backup-io.ts";
-import { captureRecovery, readRecovery, restoreRecovery, withRecoveryCredentials, type Recovery } from "./backup-recovery.ts";
+import { captureRecovery, homeRecoveryPath, readRecovery, restoreRecovery, withRecoveryCredentials, type Recovery } from "./backup-recovery.ts";
 import { backupScheduleStatus, reconcileBackupSchedules } from "./backup-schedule.ts";
 import { checkBackupDestination, listBackupOwners, openBackupStorage, type BackupStorage } from "./backup-storage.ts";
-import { BackupName, BackupPolicy, capturesCredentials, retainedSnapshots, type BackupOutcome, type BackupRequest, type BackupSnapshot, type LocalBackups } from "./backup.types.ts";
+import { BackupName, LocalBackupPolicy, capturesCredentials, ordinaryBackupPath, retainedSnapshots, validInspectionPaths, type BackupInspection, type BackupOutcome, type BackupRequest, type BackupSnapshot, type LocalBackups } from "./backup.types.ts";
 
 interface BackupContext {
   readonly statePath: string;
@@ -39,10 +36,10 @@ interface BackupContext {
   readonly environment: (name: string) => string | undefined;
 }
 interface OpenBackup {
-  readonly name: string; readonly owner: string; readonly policy: BackupPolicy; readonly local: LocalBackups;
+  readonly name: string; readonly owner: string; readonly policy: LocalBackupPolicy; readonly local: LocalBackups;
   readonly scratch: string; readonly storage: BackupStorage;
 }
-const unpackedLimit = (policy: BackupPolicy): number => policy.maximumBytes + policy.maximumFiles * 4096 + 64 * 1024 * 1024;
+const unpackedLimit = (policy: LocalBackupPolicy): number => policy.maximumBytes + policy.maximumFiles * 4096 + 64 * 1024 * 1024;
 const tarFile = (path: string, content: Uint8Array): TarSource => ({ path, content, size: content.length, mode: 0o600 });
 const stagedSource = (directory: string, file: ManifestFile): TarSource => ({
   path: file.path, size: file.size, mode: Number.parseInt(file.mode, 8),
@@ -64,20 +61,17 @@ const readPasswordInput = () => backupWork("Read backup password", async () => {
   return Redacted.make(value);
 });
 
-/**
- * Everything a run will need from this machine and its destination, checked now instead of at 3am: the
- * policy rules, the password alias, the compressor and scanner tools, and the destination itself. Blocking
- * problems fail; an unreachable host and missing local consent come back as warnings, since the run can
- * still succeed once the host is online or someone allows the capture.
- */
 const backupScanner = findGitleaks.pipe(Effect.mapError(() => new BackupError({ code: "BACKUP_TOOL_REQUIRED",
   message: "An unencrypted Git backup needs gitleaks to scan for secrets before each push. Install gitleaks, or turn on encryption." })));
 
-const checkBackup = (folder: string, name: string, policy: BackupPolicy, local: LocalBackups, allowCredentials: boolean, paused = false) => Effect.gen(function*() {
+/** Check roots, tools and storage before scheduling. An offline destination or missing consent is a warning. */
+const checkBackup = (context: BackupContext, name: string, policy: LocalBackupPolicy, local: LocalBackups, allowCredentials: boolean, paused = false) => Effect.gen(function*() {
+  const folder = dirname(context.statePath);
   const problem = validateBackupPolicy(policy);
   if (problem !== undefined) return yield* new BackupError({ code: "BACKUP_INVALID", message: problem });
   if (paused) return { warnings: ["Paused. Resume to check write access and schedule backups."] };
   yield* backupPassword(policy, local);
+  const preview = yield* previewBackup(folder, policy, context.environment, "check");
   const machine = yield* MachineState;
   const need = (tool: string, message: string) => machine.findExecutable({ name: tool }).pipe(Effect.mapError(() => new BackupError({ code: "BACKUP_TOOL_REQUIRED", message })));
   if (policy.compression === "small" || policy.compression === "max") yield* need("xz", `${policy.compression} compression needs xz. Install xz, or choose fast or balanced compression.`);
@@ -93,13 +87,14 @@ const checkBackup = (folder: string, name: string, policy: BackupPolicy, local: 
   );
   const consent = capturesCredentials(policy) && !allowCredentials && !local.allowCredentials.includes(name)
     ? [`${name} copies sign-in data or keys, so it won't run until you allow it on this machine.`] : [];
-  return { warnings: [...consent, ...destination.warnings] };
+  return { preview, warnings: [...consent, ...preview.warnings, ...destination.warnings] };
 });
 
-const configure = (folder: string, request: Extract<BackupRequest, { readonly action: "configure" }>) => Effect.gen(function*() {
-  const policy = yield* Schema.decodeUnknownEffect(BackupPolicy)(request.policy).pipe(Effect.mapError(() => new BackupError({ code: "BACKUP_INVALID", message: "The backup policy does not match the documented schema" })));
+const configure = (context: BackupContext, request: Extract<BackupRequest, { readonly action: "configure" }>) => Effect.gen(function*() {
+  const folder = dirname(context.statePath);
+  const policy = yield* Schema.decodeUnknownEffect(LocalBackupPolicy)(request.policy).pipe(Effect.mapError(() => new BackupError({ code: "BACKUP_INVALID", message: "The backup policy does not match the documented schema" })));
   // A paused policy can read existing copies from a read-only destination.
-  const checked = yield* checkBackup(folder, request.name, policy, yield* readLocalBackups(folder), request.allowCredentials === true, request.paused);
+  const checked = yield* checkBackup(context, request.name, policy, yield* readLocalBackups(folder), request.allowCredentials === true, request.paused);
   yield* withRunLock(localBackupPath(folder), "configure backup", Effect.gen(function*() {
     const { local, policies } = yield* readBackupPolicies(folder);
     if (caseCollision(Object.keys({ ...policies, [request.name]: policy })) !== undefined) {
@@ -111,17 +106,18 @@ const configure = (folder: string, request: Extract<BackupRequest, { readonly ac
         : request.allowCredentials ? [...new Set([...local.allowCredentials, request.name])]
         : local.allowCredentials.filter(name => name !== request.name) });
   }));
-  return { configured: request.name, warnings: checked.warnings, schedules: yield* reconcileBackupSchedules(folder) };
+  return { configured: request.name, warnings: checked.warnings, schedules: yield* reconcileBackupSchedules(folder, context.environment) };
 });
 
-const changeConfiguration = (folder: string, request: Extract<BackupRequest, { readonly action: "disable" | "enable" | "allow-credentials" | "deny-credentials" }>) => Effect.gen(function*() {
+const changeConfiguration = (context: BackupContext, request: Extract<BackupRequest, { readonly action: "disable" | "enable" | "allow-credentials" | "deny-credentials" }>) => Effect.gen(function*() {
+  const folder = dirname(context.statePath);
   // Turning a schedule back on checks the policy first, like saving it does.
   let warnings: ReadonlyArray<string> = [];
   if (request.action === "enable") {
     const { local, policies } = yield* readBackupPolicies(folder);
     const policy = policies[request.name];
     if (policy === undefined) return yield* new BackupError({ code: "BACKUP_INVALID", message: "No backup policy has that name" });
-    warnings = (yield* checkBackup(folder, request.name, policy, local, false)).warnings;
+    warnings = (yield* checkBackup(context, request.name, policy, local, false)).warnings;
   }
   yield* withRunLock(localBackupPath(folder), "change backup policy", Effect.gen(function*() {
     const { local, policies } = yield* readBackupPolicies(folder);
@@ -134,15 +130,16 @@ const changeConfiguration = (folder: string, request: Extract<BackupRequest, { r
     if (request.action === "deny-credentials") allowed.delete(request.name);
     yield* writeLocalBackups(folder, { ...local, disabled: [...disabled], allowCredentials: [...allowed] });
   }));
-  return { changed: request.name, action: request.action, warnings, schedules: yield* reconcileBackupSchedules(folder) };
+  return { changed: request.name, action: request.action, warnings, schedules: yield* reconcileBackupSchedules(folder, context.environment) };
 });
 
 /** `backup check`: the same preflight against the saved policy, or against a draft the GUI hasn't saved yet. */
-const check = (folder: string, request: Extract<BackupRequest, { readonly action: "check" }>) => Effect.gen(function*() {
+const check = (context: BackupContext, request: Extract<BackupRequest, { readonly action: "check" }>) => Effect.gen(function*() {
+  const folder = dirname(context.statePath);
   const { local, policies } = yield* readBackupPolicies(folder);
   const policy = request.policy ?? policies[request.name];
   if (policy === undefined) return yield* new BackupError({ code: "BACKUP_INVALID", message: "No backup policy has that name" });
-  return { checked: request.name, ...yield* checkBackup(folder, request.name, policy, local, false) };
+  return { checked: request.name, ...yield* checkBackup(context, request.name, policy, local, false) };
 });
 
 /**
@@ -182,49 +179,12 @@ const capture = (context: BackupContext, opened: OpenBackup) => Effect.gen(funct
   const captured = yield* withRunLock(context.statePath, "capture backup", Effect.gen(function*() {
     const folder = dirname(context.statePath);
     const identity = yield* machineIdentity;
-    const roots = yield* rootContext(context.environment);
-    const layouts = opened.policy.harnesses.targets.map(harness => ({ harness, layout: adapterFor(harness).layout(roots, emptyModel(folder)) }));
-    // Harnesses that read ~/.agents/skills share it, so it is captured once under the shared owner Canonfig uses for it.
-    const sharedSkillRoots = [...new Set(layouts.flatMap(({ layout }) => layout.skillSources.filter(source => source.shared === true).map(source => source.path)))];
-    const owners = new Set<string>([...opened.policy.harnesses.targets, ...(sharedSkillRoots.length > 0 ? [sharedSkillsOwner] : [])]);
-    // Excluded folder files, and managed files of unselected harnesses or left out by include/exclude, are never read:
-    // excluding a large file is enough to back up the rest, and another harness's files can't fail this backup.
-    // Collection checks a managed directory's files one by one, so `.../skills/**` selects files inside it.
-    const filtered = (path: string) => (opened.policy.include.length > 0 && !opened.policy.include.some(pattern => matchesGlob(path, pattern)))
-      || opened.policy.exclude.some(pattern => matchesGlob(path, pattern));
+    const selection = yield* backupSelection(folder, opened.policy, context.environment);
     const capture = yield* backupWork("Prepare backup files", () => beginBackupCapture(opened));
-    const configuration = opened.policy.folder || opened.policy.harnesses.mode === "managed"
-      ? yield* collectArchiveConfiguration({ folder, stage: capture.stage, maximumBytes: opened.policy.maximumBytes, includeFolder: opened.policy.folder, includeHarnesses: opened.policy.harnesses.mode === "managed", skip: filtered, harnessOwners: owners,
-        // requireCapturePermission above already checked consent and encryption for a credential-capturing policy.
-        allowLiteralCredentials: capturesCredentials(opened.policy) })
-      : { folderFiles: [], harnesses: { files: [], skipped: [] } };
+    const configuration = yield* collectConfiguration(selection, capture.stage);
     const recovery = yield* captureRecovery({ folder, statePath: context.statePath, policy: opened.policy, scratch: opened.scratch });
-    // A full capture takes the harness root plus what the adapter keeps outside it: state folders (OpenCode keeps
-    // opencode.db under the XDG data directory), config files (Claude's ~/.claude.json) and other surfaces (Devin's
-    // ~/.devin/rules), each path once. Paths that don't exist yet are skipped.
-    const harnessRoots = opened.policy.harnesses.mode === "selected"
-      ? selectedRoots(opened.policy, roots, layouts)
-      : opened.policy.harnesses.mode === "full" ? [
-      ...layouts.flatMap(({ harness, layout }) => {
-        // Native skill folders count too (Kilo reads ~/.kilo/skills); shared ones are captured once below.
-        const surfaces = [
-          ...layout.surfaces.flatMap(surface => surface.kind === "config" ? [surface.target, ...(surface.alternatives ?? [])] : [surface.target]),
-          ...layout.skillSources.filter(source => source.shared !== true).map(source => source.path),
-        ];
-        const outside = [...new Set([...layout.neverTouch, ...surfaces])].filter(path => !below(layout.root, path));
-        const extra = outside.filter(path => !outside.some(other => other !== path && below(other, path)));
-        return [{ harness, root: layout.root }, ...extra.map(root => ({ harness, root }))];
-      }),
-      ...sharedSkillRoots.map(root => ({ harness: sharedSkillsOwner, root })),
-    ] : [];
-    const managed = configuration.harnesses.files.filter(file => file.harness !== undefined && owners.has(file.harness));
     const staged = yield* backupWork("Capture backup files", signal => captureBackupFiles({
-      policy: opened.policy, capture, home: roots.home, files: [...managed, ...recovery.files], signal,
-      // One folder can belong to two selected harnesses; walk it once, for the first.
-      roots: opened.policy.harnesses.mode === "full" ? harnessRoots.filter((entry, index) => harnessRoots.findIndex(other => other.root === entry.root) === index) : harnessRoots,
-      // Every adapter's declarations count, not only the selected ones: Pi alone still walks the folder Oh My Pi
-      // shares with it when no Oh My Pi profile is set, and that folder holds Oh My Pi's agent.db.
-      credentials: BUILTIN_ADAPTERS.flatMap(adapter => adapter.layout(roots, emptyModel(folder)).credentials ?? []),
+      capture, selection, files: [...configuration.harnesses.files, ...recovery.files], signal,
     }));
     const files = [...staged.files];
     if (recovery.sourceDatabase !== undefined) {
@@ -293,7 +253,7 @@ const selectSnapshot = (snapshots: ReadonlyArray<BackupSnapshot>, requested: str
   return snapshot;
 };
 
-const readSnapshot = (opened: OpenBackup, requested: string | undefined, expectKey: string | undefined) => Effect.gen(function*() {
+const readSnapshot = (opened: OpenBackup, request: Extract<BackupRequest, { action: "inspect" | "verify" | "restore" | "drill" }>) => Effect.gen(function*() {
   // Snapshots don't record the alias that encrypted them, and a new password gets a new alias while older copies
   // stay under the old one. The policy's current password is required as before; every other stored alias is
   // offered too, and one this machine can't read is left out.
@@ -305,20 +265,29 @@ const readSnapshot = (opened: OpenBackup, requested: string | undefined, expectK
   );
   const passwords = [...(current === undefined ? [] : [current]), ...others.flatMap(Option.toArray)];
   return yield* backupWork("Verify backup snapshot", async signal => {
-    const snapshot = selectSnapshot(await opened.storage.list(), requested);
+    const snapshot = selectSnapshot(await opened.storage.list(), request.snapshot);
     if (snapshot.bytes > unpackedLimit(opened.policy) || snapshot.files > opened.policy.maximumFiles) throw new BackupIoError("BACKUP_INVALID", "Snapshot exceeds this policy's recovery budget; review and raise its limits before restoring");
     const archive = join(opened.scratch, "download");
     await opened.storage.download(snapshot, archive);
     const extracted = join(opened.scratch, "verified");
-    await mkdir(extracted, { mode: 0o700 });
+    if (request.action !== "inspect") await mkdir(extracted, { mode: 0o700 });
     let recovery: Recovery | undefined;
     const verified = await decodeBackup({ archive, encrypted: snapshot.encrypted, codec: snapshot.codec, passwords, scratch: opened.scratch,
       maximumBytes: unpackedLimit(opened.policy), signal, consume: bytes => verifyArchiveStream({ path: snapshot.id, bytes,
       maximumBytes: opened.policy.maximumBytes, maximumFiles: opened.policy.maximumFiles, consume: async (file, content) => {
-        if (!file.path.startsWith("folder/") && !file.path.startsWith("harnesses/")
+        if (!ordinaryBackupPath(file.path)
           && file.path !== "recovery/credentials.json" && file.path !== "recovery/source-state.sqlite") throw new BackupIoError("BACKUP_VERIFY_FAILED", "Backup contains an unsupported recovery entry");
         if (file.path.startsWith("recovery/") && !snapshot.encrypted) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Recovery credentials must be encrypted");
-        if (file.path === "recovery/credentials.json") { recovery = await readRecovery(content); return; }
+        if (file.path.startsWith("extra/") && !snapshot.encrypted) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Extra directories must be encrypted");
+        if (file.path === "recovery/credentials.json") {
+          const metadata = await readRecovery(content);
+          if (request.action !== "inspect") recovery = metadata;
+          return;
+        }
+        if (request.action === "inspect") {
+          for await (const _chunk of content) { /* Feed every byte to the verifier without extracting it. */ }
+          return;
+        }
         const path = join(extracted, file.path);
         await mkdir(dirname(path), { recursive: true, mode: 0o700 });
         await pipeline(Readable.from(content), createWriteStream(path, { flags: "wx", mode: 0o600 }), { signal });
@@ -326,7 +295,7 @@ const readSnapshot = (opened: OpenBackup, requested: string | undefined, expectK
         if (cause instanceof ArchiveIntegrityError) throw new BackupIoError("BACKUP_VERIFY_FAILED", "The archive manifest, signature or file digest is invalid; no restore was published");
         throw cause;
       });
-    if (expectKey !== undefined && verified.signer !== expectKey) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Backup was not signed by the expected Source key");
+    if (request.expectKey !== undefined && verified.signer !== request.expectKey) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Backup was not signed by the expected Source key");
     if (snapshot.files !== verified.manifest.files.length) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Snapshot file count differs from its archive");
     return { snapshot, extracted, recovery, ...verified };
   });
@@ -361,13 +330,8 @@ const restoreHome = async (verified: VerifiedBackup, output: string, scratch: st
   await mkdir(stagedHome, { mode: 0o700 });
   let restoredFiles = 0;
   for (const file of verified.manifest.files) {
-    let path: string;
-    if (file.path.startsWith("folder/")) path = `.canonfig/${file.path.slice("folder/".length)}`;
-    else if (file.path.startsWith("harnesses/")) {
-      const expected = file.path.split("/").slice(2).join("/");
-      if (file.target !== `~/${expected}` || expected.length === 0) throw new BackupIoError("BACKUP_VERIFY_FAILED", "Harness recovery target does not match its archived path");
-      path = expected;
-    } else continue;
+    const path = homeRecoveryPath(file);
+    if (path === undefined) continue;
     const target = join(stagedHome, path);
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
     await copyFile(join(verified.extracted, file.path), target, constants.COPYFILE_EXCL);
@@ -466,14 +430,21 @@ export const backupCommand = Effect.fn("Backup.command")(function*(context: Back
   yield* machine.ensureDirectory({ path: yield* machine.normalizePath({ path: folder }), mode: 0o700 });
   if ("name" in request) yield* Schema.decodeUnknownEffect(BackupName)(request.name).pipe(Effect.mapError(() => new BackupError({ code: "BACKUP_INVALID", message: "Backup names use 1-64 letters, digits, underscores or hyphens" })));
   if (request.action === "status") return { ...yield* readBackupPolicies(folder), owner: yield* readBackupOwner(folder), runs: yield* readBackupRuns(folder), schedules: yield* backupScheduleStatus(folder) };
-  if (request.action === "schedule") return yield* reconcileBackupSchedules(folder);
-  if (request.action === "configure-file") {
-    const policy = yield* backupWork("Read backup policy", () => readBackupMetadata(resolve(request.file), BackupPolicy));
-    return yield* configure(folder, { action: "configure", name: request.name, policy, allowCredentials: request.allowCredentials, paused: request.paused });
+  if (request.action === "schedule") return yield* reconcileBackupSchedules(folder, context.environment);
+  if (request.action === "preview" || request.action === "preview-file") {
+    const policy = request.action === "preview" ? request.policy
+      : yield* backupWork("Read backup policy", () => readBackupMetadata(resolve(request.file), LocalBackupPolicy));
+    const problem = validateBackupPolicy(policy);
+    if (problem) return yield* new BackupError({ code: "BACKUP_INVALID", message: problem });
+    return yield* previewBackup(folder, policy, context.environment, "preview");
   }
-  if (request.action === "configure") return yield* configure(folder, request);
-  if (request.action === "check") return yield* check(folder, request);
-  if (request.action === "disable" || request.action === "enable" || request.action === "allow-credentials" || request.action === "deny-credentials") return yield* changeConfiguration(folder, request);
+  if (request.action === "configure-file") {
+    const policy = yield* backupWork("Read backup policy", () => readBackupMetadata(resolve(request.file), LocalBackupPolicy));
+    return yield* configure(context, { action: "configure", name: request.name, policy, allowCredentials: request.allowCredentials, paused: request.paused });
+  }
+  if (request.action === "configure") return yield* configure(context, request);
+  if (request.action === "check") return yield* check(context, request);
+  if (request.action === "disable" || request.action === "enable" || request.action === "allow-credentials" || request.action === "deny-credentials") return yield* changeConfiguration(context, request);
   if (request.action === "password") return yield* withRunLock(localBackupPath(folder), "set backup password", Effect.gen(function*() {
     const local = yield* readLocalBackups(folder);
     if (Object.hasOwn(local.passwords, request.name)) return yield* new BackupError({ code: "BACKUP_CONFLICT", message: "That password alias already protects snapshots. Use a new alias rather than replacing a recovery password." });
@@ -484,7 +455,14 @@ export const backupCommand = Effect.fn("Backup.command")(function*(context: Back
     );
     return { passwordAlias: request.name, warning: "Keep a separate copy of this password. Losing it makes the encrypted backups unrecoverable." };
   }));
-  const owner = "owner" in request ? request.owner : undefined;
+  if (request.action === "inspect" && !validInspectionPaths(request.paths)) {
+    return yield* new BackupError({ code: "BACKUP_INVALID", message: "Choose exact archive-relative files under folder/, harnesses/ or extra/. Recovery entries are private." });
+  }
+  const owner = request.action === "inspect" ? request.owner ?? (yield* readBackupOwner(folder))
+    : "owner" in request ? request.owner : undefined;
+  if (request.action === "inspect" && owner === undefined) {
+    return yield* new BackupError({ code: "BACKUP_INVALID", message: "This machine has no backup owner yet. Select the owner of the copy to inspect." });
+  }
   // Runs and drills leave their latest outcome for the GUI. Recording is best-effort: a history write that fails
   // (or meets another write holding backups.json's lock) never changes the command's result. Only Canonfig's own
   // diagnostics are kept; other failures may carry tool output, so they are recorded as a generic failure.
@@ -511,7 +489,12 @@ export const backupCommand = Effect.fn("Backup.command")(function*(context: Back
       if (request.apply) await opened.storage.prune(removed, snapshots.filter(snapshot => retained.has(snapshot.id)));
       return { owner: opened.owner, applied: request.apply, removed: removed.map(snapshot => snapshot.id), retained: retained.size };
     });
-    const verified = yield* readSnapshot(opened, request.snapshot, request.expectKey);
+    const verified = yield* readSnapshot(opened, request);
+    if (request.action === "inspect") {
+      const missing = new Set(request.paths);
+      const matches = verified.manifest.files.filter(file => missing.delete(file.path)).map(({ path, size, sha256 }) => ({ path, size, sha256 }));
+      return { snapshot: verified.snapshot.id, verified: true, signer: verified.signer, matches, missing: [...missing] } satisfies BackupInspection;
+    }
     if (request.action === "verify") return { snapshot: verified.snapshot.id, verified: true, files: verified.manifest.files.length, signer: verified.signer };
     if (request.action === "drill") {
       const restored = yield* withRecoveryCredentials({ recovery: verified.recovery, recoverCredentials: true, keep: false }, references =>

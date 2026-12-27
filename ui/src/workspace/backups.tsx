@@ -27,7 +27,7 @@ import { HARNESS_NAMES, type HarnessId, type Snapshot as TakeoverSnapshot } from
 import { Mono, StatusMark } from "@/shared/shared";
 import { usePrefersReducedMotion } from "@/lib/dither";
 import { cn, SNAP } from "@/lib/utils";
-import { capturesCredentials, defaultBackupPolicy, requiresEncryption, backupCategories, sessionStores, type BackupCategory, type BackupCompression, type BackupDestination, type BackupOutcome, type BackupPolicy, type BackupSnapshot } from "../../../src/backup/backup.types";
+import { capturesCredentials, defaultBackupPolicy, requiresEncryption, backupCategories, sessionStores, type BackupCategory, type BackupCompression, type BackupDestination, type BackupOutcome, type BackupInspection, type BackupPreview, type LocalBackupPolicy as BackupPolicy, type BackupSnapshot } from "../../../src/backup/backup.types";
 import { TARGET_IDS } from "../../../src/projection/model";
 import { ErrorNotice } from "../live/session";
 import { Body, PageHeader, useLeaveGuard } from "./kit";
@@ -76,6 +76,7 @@ const categoryNames = {
 function whatLabel(policy: BackupPolicy) {
   const parts = [
     policy.folder && "Canonfig folder",
+    policy.extraDirectory && `extra folder ${policy.extraDirectory.name}`,
     policy.harnesses.mode === "managed" && "harness settings",
     ...(policy.harnesses.categories ?? []).map(category => category === "mcp" ? categoryNames.mcp : categoryNames[category].toLowerCase()),
     policy.includeCredentials && "sign-in files",
@@ -189,7 +190,12 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
   // Consent to capture sign-in data is its own choice; picking those options doesn't grant it.
   const [consent, setConsent] = useState(status?.local.allowCredentials.includes(initialName) ?? false);
   const form = useRef<HTMLFormElement>(null);
-  const set = (patch: Partial<BackupPolicy>) => setPolicy((current) => ({ ...current, ...patch }));
+  const [preview, setPreview] = useState<BackupPreview>();
+  const set = (patch: Partial<BackupPolicy>) => {
+    setPreview(undefined);
+    setPolicy((current) => ({ ...current, ...patch }));
+  };
+  const extra = policy.extraDirectory;
   const required = requiresEncryption(policy);
   const [encrypt, setEncrypt] = useState(initial.passwordReference !== undefined);
   const encrypted = encrypt || required;
@@ -207,13 +213,22 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
   // Names are unique ignoring case, as on case-insensitive machines; saving a taken one would replace that backup.
   const taken = isNew && status !== null && Object.keys(status.policies).some((existing) => existing.toLowerCase() === name.toLowerCase());
   const problem = !name ? "Enter a name." : taken ? `A backup called ${name} already exists.` : destinationLabel(destination).trim() === "" ? "Enter where to keep it."
-    : !policy.folder && policy.harnesses.mode === "none" && !policy.sourceIdentity && !policy.sharedSecrets ? "Choose what to back up."
+    : extra && (!extra.name || !extra.path.trim()) ? "Enter the extra folder name and path."
+    : !extra && !policy.folder && policy.harnesses.mode === "none" && !policy.sourceIdentity && !policy.sharedSecrets ? "Choose what to back up."
     : policy.harnesses.mode !== "none" && policy.harnesses.targets.length === 0 ? "Choose at least one harness."
     : policy.harnesses.mode === "selected" && !categories.length && !policy.includeCredentials ? "Choose at least one category or sign-in files."
     : unsupportedSessions ? "Deselect Qwen or Antigravity for sessions, or choose Entire harness folders."
     : encrypted && savedAlias === undefined && password.length < 8 ? "Enter a password of at least 8 characters." : null;
   const [saving, setSaving] = useState(false);
   const busy = saving || backup.action.loading;
+  const draft = (passwordReference?: string) => ({ ...policy, passwordReference,
+    include: policy.include.filter(glob => glob.trim()), exclude: policy.exclude.filter(glob => glob.trim()) });
+  const previewFiles = async () => {
+    setPreview(undefined);
+    const checked = await backup.run({ action: "preview", policy: draft(encrypted ? savedAlias ?? name : undefined) });
+    if (!checked) form.current?.scrollTo({ top: 0 });
+    setPreview(checked?.preview);
+  };
   const save = async () => {
     setSaving(true);
     try {
@@ -223,7 +238,7 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
       const suffix = `-${Date.now()}`;
       const alias = !encrypted ? undefined : savedAlias ?? (status === null || !Object.hasOwn(status.local.passwords, name) ? name : `${name.slice(0, 64 - suffix.length)}${suffix}`);
       if (encrypted && savedAlias === undefined && !(await backup.run({ action: "password", name: alias!, password }))) return;
-      const next = { ...policy, passwordReference: alias, include: policy.include.filter((glob) => glob.trim()), exclude: policy.exclude.filter((glob) => glob.trim()) };
+      const next = draft(alias);
       // configure checks the destination, password and tools before saving; a refusal shows at the top of the sheet.
       // A backup left off is saved paused in the same write, so its schedule is never armed in between.
       const saved = await backup.run({ action: "configure", name, policy: next, allowCredentials: capturesCredentials(next) && consent, paused: !enabled });
@@ -243,7 +258,7 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
     <Sheet open onOpenChange={(open) => !open && dismiss()}>
       <SheetContent className="w-full gap-0 sm:max-w-[520px]">
         <SheetHeader><SheetTitle>{isNew ? "New backup" : initialName}</SheetTitle></SheetHeader>
-        <form ref={form} id="backup-settings" inert={saving} className="grid flex-1 content-start gap-5 overflow-y-auto px-4 pb-6" onSubmit={(event) => { event.preventDefault(); if (problem === null) void save(); }}>
+        <form ref={form} id="backup-settings" inert={busy} className="grid flex-1 content-start gap-5 overflow-y-auto px-4 pb-6" onSubmit={(event) => { event.preventDefault(); if (problem === null) void save(); }}>
           {backup.action.error && <ErrorNotice error={backup.action.error} />}
           {isNew && (
             <div className="grid gap-1.5">
@@ -261,6 +276,20 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
               <Checkbox checked={policy.folder} onCheckedChange={(value) => set({ folder: value === true })} className="mt-0.5" />
               <span className="grid gap-0.5"><span className="text-base font-medium">Your Canonfig folder</span><span className="text-sm text-muted-foreground">Instructions, skills, rules, MCP servers and settings.</span></span>
             </label>
+            <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border px-3 py-2.5">
+              <Checkbox checked={!!extra} onCheckedChange={checked => set({ extraDirectory: checked ? { name: "", path: "" } : undefined })} className="mt-0.5" />
+              <span className="grid gap-0.5"><span className="text-base font-medium">Extra folder on this machine</span>
+                <span className="text-sm text-muted-foreground">Choose a folder below your home directory. Requires encryption and stays out of sync.</span></span>
+            </label>
+            {extra && <div className="grid gap-2">
+              <Label htmlFor="backup-extra-name">Archive name</Label>
+              <Input id="backup-extra-name" required pattern={namePattern} value={extra.name} placeholder="memory"
+                onChange={event => set({ extraDirectory: { ...extra, name: event.target.value } })} />
+              <Label htmlFor="backup-extra-path">Absolute folder path</Label>
+              <Input id="backup-extra-path" required spellCheck={false} autoComplete="off" className="font-mono" value={extra.path}
+                placeholder="/home/maria/.agent/memory" onChange={event => set({ extraDirectory: { ...extra, path: event.target.value } })} />
+              <p className="text-sm break-all text-muted-foreground">Offline restore puts files under <Mono>extra/{extra.name || "memory"}/</Mono>. Links and known sign-in files stay out.</p>
+            </div>}
             <div className="grid gap-2">
               <span className="text-sm font-medium text-muted-foreground">Harness files</span>
               <Option name="harness-mode" checked={policy.harnesses.mode === "none"} onChange={() => changeMode("none")} title="None" />
@@ -381,6 +410,7 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
                 <WhenFields id="backup-drill" value={policy.drillSchedule} onChange={(drillSchedule) => set({ drillSchedule })} />
               </Section>
               <Section title="Filters and limits">
+                <p className="text-sm text-muted-foreground">Patterns such as <Mono>folder/skills/**</Mono> only narrow the selected folders. Exclusions take priority.</p>
                 <div className="grid gap-3 sm:grid-cols-2">
                   {(["include", "exclude"] as const).map((key) => (
                     <div key={key} className="grid gap-1.5">
@@ -402,9 +432,18 @@ function Settings({ name: initialName, initial, onClose }: { name: string; initi
           </Collapsible>
           {guard.dialog}
         </form>
-        <SheetFooter className="flex-row items-center justify-end gap-2 border-t border-border">
+        {preview && <div role="status" className="grid max-h-[35dvh] shrink-0 gap-1 overflow-y-auto border-t border-border px-4 py-3 text-sm break-all">
+          <p className="font-medium">Selected files after filters</p>
+          {preview.roots.map(({ prefix, files }) => <p key={prefix}><Mono>{prefix}</Mono> · {files} {files === 1 ? "file" : "files"}</p>)}
+          {preview.skippedLinks > 0 && <p>Skipped links · {preview.skippedLinks}</p>}
+          {preview.unmatched.map((glob, index) => <p key={index} className="text-warn">No matches for <Mono>{glob}</Mono>.</p>)}
+          {preview.warnings.map(warning => <p key={warning} className="text-warn">{warning}</p>)}
+          <p className="text-muted-foreground">Counts exclude recovery material. SQLite journals may merge into one database.</p>
+        </div>}
+        <SheetFooter className="flex-row flex-wrap items-center justify-end gap-2 border-t border-border">
           {problem !== null && name !== "" && <span className="mr-auto text-sm text-muted-foreground">{problem}</span>}
           <Button type="button" variant="ghost" disabled={busy} onClick={dismiss}>Cancel</Button>
+          <Button type="button" variant="outline" disabled={busy || problem !== null} onClick={() => { if (form.current?.reportValidity()) void previewFiles(); }}>Preview files</Button>
           <Button type="submit" form="backup-settings" variant="primary" disabled={problem !== null || busy}>{busy ? "Checking…" : isNew ? "Create backup" : "Save"}</Button>
         </SheetFooter>
       </SheetContent>
@@ -444,7 +483,10 @@ function RestoreDialog({ name, owner, copies, initial, onClose }: { name: string
   const ws = useWorkspace();
   const backup = ws.backup;
   const [id, setId] = useState(initial);
-  const [target, setTarget] = useState<"test" | "folder" | "here">("test");
+  const [target, setTarget] = useState<"test" | "inspect" | "folder" | "here">("test");
+  const [requested, setRequested] = useState("");
+  const [inspection, setInspection] = useState<BackupInspection>();
+  const paths = requested.split("\n").filter(path => path.trim());
   const [folder, setFolder] = useState("");
   const [recover, setRecover] = useState(false);
   const [replace, setReplace] = useState(false);
@@ -453,8 +495,14 @@ function RestoreDialog({ name, owner, copies, initial, onClose }: { name: string
   const selection = { name, snapshot: id, owner };
   // Recovery credentials only travel in encrypted copies; an older copy may hold them after the policy stopped capturing them.
   const encrypted = copies.find((copy) => copy.id === id)?.encrypted === true;
-  const ready = target === "test" || (target === "folder" ? folder.trim() !== "" : replace);
+  const ready = target === "inspect" ? paths.length > 0 : target === "test" || (target === "folder" ? folder.trim() !== "" : replace);
   const submit = async () => {
+    if (target === "inspect") {
+      setInspection(undefined);
+      const checked = await backup.run({ action: "inspect", ...selection, paths });
+      setInspection(checked?.inspection);
+      return;
+    }
     const done = await backup.run(target === "test" ? { action: "drill", ...selection }
       : target === "folder" ? { action: "restore", ...selection, target: { kind: "home", path: folder.trim(), recoverCredentials: encrypted && recover } }
       : { action: "restore", ...selection, target: { kind: "apply", replace: true, dryRun: false } });
@@ -466,11 +514,11 @@ function RestoreDialog({ name, owner, copies, initial, onClose }: { name: string
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
       <DialogContent aria-describedby={undefined} className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] gap-5 overflow-y-auto sm:max-w-[520px]">
         <DialogHeader><DialogTitle>Restore from {name}</DialogTitle></DialogHeader>
-        <form id="backup-restore" className="grid gap-4" onSubmit={(event) => { event.preventDefault(); if (ready) void submit(); }}>
+        <form id="backup-restore" inert={busy} className="grid min-w-0 gap-4" onSubmit={(event) => { event.preventDefault(); if (ready) void submit(); }}>
           {backup.action.error && <ErrorNotice error={backup.action.error} />}
           <div className="grid gap-1.5">
             <Label htmlFor="restore-copy" className="text-sm font-medium text-muted-foreground">Copy</Label>
-            <Select value={id} onValueChange={setId}>
+            <Select value={id} onValueChange={next => { setId(next); setInspection(undefined); }}>
               <SelectTrigger id="restore-copy" className="w-full"><SelectValue /></SelectTrigger>
               <SelectContent>{copies.map((copy, index) => <SelectItem key={copy.id} value={copy.id}>{whenAt(copy.createdAt)}{index === 0 ? " (latest)" : ""} · {bytes(copy.bytes)}</SelectItem>)}</SelectContent>
             </Select>
@@ -478,10 +526,23 @@ function RestoreDialog({ name, owner, copies, initial, onClose }: { name: string
           <fieldset className="grid gap-2">
             <legend className="mb-1 text-sm font-medium text-muted-foreground">What to do with it</legend>
             <Option name="restore-target" checked={target === "test"} onChange={() => setTarget("test")} title="Test it">Checks every file in a throwaway folder. Nothing on this machine changes.</Option>
+            <Option name="restore-target" checked={target === "inspect"} onChange={() => setTarget("inspect")} title="Check files">Verifies the whole copy without extracting files or importing credentials.</Option>
             <Option name="restore-target" checked={target === "folder"} onChange={() => setTarget("folder")} title="Restore into a new folder">The folder must not exist yet.</Option>
             {/* An older copy can hold the folder even if the policy no longer captures it; restore checks the copy itself. */}
             {ws.role === "source" && <Option name="restore-target" checked={target === "here"} onChange={() => setTarget("here")} title="Put my Canonfig folder back">Restores ~/.canonfig here through the usual import checks. Followers get it after you publish.</Option>}
           </fieldset>
+          {target === "inspect" && <div className="grid min-w-0 gap-2">
+            <Label htmlFor="backup-paths">Exact archive paths (one per line)</Label>
+            <Textarea id="backup-paths" className="font-mono text-sm" placeholder="folder/AGENTS.md" value={requested} spellCheck={false}
+              onChange={event => { setRequested(event.target.value); setInspection(undefined); }} />
+            {inspection && <div role="status" className="grid gap-2 text-sm break-all">
+              {inspection.matches.map(file => <div key={file.path}>
+                <p><Mono>{file.path}</Mono> · {file.size} bytes</p>
+                <p className="text-muted-foreground">SHA-256 <Mono>{file.sha256}</Mono></p>
+              </div>)}
+              {inspection.missing.map(path => <p key={path} className="text-warn">Missing · <Mono>{path}</Mono></p>)}
+            </div>}
+          </div>}
           {target === "folder" && <>
             <div className="grid gap-1.5">
               <Label htmlFor="restore-folder" className="text-sm font-medium text-muted-foreground">New folder</Label>
@@ -504,7 +565,7 @@ function RestoreDialog({ name, owner, copies, initial, onClose }: { name: string
         <DialogFooter>
           <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
           <Button type="submit" form="backup-restore" variant="primary" disabled={busy || !ready}>
-            {busy ? "Checking…" : target === "test" ? "Test restore" : target === "folder" ? "Restore" : "Restore my folder"}
+            {busy ? "Checking…" : target === "inspect" ? "Check files" : target === "test" ? "Test restore" : target === "folder" ? "Restore" : "Restore my folder"}
           </Button>
         </DialogFooter>
       </DialogContent>

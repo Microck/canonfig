@@ -583,6 +583,11 @@ const evaluateBackupCommand = ({ action, rest, format }: AreaContext): CliOutcom
     if (options.positionals.length !== 0) return invalid(`backup ${action} accepts no arguments`);
     return command({ _tag: "Backup", request: { action } }, format);
   }
+  if (action === "preview") {
+    const options = parseOptions(rest, new Set(["--policy"]), new Set());
+    if (options.positionals.length) return invalid("Usage: canonfig backup preview --policy <policy.json>");
+    return command({ _tag: "Backup", request: { action: "preview-file", file: one(options, "--policy", true)! } }, format);
+  }
   if (action === "configure") {
     const options = parseOptions(rest, new Set(["--policy"]), new Set(["--allow-credentials", "--paused"]));
     if (options.positionals.length !== 1) return invalid("Usage: canonfig backup configure <name> --policy <policy.json> [--allow-credentials] [--paused]");
@@ -599,8 +604,9 @@ const evaluateBackupCommand = ({ action, rest, format }: AreaContext): CliOutcom
       : action === "run" ? { action, name, scheduled: options.switches.has("--scheduled") } : { action, name };
     return command({ _tag: "Backup", request }, format);
   }
-  if (action === "list" || action === "verify" || action === "drill" || action === "restore") {
+  if (action === "list" || action === "inspect" || action === "verify" || action === "drill" || action === "restore") {
     const values = action === "restore" ? ["--owner", "--expect-key", "--to"] : action === "list" ? ["--owner"] : ["--owner", "--expect-key"];
+    if (action === "inspect") values.push("--path");
     const switches = action === "restore" ? ["--apply", "--dry-run", "--replace", "--recover-credentials"] : action === "drill" ? ["--scheduled"] : [];
     const options = parseOptions(rest, new Set(values), new Set(switches));
     if (options.positionals.length < 1 || options.positionals.length > (action === "list" ? 1 : 2)) return invalid(`Usage: canonfig backup ${action} <name>${action === "list" ? "" : " [<snapshot>]"}`);
@@ -612,6 +618,11 @@ const evaluateBackupCommand = ({ action, rest, format }: AreaContext): CliOutcom
     const snapshot = snapshotValue === undefined ? undefined : decodeOption(Schema.decodeUnknownOption(SnapshotId), snapshotValue, "backup snapshot id");
     const key = one(options, "--expect-key");
     const expectKey = key === undefined ? undefined : decodeOption(Schema.decodeUnknownOption(SnapshotId), key, "Source key fingerprint");
+    if (action === "inspect") {
+      const paths = options.values.get("--path");
+      if (!paths?.length) return invalid("Specify at least one archive-relative file with --path");
+      return command({ _tag: "Backup", request: { action, name, owner, snapshot, expectKey, paths } }, format);
+    }
     if (action === "verify" || action === "drill") return command({ _tag: "Backup", request: { action, name, owner, snapshot, expectKey, scheduled: options.switches.has("--scheduled") } }, format);
     const path = one(options, "--to");
     const apply = options.switches.has("--apply");

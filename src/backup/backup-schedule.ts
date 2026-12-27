@@ -9,6 +9,7 @@ import { SyncScheduleSchema } from "../schedule/schedule-manager.types.ts";
 import { withRunLock } from "../synchronization/run-lock.ts";
 import { BackupError, backupPassword, backupWork, localBackupPath, missingBackupFile, readBackupPolicies, requireCapturePermission } from "./backup-config.ts";
 import { readBackupMetadata } from "./backup-io.ts";
+import { backupSelection, checkedBackupRoots } from "./backup-selection.ts";
 import { BackupName } from "./backup.types.ts";
 
 const BackupJob = Schema.Struct({ name: BackupName, action: Schema.Literals(["run", "drill"]), schedule: SyncScheduleSchema });
@@ -52,7 +53,7 @@ export const backupScheduleStatus = (folder: string) => Effect.gen(function*() {
  * (no consent, no password) is listed in `refused` and keeps whatever jobs it already had, so the next scheduled
  * run records why it failed where the GUI shows it; the other policies are still reconciled.
  */
-export const reconcileBackupSchedules = Effect.fn("Backup.reconcileSchedules")(function*(folder: string) {
+export const reconcileBackupSchedules = Effect.fn("Backup.reconcileSchedules")(function*(folder: string, environment: (name: string) => string | undefined) {
   return yield* withRunLock(localBackupPath(folder), "reconcile backup schedules", Effect.gen(function*() {
     const machine = yield* MachineState;
     const { local, policies } = yield* readBackupPolicies(folder);
@@ -62,8 +63,15 @@ export const reconcileBackupSchedules = Effect.fn("Backup.reconcileSchedules")(f
     const refused: Array<{ readonly name: string; readonly message: string }> = [];
     for (const [name, policy] of Object.entries(policies)) {
       if (local.disabled.includes(name) || (policy.schedule === undefined && policy.drillSchedule === undefined)) continue;
-      const problem = yield* requireCapturePermission(name, policy, local).pipe(
-        Effect.andThen(backupPassword(policy, local)), Effect.as(undefined), Effect.catch(error => Effect.succeed(error)));
+      const problem = yield* Effect.gen(function*() {
+        yield* requireCapturePermission(name, policy, local);
+        yield* backupPassword(policy, local);
+        // Signed policies can reach the scheduler without going through local configuration.
+        if (policy.schedule) {
+          const selection = yield* backupSelection(folder, policy, environment);
+          yield* backupWork("Check scheduled backup roots", () => checkedBackupRoots(selection));
+        }
+      }).pipe(Effect.catch(error => Effect.succeed(error)));
       if (problem !== undefined) {
         refused.push({ name, message: problem.message });
         desired.push(...previous.filter(job => job.name === name));

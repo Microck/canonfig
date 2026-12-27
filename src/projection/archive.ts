@@ -7,9 +7,11 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { Effect, Schema } from "effect";
 
 import { ContentDigest, parseSurfaceResourceId, ResourceId, resourcesOwner, Timestamp, type SourceSignature } from "../domain/brand.ts";
+import { archivePathProblem } from "../domain/path-collision.ts";
 import { ConfigValue } from "../domain/resource.ts";
 import { localProjectionFollower, type AppliedResourceRecord } from "../domain/synchronization.ts";
 import { TaggedError } from "../domain/tagged-error.ts";
+import { openAnchoredDirectory } from "../machine/anchored-directory.ts";
 import type { CredentialStorageError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { MachinePath } from "../machine/machine-state.types.ts";
@@ -122,7 +124,6 @@ const HARNESS_DIRECTORIES: ReadonlySet<string> = new Set([...TARGET_IDS, sharedS
 
 const MAXIMUM_FILES = 20_000;
 const MAXIMUM_CONTENT_BYTES = 128 * 1024 * 1024;
-const MAXIMUM_PATH_BYTES = 1024;
 /**
  * The tar stream bound: content plus, per entry, a PAX header, its path
  * record (at most 1024 bytes of path), a file header and block padding, which
@@ -206,28 +207,7 @@ export interface ArchiveFile {
 
 // ── paths ────────────────────────────────────────────────────────────────
 
-/**
- * Why a path cannot be an archive entry, or undefined. Entries are relative,
- * `/`-separated and portable to Linux, macOS and Windows, so extracting an
- * archive anywhere can neither escape the extraction directory nor lose a
- * file to a name the platform refuses.
- */
-export const archivePathProblem = (value: string): string | undefined => {
-  if (value.length === 0 || value.includes("\\") || value.startsWith("/") || /^[a-z]:/iu.test(value)) {
-    return "is not a relative path with / separators";
-  }
-  if (Buffer.byteLength(value) > MAXIMUM_PATH_BYTES) return `is longer than ${MAXIMUM_PATH_BYTES} bytes`;
-  const segments = value.split("/");
-  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
-    return "has an empty, . or .. segment";
-  }
-  const unportable = (segment: string) =>
-    [...segment].some((character) => character.charCodeAt(0) < 0x20)
-    || /[:<>"|?*]/u.test(segment)
-    || /[. ]$/u.test(segment)
-    || /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])(?:\.|$)/iu.test(segment);
-  return segments.some(unportable) ? "has a name some operating systems cannot store" : undefined;
-};
+export { archivePathProblem } from "../domain/path-collision.ts";
 
 /** File names that hold credentials by convention; neither export nor import accepts one. */
 export const credentialFileName = (name: string): boolean => {
@@ -497,16 +477,14 @@ const overBudget = (path: string, maximumBytes?: number) =>
   });
 
 /**
- * One regular file's bytes, read through the machine's guarded reader: no
- * link anywhere below `anchor`, a non-blocking open so a FIFO is refused
- * rather than waited on, the size checked before reading and enforced while
- * reading against the budget. Undefined when the file does not exist.
+ * The machine's guarded reader refuses FIFOs without blocking and enforces the size budget during the read.
+ * Managed reads can use an anchored source while diagnostics still name the original path.
  */
-const readBudgeted = (_anchor: string, path: string, budget: ContentBudget, limit: number) =>
+const readBudgeted = (path: string, budget: ContentBudget, limit: number, source = path) =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
     const content = yield* machine.readFile({
-      path: yield* machine.normalizePath({ path }),
+      path: yield* machine.normalizePath({ path: source }),
       maximumBytes: Math.min(limit, budget.remaining),
     }).pipe(
       Effect.map((bytes): Uint8Array | undefined => bytes),
@@ -560,7 +538,7 @@ const collectFolder = (folder: string, budget: ContentBudget, skip: (path: strin
         // An excluded canonfig.jsonc is validated and inspected for hook scripts
         // without charging the backup content budget or staging it.
         const readBudget: ContentBudget = omitted ? { remaining: MAXIMUM_FOLDER_FILE_BYTES + 1 } : budget;
-        const content = yield* readBudgeted(realFolder, absolute, readBudget, MAXIMUM_FOLDER_FILE_BYTES);
+        const content = yield* readBudgeted(absolute, readBudget, MAXIMUM_FOLDER_FILE_BYTES);
         if (content === undefined) {
           if (entry === "canonfig.jsonc") return yield* new ArchiveRequestError({ path: absolute, message: "does not exist, so there is no Canonical Folder to export; create it with 'canonfig setup plan --role source'" });
           if (FOLDER_FILES.has(entry)) continue;
@@ -680,7 +658,13 @@ const surfaceFiles = (record: AppliedResourceRecord, target: MachinePath, home: 
         ),
       );
     const before = budget.remaining;
-    const read = (path: MachinePath) => readBudgeted(home, path.absolute, budget, MAXIMUM_HARNESS_FILE_BYTES);
+    // Keep the parent open during each managed read. A link substituted after preflight must not redirect it.
+    const read = ({ absolute }: MachinePath) => Effect.acquireUseRelease(
+      archiveWork(absolute, () => openAnchoredDirectory(home, dirname(absolute))),
+      parent => readBudgeted(absolute, budget, MAXIMUM_HARNESS_FILE_BYTES, join(parent.base, basename(absolute)))
+        .pipe(Effect.tap(() => archiveWork(absolute, parent.verify))),
+      parent => Effect.promise(parent.close),
+    );
     const leftOut = (reason: string): SurfaceCapture => {
       budget.remaining = before;
       return { leftOut: reason };
@@ -748,27 +732,23 @@ const surfaceFiles = (record: AppliedResourceRecord, target: MachinePath, home: 
     }
   });
 
-/**
- * `--include-harnesses`: every harness file Canonfig manages here, from its
- * Applied Resource Records, as `harnesses/<harness>/<path below home>`. A
- * surface that changed since Canonfig applied it is left out and reported, so
- * an archive never holds content Canonfig did not write.
- */
-const collectHarnesses = (records: ReadonlyArray<AppliedResourceRecord>, budget: ContentBudget, owners: ReadonlySet<string> | undefined, excluded: (path: string) => boolean) =>
+/** Resolve the applied targets once so backup preflight checks the exact paths the collector will read. */
+export const archiveHarnessTargets = (owners?: ReadonlySet<string>, excluded: (path: string) => boolean = () => false) =>
   Effect.gen(function*() {
+    const repository = yield* StateRepository;
+    const records = yield* repository.loadAppliedResources((yield* machineIdentity).follower);
     const machine = yield* MachineState;
     const home = (yield* machine.userDirectories()).home;
     const realHome = yield* archiveWork(home.absolute, () => realpath(home.absolute));
     const paths = home.platform === "windows" ? win32 : posix;
-    const files: Array<ArchiveFile> = [];
+    const targets = [];
     const skipped: Array<SkippedHarnessSurface> = [];
     for (const record of [...records].sort((left, right) => left.resource < right.resource ? -1 : left.resource > right.resource ? 1 : 0)) {
       const parsed = parseSurfaceResourceId(record.resource);
       if (parsed === undefined || record.target === undefined) continue;
       const fromHome = paths.relative(home.absolute, record.target);
-      const skip = (reason: string) => skipped.push({ harness: parsed.harness, surface: parsed.surface, target: record.target!, reason });
       if (fromHome === "" || fromHome === ".." || fromHome.startsWith(`..${paths.sep}`) || paths.isAbsolute(fromHome)) {
-        skip("is outside the home directory");
+        skipped.push({ ...parsed, target: record.target, reason: "is outside the home directory" });
         continue;
       }
       const belowHome = fromHome.split(paths.sep).join("/");
@@ -778,18 +758,29 @@ const collectHarnesses = (records: ReadonlyArray<AppliedResourceRecord>, budget:
       const archivePath = `${HARNESS_PREFIX}${parsed.harness}/${belowHome}`;
       if (record.kind !== "directory" && excluded(archivePath)) continue;
       const target = yield* machine.normalizePath({ path: paths.join(realHome, fromHome) });
+      targets.push({ ...parsed, record, target, archivePath, belowHome });
+    }
+    return { realHome, targets, skipped, excluded };
+  });
+
+type HarnessTargets = Effect.Success<ReturnType<typeof archiveHarnessTargets>>;
+
+const collectHarnesses = ({ realHome, targets, skipped, excluded }: HarnessTargets, budget: ContentBudget) =>
+  Effect.gen(function*() {
+    const files: Array<ArchiveFile> = [];
+    for (const { harness, surface, record, target, archivePath, belowHome } of targets) {
       const captured = yield* surfaceFiles(record, target, realHome, budget, (below) => !excluded(`${archivePath}/${below}`));
       if ("leftOut" in captured) {
-        skip(captured.leftOut);
+        skipped.push({ harness, surface, target: record.target!, reason: captured.leftOut });
         continue;
       }
       for (const file of captured.files) {
         const below = file.below === undefined ? belowHome : `${belowHome}/${file.below}`;
         files.push({
-          path: `${HARNESS_PREFIX}${parsed.harness}/${below}`,
+          path: `${HARNESS_PREFIX}${harness}/${below}`,
           content: file.content,
           mode: file.mode & 0o777,
-          harness: parsed.harness,
+          harness,
           target: `~/${below}`,
           keys: file.keys,
         });
@@ -804,26 +795,22 @@ export const collectArchiveConfiguration = (input: {
   readonly maximumBytes?: number;
   readonly folder: string;
   readonly includeFolder: boolean;
-  readonly includeHarnesses: boolean;
+  readonly harnesses?: HarnessTargets;
   /**
    * Archive paths a backup leaves out (`folder/...` and `harnesses/<harness>/...` files). They are never read, so
    * they don't count against the budget or fail the capture.
    */
   readonly skip?: (path: string) => boolean;
-  /** The harnesses whose managed files to collect; absent means every harness. */
-  readonly harnessOwners?: ReadonlySet<string>;
   /**
    * Keep Canonical Folder files the literal-credential heuristic flags. Only a backup with credential consent sets
    * it: `validateBackupPolicy` requires that backup to be encrypted. Export never sets it, since its archive is plaintext.
    */
   readonly allowLiteralCredentials?: boolean;
 }) => Effect.gen(function*() {
-  const repository = yield* StateRepository;
-  const identity = yield* machineIdentity;
   const budget: ContentBudget = { maximumBytes: input.maximumBytes, remaining: input.maximumBytes ?? MAXIMUM_CONTENT_BYTES };
   const folderFiles = input.includeFolder ? yield* collectFolder(input.folder, budget, input.skip, input.stage, input.allowLiteralCredentials) : [];
-  const harnesses = input.includeHarnesses
-    ? yield* collectHarnesses(yield* repository.loadAppliedResources(identity.follower), budget, input.harnessOwners, input.skip ?? (() => false))
+  const harnesses = input.harnesses
+    ? yield* collectHarnesses(input.harnesses, budget)
     : { files: [], skipped: [] };
   return { folderFiles, harnesses };
 });
@@ -923,7 +910,7 @@ export const exportFolder = Effect.fn("Archive.export")(function*(input: ExportI
   const home = (yield* machine.userDirectories()).home.absolute;
   const { destination } = yield* archiveWork(input.output ?? input.cwd, () => destinationOf(input, home));
   const { folderFiles, harnesses } = yield* collectArchiveConfiguration({
-    folder: input.folder, includeFolder: true, includeHarnesses: input.includeHarnesses,
+    folder: input.folder, includeFolder: true, harnesses: input.includeHarnesses ? yield* archiveHarnessTargets() : undefined,
   });
   const files = [...folderFiles, ...harnesses.files].sort(byPath);
 

@@ -2,8 +2,9 @@
 // Backups page renders live and demo data. Changes stay in memory, like the rest of the demo.
 import { useState } from "react";
 import { Schema } from "effect";
-import { GuiBackupStatus, type GuiBackupRequest } from "../../../src/gui/contract/backup";
-import { BackupSnapshot, retainedSnapshots } from "../../../src/backup/backup.types";
+import { minimatch } from "minimatch";
+import { GuiBackupStatus } from "../../../src/gui/contract/backup";
+import { BackupSnapshot, retainedSnapshots, validInspectionPaths, type LocalBackupPolicy } from "../../../src/backup/backup.types";
 import type { BackupSlice } from "./workspace-types";
 import { GuiRequestError } from "../gui-client";
 
@@ -21,6 +22,33 @@ const POLICIES = {
   "drive-full": { ...base, destination: { kind: "rclone", remote: "gdrive:Backups/canonfig" }, harnesses: { mode: "full", targets: ["codex", "claude-code"] }, compression: "max",
     passwordReference: "drive-full", sourceIdentity: true, sharedSecrets: true, retention: { last: 3, daily: 0, weekly: 8 }, schedule: { kind: "weekly", weekdays: ["Sun"], localTime: "02:00" } },
 } as const;
+
+// Node's path.matchesGlob uses minimatch with these options for POSIX paths.
+const matches = minimatch.defaults({ windowsPathsNoEscape: true, nonegate: true, nocomment: true, optimizationLevel: 2 });
+
+/** A small set of example files for preview and inspection. Freeze the selection when a demo copy is made. */
+function demoFiles(policy: LocalBackupPolicy) {
+  const sources = new Map<string, string[]>();
+  if (policy.folder) sources.set("folder/", ["AGENTS.md", "canonfig.jsonc", "skills/review/SKILL.md"]);
+  if (policy.harnesses.mode !== "none") {
+    for (const id of policy.harnesses.targets) sources.set(`harnesses/${id}/`, [`.${id}/AGENTS.md`]);
+  }
+  if (policy.extraDirectory) sources.set(`extra/${policy.extraDirectory.name}/`, ["note.md", "archive/old.md"]);
+  const members: string[] = [];
+  const roots = [...sources].map(([prefix, files]) => {
+    const selected = files.map(file => prefix + file).filter(path =>
+      (!policy.include.length || policy.include.some(glob => matches(path, glob))) && !policy.exclude.some(glob => matches(path, glob)));
+    members.push(...selected);
+    return { prefix, files: selected.length };
+  });
+  const unmatched = policy.include.filter(glob => !members.some(path => matches(path, glob)));
+  const problem = policy.extraDirectory && !members.some(path => path.startsWith("extra/"))
+    ? "The extra directory selected no regular files. Check its contents and filters."
+    : !members.length && !policy.sourceIdentity && !policy.sharedSecrets ? "This policy selected no regular files. Check the selected roots and filters." : undefined;
+  const warnings = problem ? [problem] : [];
+  if (unmatched.length) warnings.push("Some include patterns matched no files. Filters only narrow the selected roots.");
+  return { members, problem, preview: { roots, include: policy.include, exclude: policy.exclude, unmatched, skippedLinks: 0, warnings } };
+}
 
 /** A hex id unique to (policy, index), standing in for the archive SHA-256. */
 const hexId = (policy: string, index: number) => [...`${index}:${policy}`].map((character) => character.charCodeAt(0).toString(16)).join("").padEnd(64, "0").slice(0, 64);
@@ -68,6 +96,11 @@ function seed(role: "source" | "follower", owner: string) {
 /** Each request makes the change `canonfig backup` would, after a short wait for the slower ones. */
 export function useSimulatedBackups(role: "source" | "follower", owner: string): BackupSlice {
   const [state, setState] = useState(() => seed(role, owner));
+  const [members, setMembers] = useState<Record<string, string[]>>(() =>
+    Object.fromEntries(Object.entries(state.snapshots).flatMap(([name, snapshots]) => {
+      const policy = state.status.policies[name];
+      return policy ? snapshots.map(copy => [copy.id, demoFiles(policy).members]) : [];
+    })));
   const [action, setAction] = useState<BackupSlice["action"]>(READY);
   const [listings, setListings] = useState<BackupSlice["listings"]>({});
   const [owners, setOwners] = useState<BackupSlice["owners"]>({});
@@ -78,7 +111,7 @@ export function useSimulatedBackups(role: "source" | "follower", owner: string):
 
   // The demo machine has these rclone remotes; saving a cloud backup that names another fails like the real check.
   const demoRemotes = ["gdrive", "onedrive"];
-  const run = async (request: GuiBackupRequest): Promise<{ readonly warnings: ReadonlyArray<string>; readonly removed?: ReadonlyArray<string> } | null> => {
+  const run: BackupSlice["run"] = async request => {
     const slow = request.action === "run" || request.action === "drill" || request.action === "restore" || request.action === "list" || request.action === "owners";
     setAction({ loading: true, error: null });
     if (slow) await new Promise((resolve) => window.setTimeout(resolve, request.action === "list" ? 300 : 1200));
@@ -93,6 +126,24 @@ export function useSimulatedBackups(role: "source" | "follower", owner: string):
     const at = new Date().toISOString();
     const previousCopies = "name" in request && Object.hasOwn(state.snapshots, request.name) ? state.snapshots[request.name] ?? [] : [];
     switch (request.action) {
+      case "preview": {
+        const { preview } = demoFiles(request.policy);
+        setAction(READY);
+        return { warnings: preview.warnings, preview };
+      }
+      case "inspect": {
+        if (!validInspectionPaths(request.paths)) {
+          setAction({ loading: false, error: new GuiRequestError({ category: "usage-or-configuration", exitCode: 2,
+            message: "Choose exact archive-relative files under folder/, harnesses/ or extra/. Recovery entries are private." }) });
+          return null;
+        }
+        const snapshot = request.snapshot ?? previousCopies[0]!.id;
+        const paths = new Set(request.paths);
+        const matches = (members[snapshot] ?? []).filter(path => paths.delete(path))
+          .map(path => ({ path, size: path.length * 82, sha256: hexId(path, 1) }));
+        setAction(READY);
+        return { warnings: [], inspection: { snapshot, verified: true, matches, missing: [...paths] } };
+      }
       case "configure": update((status) => {
         const policies = { ...status.local.policies, [request.name]: request.policy };
         const allowCredentials = request.allowCredentials ? [...new Set([...status.local.allowCredentials, request.name])] : status.local.allowCredentials.filter((name) => name !== request.name);
@@ -114,15 +165,24 @@ export function useSimulatedBackups(role: "source" | "follower", owner: string):
         return { warnings: [], removed };
       }
       case "run": {
-        // A run succeeds in the demo except the expired cloud sign-in, which fails the same way again.
+        // The expired cloud sign-in fails the same way again.
         if (request.name === "drive-full") {
           update((status) => ({ status: withRuns(status, request.name, "run", { ...status.runs[request.name]!.run!, at }) }));
           setAction({ loading: false, error: new GuiRequestError({ category: "usage-or-configuration", exitCode: 2, message: "Sign in to the cloud drive again." }) });
           return null;
         }
+        const selection = demoFiles(state.status.policies[request.name]!);
+        if (selection.problem) {
+          update(status => ({ status: withRuns(status, request.name, "run", { at, ok: false, message: selection.problem }) }));
+          setAction({ loading: false, error: new GuiRequestError({ category: "usage-or-configuration", exitCode: 2, message: selection.problem }) });
+          return null;
+        }
         const previous = previousCopies;
         const latest = previous[0];
-        const copy = Schema.decodeUnknownSync(BackupSnapshot)({ ...(latest ?? copies(request.name, owner, 1, 1, new Date().getHours(), 1_812_480, 182, false)[0]), encrypted: state.status.policies[request.name]?.passwordReference !== undefined, id: hexId(request.name, Date.now()), archiveSha256: hexId(request.name, Date.now()), createdAt: at });
+        const copy = Schema.decodeUnknownSync(BackupSnapshot)({ ...(latest ?? copies(request.name, owner, 1, 1, new Date().getHours(), 1_812_480, 182, false)[0]),
+          encrypted: state.status.policies[request.name]?.passwordReference !== undefined, files: selection.members.length,
+          id: hexId(request.name, Date.now()), archiveSha256: hexId(request.name, Date.now()), createdAt: at });
+        setMembers(previous => ({ ...previous, [copy.id]: selection.members }));
         update((status, snapshots) => ({ status: withRuns(status, request.name, "run", { at, ok: true, bytes: copy.bytes, files: copy.files }), snapshots: { ...snapshots, [request.name]: [copy, ...previous] } }));
         if (Object.hasOwn(listings, request.name)) setListings((previous) => ({ ...previous, [request.name]: { owner, snapshots: [copy, ...previous[request.name]!.snapshots] } }));
         break;
@@ -134,7 +194,7 @@ export function useSimulatedBackups(role: "source" | "follower", owner: string):
       default: break;
     }
     setAction(READY);
-    return { warnings: [] };
+    return { warnings: request.action === "configure" ? demoFiles(request.policy).preview.warnings : [] };
   };
   return { status: state.status, state: READY, action, listings, owners, run };
 }

@@ -33,6 +33,18 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - Use `canonfig shield duplicates` and `canonfig shield archive` or the Shield page to review conflicting private Codex skills and move selected originals into `~/.canonfig/.backups/codex-skills/` after verifying their synced replacements.
 - You can archive private Codex skills with the same name together and restore each copy from its original folder path inside the archive.
 
+### Backups
+
+- Backup setup and `canonfig backup check` now identify redirected harness roots separately from access denials before a scheduled run.
+- You can preview file filters with `canonfig backup preview` or **Preview files** and add a named local directory to encrypted backups for offline recovery.
+- `canonfig backup inspect` and **Check files** now report verified file sizes, SHA-256 digests and missing paths without extracting files or importing credentials.
+- The backup demo now accepts Follower display names with spaces and uses a separate identifier for the backup owner.
+- Backups now exclude SQLite credential sidecars and Kimi and Grok provider settings from extra folders and require consent to copy them from harness folders.
+- Canonfig refuses extra folders that overlap the real Canonical Folder and stops a backup before publication if files would collide during offline recovery.
+- Backup checks now catch redirected managed files and unreadable selections, and draft previews work without access to the destination.
+- `canonfig backup inspect` now rejects snapshots with invalid recovery metadata.
+- The backup demo now matches root-level files with `**/` filters and rejects invalid inspection paths.
+
 ## v9.5.1 - 2026-12-27
 
 ### Sync

@@ -108,6 +108,7 @@ export const kimiAdapter: HarnessAdapter = {
         },
       ],
       neverTouch: under(context, root, ["credentials", "sessions", "session_index.jsonl", "user-history", "logs", "bin"]),
+      credentials: [context.join(root, "config.toml")],
       sharedSkills: true,
       // KIMI_CODE_HOME relocates private skills, but not the generic shared root.
       skillSources: [

@@ -26,3 +26,29 @@ export const authoringPathCollision = (paths: ReadonlyArray<string>): { readonly
   }
   return undefined;
 };
+
+const MAXIMUM_PATH_BYTES = 1024;
+const encoder = new TextEncoder();
+
+/**
+ * Why a path cannot be an archive entry, or undefined. Entries are relative,
+ * `/`-separated and portable to Linux, macOS and Windows, so extracting an
+ * archive anywhere can neither escape the extraction directory nor lose a
+ * file to a name the platform refuses.
+ */
+export const archivePathProblem = (value: string): string | undefined => {
+  if (value.length === 0 || value.includes("\\") || value.startsWith("/") || /^[a-z]:/iu.test(value)) {
+    return "is not a relative path with / separators";
+  }
+  if (value.length > MAXIMUM_PATH_BYTES || encoder.encode(value).byteLength > MAXIMUM_PATH_BYTES) return `is longer than ${MAXIMUM_PATH_BYTES} bytes`;
+  const segments = value.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    return "has an empty, . or .. segment";
+  }
+  const unportable = (segment: string) =>
+    [...segment].some((character) => character.charCodeAt(0) < 0x20)
+    || /[:<>"|?*]/u.test(segment)
+    || /[. ]$/u.test(segment)
+    || /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])(?:\.|$)/iu.test(segment);
+  return segments.some(unportable) ? "has a name some operating systems cannot store" : undefined;
+};

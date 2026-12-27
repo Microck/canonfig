@@ -13,7 +13,7 @@ The page lists your backups on the left, each with its latest result, for exampl
 
 - **Back up now** runs it once. **Settings** opens what to back up, where, when and the password; compression, retention, restore tests and filters are under **More options**. **Resume** turns a paused schedule back on.
 - **Create backup**, **Save** and **Resume** first check that the backup can run, as `canonfig backup check` does (see below). A problem that would only fail the first scheduled run is shown in the sheet instead, and nothing is saved.
-- **Restore…** on a copy offers three choices: test it in a throwaway folder, restore it into a new folder for a new machine, or, on a Source, put your Canonfig folder back through the usual import checks.
+- **Restore…** on a copy lets you check specific files, test the copy in a throwaway folder, restore it into a new folder for a new machine, or, on a Source, put your Canonfig folder back through the usual import checks.
 - A failed run shows Canonfig's diagnostic above the copies. A backup that captures sign-in data or keys asks you to **Allow** it on this machine before it runs.
 - **Before Canonfig**, the last entry, holds the [Takeover Snapshots](/docs/how-to/restore-from-a-backup).
 
@@ -163,6 +163,32 @@ Source identity recovery includes the signing key, TLS identity, published revis
 
 `include` and `exclude` contain globs against archive paths such as `folder/skills/**` or `harnesses/codex/.codex/sessions/**`. An empty `include` selects everything in the chosen capture mode. Exclusions take precedence. Credential exclusions still apply unless explicitly allowed. Recovery credentials are not filtered piecemeal.
 
+## Preview files and add a local folder
+
+Choose **Preview files** in backup settings or check a draft policy before saving it.
+
+```bash
+canonfig backup preview --policy daily-backup.json --json
+```
+
+The preview shows ordinary file counts by archive prefix, the include and exclude filters, and any include patterns that matched nothing. It does not save the policy, contact the destination or import credentials. The counts omit recovery material and may include SQLite journals that merge into the database during capture. Use `backup inspect` to check the stored copy.
+
+Filters only narrow the selected roots. For example, `"include": ["extra/**"]` matches nothing in a Canonical Folder backup. To add an agent memory folder, select **Extra folder on this machine** and enter its archive name and absolute path. In a local policy file, add these fields to the example above after setting up the `recovery` password.
+
+```json
+{
+  "extraDirectory": { "name": "memory", "path": "/home/maria/.agent/memory" },
+  "passwordReference": "recovery",
+  "exclude": ["extra/memory/cache/**"]
+}
+```
+
+Leave `include` empty to keep the Canonical Folder and the extra files. Use `"folder": false` for the extra folder alone. Each local policy can name one directory below your home, separate from the Canonical Folder, staging area and destination. Canonfig checks the real location of the Canonical Folder even if you reach it through a link. Extra folders always exclude known sign-in stores, their SQLite sidecars, Kimi and Grok provider settings and nested links.
+
+Canonfig encrypts the extra files and restores them under `extra/memory/` in the new home. An empty extra selection or a conflict with another file's recovery path stops capture before publication. If a harness already restores files there, choose a different archive name or exclude the conflicting files. Extra files never enter publication, sync or live restore. A Source cannot set `extraDirectory` in `backupPolicies`.
+
+A junction or symbolic link at a selected root or in its parents blocks active setup, resume, check and capture. Canonfig identifies the harness and selection without printing the link destination. Deselect that harness or category, or save its policy paused and continue with the other policies. For an access denial, grant the account read access to the selected files.
+
 ## Choose compression
 
 | Preset | Codec | Additional tools | Tradeoff |
@@ -205,6 +231,18 @@ canonfig backup enable daily
 `backup schedule` reconciles backup jobs after a manual policy edit. It does not change the synchronization schedule. Local disablement survives subsequent Source policy updates. A scheduled policy that cannot run yet, because it lacks its password alias or credential-capture consent, is listed under `refused` and keeps the jobs it already had; the other policies are still reconciled, and its next scheduled run records the reason on the Backups page.
 
 To declare backups for Followers, put named policies in `backupPolicies` in the Source's `canonfig.jsonc`, then publish and apply the revision normally. Followers receive the signed policy through the Canonical Folder mirror and reconcile backup jobs on apply. They still need local destination access, password aliases and any credential-capture consent. A same-name local policy takes precedence over a Source policy.
+
+## Check for specific files
+
+Choose **Restore…** on a copy, then **Check files**. Enter one exact archive path per line. The CLI accepts repeated `--path` options.
+
+```bash
+canonfig backup inspect daily --path folder/AGENTS.md --path extra/memory/note.md --json
+```
+
+By default, this checks the latest copy. As with `verify`, you can select a snapshot, use `--owner` for a different writer and require a Source fingerprint with `--expect-key`. Canonfig verifies the entire archive before returning the requested ordinary files in `data.matches`, with each file's size in bytes and SHA-256 digest. It extracts no files, creates no credential references and refuses requests for recovery entries.
+
+If a file is absent, the command exits 7 with `BACKUP_MEMBER_MISSING`, lists `data.missing` and still reports the verified matches. If verification fails, the command returns no file details. Inspection leaves the latest run and drill records unchanged.
 
 ## Restore into a new HOME
 

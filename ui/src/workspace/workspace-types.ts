@@ -1,3 +1,4 @@
+import type { BackupInspection, BackupPreview } from "../../../src/backup/backup.types";
 import type { GuiBackupList, GuiBackupRequest, GuiBackupStatus } from "../../../src/gui/contract/backup";
 import type { FollowerLive, FolderWatch } from "./follower-types";
 import type { PublishedLook } from "@/shared/machine-map/model";
@@ -440,7 +441,12 @@ export interface BackupSlice {
   /** The writers with copies at each policy's destination, from its last `owners`. */
   owners: Readonly<Record<string, ReadonlyArray<string>>>;
   /** Resolves to the action's warnings once it succeeded (empty for actions without a preflight), or null when it failed. */
-  run: (request: GuiBackupRequest) => Promise<{ readonly warnings: ReadonlyArray<string>; readonly removed?: ReadonlyArray<string> } | null>;
+  run: (request: GuiBackupRequest) => Promise<{
+    readonly warnings: ReadonlyArray<string>;
+    readonly removed?: ReadonlyArray<string>;
+    readonly preview?: BackupPreview;
+    readonly inspection?: BackupInspection;
+  } | null>;
 }
 
 /** What a History operation resolves to: a diff for `diff`, otherwise its warnings and Takeover Snapshot. */
