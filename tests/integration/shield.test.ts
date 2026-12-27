@@ -909,9 +909,10 @@ describe("Shield admission and projection", () => {
     set(false);
     declare({ enabledPlugins: { "example@team-a": false } });
     await settled();
+    // Narrowing to another plugin's key leaves this one's switch in the file.
+    declare({ "enabledPlugins.other@team-a": true });
+    await settled();
     // Settings this harness does not take say nothing about its file.
-    declare({}, ["plugins"]);
-    await held();
     set(true);
     declare({ [key]: false }, ["plugins"]);
     await held();

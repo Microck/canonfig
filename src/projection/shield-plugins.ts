@@ -1,7 +1,7 @@
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { Schema } from "effect";
-import { formatConfigPath } from "../domain/config-path.ts";
+import { configPathsOverlap, formatConfigPath } from "../domain/config-path.ts";
 import type { AppliedResourceRecord } from "../domain/synchronization.ts";
 import { editNativeConfigText, getNativeConfigPath, parseNativeConfigDocument } from "../synchronization/config-codec.ts";
 import type { AuthoringChange } from "./authoring.ts";
@@ -86,12 +86,13 @@ export const staysSwitchedOff = async (
 ): Promise<boolean> => {
   if (disable === undefined) return false;
   const isOff = (text: string) => getNativeConfigPath(parseNativeConfigDocument(disable.format, text), disable.key) === false;
+  const sets = modelFor(model, harness).settings[harness] ?? [];
+  // As in planning, a key the new settings overlap is rewritten rather than given up.
+  const removes = applied.flatMap((record) => record.ownership === "ConfigKeys" && record.target === disable.path ? record.ownedKeys : [])
+    .filter((key) => !sets.some(({ path }) => configPathsOverlap(path, key)));
   try {
     const text = await readFile(disable.path, "utf8");
-    return isOff(text) && isOff(editNativeConfigText(disable.format, text, {
-      removes: applied.flatMap((record) => record.ownership === "ConfigKeys" && record.target === disable.path ? record.ownedKeys : []),
-      sets: modelFor(model, harness).settings[harness] ?? [],
-    }));
+    return isOff(text) && isOff(editNativeConfigText(disable.format, text, { removes, sets }));
   } catch {
     return false;
   }
