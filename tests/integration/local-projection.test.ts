@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1234,8 +1234,22 @@ describe("local projection", () => {
     await expect(run(dropHeldItem(target, item!.path, "another"))).rejects.toThrow("newer sync");
     const { backup } = await run(dropHeldItem(target, item!.path, item!.digest));
     expect(readFileSync(backup, "utf8")).toBe(edited);
-    expect(readFileSync(config, "utf8")).toContain("node-repl");
+    // The harness's file is left to sync, which holds it again if its values change first.
+    expect(readFileSync(config, "utf8")).toBe(edited);
     expect(await run(listHeldItems)).toEqual([]);
+    write(config, edited.replace('"mine"', '"mine-again"'));
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    expect(readFileSync(config, "utf8")).toContain("mine-again");
+    const [again] = await run(listHeldItems);
+    // A linked config is someone's own arrangement.
+    const linked = join(value.home, "dotfiles.toml");
+    renameSync(config, linked);
+    symlinkSync(linked, config);
+    expect(await run(listHeldItems)).toMatchObject([{ droppable: false, reason: expect.stringContaining("not a regular file") }]);
+    await expect(run(dropHeldItem(target, again!.path))).rejects.toThrow("no synced version");
+    rmSync(config);
+    renameSync(linked, config);
+    await run(dropHeldItem(target, again!.path));
     expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Converged" });
     expect(readFileSync(config, "utf8")).toContain("docs-server");
     expect(readFileSync(config, "utf8")).toContain("node-repl");

@@ -23,7 +23,7 @@ A failed write still stops the run, because the cause may be the machine itself.
 
 ## Settling one
 
-`canonfig local changes` and the Shield page list held items with the reason. Going back to the synced version moves this machine's version to `.backups/held/` and lets the next sync write its own, as it does for any missing item. For a config file only Canonfig's keys are removed, after a copy of the file is kept. A shared instructions file has no such choice, because its other half belongs to the machine.
+`canonfig local changes` and the Shield page list held items with the reason. Going back to the synced version moves this machine's version to `.backups/held/` and lets the next sync write its own, as it does for any missing item. A config file also holds the harness's own settings, and harnesses save it while they run, so it is copied but not touched. This machine's values are recorded as known, and the next sync replaces them like its own. If they change again first, they are held again. A shared instructions file has no such choice, because its other half belongs to the machine.
 
 ## Rejected alternatives
 

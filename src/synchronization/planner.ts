@@ -662,7 +662,7 @@ const buildPlan = (
     }
     const resourcePrerequisites: Array<ActionId> = retired ? [] : [
       ...retirementActions,
-      ...heldRetirements.flatMap((held) => isFilesystemResource(resource) && targetPathsOverlap(target, held.target) ? [held.action] : []),
+      ...heldRetirements.flatMap((retirement) => isFilesystemResource(resource) && targetPathsOverlap(target, retirement.target) ? [retirement.action] : []),
     ];
     for (const dependency of sortedUnique(resource.dependsOn)) {
       const terminal = terminalByResource.get(dependency);
@@ -689,8 +689,10 @@ const buildPlan = (
     }
     if (previous !== undefined) {
       terminalByResource.set(resource.id, previous);
-      // Replacements wait for removals. A removal that is held for a person makes only what overlaps it wait.
-      if (retired && (settleFirst !== undefined || drafts.at(-1)?.kind === "drift-conflict")) heldRetirements.push({ action: previous, target });
+      // Replacements wait for removals. A removal that is held for a person, or waits for one, makes only what overlaps it wait.
+      const held = settleFirst !== undefined || drafts.at(-1)?.kind === "drift-conflict"
+        || resourcePrerequisites.some((id) => heldRetirements.some(({ action }) => action === id));
+      if (retired && held) heldRetirements.push({ action: previous, target });
       else if (retired) retirementActions.push(previous);
     }
     if (retired) for (const draft of drafts) {

@@ -1824,6 +1824,15 @@ const makeRepository = Effect.gen(function*() {
     },
   );
 
+  const replaceAppliedResource = Effect.fn("StateRepository.replaceAppliedResource")(
+    function*(follower: FollowerIdType, record: AppliedResourceRecord): Effect.fn.Return<void, StateRepositoryError> {
+      yield* sql`
+        UPDATE applied_resources SET digest = ${record.digest}, record_json = ${encodeJson(record)}
+        WHERE follower_id = ${follower} AND resource_id = ${record.resource}
+      `.pipe(Effect.mapError(sqlError("replace applied resource")));
+    },
+  );
+
   const recordCompletedRun = Effect.fn("StateRepository.recordCompletedRun")(
     function*(input: RecordCompletedRunInput): Effect.fn.Return<void, StateRepositoryError> {
       const transaction = Effect.gen(function*() {
@@ -2229,6 +2238,7 @@ const makeRepository = Effect.gen(function*() {
     releaseTakeovers,
     adoptLocalProjection,
     recordAppliedResourceChange,
+    replaceAppliedResource,
     recordCompletedRun,
     loadDeploymentReceipt,
     latestDeploymentReceipt,
