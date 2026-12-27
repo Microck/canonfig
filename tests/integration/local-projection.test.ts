@@ -1469,6 +1469,34 @@ describe("takeover snapshots", () => {
     harness: "claude-code", surface: "instructions", root: join(value.home, ".claude"), kind: "file", target: join(value.home, ".claude", "CLAUDE.md"),
   });
 
+  it("keeps directory entries in traversal order and copies only regular files into a private snapshot", async () => {
+    const value = fixture(["claude-code"]);
+    const backups = join(value.folder, ".backups");
+    const root = join(value.home, ".claude");
+    const target = join(root, "skills");
+    write(join(target, "a", "guide"), "first".repeat(32_000), 0o755);
+    write(join(target, "a", "notes"), "second");
+    symlinkSync("a/guide", join(target, "link"));
+    write(join(target, "z"), "last");
+    const id = await Effect.runPromise(writeTakeoverSnapshot(backups, value.home, runId("skills"), [
+      { harness: "claude-code", surface: "skills", root, kind: "directory", target },
+    ]).pipe(Effect.provide(machineLayer(value))));
+    const snapshot = await Effect.runPromise(readSnapshot(backups, id));
+    expect(snapshot.manifest.entries).toMatchObject([{ entries: [
+      { path: "a", object: "directory" },
+      { path: "a/guide", object: "regular", mode: 0o755 },
+      { path: "a/notes", object: "regular" },
+      { path: "link", object: "symlink", symlinkTo: "a/guide" },
+      { path: "z", object: "regular" },
+    ] }]);
+    const copies = join(snapshot.directory, "claude-code", "files", ".claude", "skills");
+    expect(readdirSync(copies).sort()).toEqual(["a", "z"]);
+    for (const name of ["a/guide", "a/notes", "z"]) {
+      expect(readFileSync(join(copies, name), "utf8")).toBe(readFileSync(join(target, name), "utf8"));
+      expect(statSync(join(copies, name)).mode & 0o777).toBe(0o600);
+    }
+  });
+
   it("rejects an external takeover target without copying it", async () => {
     const value = fixture(["claude-code"]);
     const target = join(dirname(value.home), "external.md");
