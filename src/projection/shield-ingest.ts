@@ -14,7 +14,7 @@ import { scanImports, readImportContent, type ImportCandidate } from "./import.t
 import type { TargetId } from "./model.ts";
 import type { KeptPath } from "./plan.ts";
 import { NativePluginManifest, nativePluginDigest } from "./native-plugin.ts";
-import { AmbiguousPiExtension, LinkedPluginDependency, isSwitchedOff, nativeInstallChange, nativeInstallId, scanNativeInstalls } from "./shield-plugins.ts";
+import { AmbiguousPiExtension, LinkedPluginDependency, nativeInstallChange, nativeInstallId, scanNativeInstalls, staysSwitchedOff } from "./shield-plugins.ts";
 import { homeRelative, recordShieldLog } from "./shield-log.ts";
 
 const failure = (path: string, message: string) => new CanonicalFolderError({ path, message: `Shield: ${message}` });
@@ -141,8 +141,8 @@ export const prepareShield = Effect.fn("Shield.prepare")(function*(input: Shield
     }
     // Sync writes to no marketplace cache but Codex's `canonfig` one, so a plugin in the others can't be in its way.
     const mayBeReplaced = install.disable === undefined || basename(dirname(dirname(install.path))) === "canonfig";
-    // One that is also switched off runs no code either, so there is nothing for a person to settle.
-    const switchedOff = !mayBeReplaced && (yield* Effect.promise(() => isSwitchedOff(install)));
+    // One that also stays switched off runs no code either, so there is nothing for a person to settle.
+    const switchedOff = !mayBeReplaced && (yield* Effect.promise(() => staysSwitchedOff(install, loaded.model, input.applied)));
     const admission = yield* Effect.tryPromise({
       try: () => nativeInstallChange(install, context.platform, "move").catch((error) => {
         // Only marketplace caches sit outside the directories projection can replace.

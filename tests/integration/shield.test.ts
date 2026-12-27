@@ -883,6 +883,24 @@ describe("Shield admission and projection", () => {
     expect(existsSync(manifest)).toBe(true);
   });
 
+  it("holds a cached plugin it cannot import when the profile would switch it on", async () => {
+    const f = fixture();
+    const settings = join(f.home, ".claude", "settings.json");
+    const declare = (enabled?: boolean) => write(join(f.folder, "canonfig.jsonc"), JSON.stringify({
+      version: 1, harnesses: ["claude-code"], settings: enabled === undefined ? undefined : { "claude-code": { "enabledPlugins.example@team-a": enabled } },
+    }));
+    write(join(f.home, ".claude", "plugins", "cache", "team-a", "example", "1.0.0", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "Not A Safe Name" }));
+    write(settings, JSON.stringify({ enabledPlugins: { "example@team-a": false } }));
+    declare(true);
+    await f.holds("unsafe native package name");
+    expect(JSON.parse(readFileSync(settings, "utf8")).enabledPlugins["example@team-a"]).toBe(true);
+    declare(false);
+    expect((await f.sync()).outcome).toMatchObject({ outcome: "Converged" });
+    // Dropping the setting removes the switch, so the harness decides again.
+    declare();
+    await f.holds("unsafe native package name");
+  });
+
   it("keeps a changed plugin that the sync would delete", async () => {
     const f = fixture();
     const manifest = join(f.home, ".claude", "skills", "example", ".claude-plugin", "plugin.json");
