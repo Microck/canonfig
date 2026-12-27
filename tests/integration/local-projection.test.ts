@@ -1234,6 +1234,8 @@ describe("local projection", () => {
     await expect(run(dropHeldItem(target, item!.path, "another"))).rejects.toThrow("newer sync");
     const { backup } = await run(dropHeldItem(target, item!.path, item!.digest));
     expect(readFileSync(backup, "utf8")).toBe(edited);
+    expect(statSync(backup).mode & 0o777).toBe(0o600);
+    expect(statSync(dirname(backup)).mode & 0o777).toBe(0o700);
     // The harness's file is left to sync, which holds it again if its values change first.
     expect(readFileSync(config, "utf8")).toBe(edited);
     expect(await run(listHeldItems)).toEqual([]);

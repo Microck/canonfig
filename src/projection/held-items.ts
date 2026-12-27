@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { cp, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, readFile, rename, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { Effect, Schema } from "effect";
@@ -131,21 +131,28 @@ export const dropHeldItem = (target: AuthoringTarget, path: string, reviewed?: s
   const { absolute, record } = entry;
   const directory = join(target.folder, ".backups", "held", `${new Date().toISOString().replace(/[:.]/gu, "-")}-${randomUUID().slice(0, 8)}`);
   const backup = join(directory, basename(absolute));
-  const digest = yield* Effect.tryPromise({
-    try: async () => {
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      if (record?.ownership !== "ConfigKeys") return void await moveTo(absolute, backup);
-      // One read serves both, so the values taken as known are always in the backup.
-      const text = await readFile(absolute, "utf8");
-      await writeFile(backup, text, { mode: 0o600, flag: "wx" });
-      return ownedKeysDigest(record, text);
-    },
-    catch: (error) => error instanceof CanonicalFolderError ? error
+  const machine = yield* MachineState;
+  // The machine layer keeps both private to this account, on Windows too.
+  yield* machine.ensureDirectory({ path: yield* machine.normalizePath({ path: directory }), mode: 0o700 });
+  if (record?.ownership !== "ConfigKeys") {
+    yield* Effect.tryPromise({
+      try: () => moveTo(absolute, backup),
+      catch: (error) => error instanceof CanonicalFolderError ? error : failure(path, `Nothing was changed: ${String(error)}`),
+    });
+  } else {
+    // One read serves both, so the values taken as known are always in the backup.
+    const { text, digest } = yield* Effect.tryPromise({
+      try: async () => {
+        const text = await readFile(absolute, "utf8");
+        return { text, digest: ownedKeysDigest(record, text) };
+      },
       // A parser's message quotes lines of the file.
-      : failure(path, record?.ownership === "ConfigKeys" ? "Nothing was changed: the file could not be read. Try again." : `Nothing was changed: ${String(error)}`),
-  });
-  if (record?.ownership === "ConfigKeys" && digest !== undefined) {
-    yield* (yield* StateRepository).replaceAppliedResource(follower, { ...record, digest: Schema.decodeUnknownSync(ContentDigest)(digest) });
+      catch: () => failure(path, "Nothing was changed: the file could not be read. Try again."),
+    });
+    yield* machine.atomicWrite({ path: yield* machine.normalizePath({ path: backup }), content: new TextEncoder().encode(text), mode: 0o600, noReplace: true });
+    if (digest !== undefined) {
+      yield* (yield* StateRepository).replaceAppliedResource(follower, { ...record, digest: Schema.decodeUnknownSync(ContentDigest)(digest) });
+    }
   }
   return { item: entry.path, action: "drop" as const, backup, next: "canonfig sync --apply" };
 }));
