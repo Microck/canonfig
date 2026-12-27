@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { after, it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { request, type WorkspaceBackend } from "../gui-client";
 import { GuiOperation, GuiSession, GuiStatus } from "../../../src/gui/contract";
 import { useAppRoute } from "./routes";
@@ -28,20 +28,29 @@ function Fixture({ backend, role }: { backend: WorkspaceBackend; role: "source" 
   </LiveWorkspaceProvider></TooltipProvider>;
 }
 
-type WatchState = "not-installed" | "running" | "not-running";
+type WatchState = "not-installed" | "running" | "not-running" | "refresh-required" | "drifted";
 
 /** A real HTTP fixture that answers the Sync page's reads and the watcher's routes. */
 async function syncPage(initial: WatchState, role: "source" | "follower" = "source", statusFails = false, shieldEnabled = false) {
   window.history.replaceState(null, "", `/${role}/sync`);
   let state: WatchState = initial;
   const writes: string[] = [];
-  const watch = () => ({
-    state, platform: "linux", mechanism: "systemd-user-service", serviceName: "canonfig-watch.service",
-    definitionPath: "/home/fixture/.config/systemd/user/canonfig-watch.service",
-    manager: { installed: state !== "not-installed", matches: true, enabled: state !== "not-installed", active: state === "running", state: state === "running" ? "active/running" : "failed/failed" },
-    supportedModes: "is managed only while fixture has a login session", logs: "journalctl --user -u canonfig-watch.service", detail: "",
-    ...(state === "running" ? { lastPass: { at: new Date().toISOString(), outcome: "failed", message: "follower drift conflicts with the selected revision", category: "conflict-or-drift" } } : {}),
-  });
+  const watch = () => {
+    const windows = state === "drifted";
+    const active = state === "running" || state === "refresh-required";
+    const installed = state !== "not-installed";
+    const installedBuild = { packageVersion: "9.5.1", sourceDigest: "current", commit: null };
+    return {
+      state, installedBuild,
+      runningBuild: state === "refresh-required" ? { packageVersion: "9.5.0", sourceDigest: "previous", commit: null } : active ? installedBuild : undefined,
+      platform: windows ? "windows" : "linux", mechanism: windows ? "task-scheduler-logon" : "systemd-user-service",
+      serviceName: windows ? "Canonfig\\canonfig-watch" : "canonfig-watch.service",
+      manager: { installed, matches: !windows, enabled: installed, active, state: windows ? "Ready" : active ? "active/running" : "failed/failed" },
+      supportedModes: "is managed only while fixture has a login session", logs: windows ? "Task Scheduler history" : "journalctl --user -u canonfig-watch.service",
+      detail: windows ? "Check the action and account in Task Scheduler." : "",
+      ...(state === "running" ? { lastPass: { at: new Date().toISOString(), outcome: "failed", message: "follower drift conflicts with the selected revision", category: "conflict-or-drift" } } : {}),
+    };
+  };
   const server = createServer(async (incoming, outgoing) => {
     outgoing.setHeader("Content-Type", "application/json");
     outgoing.setHeader("Access-Control-Allow-Origin", "http://localhost");
@@ -162,4 +171,50 @@ it("lets a Shield follower restart its install watcher", async () => {
     await page.until(() => page.text().includes("Watching native installs"));
     assert.deepEqual(page.writes, ["PUT"]);
   } finally { await page.close(); }
+});
+
+it("shows how to inspect a changed Windows task without offering to start it", async () => {
+  const page = await syncPage("drifted", "follower", false, true);
+  try {
+    await page.until(() => page.text().includes("Check the action and account in Task Scheduler."));
+    assert.match(page.text(), /Ready/u);
+    assert.doesNotMatch(page.text(), /Start watching|Refresh watcher/u);
+    assert.deepEqual(page.writes, []);
+  } finally { await page.close(); }
+});
+
+it("refreshes the previous build from Sync without disabling Shield", async () => {
+  const page = await syncPage("refresh-required", "follower", false, true);
+  try {
+    await page.until(() => page.text().includes("Refresh required"));
+    assert.match(page.text(), /Running 9.5.0 .*Installed 9.5.1/u);
+    const refresh = Array.from(document.querySelectorAll("button")).find(button => button.textContent?.trim() === "Refresh watcher");
+    assert.ok(refresh);
+    await act(async () => { refresh.click(); });
+    await page.until(() => page.text().includes("Watching native installs"));
+    assert.deepEqual(page.writes, ["PUT"]);
+  } finally { await page.close(); }
+});
+
+it("keeps the demo watcher on its original build until it is refreshed", async () => {
+  const { SimulatedWorkspaceProvider } = await import("./simulated-store");
+  const { useWorkspace } = await import("./store");
+  let ws: ReturnType<typeof useWorkspace>;
+  function Probe() {
+    const current = useWorkspace();
+    useLayoutEffect(() => { ws = current; }, [current]);
+    return null;
+  }
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<SimulatedWorkspaceProvider route={{ kind: "workspace", role: "follower", view: "sync", focus: null, profileTab: "items", machinesMode: "map" }} navigate={() => {}}><Probe /></SimulatedWorkspaceProvider>));
+    await act(async () => ws.admin.version.check());
+    await act(async () => delay(1000));
+    await act(async () => ws.admin.version.apply());
+    assert.equal(ws!.demoWatch?.watch?.state, "refresh-required");
+    await act(async () => { await ws.demoWatch?.setWatch(true); });
+    assert.equal(ws!.demoWatch?.watch?.state, "running");
+    assert.deepEqual(ws!.demoWatch?.watch?.runningBuild, ws!.demoWatch?.watch?.installedBuild);
+  } finally { await act(async () => root.unmount()); }
 });

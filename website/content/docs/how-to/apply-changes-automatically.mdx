@@ -64,6 +64,20 @@ file was edited outside Canonfig, the run reports Follower Drift, leaves that
 file as you left it and applies the rest, as a manual sync would. Fix the cause, then save any file
 in the folder or run `canonfig sync --apply` yourself.
 
+## After an update
+
+An update can replace Canonfig on disk while the login watcher keeps running
+the previous build. Check **Local sync** on the Source or **Sync** on a
+Follower with Shield enabled. Choose **Refresh watcher** if prompted, or run
+`canonfig watch enable` again. Canonfig waits for the current sync to finish,
+then starts the installed build. Its first pass checks for changes made during
+the restart. Refreshing a current watcher leaves it running.
+
+`canonfig watch status` compares `runningBuild` with `installedBuild`, including
+the source digest. It exits 3 with `refresh-required` if they differ or the
+watcher has not reported its build. A successful manual sync does not change
+the watcher's build.
+
 ## If the watcher stops
 
 `watch status` exits 3 with `not-running` when the service manager stopped the
@@ -71,7 +85,16 @@ watcher. Its logs are in the location `logs` names: `journalctl --user -u
 canonfig-watch.service` on Linux, `~/.canonfig/watch.log` on macOS, and Task
 Scheduler history on Windows. Run `canonfig watch enable` to start it again.
 
-On Windows, the watcher uses Windows Script Host to run without a console window. If you installed the watcher before 9.1.1, rerun `canonfig watch enable` after upgrading.
+On Windows, a matching, enabled task in the Ready state can start without
+permission to replace it. If access is denied, check the operation named in
+the error and open **Task Scheduler Library** > **Canonfig** > **canonfig-watch**.
+Check the account, logon trigger, action and history. Ask an administrator to
+grant the missing permission or remove a changed task after inspecting it.
+Then turn the watcher on again. Canonfig never starts a mismatched task.
+
+Shield saves its policy before changing the login watcher. If removal fails,
+Shield stays off even if the task still exists. Check its state on **Sync**
+and use **Remove watcher** once you have permission to delete the task.
 
 On Linux the watcher runs while you have a login session. To keep it running
 after you log out, run `loginctl enable-linger "$USER"`.

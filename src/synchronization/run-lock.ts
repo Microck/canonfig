@@ -5,6 +5,7 @@ import { lstat, open, unlink } from "node:fs/promises";
 
 import { Effect, Option, Schema, type Scope } from "effect";
 
+import type { BuildIdentity } from "../runtime/build-identity.ts";
 import { MachineFilesystemError } from "../machine/machine-state.errors.ts";
 import { RunLockHeldError } from "./synchronization.errors.ts";
 
@@ -26,6 +27,8 @@ const LockRecord = Schema.Struct({
   since: Schema.String,
   token: Schema.String,
   processIdentity: Schema.optional(Schema.String),
+  // Invalid diagnostic metadata must never make a live lock reclaimable.
+  build: Schema.optional(Schema.Unknown),
 });
 type LockRecord = typeof LockRecord.Type;
 
@@ -142,9 +145,13 @@ const removeStaleLock = async (path: string, staleText: string): Promise<void> =
 };
 
 const ownProcessIdentity = cacheSuccessfulProcessIdentity(() => processIdentity(process.pid));
-const acquire = async (path: string, operation: string, requireIdentity = false): Promise<LockRecord | RunLockHeldError> => {
+interface LockOptions {
+  readonly requireIdentity?: boolean;
+  readonly build?: BuildIdentity;
+}
+const acquire = async (path: string, operation: string, options: LockOptions): Promise<LockRecord | RunLockHeldError> => {
   const identity = await ownProcessIdentity();
-  if (requireIdentity && identity === undefined) throw new Error("The operating system could not verify this process start identity; the Source lease was not acquired");
+  if (options.requireIdentity && identity === undefined) throw new Error("The operating system could not verify this process start identity; the Source lease was not acquired");
   for (let attempt = 0; attempt < maxAcquireAttempts; attempt += 1) {
     const record: LockRecord = {
       pid: process.pid,
@@ -152,6 +159,7 @@ const acquire = async (path: string, operation: string, requireIdentity = false)
       since: new Date().toISOString(),
       token: randomUUID(),
       processIdentity: identity,
+      build: options.build,
     };
     try {
       const handle = await open(path, "wx", 0o600);
@@ -189,19 +197,19 @@ const release = async (path: string, token: string): Promise<void> => {
 /** The live process holding the run lock, if any. Read-only; never reclaims. */
 export const runLockHolder = (
   stateLocation: string,
-): Effect.Effect<{ readonly pid: number; readonly operation: string; readonly since: string } | undefined> =>
+): Effect.Effect<Pick<LockRecord, "pid" | "operation" | "since" | "build"> | undefined> =>
   Effect.promise(() =>
     inspectHolder(runLockPath(stateLocation)).then(
       (holder) =>
         holder.state === "live" && holder.record !== undefined
-          ? { pid: holder.record.pid, operation: holder.record.operation, since: holder.record.since }
+          ? { pid: holder.record.pid, operation: holder.record.operation, since: holder.record.since, build: holder.record.build }
           : undefined,
       () => undefined,
     )
   );
 
-const acquireEffect = (path: string, operation: string, requireIdentity = false) => Effect.tryPromise({
-  try: () => acquire(path, operation, requireIdentity),
+const acquireEffect = (path: string, operation: string, options: LockOptions = {}) => Effect.tryPromise({
+  try: () => acquire(path, operation, options),
   catch: (cause) => new MachineFilesystemError({
     operation: "acquire run lock", path,
     message: cause instanceof Error ? cause.message : String(cause),
@@ -214,7 +222,7 @@ export const acquireRunLockScoped = (
   stateLocation: string, operation: string,
 ): Effect.Effect<void, RunLockHeldError | MachineFilesystemError, Scope.Scope> => {
   const path = runLockPath(stateLocation);
-  return Effect.acquireRelease(acquireEffect(path, operation, true),
+  return Effect.acquireRelease(acquireEffect(path, operation, { requireIdentity: true }),
     (record) => Effect.promise(() => release(path, record.token))).pipe(Effect.asVoid);
 };
 
@@ -229,10 +237,11 @@ export const withRunLock = <A, E, R>(
   stateLocation: string,
   operation: string,
   effect: Effect.Effect<A, E, R>,
+  options?: LockOptions,
 ): Effect.Effect<A, E | RunLockHeldError | MachineFilesystemError, R> => {
   const path = runLockPath(stateLocation);
   return Effect.acquireUseRelease(
-    acquireEffect(path, operation),
+    acquireEffect(path, operation, options),
     () => effect,
     (record) => Effect.promise(() => release(path, record.token)),
   );

@@ -1149,16 +1149,19 @@ and `local/`. Changes Canonfig makes to its own state, journals and backups do
 not start a run. Each run reports its result: applied runs on stdout, failed
 runs on stderr with their exit category. A failed run does not stop the
 watcher. It waits for the next change, and retries once after 10 seconds when
-another run held the lock. `watch` runs until you stop it. A Follower refuses
-it with exit 2, because it applies its Source's revisions when it syncs. Use
-[`schedule set`](#scheduling) there.
+another run held the lock. `watch` runs until you stop it. On a Follower,
+enable Shield to watch native installs. The watcher starts a sync when it
+finds an install to import. [Scheduled sync](#scheduling) still checks for
+new Source revisions.
 
 `watch enable` runs `watch` as a user service: a systemd user unit
 `canonfig-watch.service` on Linux, a LaunchAgent `dev.canonfig.watch` on macOS,
 or a Task Scheduler at-logon task `Canonfig\canonfig-watch` on Windows. It
-waits up to 10 seconds for the manager to report the watcher running, and exits
-7 otherwise, leaving the service installed so you can inspect it. Running it
-again on a running, current service changes nothing. On Linux it does not
+waits for an active sync to finish before refreshing a stale watcher. After
+startup it waits up to 10 seconds for the service and its running build to
+match, then exits 7 if it cannot verify them. Running it again on a current
+watcher changes nothing. Windows starts an existing, matching, enabled task
+directly. Canonfig refuses to start a changed or disabled task. On Linux it does not
 enable lingering, so the watcher runs while you have a login session. The
 Linux and macOS watcher keeps the absolute directories from the `PATH` used to
 enable it. Run `watch enable` again after changing where a harness is installed.
@@ -1167,15 +1170,17 @@ watcher. If a harness root moves only through a variable your shell sets,
 such as `CODEX_HOME`, the watcher refuses to project into a second location
 until the service sees the same value.
 
-`watch status` reports one of the following states, plus the latest run in
-`lastPass`:
+`watch status` reports the build on disk in `installedBuild`, the build that
+owns the service's live watcher lock in `runningBuild` when known, and the
+latest run in `lastPass`.
 
 | State | Exit | Meaning |
 | --- | ---: | --- |
 | `running` | 0 | Installed and running. |
 | `not-installed` | 0 | No service. |
 | `not-running` | 3 | Installed but stopped. |
-| `drifted` | 4 | The service definition changed. Run `watch enable` again. |
+| `refresh-required` | 3 | The running build differs or could not be verified. Run `watch enable`. |
+| `drifted` | 4 | The service definition changed. On Windows, inspect the task and its permissions in Task Scheduler. On Linux and macOS, run `watch enable` again. |
 
 `watch disable` stops and deletes the service. Publishing to Followers stays
 [`source publish`](#source-publish). See

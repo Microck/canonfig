@@ -22,6 +22,8 @@ import {
   windowsTaskProbeReportsAbsence,
   windowsTaskProbeScript,
   windowsTaskQueryReportsAbsence,
+  windowsTaskTriggerEnabled,
+  xmlElement,
 } from "./windows.layer.ts";
 
 /*
@@ -281,10 +283,17 @@ const renderLaunchd = (
   });
 
 /**
- * Task Scheduler rewrites the XML it stores, so a task's description carries
- * the definition fingerprint and inspection matches on it instead of the text.
+ * Task Scheduler rewrites the XML it stores. An edited task can retain the
+ * fingerprint, so also check the actual action before trusting the task.
  */
 const taskMarker = (fingerprint: string): string => `[canonfig:${fingerprint}]`;
+
+const matchesTask = (stored: string, expected: RenderedNativeService): boolean => {
+  const actions = /<Actions\b[^>]*>([\s\S]*?)<\/Actions>/u.exec(stored)?.[1] ?? "";
+  return stored.includes(taskMarker(expected.fingerprint))
+    && /^\s*<Exec>\s*<Command>[^<]+<\/Command>\s*<Arguments>[^<]+<\/Arguments>\s*<WorkingDirectory>[^<]+<\/WorkingDirectory>\s*<\/Exec>\s*$/u.test(actions)
+    && ["Command", "Arguments", "WorkingDirectory"].every(field => xmlElement(actions, field) === xmlElement(expected.definition, field));
+};
 
 const renderTaskScheduler = (
   specification: NativeServiceSpecification,
@@ -419,6 +428,8 @@ export interface NativeServiceManager {
   ) => Effect.Effect<NativeServiceManagerState, NativeServiceError>;
   /** Write the definition and (re)start the service from it. */
   readonly install: (rendered: RenderedNativeService) => Effect.Effect<void, NativeServiceError>;
+  /** Task Scheduler can grant permission to run a task without granting replacement. */
+  readonly startExisting?: (rendered: RenderedNativeService, restart: boolean) => Effect.Effect<void, NativeServiceError>;
   readonly remove: (rendered: RenderedNativeService) => Effect.Effect<boolean, NativeServiceError>;
   readonly supportedModes: Effect.Effect<{ readonly text: string; readonly linger?: boolean }>;
   readonly logs: (rendered: RenderedNativeService) => string;
@@ -655,7 +666,7 @@ export const nativeServiceHost = (
         new NativeServiceManagerError({
           operation,
           message:
-            `Task Scheduler refused to ${operation} (${tailOf(outputOf(result))}). Sign in interactively as ${user} and ensure the Task Scheduler service is running, then retry.`,
+            `Task Scheduler refused to ${operation} (${tailOf(outputOf(result))}). Open Task Scheduler as ${user} and check the task history and account permissions. If access is denied, ask an administrator for permission to ${operation}.`,
         });
       const taskAbsent = (
         rendered: RenderedNativeService,
@@ -679,56 +690,89 @@ export const nativeServiceHost = (
             ),
             Effect.catch(() => Effect.fail(unavailable(operation, failed))),
           );
-      /** Task Scheduler's state for the task (Running, Ready, Disabled), or "unknown". */
+      // The scheduler tracks wscript. The lease belongs to its Node child.
       const taskState = (rendered: RenderedNativeService) =>
         run(powershell, [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `(Get-ScheduledTask -TaskPath '\\Canonfig\\' -TaskName '${
-            rendered.serviceName.slice(rendered.serviceName.lastIndexOf("\\") + 1)
-          }').State`,
-        ]).pipe(
-          Effect.map((result) =>
-            result.exitCode === 0
-              ? Buffer.from(result.standardOutput).toString("utf8").trim()
-              : "unknown"
-          ),
-        );
+          "-NoProfile", "-NonInteractive", "-Command", [
+            "$ErrorActionPreference='Stop'",
+            `$task=Get-ScheduledTask -TaskPath '\\Canonfig\\' -TaskName '${win32.basename(rendered.serviceName)}'`,
+            "$account=[System.Security.Principal.WindowsIdentity]::GetCurrent()",
+            "$ids=@($account.Name,$account.User.Value)",
+            "$trusted=($task.Principal.UserId -in $ids -and $task.Principal.LogonType -eq 'Interactive' -and $task.Principal.RunLevel -eq 'Limited' -and $task.Triggers.Count -eq 1 -and $task.Triggers[0].UserId -in $ids)",
+            "$child=0",
+            "if($task.State -eq 'Running'){",
+            "  $service=New-Object -ComObject 'Schedule.Service'",
+            "  $service.Connect()",
+            "  foreach($instance in $service.GetRunningTasks(1)){",
+            "    if($instance.Path -ne ($task.TaskPath+$task.TaskName)){continue}",
+            "    $child=(Get-CimInstance Win32_Process -Filter ('ParentProcessId='+$instance.EnginePID)).ProcessId",
+            "  }",
+            "}",
+            "Write-Output ($task.State.ToString()+'|'+$trusted+'|'+$child)",
+          ].join("\n"),
+        ]).pipe(Effect.flatMap(result => {
+          if (result.exitCode !== 0) return Effect.fail(unavailable(`inspect the ${label} task`, result));
+          const [state, trusted, child] = outputOf(result).split("|");
+          const pid = Number(child);
+          return Effect.succeed({ state: state || "unknown", trusted: trusted === "True", pid: pid > 0 ? pid : undefined });
+        }));
       const stop = (rendered: RenderedNativeService) =>
         Effect.gen(function*() {
           const stopped = yield* run(powershell, [
             "-NoProfile", "-NonInteractive", "-Command", windowsServiceStopScript(rendered.serviceName),
           ]);
           if (stopped.exitCode !== 0) return yield* unavailable(`stop the ${label} task`, stopped);
-          if ((yield* taskState(rendered)) === "Running") {
+          if ((yield* taskState(rendered)).state === "Running") {
             return yield* new NativeServiceManagerError({
               operation: `stop the ${label} task`,
               message: `${rendered.serviceName} is still running; the task is kept. Retry once it has stopped`,
             });
           }
         });
-      return {
-        inspect: (rendered) =>
-          Effect.gen(function*() {
-            const query = yield* run(schtasks, ["/Query", "/TN", rendered.serviceName, "/XML"]);
-            if (query.exitCode !== 0) {
-              if (yield* taskAbsent(rendered, query, `query the ${label} task`)) {
-                return { installed: false, matches: false, enabled: false, active: false, state: "absent" };
-              }
-              return yield* unavailable(`query the ${label} task`, query);
+      const inspect = (rendered: RenderedNativeService) =>
+        Effect.gen(function*() {
+          const query = yield* run(schtasks, ["/Query", "/TN", rendered.serviceName, "/XML"]);
+          if (query.exitCode !== 0) {
+            if (yield* taskAbsent(rendered, query, `query the ${label} task`)) {
+              return { installed: false, matches: false, enabled: false, active: false, state: "absent" };
             }
-            const xml = decodeWindowsTaskXml(query.standardOutput);
-            const settings = /<Settings>([\s\S]*?)<\/Settings>/u.exec(xml)?.[1] ?? "";
-            const state = yield* taskState(rendered);
-            return {
-              installed: true,
-              matches: xml.includes(taskMarker(rendered.fingerprint))
-                && (yield* readOptional(rendered.launcherPath!)) === windowsScheduleLauncher,
-              enabled: !/<Enabled>false<\/Enabled>/u.test(settings),
-              active: state === "Running",
-              state,
-            };
+            return yield* unavailable(`query the ${label} task`, query);
+          }
+          const xml = decodeWindowsTaskXml(query.standardOutput);
+          const settings = /<Settings>([\s\S]*?)<\/Settings>/u.exec(xml)?.[1] ?? "";
+          const { state, trusted, pid } = yield* taskState(rendered);
+          const trigger = /<LogonTrigger\b[^>]*>([\s\S]*?)<\/LogonTrigger>/u.exec(xml)?.[1];
+          return {
+            installed: true,
+            matches: trusted && trigger !== undefined && matchesTask(xml, rendered)
+              && (yield* readOptional(rendered.launcherPath!)) === windowsScheduleLauncher,
+            enabled: state !== "Disabled" && windowsTaskTriggerEnabled(settings) && windowsTaskTriggerEnabled(trigger ?? ""),
+            active: state === "Running",
+            state, pid,
+          };
+        });
+      const start = (rendered: RenderedNativeService) =>
+        Effect.gen(function*() {
+          const started = yield* run(schtasks, ["/Run", "/TN", rendered.serviceName]);
+          if (started.exitCode !== 0) return yield* unavailable(`start the ${label} task`, started);
+        });
+      return {
+        inspect,
+        startExisting: (rendered, restart) =>
+          Effect.gen(function*() {
+            // The task may have changed while waiting for an active sync.
+            let current = yield* inspect(rendered);
+            if (restart && current.matches && current.enabled && current.active) {
+              yield* stop(rendered);
+              current = yield* inspect(rendered);
+            }
+            if (!current.matches || !current.enabled || current.state !== "Ready") {
+              return yield* new NativeServiceManagerError({
+                operation: `start the ${label} task`,
+                message: `${rendered.serviceName} is ${current.state}. Check its action, account and enabled state in Task Scheduler before starting it.`,
+              });
+            }
+            yield* start(rendered);
           }),
         install: (rendered) =>
           Effect.gen(function*() {
@@ -743,7 +787,7 @@ export const nativeServiceHost = (
                 message: "Windows Script Host could not run the background launcher. Check your script policy before retrying.",
               });
             }
-            yield* stop(rendered);
+            if ((yield* inspect(rendered)).active) yield* stop(rendered);
             const path = win32.join(
               environment.TEMP ?? tmpdir(),
               `.cf-${randomBytes(6).toString("hex")}.tmp`,
@@ -761,12 +805,13 @@ export const nativeServiceHost = (
               "/F",
             ]).pipe(Effect.ensuring(Effect.promise(() => rm(path, { force: true }))));
             if (created.exitCode !== 0) return yield* unavailable(`register the ${label} task`, created);
-            const started = yield* run(schtasks, ["/Run", "/TN", rendered.serviceName]);
-            if (started.exitCode !== 0) return yield* unavailable(`start the ${label} task`, started);
+            yield* start(rendered);
           }),
         remove: (rendered) =>
           Effect.gen(function*() {
-            yield* stop(rendered);
+            const current = yield* inspect(rendered);
+            if (!current.installed) return false;
+            if (current.active) yield* stop(rendered);
             const deleted = yield* run(schtasks, ["/Delete", "/TN", rendered.serviceName, "/F"]);
             if (deleted.exitCode === 0) return true;
             if (yield* taskAbsent(rendered, deleted, `delete the ${label} task`)) return false;

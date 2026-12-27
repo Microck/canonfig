@@ -446,7 +446,7 @@ function AutomaticApplyStatus() {
     <span className="flex flex-wrap items-center gap-x-3">
       <span className="flex items-center gap-1.5">
         <StatusMark kind={!installed ? "off" : running ? "ok" : "bad"} />
-        {!installed ? "Off" : running ? "On" : "Not running"}
+        {!installed ? "Off" : running ? "On" : watch.state === "refresh-required" ? "Refresh required" : watch.state === "drifted" ? "Service definition changed" : "Not running"}
       </span>
       <SectionLink onClick={() => setView("sync")}>Local sync</SectionLink>
     </span>
