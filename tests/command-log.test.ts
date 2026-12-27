@@ -97,6 +97,36 @@ const withTemporaryDirectory = async <Value>(
 };
 
 describe("command logging", () => {
+  it("uses only recognized operations for both events, even when a command fails", async () =>
+    withTemporaryDirectory(async (root) => {
+      const logPath = path.join(root, "canonfig.log");
+      const cases = [
+        ["local changes --json", "local.changes"],
+        ["update status --json", "update.status"],
+        ["update preflight --json", "update.preflight"],
+        ["local --harness codex mcp preserve", "local.mcp.preserve"],
+        ["watch bogus", "unknown"],
+        ["harnesses bogus", "unknown"],
+        ["shield status --json", "shield.status"],
+        ["tools check --json", "tools.check"],
+        ["mcp run private-name", "mcp.run"],
+        ["watch --no-input", "watch"],
+        ["--json watch status", "watch.status"],
+        ["backup drill private-name", "backup.drill"],
+        ["source service status", "source.service.status"],
+        ["tool run private-name -- --version", "tool.run"],
+        ["shield run -- private-name --help", "shield.run"],
+        ["agent harness --argument --version", "agent.harness"],
+        ["mcp private-name", "unknown"],
+        ["private-name -- --version", "unknown"],
+      ] as const;
+      for (const [command] of cases) {
+        createCommandLog(command.split(" "), { environment: { CANONFIG_LOG_FILE: logPath } }).complete(2);
+      }
+      expect((await readEntries(logPath)).map((entry) => entry.command)).toEqual(cases.flatMap(([, name]) => [name, name]));
+      expect(await readFile(logPath, "utf8")).not.toContain("private-name");
+    }), 60_000);
+
   it("records command lifecycle data without arguments or output", async () =>
     withTemporaryDirectory(async (root) => {
       const logPath = path.join(root, "canonfig.log");

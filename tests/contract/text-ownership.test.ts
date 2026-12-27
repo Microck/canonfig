@@ -20,6 +20,7 @@ import { composeTextFile, parseTextComposition } from "../../src/domain/text-com
 import { linuxMachineStateLayer } from "../../src/machine/linux.layer.ts";
 import { sha256BytesHex, sha256Hex } from "../../src/profile/profile-codec.ts";
 import { defaultSynchronizationExecutionLimits } from "../../src/synchronization/executor.ts";
+import { observeFollowerResource } from "../../src/synchronization/observation.ts";
 import { prepareResourceAction, type ResourceExecutionContext } from "../../src/synchronization/resource-executors.ts";
 import { planResource } from "../../src/synchronization/resource-plans.ts";
 
@@ -62,6 +63,29 @@ const fixture = (transition: TextWriteTransition, before?: Uint8Array) => {
 const encode = (text: string) => new TextEncoder().encode(text);
 
 describe("explicit text ownership transitions", () => {
+  it.each([
+    [composeTextFile("private text").slice(0, -1), "blank line after the Source end marker (two LF characters)"],
+    [new Uint8Array([0xff]), "UTF-8"],
+    [encode("private text\n<!-- canonfig:source:start -->\n"), "misplaced"],
+    [composeTextFile("private text", { kind: "unmanaged", local: "<!-- canonfig:source:end -->" }), "repeated"],
+  ] as const)("explains damaged shared text without quoting it ($1)", async (bytes, reason) => {
+    const { context, layer, target } = fixture({ kind: "create-section" }, bytes);
+    const observe = () => Effect.runPromise(observeFollowerResource(context, context.desired, context.verification).pipe(Effect.provide(layer)));
+    const observed = await observe();
+    const actions = planResource({ resource: context.resource, desired: context.desired, observed, platform: "linux" });
+    expect(actions[0]?.detail).toMatchObject({
+      kind: "human-action",
+      reason: expect.stringContaining(reason),
+      instructions: expect.stringContaining(target),
+    });
+    expect(JSON.stringify(actions)).not.toContain("private text");
+    expect(readFileSync(target)).toEqual(Buffer.from(bytes));
+    if (reason.startsWith("blank line")) {
+      writeFileSync(target, Buffer.concat([bytes, Buffer.from("\n")]));
+      expect(await observe()).toMatchObject({ state: "present", textComposition: { kind: "managed", hasLocal: false } });
+    }
+  });
+
   it.each([
     { kind: "adopt-local" },
     { kind: "convert-whole" },

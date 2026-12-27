@@ -844,6 +844,41 @@ describe("generated hook runtime", () => {
     expect(JSON.parse(await readFile(path.join(folder, "hook-hit"), "utf8"))).toMatchObject({ cwd: root, target: "opencode" });
   });
 
+  it("honors the failure policy at the OpenCode runner boundary without ignoring denials", async () => {
+    const { root, folder, runner, hook } = await folderWithRunner();
+    const slow = path.join(root, "slow.mjs");
+    await writeFile(slow, 'console.error("private output"); setTimeout(() => {}, 10000);');
+    const check = { ...hook, matcher: { capabilities: [], tools: [] }, timeoutMs: 2000, onFailure: "ignore" as const };
+    const deny = { ...check, id: "deny", run: ["node", "-e", 'console.error("Policy refusal"); process.exit(2)'] };
+    await writeFile(path.join(folder, ".runtime", "hooks.json"), hookRegistryJson([check, deny]));
+    const missing = path.join(root, "missing.mjs");
+    const cases = [
+      [runner, check], [runner, deny], [runner + "\0", check],
+      [missing, check], [missing, { ...check, onFailure: "warn" }], [missing, { ...check, onFailure: "block" }],
+      [slow, { ...check, timeoutMs: 100 }], [slow, { ...check, timeoutMs: 100, onFailure: "block" }],
+    ] as const;
+    const plugins = await Promise.all(cases.map(async ([file, entry], index) => {
+      const plugin = path.join(root, `plugin-${index}.mjs`);
+      await writeFile(plugin, openCodePluginSource("opencode", file, [{ hook: entry, event: "tool.execute.before" }]));
+      return pathToFileURL(plugin).href;
+    }));
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", [
+      `const plugins = ${JSON.stringify(plugins)};`,
+      "console.log(JSON.stringify(await Promise.all(plugins.map(async (url) => {",
+      "  const handlers = await (await import(url)).CanonfigPlugin();",
+      '  return handlers["tool.execute.before"]({ tool: "read" }, { args: { path: "private input" } })',
+      '    .then(() => "allowed", (error) => error.message);',
+      "}))));",
+    ].join("\n")], { cwd: root, encoding: "utf8", timeout: 15_000 });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual([
+      "allowed", "Policy refusal", "allowed", "allowed", "allowed", "Canonfig hook guard-shell runner failed",
+      "allowed", "Canonfig hook guard-shell runner timed out",
+    ]);
+    expect(child.stderr.trim()).toBe("Canonfig hook guard-shell runner failed");
+    expect(JSON.parse(await readFile(path.join(folder, "hook-hit"), "utf8"))).toMatchObject({ target: "opencode" });
+  });
+
   it("adds OpenCode advice for the submitted message without running the hook again", async () => {
     const { root, folder, runner } = await folderWithRunner();
     const worktree = path.join(root, "worktree");

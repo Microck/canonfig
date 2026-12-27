@@ -3,6 +3,7 @@ import { Predicate } from "effect";
 import type { CliIo } from "../../cli/cli.ts";
 import { toCliPayload } from "../../cli/command-output.ts";
 import { renderCliResult } from "../../cli/render.ts";
+import { updateActions } from "../command-routing.ts";
 import { buildIdentity } from "../build-identity.ts";
 import { update, updateStatus, type UpdateResult, type UpdateStatus } from "./core.ts";
 
@@ -25,7 +26,7 @@ export function parseUpdateArguments(args: readonly string[]) {
     return { help: true, command: "help", apply: false };
   }
   const command = tokens[0]!;
-  if (!["status", "check", "apply", "preflight"].includes(command)) {
+  if (!updateActions.includes(command)) {
     throw new Error(`Unknown update command: ${command}`);
   }
   let apply = false;

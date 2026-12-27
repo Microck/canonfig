@@ -336,7 +336,10 @@ The command log, `~/.canonfig/canonfig.log`, records only the command name,
 time, process ID, duration, and exit code. It never records arguments, output,
 invitations, or secret values. It is readable only by your user (mode `0600`,
 or a user-only ACL on Windows). Set `CANONFIG_LOG=off` to turn it off, or
-`CANONFIG_LOG_FILE` to write it elsewhere.
+`CANONFIG_LOG_FILE` to write it elsewhere. Each start and completion uses
+the same operation name, such as `mcp.run` or `local.changes`. An unknown
+command is recorded as `unknown`. Arguments forwarded after `--` cannot
+change the operation name.
 
 `CANONFIG_DEBUG=1` adds error details to the output of an internal failure
 (exit 1). Read that text before sharing it; it can include paths.

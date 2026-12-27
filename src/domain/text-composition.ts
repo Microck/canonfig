@@ -73,28 +73,39 @@ export const sourceChunksIssue = async (chunks: AsyncIterable<Uint8Array>): Prom
   return nul ? nulIssue : marker ? markerIssue : undefined;
 };
 
+/** Only these fixed diagnostics may leave the parser. Never quote the input. */
+export class TextCompositionError extends Error {}
+
 /**
  * Decode without replacing invalid UTF-8 or discarding a byte-order mark.
  * Partial, misplaced, and repeated delimiters are errors, not unmanaged text:
  * treating a damaged block as local text would duplicate old Source content.
  */
 export const parseTextComposition = (bytes: Uint8Array): TextComposition => {
-  const text = decoder.decode(bytes);
-  if (text.includes("\0")) throw new Error("append-local target contains NUL characters");
+  let text: string;
+  try {
+    text = decoder.decode(bytes);
+  } catch {
+    throw new TextCompositionError(utf8Issue);
+  }
+  if (text.includes("\0")) throw new TextCompositionError(nulIssue);
   if (!containsSourceMarker(text)) return { kind: "unmanaged", local: text };
 
   const opening = `${sourceTextStart}\n`;
-  const closing = `\n${sourceTextEnd}\n\n`;
+  const closing = `\n${sourceTextEnd}`;
   const end = text.indexOf(closing, opening.length);
+  if (text.indexOf(sourceTextStart) !== text.lastIndexOf(sourceTextStart)
+    || text.indexOf(sourceTextEnd) !== text.lastIndexOf(sourceTextEnd)) {
+    throw new TextCompositionError("append-local target contains repeated Source markers");
+  }
   if (!text.startsWith(opening) || end < 0) {
-    throw new Error("append-local Source markers are missing, misplaced, or malformed");
+    throw new TextCompositionError("append-local Source markers are missing, misplaced, or malformed");
   }
-  const source = text.slice(opening.length, end);
-  const local = text.slice(end + closing.length);
-  if (containsSourceMarker(source) || containsSourceMarker(local)) {
-    throw new Error("append-local target contains repeated Source markers");
+  const separator = end + closing.length;
+  if (!text.startsWith("\n\n", separator)) {
+    throw new TextCompositionError("append-local requires a blank line after the Source end marker (two LF characters)");
   }
-  return { kind: "managed", source, local };
+  return { kind: "managed", source: text.slice(opening.length, end), local: text.slice(separator + 2) };
 };
 
 /**

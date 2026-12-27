@@ -533,7 +533,7 @@ const planAppendLocal = (context: ResourcePlanningContext): ReadonlyArray<Resour
     return [{ kind: "human-action", detail: {
       kind: "human-action",
       reason: `Cannot read append-local target: ${observed.reason}`,
-      instructions: `Inspect ${context.resource.target}. Restore valid UTF-8 text and the Canonfig Source markers before retrying.`,
+      instructions: `Repair ${context.resource.target} and retry. ${observed.reason}`,
     } }];
   }
   const ownership = classifyTextOwnership(observed, context.applied);

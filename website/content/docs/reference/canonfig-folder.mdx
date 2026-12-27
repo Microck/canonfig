@@ -240,6 +240,11 @@ which runs `run`. A script under `hooks/` is run by its absolute path in the fol
 works from any directory. An event a harness does not emit is reported as a
 warning for that harness.
 
+In a generated plugin, `onFailure` also applies when the runner cannot start,
+fails or times out. `ignore` continues silently, `warn` continues with a
+diagnostic and `block` requests a block. An explicit denial always requests
+a block. On events the harness can only observe, the plugin logs the reason.
+
 #### Hook output
 
 A hook reads one JSON object on stdin and may print one JSON object on stdout.
