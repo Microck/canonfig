@@ -26,18 +26,21 @@ const POLICIES = {
 // Node's path.matchesGlob uses minimatch with these options for POSIX paths.
 const matches = minimatch.defaults({ windowsPathsNoEscape: true, nonegate: true, nocomment: true, optimizationLevel: 2 });
 
-function demoHarnessFiles(id: LocalBackupPolicy["harnesses"]["targets"][number], policy: LocalBackupPolicy): string[] {
+type DemoCategory = BackupCategory | "credentials";
+type DemoEntry = { readonly file: string; readonly category?: DemoCategory };
+
+function demoHarnessFiles(id: LocalBackupPolicy["harnesses"]["targets"][number], policy: LocalBackupPolicy): DemoEntry[] {
   const root = `.${id}`;
   const sessionEntry = sessionStores[id][0];
   const sessionBase = id === "amp" || id === "opencode" || id === "kilo" ? `.local/share/${id}` : root;
   const sessionFile = sessionEntry === undefined ? undefined
-    : /.(?:db|jsonl|sqlite)$/u.test(sessionEntry) ? `${sessionBase}/${sessionEntry}` : `${sessionBase}/${sessionEntry}/recent.jsonl`;
-  if (policy.harnesses.mode === "managed") return [`${root}/AGENTS.md`];
+    : /\.(?:db|jsonl|sqlite)$/u.test(sessionEntry) ? `${sessionBase}/${sessionEntry}` : `${sessionBase}/${sessionEntry}/recent.jsonl`;
+  if (policy.harnesses.mode === "managed") return [{ file: `${root}/AGENTS.md` }];
   if (policy.harnesses.mode === "full") {
     return [
-      `${root}/AGENTS.md`,
-      ...(sessionFile ? [sessionFile] : []),
-      ...(policy.includeCredentials ? [`${root}/auth.json`] : []),
+      { file: `${root}/AGENTS.md` },
+      ...(sessionFile ? [{ file: sessionFile }] : []),
+      ...(policy.includeCredentials ? [{ file: `${root}/auth.json` }] : []),
     ];
   }
   const byCategory: Record<BackupCategory, string[]> = {
@@ -51,19 +54,20 @@ function demoHarnessFiles(id: LocalBackupPolicy["harnesses"]["targets"][number],
     history: [`${root}/history.jsonl`],
     caches: [id === "amp" || id === "opencode" || id === "kilo" ? `.cache/${id}/index.json` : `${root}/cache/index.json`],
   };
-  const files = (policy.harnesses.categories ?? []).flatMap((category) => byCategory[category]);
-  if (policy.includeCredentials) files.push(`${root}/auth.json`);
+  const files: DemoEntry[] = (policy.harnesses.categories ?? []).flatMap((category) =>
+    byCategory[category].map((file) => ({ file, category })));
+  if (policy.includeCredentials) files.push({ file: `${root}/auth.json`, category: "credentials" });
   return files;
 }
 
 /** A small set of example files for preview and inspection. Freeze the selection when a demo copy is made. */
 function demoFiles(policy: LocalBackupPolicy) {
-  const sources = new Map<string, string[]>();
-  if (policy.folder) sources.set("folder/", ["AGENTS.md", "canonfig.jsonc", "skills/review/SKILL.md"]);
+  const sources = new Map<string, DemoEntry[]>();
+  if (policy.folder) sources.set("folder/", ["AGENTS.md", "canonfig.jsonc", "skills/review/SKILL.md"].map((file) => ({ file })));
   if (policy.harnesses.mode !== "none") {
     for (const id of policy.harnesses.targets) sources.set(`harnesses/${id}/`, demoHarnessFiles(id, policy));
   }
-  if (policy.extraDirectory) sources.set(`extra/${policy.extraDirectory.name}/`, ["note.md", "archive/old.md"]);
+  if (policy.extraDirectory) sources.set(`extra/${policy.extraDirectory.name}/`, ["note.md", "archive/old.md"].map((file) => ({ file })));
   const excluded = (prefix: string, file: string, walked: boolean) => {
     if (!walked) return policy.exclude.some(glob => matches(prefix + file, glob));
     const parts = file.split("/");
@@ -72,21 +76,38 @@ function demoFiles(policy: LocalBackupPolicy) {
       return policy.exclude.some(glob => matches(candidate, glob));
     });
   };
+  const missing = new Set<DemoCategory>(
+    policy.harnesses.mode === "selected"
+      ? [...(policy.harnesses.categories ?? []), ...(policy.includeCredentials ? ["credentials" as const] : [])]
+      : [],
+  );
   const members: string[] = [];
-  const roots = [...sources].map(([prefix, files]) => {
+  const roots = [...sources].map(([prefix, entries]) => {
     const walked = prefix.startsWith("extra/") || (prefix.startsWith("harnesses/") && policy.harnesses.mode !== "managed");
-    const selected = files
-      .filter(file => !excluded(prefix, file, walked))
-      .map(file => prefix + file)
-      .filter(path => !policy.include.length || policy.include.some(glob => matches(path, glob)));
-    members.push(...selected);
+    const selected = entries
+      .filter(({ file }) => !excluded(prefix, file, walked))
+      .map((entry) => ({ ...entry, path: prefix + entry.file }))
+      .filter(({ path }) => !policy.include.length || policy.include.some(glob => matches(path, glob)));
+    for (const entry of selected) {
+      if (entry.category !== undefined) missing.delete(entry.category);
+      members.push(entry.path);
+    }
     return { prefix, files: selected.length };
   });
   const unmatched = policy.include.filter(glob => !members.some(path => matches(path, glob)));
-  const problem = policy.extraDirectory && !members.some(path => path.startsWith("extra/"))
-    ? "The extra directory selected no regular files. Check its contents and filters."
-    : !members.length && !policy.sourceIdentity && !policy.sharedSecrets ? "This policy selected no regular files. Check the selected roots and filters." : undefined;
-  const warnings = problem ? [problem] : [];
+  const problems: string[] = [];
+  if (missing.size) {
+    const category = missing.size === 1 && missing.has("sessions") ? "session" : [...missing].join(", ");
+    problems.push(`Found no ${category} files. Check the selected harnesses, credential consent and file filters.`);
+  }
+  if (policy.extraDirectory && !members.some(path => path.startsWith("extra/"))) {
+    problems.push("The extra directory selected no regular files. Check its contents and filters.");
+  }
+  if (!problems.length && !members.length && !policy.sourceIdentity && !policy.sharedSecrets) {
+    problems.push("This policy selected no regular files. Check the selected roots and filters.");
+  }
+  const problem = problems.length ? problems.join(" ") : undefined;
+  const warnings = [...problems];
   if (unmatched.length) warnings.push("Some include patterns matched no files. Filters only narrow the selected roots.");
   return { members, problem, preview: { roots, include: policy.include, exclude: policy.exclude, unmatched, skippedLinks: 0, warnings } };
 }

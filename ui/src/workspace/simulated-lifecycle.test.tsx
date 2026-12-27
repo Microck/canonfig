@@ -187,6 +187,14 @@ it("matches live globstar filters in demo previews and inspections", async () =>
       assert.deepEqual(checked?.inspection?.matches.map(file => file.path), ["harnesses/codex/.codex/sessions/recent.jsonl"]);
       assert.deepEqual(checked?.inspection?.missing, ["harnesses/codex/.codex/AGENTS.md"]);
     });
+    const excludedCategory = { ...sessionsOnly, folder: true, include: [], exclude: ["harnesses/codex/.codex/sessions"] };
+    await act(async () => {
+      const checked = await ws.backup.run({ action: "preview", policy: excludedCategory });
+      assert.ok(checked?.preview?.warnings.some(warning => warning.includes("Found no session files")));
+    });
+    await act(async () => { await ws.backup.run({ action: "configure", name: "nightly", policy: excludedCategory, paused: true, allowCredentials: false }); });
+    await act(async () => { assert.equal(await ws.backup.run({ action: "run", name: "nightly" }), null); });
+    assert.match(ws.backup.action.error!.message, /Found no session files/u);
   } finally { await close(); }
 });
 
