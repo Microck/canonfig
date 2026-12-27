@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -84,20 +84,43 @@ describe("Canonfig foundation CLI", () => {
     expect(evaluateCli(["harness", "--help"])).toEqual(global);
   });
 
+  const denyImports = (...modules: ReadonlyArray<string>) => "data:text/javascript,"
+    + "import{registerHooks}from'node:module';"
+    + "registerHooks({resolve(specifier,context,next){"
+    + `if(${JSON.stringify(modules)}.includes(specifier))throw new Error('command loaded '+specifier);`
+    + "return next(specifier,context)}})";
+
+  it.each(["mcp", "tool"])("resolves %s launch configuration without loading SQLite", (command) => {
+    const home = mkdtempSync(join(tmpdir(), "canonfig-launch-home-"));
+    try {
+      const folder = join(home, ".canonfig");
+      mkdirSync(folder);
+      writeFileSync(join(folder, "canonfig.jsonc"), JSON.stringify({ version: 1, harnesses: [] }));
+      const child = spawnSync(process.execPath, [
+        "--import", denyImports("node:sqlite"), "--import", "tsx", runtimeEntrypoint, command, "run", "missing",
+      ], {
+        cwd: projectRoot,
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, USERPROFILE: home, CANONFIG_LOG: "off" },
+      });
+      expect(child.status, child.stderr).toBe(2);
+      expect(child.stderr).toContain(command === "mcp" ? "Unknown or disabled MCP server missing" : "Unknown tool missing");
+      expect(readdirSync(folder)).toEqual(["canonfig.jsonc"]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   // Help reads no state. `installer --help` used to build the machine layer
   // first, which loads the state module and reads state.sqlite for the
-  // enrolled credential policy. The preload makes any load of node:sqlite
-  // fail the command, and the empty HOME must stay empty.
+  // enrolled credential policy. Refuse both SQLite and the command runtime.
   it("answers every group's --help without loading or creating state", async () => {
-    const denyStateDatabase = "data:text/javascript,"
-      + "import{registerHooks}from'node:module';"
-      + "registerHooks({resolve(specifier,context,next){"
-      + "if(specifier==='node:sqlite')throw new Error('help loaded the state database module');"
-      + "return next(specifier,context)}})";
     const invocations = [
       ...commandAreas.map((area) => [area, "--help"]),
       ["secrets"],
       ["secrets", "set", "--help"],
+      ["skills", "--help"],
+      ["update", "--help"],
       ["--json", "installer", "-h"],
       ["installer", "set", "npm", "--help"],
       ["follower", "enroll", "--stdin", "--help"],
@@ -109,7 +132,7 @@ describe("Canonfig foundation CLI", () => {
       const results = await Promise.all(invocations.map((arguments_) =>
         promisify(execFile)(
           process.execPath,
-          ["--import", denyStateDatabase, "--import", "tsx", runtimeEntrypoint, ...arguments_],
+          ["--import", denyImports("node:sqlite", "effect"), "--import", "tsx", runtimeEntrypoint, ...arguments_],
           {
             cwd: projectRoot,
             encoding: "utf8",

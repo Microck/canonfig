@@ -1,23 +1,11 @@
 import { Predicate } from "effect";
 
+import { updateHelp } from "../../cli/help.ts";
 import type { CliIo } from "../../cli/cli.ts";
 import { toCliPayload } from "../../cli/command-output.ts";
 import { renderCliResult } from "../../cli/render.ts";
 import { buildIdentity } from "../build-identity.ts";
 import { update, updateStatus, type UpdateResult, type UpdateStatus } from "./core.ts";
-
-export const updateHelp = `Usage: canonfig update <status|check|apply|preflight> [options]
-
-status: print installed version, update eligibility, and any interrupted update.
-check: query the official npm registry for the newest stable release in this major.
-apply [--apply]: preview or install that release (staging, verifying, and keeping a backup).
-preflight: report this executable's exact version and supported state format.
-
-Only a user-private global npm prefix under your home is supported.
-Source and Followers pair on the same major.minor; use \`canonfig source update --apply\`
-on a Source Machine to roll out its release to enrolled Followers.
---json emits structured results. Installing requires --apply.
-`;
 
 export function parseUpdateArguments(args: readonly string[]) {
   const tokens = args.filter((arg) => arg !== "--json" && arg !== "--no-input");

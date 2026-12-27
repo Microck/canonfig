@@ -3,7 +3,7 @@ import type { Readable } from "node:stream";
 import { Effect, Predicate } from "effect";
 
 import type { CliIo } from "../cli/cli.ts";
-import { secretsHelpCommands } from "../cli/help.ts";
+import { secretsHelpCommands, secretsHelpText } from "../cli/help.ts";
 import { renderCliResult } from "../cli/render.ts";
 import {
   CliExitCode,
@@ -20,7 +20,6 @@ import {
   listSecrets,
   maximumSecretBytes,
   removeSecret,
-  SECRET_SHARE_GROUP,
   type SharedSecretSummary,
   SecretTransferError,
   storeSecret,
@@ -29,26 +28,6 @@ import {
   synchronizeSharedSecrets,
   type SecretSynchronizationResult,
 } from "./secret-client.ts";
-export const secretsHelpText = `Canonfig shared secrets
-
-Usage: canonfig secrets <command> [options]
-
-Commands:
-  set <name>      Read a secret from stdin and store it securely
-  list            List secret names and origins
-  remove <name>   Remove a stored secret
-  sync            Pull authorized secrets from the enrolled source
-
-Options:
-  --json          Emit machine-readable JSON
-  -h, --help      Show help
-
-Secret values are accepted only through stdin and are never printed. Piped
-values are stored byte for byte, trailing newlines included. At a terminal,
-entry is hidden and the Enter that ends it is not stored. Values hold at most
-${maximumSecretBytes} bytes of UTF-8 and no NUL bytes.
-Followers must be enrolled with the ${SECRET_SHARE_GROUP} group to receive them.
-`;
 
 export const secretFailureCategory = (error: SecretTransferError): CliFailureCategory => {
   switch (error.category) {

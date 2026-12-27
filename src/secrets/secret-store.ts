@@ -10,11 +10,10 @@ import { CredentialReference, SecretNameSchema } from "../domain/brand.ts";
 import { credentialFailureDetail, UnconfirmedPublicationError } from "../machine/machine-state.errors.ts";
 import { MachineState } from "../machine/machine-state.service.ts";
 import type { MachinePath } from "../machine/machine-state.types.ts";
+import { maximumSecretBytes, maximumSharedSecrets, maximumSharedSecretPayloadBytes } from "./secret-limits.ts";
 
-export const SECRET_SHARE_GROUP = "canonfig:secrets";
-export const maximumSharedSecrets = 128;
-export const maximumSecretBytes = 16 * 1024;
-export const maximumSharedSecretPayloadBytes = 1024 * 1024;
+export { maximumSecretBytes, maximumSharedSecrets, maximumSharedSecretPayloadBytes, SECRET_SHARE_GROUP } from "./secret-limits.ts";
+
 const maximumManifestBytes = 256 * 1024;
 
 const SecretValueSchema = Schema.String.check(

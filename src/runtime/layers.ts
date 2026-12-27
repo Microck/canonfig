@@ -5,10 +5,7 @@ import { Effect, Layer } from "effect";
 
 import type { RuntimeCliCommands } from "../cli/cli.ts";
 import { makeGuiQueries } from "../gui/queries.ts";
-import { linuxMachineStateLayer } from "../machine/linux.layer.ts";
-import { macosMachineStateLayer } from "../machine/macos.layer.ts";
 import type { MachineState } from "../machine/machine-state.service.ts";
-import { windowsMachineStateLayer } from "../machine/windows.layer.ts";
 import { makeSetupCommands } from "../setup/setup.commands.ts";
 import type { StateRepository } from "../state/state-repository.service.ts";
 import {
@@ -17,6 +14,7 @@ import {
   type RuntimeLayerOptions,
 } from "./command-helpers.ts";
 import { makeFollowerCommands } from "./follower-commands.ts";
+import { runtimeMachineLayer } from "./machine-layer.ts";
 import { makeSourceCommands } from "./source-commands.ts";
 import { runtimeStateLayer } from "./state-layer.ts";
 
@@ -25,26 +23,6 @@ export type { RuntimeLayerOptions } from "./command-helpers.ts";
 const defaultStatePath = (options: RuntimeLayerOptions = {}): string =>
   options.statePath ?? join(homedir(), ".canonfig", "state.sqlite");
 
-const machineLayer = (): Layer.Layer<MachineState> => {
-  switch (process.platform) {
-    case "darwin":
-      return macosMachineStateLayer();
-    case "win32":
-      return windowsMachineStateLayer();
-    default:
-      return linuxMachineStateLayer();
-  }
-};
-
-/**
- * The machine alone, for commands that only touch this machine's filesystem and
- * bounded processes. Building the full runtime layer would open the state
- * database for no reason.
- */
-export const runtimeMachineLayer = (
-  _options: RuntimeLayerOptions = {},
-): Layer.Layer<MachineState> => machineLayer();
-
 /**
  * The two runtime boundaries: host OS operations (MachineState) and SQLite
  * persistence (StateRepository). All other components construct directly from
@@ -52,7 +30,7 @@ export const runtimeMachineLayer = (
  */
 export const runtimeLayer = (
   options: RuntimeLayerOptions = {},
-  machine: Layer.Layer<MachineState> = runtimeMachineLayer(options),
+  machine: Layer.Layer<MachineState> = runtimeMachineLayer(),
 ) => Layer.merge(machine, runtimeStateLayer(defaultStatePath(options)));
 
 export const createRuntimeCommands = (

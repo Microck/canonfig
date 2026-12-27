@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { constants, createZstdCompress, createZstdDecompress } from "node:zlib";
-import { Decrypter, Encrypter } from "age-encryption";
 import { Redacted } from "effect";
 import type { BackupCodec, BackupCompression } from "./backup.types.ts";
 import { BackupIoError, runBackupTool } from "../git/tool-process.ts";
@@ -55,6 +54,7 @@ export const encodeBackup = async (input: CodecInput & { readonly bytes: AsyncIt
     await rm(tar);
   }
   if (input.password !== undefined) {
+    const { Encrypter } = await import("age-encryption");
     const encrypter = new Encrypter();
     encrypter.setPassphrase(Redacted.value(input.password));
     const source = createReadStream(compressed);
@@ -76,12 +76,13 @@ export const decodeBackup = async <A>(input: Omit<CodecInput, "preset" | "output
   readonly passwords: ReadonlyArray<Redacted.Redacted<string>>;
   readonly consume: (bytes: AsyncIterable<Uint8Array>) => Promise<A>;
 }): Promise<A> => {
+  const age = input.encrypted ? await import("age-encryption") : undefined;
   const source = createReadStream(input.archive);
   let compressed: Readable = source;
   try {
-    if (input.encrypted) {
+    if (age !== undefined) {
       if (input.passwords.length === 0) throw new BackupIoError("BACKUP_INVALID", "Encrypted backup needs its local password credential reference");
-      const decrypter = new Decrypter();
+      const decrypter = new age.Decrypter();
       for (const password of input.passwords) decrypter.addPassphrase(Redacted.value(password));
       try { compressed = Readable.fromWeb(await decrypter.decrypt(Readable.toWeb(source))); }
       catch { throw new BackupIoError("BACKUP_VERIFY_FAILED", "Backup decryption failed. None of this machine's backup passwords opens it, or the encrypted archive is damaged; no restore was published."); }
