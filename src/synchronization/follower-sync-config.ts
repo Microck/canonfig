@@ -86,11 +86,12 @@ export const FollowerConfigurationFields = Schema.Struct({
    * default made the follower alternate calendars while reporting Converged.
    */
   scheduleOverride: Schema.optional(Schema.Union([
-    Schema.Struct({ kind: Schema.Literal("inherit") }),
+    Schema.Struct({ kind: Schema.Literal("inherit"), toolDirectory: Schema.optional(Schema.NonEmptyString) }),
     Schema.Struct({ kind: Schema.Literal("disabled") }),
     Schema.Struct({
       kind: Schema.Literal("schedule"),
       schedule: SyncScheduleSchema,
+      toolDirectory: Schema.optional(Schema.NonEmptyString),
       executable: Schema.optional(Schema.NonEmptyString),
     }),
   ])),

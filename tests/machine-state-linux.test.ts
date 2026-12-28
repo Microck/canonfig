@@ -72,6 +72,37 @@ describe("npm executable discovery", () => {
       expect(found.path.absolute).toBe(process.execPath);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
+
+  it("uses runtimeExecutable instead of process.execPath for npm install destinations when provided", async () => {
+    const root = mkdtempSync(join(tmpdir(), "canonfig-npm-runtime-"));
+    try {
+      const otherBin = join(root, "other-node", "bin");
+      mkdirSync(otherBin, { recursive: true });
+      const otherNode = join(otherBin, "custom-node");
+      const otherTool = join(otherBin, "scheduled-only-tool");
+      writeFileSync(otherNode, "#!/bin/sh\n", { mode: 0o755 });
+      writeFileSync(otherTool, "#!/bin/sh\n", { mode: 0o755 });
+      const layer = linuxMachineStateLayer({
+        credentialDirectory: join(root, "credentials"),
+        environment: environment(root),
+        runtimeExecutable: otherNode,
+      });
+      const found = await Effect.runPromise(Effect.gen(function*() {
+        const machine = yield* MachineState;
+        return yield* machine.findExecutable({
+          name: "scheduled-only-tool", installMethods: [{ method: "npm" }], searchPath: [],
+        });
+      }).pipe(Effect.provide(layer)));
+      expect(found.path.absolute).toBe(otherTool);
+      const missingSetup = await Effect.runPromise(Effect.gen(function*() {
+        const machine = yield* MachineState;
+        return yield* machine.findExecutable({
+          name: basename(process.execPath), installMethods: [{ method: "npm" }], searchPath: [],
+        });
+      }).pipe(Effect.provide(layer), Effect.result));
+      if (dirname(process.execPath) !== otherBin) expect(missingSetup._tag).toBe("Failure");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 });
 
 describe("system tool discovery", () => {

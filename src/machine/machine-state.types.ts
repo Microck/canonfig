@@ -275,6 +275,8 @@ export type SchedulerCalendar =
   };
 
 export interface SchedulerJob {
+  /** One local directory reviewed by the Linux follower for scheduled tools. */
+  readonly toolDirectory?: string | undefined;
   readonly name: string;
   readonly description: string;
   readonly executable: MachinePath;
@@ -410,6 +412,8 @@ export interface LinuxMachineStateOptions {
   /** Test seam: when false, reports private credential storage unavailable. */
   readonly credentialAvailable?: boolean | undefined;
   readonly environment?: ReadonlyArray<ProcessEnvironmentEntry> | undefined;
+  /** Override the Node executable used for npm install-destination lookup (defaults to process.execPath). */
+  readonly runtimeExecutable?: string | undefined;
   readonly schedulerBackend?: SchedulerBackend | undefined;
 }
 

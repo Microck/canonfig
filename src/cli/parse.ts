@@ -907,24 +907,23 @@ const evaluateScheduleCommand = ({ action, rest, format }: AreaContext): CliOutc
     return command({ _tag: action === "status" ? "ScheduleStatus" : "ScheduleRemove" }, format);
   }
   if (action === "set") {
-    const options = parseOptions(rest, new Set(["--timezone", "--executable"]), new Set(["--default"]));
+    const options = parseOptions(rest, new Set(["--timezone", "--executable", "--tool-dir"]), new Set(["--default"]));
+    const toolDirectory = one(options, "--tool-dir");
     if (options.switches.has("--default")) {
-      if (options.positionals.length > 0 || options.values.size > 0) {
+      if (options.positionals.length > 0 || options.values.has("--timezone") || options.values.has("--executable")) {
         return invalid(
           "canonfig schedule set --default takes no calendar, --timezone, or --executable: it installs the selected profile's scheduleDefault in this machine's time zone",
         );
       }
-      return command({ _tag: "ScheduleSetDefault" }, format);
+      return command({ _tag: "ScheduleSetDefault", toolDirectory }, format);
     }
     if (options.positionals.length !== 1) {
       return invalid("Usage: canonfig schedule set <calendar> | canonfig schedule set --default");
     }
-    const executable = one(options, "--executable");
-    const parsed: CliCommand = {
-      _tag: "ScheduleSet",
+    return command({
+      _tag: "ScheduleSet", toolDirectory, executable: one(options, "--executable"),
       schedule: parseSchedule(options.positionals[0]!, one(options, "--timezone")),
-    };
-    return command(executable === undefined ? parsed : { ...parsed, executable }, format);
+    }, format);
   }
   return invalid(`Unknown schedule command: ${action ?? ""}`);
 };

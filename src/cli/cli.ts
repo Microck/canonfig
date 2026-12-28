@@ -21,7 +21,7 @@ import {
   restartFleetSync,
   type FleetSyncStart,
 } from "../runtime/follower-fleet-update.ts";
-import type { SyncSchedule } from "../schedule/schedule-manager.types.ts";
+import type { ResolvedScheduleInput } from "../schedule/schedule-manager.types.ts";
 import type { StateRepository } from "../state/state-repository.service.ts";
 import type { FollowerAgentHarnessConfiguration } from "../synchronization/follower-sync-config.ts";
 import {
@@ -187,12 +187,8 @@ export type CliCommand =
     readonly _tag: "AgentHarnessSet";
     readonly configuration: FollowerAgentHarnessConfiguration;
   }
-  | {
-    readonly _tag: "ScheduleSet";
-    readonly schedule: SyncSchedule;
-    readonly executable?: string | undefined;
-  }
-  | { readonly _tag: "ScheduleSetDefault" }
+  | ({ readonly _tag: "ScheduleSet" } & ResolvedScheduleInput)
+  | { readonly _tag: "ScheduleSetDefault"; readonly toolDirectory?: string | undefined }
   | { readonly _tag: "ScheduleStatus" }
   | { readonly _tag: "ScheduleRun"; readonly timeoutMilliseconds: number }
   | { readonly _tag: "ScheduleRemove" };
@@ -328,9 +324,8 @@ const executeCommand = <Requirements = never>(
     AgentPolicySet: ({ policy }) => follower.setAgentPolicy(policy),
     AgentHarnessGet: () => follower.getAgentHarness(),
     AgentHarnessSet: ({ configuration }) => follower.setAgentHarness(configuration),
-    ScheduleSet: ({ schedule, executable }) =>
-      follower.setSchedule(executable === undefined ? { schedule } : { schedule, executable }),
-    ScheduleSetDefault: () => follower.setSchedule({ profileDefault: true }),
+    ScheduleSet: ({ schedule, executable, toolDirectory }) => follower.setSchedule({ schedule, executable, toolDirectory }),
+    ScheduleSetDefault: ({ toolDirectory }) => follower.setSchedule({ profileDefault: true, toolDirectory }),
     ScheduleStatus: () => follower.scheduleStatus(),
     ScheduleRun: ({ timeoutMilliseconds }) => follower.runSchedule({ timeoutMilliseconds }),
     ScheduleRemove: () => follower.removeSchedule(),

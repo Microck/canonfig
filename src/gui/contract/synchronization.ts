@@ -48,8 +48,8 @@ export const GuiWatchStatus = Schema.Struct({
 });
 export type GuiWatchStatus = typeof GuiWatchStatus.Type;
 export const GuiScheduleRequest = Schema.Union([
-  Schema.Struct({ profileDefault: Schema.Literal(true) }),
-  Schema.Struct({ schedule: SyncScheduleSchema }),
+  Schema.Struct({ profileDefault: Schema.Literal(true), toolDirectory: Schema.optionalKey(Schema.NonEmptyString) }),
+  Schema.Struct({ schedule: SyncScheduleSchema, toolDirectory: Schema.optionalKey(Schema.NonEmptyString) }),
 ]);
 export const GuiHarnessRequest = Schema.Struct({
   harness: Schema.Literals(TARGET_IDS), action: Schema.Literals(["include", "exclude"]),

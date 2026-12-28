@@ -8,7 +8,7 @@ import type { FollowerId } from "../domain/brand.ts";
 import type { EnrollmentInvitationGrant } from "../enrollment/enrollment.types.ts";
 import type { TargetId } from "../projection/model.ts";
 import type { LocalPreservationChange } from "../projection/authoring.ts";
-import type { SyncSchedule } from "../schedule/schedule-manager.types.ts";
+import type { ResolvedScheduleInput } from "../schedule/schedule-manager.types.ts";
 import type {
   CliCommandFailure,
   CliPayload,
@@ -93,12 +93,9 @@ export interface DoctorCommandInput {
 }
 
 export type ScheduleInput =
-  | {
-    readonly schedule: SyncSchedule;
-    readonly executable?: string | undefined;
-  }
+  | ResolvedScheduleInput
   /** `schedule set --default`: follow the selected profile's scheduleDefault. */
-  | { readonly profileDefault: true };
+  | { readonly profileDefault: true; readonly toolDirectory?: string | undefined };
 
 export interface TunnelConfigureCommandInput {
   readonly invitationPath: string;

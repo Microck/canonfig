@@ -1220,6 +1220,8 @@ describe("packed Canonfig executable", () => {
     expect(readText(resolve(workstation.folder, ".backups", snapshots[0]!, "claude-code", "files", ".claude", "CLAUDE.md")))
       .toBe("# The workstation's own instructions\n");
 
+    // The timer needs the same packed-probe that interactive verification uses.
+    const scheduledTools = process.platform === "linux" ? ["--tool-dir", fixtureBin] : [];
     // Native scheduling is reconciled only after the first successful apply;
     // this follower now selects its required 04:00 Madrid calendar.
     const schedulerInstall = invoke(workstation, [
@@ -1228,6 +1230,7 @@ describe("packed Canonfig executable", () => {
       "daily@04:00",
       "--timezone",
       "Europe/Madrid",
+      ...scheduledTools,
       "--json",
     ]);
     if (process.platform !== "linux" && schedulerInstall.status !== 0) {
@@ -1314,7 +1317,7 @@ describe("packed Canonfig executable", () => {
     expect(revisionTwo).not.toBe(revisionOne);
 
     const scheduleDrift = requireSuccess(
-      invoke(workstation, ["schedule", "set", "daily@01:00", "--json"]),
+      invoke(workstation, ["schedule", "set", "daily@01:00", ...scheduledTools, "--json"]),
       "mutate native schedule before revision two",
     );
     expect(scheduleDrift.data).toMatchObject({ status: { state: "current" } });

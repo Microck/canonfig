@@ -1105,6 +1105,7 @@ canonfig schedule set daily@09:00
 canonfig schedule set weekly:Mon,Thu@12:30 --timezone Europe/Paris
 canonfig schedule set daily@09:00 --executable /usr/local/bin/canonfig
 canonfig schedule set --default
+canonfig schedule set --default --tool-dir /home/alex/.nix-profile/bin
 canonfig schedule status
 canonfig schedule run --timeout-ms 600000 --json
 canonfig schedule remove
@@ -1113,7 +1114,11 @@ canonfig schedule remove
 Calendars are `daily@HH:mm` or `weekly:Day[,Day...]@HH:mm`, with days `Mon`
 to `Sun`. Times are in `--timezone` (an IANA name) or this machine's zone.
 `--executable` sets the `canonfig` the job runs. `--default` installs the
-profile's suggested schedule and takes no other option. `set` prints the zone,
+profile's suggested schedule. On Linux either calendar choice accepts
+`--tool-dir` for one trusted absolute directory. The timer searches it after
+the runtime directory and before system directories. If a tool is visible
+only to the current session, `set` stops with exit 3 before saving.
+`set` prints the zone,
 the next run, and a warning when the time does not exist on a daylight-saving
 day; it never starts a run for a time already past today. `set` refuses while a
 native override of the job exists. See

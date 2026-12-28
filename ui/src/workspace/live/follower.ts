@@ -156,7 +156,8 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
     canApply: planDigest !== undefined, resumeObservation, local: local.data,
     schedule: schedule.data, tunnel: tunnel.data, enrollment: enrollment.data, secrets: secrets.data?.secrets ?? [],
     check, createReview: () => start("/api/sync/reviews", "review", "Private adoption review"),
-    saveSchedule: (draft) => mutation("/api/schedule", "PUT", draft.cadence === "default" ? { profileDefault: true } : {
+    saveSchedule: (draft) => mutation("/api/schedule", "PUT", draft.cadence === "default" ? { profileDefault: true, toolDirectory: draft.toolDirectory } : {
+      toolDirectory: draft.toolDirectory,
       schedule: draft.cadence === "custom" ? { kind: "custom", expression: draft.expression, timezone: draft.timezone } : draft.cadence === "daily" ?
         { kind: "daily", localTime: draft.time, timezone: draft.timezone } :
         { kind: "weekly", localTime: draft.time, weekdays: draft.cadence === "weekdays" ? ["Mon", "Tue", "Wed", "Thu", "Fri"] : draft.days, timezone: draft.timezone },
@@ -207,7 +208,8 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
       tunnel: resourceState([tunnel, enrollment, actionError]),
     },
     followerSchedule: kind === "daily" || kind === "weekly" || kind === "custom" ? {
-      cadence: kind === "weekly" ? "days" : kind, time: text(savedSchedule.localTime) ?? "", days: WEEK.filter((day) => strings(savedSchedule.weekdays).includes(day)),
+      cadence: schedule.data?.profileDefault === true ? "default" : kind === "weekly" ? "days" : kind,
+      toolDirectory: text(schedule.data?.toolDirectory), time: text(savedSchedule.localTime) ?? "", days: WEEK.filter((day) => strings(savedSchedule.weekdays).includes(day)),
       expression: text(savedSchedule.expression), timezone: text(savedSchedule.timezone),
     } : null,
     secretsRefresh: { busy: actions.state.loading, updated: secretMessage },
