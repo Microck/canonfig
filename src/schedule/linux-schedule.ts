@@ -74,6 +74,7 @@ export const checkScheduleTools = Effect.fn("Schedule.checkTools")(function*(
   // inheriting interactive PREFIX, XDG_BIN_HOME or package manager settings.
   const timer = yield* MachineState.pipe(Effect.provide(linuxMachineStateLayer({
     environment: [{ name: "HOME", value: home.absolute }, { name: "PATH", value: path }],
+    runtimeExecutable: executable.absolute,
   })));
   for (const { spec, target, verify } of resources) {
     if (spec.kind !== "tool") continue;

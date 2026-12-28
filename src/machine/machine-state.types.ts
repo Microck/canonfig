@@ -412,6 +412,8 @@ export interface LinuxMachineStateOptions {
   /** Test seam: when false, reports private credential storage unavailable. */
   readonly credentialAvailable?: boolean | undefined;
   readonly environment?: ReadonlyArray<ProcessEnvironmentEntry> | undefined;
+  /** Override the Node executable used for npm install-destination lookup (defaults to process.execPath). */
+  readonly runtimeExecutable?: string | undefined;
   readonly schedulerBackend?: SchedulerBackend | undefined;
 }
 
