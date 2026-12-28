@@ -575,7 +575,7 @@ const topLevelEntry = (path: string): string => path.split("/", 1)[0]!;
  * from before the write or from after it, perhaps with parent folders the write had just made. If someone has edited
  * the item since, it holds neither, and stays as recorded.
  */
-const withPendingItem = (
+export const withPendingItem = (
   record: Extract<AppliedResourceRecord, { readonly ownership: "DirectoryEntries" }>,
   observed: Extract<ResourcePlanningContext["observed"], { readonly state: "directory" }>,
 ): Extract<AppliedResourceRecord, { readonly ownership: "DirectoryEntries" }> => {

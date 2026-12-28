@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, ManagedRuntime, Schema } from "effect";
 import { expect, it } from "vitest";
+import { SyncStats } from "../../src/synchronization/sync-progress.ts";
 import { runCli } from "../../src/cli/cli.ts";
 import { GroupName } from "../../src/domain/brand.ts";
 import { makeEnrollment } from "../../src/enrollment/enrollment.ts";
@@ -94,12 +95,17 @@ it("refreshes newly shared secrets before a GUI apply succeeds and preserves ref
       do {
         const polled = await fetch(`${origin}/api/operations/${ticket.id}`, { headers });
         operation = Schema.decodeUnknownSync(GuiOperation)(await polled.json());
+        if (operation.state === "running") {
+          expect(Schema.is(Schema.Struct({ syncStats: SyncStats }))(operation.journal)).toBe(true);
+          expect(JSON.stringify(operation.journal)).not.toMatch(/synthetic-private-value|gui-private-value|canonfig-gui-apply/u);
+        }
         if (Date.now() > deadline) throw new Error("Apply did not finish");
       } while (operation.state === "running");
       return operation;
     }
     const applied = await apply(Schema.decodeUnknownSync(GuiSyncApplyRequest)(plan));
     expect(applied.state, JSON.stringify(applied)).toBe("succeeded");
+    expect(applied.journal).toMatchObject({ evidence: { syncStats: { phasesMs: { fetching: expect.any(Number) } } } });
     expect((await secretRequest("GET")).payload).toEqual({ secrets: [
       { name: "after-enrollment", origin: "source" }, { name: "agent-key", origin: "local" },
     ] });
@@ -130,7 +136,9 @@ it("refreshes newly shared secrets before a GUI apply succeeds and preserves ref
       writeStdout: (text) => stdout.push(text), writeStderr: (text) => stderr.push(text), setExitCode: () => {},
     }, followerCommands))).toBe(0);
     expect(stderr).toEqual([]);
-    expect(JSON.parse(stdout.join(""))).toMatchObject({ command: "sync.apply", status: "success", exitCode: 0 });
+    expect(JSON.parse(stdout.join(""))).toMatchObject({
+      command: "sync.apply", status: "success", exitCode: 0, data: { syncStats: { beforeExecutionMs: expect.any(Number) } },
+    });
     expect((await follower.runPromise(listSecrets())).map(({ name }) => name)).toContain("cli-after-gui");
     // A locally owned name cannot be silently replaced by a later shared secret.
     await follower.runPromise(storeSecret("collision", "local-value"));

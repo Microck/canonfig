@@ -1,3 +1,4 @@
+import { describeSyncStats, SyncStats } from "../synchronization/sync-progress.ts";
 import { shortHistoryId } from "../gui/contract/history.ts";
 import { Schema } from "effect";
 
@@ -356,6 +357,7 @@ const summarizeSync = (data: PayloadRecord, outline: Outline): boolean => {
   if (origin !== undefined) {
     outline.lines.push(`folder: ${textOf(origin.folder) ?? ""} (digest ${textOf(origin.digest) ?? ""})`);
   }
+  if (Schema.is(SyncStats)(data.syncStats)) outline.lines.push(describeSyncStats(data.syncStats));
   summarizeSyncHarnesses(data, outline);
   summarizeSyncPlan(objectOf(data.plan), outline);
   const outcome = objectOf(data.outcome);
@@ -374,7 +376,7 @@ const summarizeSync = (data: PayloadRecord, outline: Outline): boolean => {
   outlineRest(
     outline,
     data,
-    ["mode", "noBackup", "revision", "history", "downloadedBlobs", "reusedBlobs", "plan", "outcome", "agentResolutions", "warnings", "clientSteps", "adoptionReviews", "origin", "harnesses", "notInstalled", "takeovers", "snapshot"],
+    ["mode", "noBackup", "revision", "history", "syncStats", "downloadedBlobs", "reusedBlobs", "plan", "outcome", "agentResolutions", "warnings", "clientSteps", "adoptionReviews", "origin", "harnesses", "notInstalled", "takeovers", "snapshot"],
   );
   summarizeSyncFollowUps(data, outline);
   return true;

@@ -1,4 +1,5 @@
 import { Clock, Effect, Schema } from "effect";
+import { CurrentSyncProgress } from "./sync-progress.ts";
 import type { statfs } from "node:fs/promises";
 import { posix, win32 } from "node:path";
 
@@ -453,6 +454,14 @@ export const driftResult = (
   };
 };
 
+const verifyAction = (state: ActionState) => Effect.gen(function*() {
+  const progress = yield* CurrentSyncProgress;
+  progress?.enter("verifying");
+  return yield* verifyResource(state.context).pipe(
+    Effect.ensuring(Effect.sync(() => progress?.enter("applying"))),
+  );
+});
+
 const agentActionResult = (
   input: SynchronizationRunInput,
   state: ActionState,
@@ -504,7 +513,7 @@ const agentActionResult = (
       } satisfies ActionResult;
     }
 
-    const verification = yield* verifyResource(state.context);
+    const verification = yield* verifyAction(state);
     if (!verification.passed) {
       return {
         kind: "failed",
@@ -570,7 +579,7 @@ export const executeSynchronizationAction = (
           verification: { method: "owned-resource-removed", passed: true },
         } satisfies ActionResult;
       }
-      const verification = yield* verifyResource(state.context);
+      const verification = yield* verifyAction(state);
       if (!verification.passed) {
         return {
           kind: "failed",
@@ -910,6 +919,7 @@ export const executeSynchronizationPlan = (
   MachineState
 > =>
   Effect.gen(function*() {
+    const stats = yield* CurrentSyncProgress;
     const onPartialApplied = onResourceCommitted === undefined
       ? undefined
       : (record: AppliedResourceRecord) => onResourceCommitted({ kind: "applied", record });
@@ -975,6 +985,7 @@ export const executeSynchronizationPlan = (
           }
         }
       }
+      if (stats) stats.actionsProcessed++;
       // Drift holds one item and what depends on it. Only a failure stops the run, since the machine may be the cause.
       if (result.kind === "failed") break;
     }

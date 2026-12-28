@@ -53,6 +53,8 @@ export interface PlanItem {
   /** The main surface it writes: a harness file or folder, or the tool's command. */
   target: string;
   action: PlanAction;
+  /** Number of files in a simulated write that covers several files. */
+  demoFileCount?: number;
   reason: string;
   /** Set once a Synchronization Run reaches this step. */
   status?: "pending" | "running" | "done";
@@ -382,6 +384,7 @@ export interface FollowerSlice {
   targetRevision: number | undefined;
   phase: FollowerPhase;
   progress: number | undefined;
+  demoSyncSummary?: string | undefined;
   applyPlan: () => void;
   /** A drifted mirror file holds its item: kept, reported, and left out of every run until the edit moves or the Source publishes it. */
   driftOpen: boolean;

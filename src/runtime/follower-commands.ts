@@ -71,6 +71,7 @@ import {
   FollowerConfigurationFields,
   type FollowerSynchronizationConfiguration,
 } from "../synchronization/follower-sync-config.ts";
+import { CurrentSyncProgress, trackSync } from "../synchronization/sync-progress.ts";
 import { runLockHolder, syncLockWaitMilliseconds, withRunLock, withRunLockAfterWaiting } from "../synchronization/run-lock.ts";
 import { followerConvergence } from "../synchronization/run-status.ts";
 import { buildIdentity } from "./build-identity.ts";
@@ -826,7 +827,7 @@ export const makeFollowerCommands = (
           Effect.provideService(StateRepository, repository),
           Effect.provideService(MachineState, machine),
         )).pipe(Effect.flatMap(outcomePayload));
-        return installedGeneration.pipe(Effect.flatMap((generation) => {
+        const operation = installedGeneration.pipe(Effect.flatMap((generation) => {
           const identity = { ...invocation, generation };
           const start = scheduled
             ? mapFailure(repository.transitionScheduledInvocation({ ...identity, _tag: "Running" }))
@@ -874,6 +875,7 @@ export const makeFollowerCommands = (
                 : execute(synchronize, endpointOverride);
             };
             const attempt = Effect.gen(function*() {
+              (yield* CurrentSyncProgress)?.enter("preparing");
               const configuration = yield* mapFailure(repository.getFollowerSynchronizationConfiguration());
               if (input.expectedFollower !== undefined && configuration?.follower.id !== input.expectedFollower) {
                 return yield* new CliCommandFailure({ category: "conflict-or-drift", message: "Follower enrollment changed before sync." });
@@ -924,6 +926,7 @@ export const makeFollowerCommands = (
             return result;
           })));
         }));
+        return input.mode === "apply" ? trackSync(operation) : operation;
       },
 
       // A restore belongs to whoever projected the surfaces: the follower

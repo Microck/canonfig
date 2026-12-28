@@ -23,6 +23,7 @@ import {
 } from "../runtime/follower-fleet-update.ts";
 import type { ResolvedScheduleInput } from "../schedule/schedule-manager.types.ts";
 import type { StateRepository } from "../state/state-repository.service.ts";
+import { CurrentSyncProgress, describeSyncProgress, SyncProgress } from "../synchronization/sync-progress.ts";
 import type { FollowerAgentHarnessConfiguration } from "../synchronization/follower-sync-config.ts";
 import {
   CliExitCode,
@@ -485,7 +486,18 @@ export const runCli = Effect.fn("runCli")(function*(
       }));
     }));
   });
-  const result = yield* execution.pipe(
+  const interactiveApply = outcome.command._tag === "Synchronize" && outcome.command.mode === "apply"
+    && !outcome.command.noInput && outcome.format === "human" && process.stderr.isTTY;
+  const observed = interactiveApply ? Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const progress = new SyncProgress();
+      const timer = setInterval(() => io.writeStderr(`${describeSyncProgress(progress.snapshot())}\n`), 2_000);
+      return { progress, timer };
+    }),
+    ({ progress }) => execution.pipe(Effect.provideService(CurrentSyncProgress, progress)),
+    ({ timer }) => Effect.sync(() => clearInterval(timer)),
+  ) : execution;
+  const result = yield* observed.pipe(
     Effect.match({
       onFailure: (failure) => ({
         command: name,

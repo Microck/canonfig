@@ -23,6 +23,7 @@ import {
 } from "../../src/projection/sync.ts";
 import { discardSnapshotStaging, dropSnapshotEntries, listSnapshots, pruneSnapshots, readSnapshot, writeTakeoverSnapshot, type TakeoverUnit } from "../../src/projection/takeover.ts";
 import { ResourceId, RunId } from "../../src/domain/brand.ts";
+import { sha256BytesHex } from "../../src/profile/profile-codec.ts";
 import { runSynchronization } from "../../src/synchronization/synchronization.ts";
 import { dropHeldItem, listHeldItems } from "../../src/projection/held-items.ts";
 import { stateRepositoryLayer } from "../../src/state/state-repository.layer.ts";
@@ -1664,6 +1665,91 @@ describe("takeover snapshots", () => {
     expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("original pre-canonfig notes\n");
   }, 60_000);
 
+  const interruptTrackedSkill = async (boundary: "acknowledgment" | "next file") => {
+    const value = fixture(["claude-code"], { surfaces: { "claude-code": ["skills"] }, mcp: {}, hooks: [] });
+    const source = join(value.folder, "skills", "deploy");
+    const target = join(value.home, ".claude", "skills", "deploy");
+    write(join(target, "SKILL.md"), "before takeover\n");
+    write(join(source, "zeta.md"), "notes v1\n");
+    const first = await sync(value, "apply");
+    if (!first.outcome || !first.snapshot) throw new Error("Missing takeover snapshot");
+    expect(first.outcome.outcome).toBe("Converged");
+    const previous = readFileSync(join(target, "SKILL.md"), "utf8");
+    write(join(source, "SKILL.md"), "---\nname: deploy\ndescription: Deploy v2\n---\nDeploy v2.\n");
+    write(join(source, "zeta.md"), "notes v2\n");
+
+    // Fail the real SQLite transaction after SKILL.md lands, either as it is
+    // acknowledged or as the executor tries to mark zeta.md pending.
+    const database = new DatabaseSync(value.statePath);
+    try {
+      const condition = boundary === "acknowledgment"
+        ? "json_extract(OLD.record_json, '$.pendingEntry.path') = 'deploy/SKILL.md'"
+        : "json_extract(NEW.record_json, '$.pendingEntry.path') = 'deploy/zeta.md'";
+      database.exec(`CREATE TRIGGER stop_checkpoint BEFORE UPDATE ON applied_resources
+        WHEN ${condition} BEGIN SELECT RAISE(ABORT, 'blocked checkpoint'); END`);
+      expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "Failed" });
+      database.exec("DROP TRIGGER stop_checkpoint");
+    } finally {
+      database.close();
+    }
+    expect(readFileSync(join(target, "SKILL.md"), "utf8")).toContain("Deploy v2.");
+    expect(readFileSync(join(target, "zeta.md"), "utf8")).toBe("notes v1\n");
+    return { value, target, previous, snapshot: first.snapshot };
+  };
+
+  it("holds an exact local reversion when the next file's pending checkpoint fails", async () => {
+    const { value, target, previous } = await interruptTrackedSkill("next file");
+    write(join(target, "SKILL.md"), previous);
+    expect((await sync(value, "apply")).outcome).toMatchObject({ outcome: "FollowerDrift" });
+    expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe(previous);
+    expect(readFileSync(join(target, "zeta.md"), "utf8")).toBe("notes v1\n");
+  });
+
+  it.each(["acknowledgment", "next file"] as const)("restores a tracked skill directly after interruption at %s", async (boundary) => {
+    const { value, target, snapshot } = await interruptTrackedSkill(boundary);
+    expect((await restore(value, snapshot)).outcome).toMatchObject({ outcome: "Converged" });
+    expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe("before takeover\n");
+    expect(existsSync(join(target, "zeta.md"))).toBe(false);
+  });
+
+  it("refuses to restore over a local edit to a pending file", async () => {
+    const { value, target, snapshot } = await interruptTrackedSkill("acknowledgment");
+    write(join(target, "SKILL.md"), "local edit\n");
+    await expect(restore(value, snapshot)).rejects.toThrow("changed since Canonfig last applied it");
+    expect(readFileSync(join(target, "SKILL.md"), "utf8")).toBe("local edit\n");
+    expect(readFileSync(join(target, "zeta.md"), "utf8")).toBe("notes v1\n");
+  });
+
+  it("reports safe apply timings and both durable checkpoints for each tracked file", async () => {
+    const value = fixture(["claude-code"], { surfaces: { "claude-code": ["skills"] }, mcp: {}, hooks: [] });
+    const files = ["private-name.md", "notes.md", "zeta.md"].map((name) => join(value.folder, "skills", "deploy", name));
+    for (const file of files) write(file, "initial\n");
+    expect((await sync(value, "apply")).outcome?.outcome).toBe("Converged");
+    const apply = async (count: number) => {
+      for (const file of files.slice(0, count)) write(file, `private-content-${count}\n`);
+      const run = await sync(value, "apply");
+      if (!run.outcome || !run.syncStats) throw new Error("Missing apply statistics");
+      expect(run.outcome.outcome).toBe("Converged");
+      const stats = run.syncStats;
+      expect(stats.filesWritten).toBe(count);
+      expect(stats.actionsProcessed).toBe(stats.totalActions);
+      expect(stats.beforeExecutionMs).toBeGreaterThan(0);
+      expect(stats.elapsedMs).toBeGreaterThanOrEqual(stats.beforeExecutionMs);
+      expect(JSON.stringify(stats)).not.toMatch(/private-|canonfig-projection/u);
+      const evidence = await Effect.runPromise(Effect.gen(function*() {
+        return yield* (yield* StateRepository).loadRunEvidence(run.outcome!.run);
+      }).pipe(Effect.provide(stateRepositoryLayer(value.statePath))));
+      expect(evidence?.syncStats).toMatchObject({
+        beforeExecutionMs: stats.beforeExecutionMs, filesWritten: count, directoryCheckpoints: stats.directoryCheckpoints,
+      });
+      return stats.directoryCheckpoints;
+    };
+    expect(await apply(0)).toBe(0);
+    const single = await apply(1);
+    expect(single).toBeGreaterThanOrEqual(2);
+    expect(await apply(3)).toBe(single + 4);
+  });
+
   it("resumes an interrupted directory update from partial per-entry progress without disabling drift detection", async () => {
     const value = fixture(["claude-code"], {
       surfaces: { "claude-code": ["skills"] },
@@ -1699,6 +1785,13 @@ describe("takeover snapshots", () => {
     const targetDir = join(value.home, ".claude", "skills", "deploy");
     expect(readFileSync(join(targetDir, "SKILL.md"), "utf8")).toContain("Deploy v2.");
     expect(readFileSync(join(targetDir, "zeta.md"), "utf8")).toBe("notes v1\n");
+
+    expect(appliedRecord(value, "harness:claude-code:skills")).toMatchObject({
+      ownedFiles: expect.arrayContaining([expect.objectContaining({
+        path: "deploy/SKILL.md", digest: sha256BytesHex(readFileSync(join(targetDir, "SKILL.md"))),
+      })]),
+      pendingEntry: { kind: "entry", path: "deploy/zeta.md" },
+    });
 
     // Retrying converges cleanly from the partial state instead of reporting drift.
     failSecond = false;

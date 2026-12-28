@@ -34,6 +34,7 @@ import {
   InvalidExecutionPlanError,
   type SynchronizationExecutionInputError,
 } from "./synchronization.errors.ts";
+import { CurrentSyncProgress } from "./sync-progress.ts";
 import { confirmInstalledVersion, installInvocation } from "./tool-installer.ts";
 import type { DesiredDirectory } from "./synchronization.types.ts";
 
@@ -72,6 +73,10 @@ const uniqueAncestorDirectories = (
     return [...collected.values()];
   });
 
+const fileWritten = Effect.map(CurrentSyncProgress, (progress) => {
+  if (progress) progress.filesWritten++;
+});
+
 const prepareAppendLocal = (context: ResourceExecutionContext, target: string) =>
   Effect.gen(function*() {
     const machine = yield* MachineState;
@@ -93,6 +98,7 @@ const prepareAppendLocal = (context: ResourceExecutionContext, target: string) =
         return;
       }
       yield* machine.atomicWrite({ path, content, mode });
+      yield* fileWritten;
     });
     return { execute } satisfies PreparedResourceAction;
   });
@@ -116,6 +122,7 @@ const prepareWrite = (
       const machine = yield* MachineState;
       if (symlinkTo !== undefined) {
         yield* machine.replaceSymlink({ path, target: symlinkTo });
+        yield* fileWritten;
         return;
       }
       const content = yield* artifact(context.artifacts, detail.digest);
@@ -127,6 +134,7 @@ const prepareWrite = (
           : undefined,
         noReplace: detail.noReplace,
       });
+      yield* fileWritten;
     });
     return { execute };
   });
@@ -153,6 +161,7 @@ const prepareConfig = (
     const execute = Effect.gen(function*() {
       const machine = yield* MachineState;
       yield* machine.atomicWrite({ path, content, mode });
+      yield* fileWritten;
     });
     return { execute };
   });
@@ -205,6 +214,7 @@ const prepareMirror = (
     }
     const execute = Effect.gen(function*() {
       const activeMachine = yield* MachineState;
+      const progress = yield* CurrentSyncProgress;
       const rootMode = desired.mode ?? 0o700;
       const traversableRootMode = rootMode | 0o700;
       const priorApplied = context.applied?.ownership === "DirectoryEntries"
@@ -216,28 +226,34 @@ const prepareMirror = (
           priorApplied.ownedFiles.map((entry) => [entry.path, entry]),
         );
       let currentRootMode = priorApplied?.mode;
+      let committed = priorApplied;
+      let entriesDirty = false;
       type PendingEntry = Parameters<typeof createAppliedResourceRecord>[0]["pendingEntry"];
-      const persistProgress = (pendingEntry?: PendingEntry) => {
-        if (currentEntries === undefined || priorApplied === undefined || context.onPartialApplied === undefined) {
-          return Effect.void;
+      const persistProgress = (pendingEntry?: PendingEntry) => Effect.gen(function*() {
+        if (currentEntries === undefined || committed === undefined || context.onPartialApplied === undefined) return;
+        progress?.enter("checkpointing");
+        // Reuse the last committed tree unless currentEntries changed (e.g. combined removal checkpoints).
+        const flushEntries = pendingEntry === undefined || entriesDirty;
+        const entries = flushEntries
+          ? [...currentEntries.values()].sort((left, right) => left.path.localeCompare(right.path))
+          : committed.ownedFiles;
+        const record = createAppliedResourceRecord({
+          resource: context.resource,
+          revision: committed.revision,
+          digest: flushEntries ? directoryEntriesDigest(entries) : committed.digest,
+          appliedAt: new Date(yield* Clock.currentTimeMillis).toISOString(),
+          desired: currentRootMode === undefined ? desired : { ...desired, mode: currentRootMode },
+          ownedFiles: entries,
+          pendingEntry,
+        });
+        if (record?.ownership === "DirectoryEntries") {
+          yield* context.onPartialApplied(record);
+          committed = record;
+          entriesDirty = false;
+          if (progress) progress.directoryCheckpoints++;
         }
-        const entries = [...currentEntries.values()].sort((left, right) => left.path.localeCompare(right.path));
-        const digest = directoryEntriesDigest(entries);
-        return Clock.currentTimeMillis.pipe(
-          Effect.flatMap((milliseconds) => {
-            const record = createAppliedResourceRecord({
-              resource: context.resource,
-              revision: priorApplied.revision,
-              digest,
-              appliedAt: new Date(milliseconds).toISOString(),
-              desired: currentRootMode === undefined ? desired : { ...desired, mode: currentRootMode },
-              ownedFiles: entries,
-              pendingEntry,
-            });
-            return record === undefined ? Effect.void : context.onPartialApplied!(record);
-          }),
-        );
-      };
+        progress?.enter("applying");
+      });
       // If a previous run was killed after publishing a pending entry and
       // before its post-mutation commit, reconcile that single entry into
       // currentEntries before persisting further partial progress.
@@ -380,10 +396,11 @@ const prepareMirror = (
           path: byRelative.get(relative)!,
           mutation: { kind: "remove" },
         });
+        if (progress) progress.mirrorEntriesRemoved++;
         if (currentEntries !== undefined) {
           const prefix = `${relative}/`;
           for (const key of currentEntries.keys()) {
-            if (key === relative || key.startsWith(prefix)) currentEntries.delete(key);
+            if ((key === relative || key.startsWith(prefix)) && currentEntries.delete(key)) entriesDirty = true;
           }
         }
       }
@@ -442,7 +459,9 @@ const prepareMirror = (
             }
             : { kind: "symlink", target: desiredFile.symlinkTo },
         });
+        if (progress) progress.filesWritten++;
         if (currentEntries !== undefined) {
+          // A later failure must not make a local reversion look like a write that never landed.
           currentEntries.set(relative, nextFileEntry);
           yield* persistProgress();
         }
@@ -543,6 +562,7 @@ const prepareRemoval = (
           );
           const machine = yield* MachineState;
           yield* machine.atomicWrite({ path, content });
+          yield* fileWritten;
         });
         return { execute };
       }

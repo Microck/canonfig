@@ -9,6 +9,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { act } from "react";
 import { Schema } from "effect";
 import { request, type WorkspaceBackend } from "../gui-client";
+import { SyncProgress } from "../../../src/synchronization/sync-progress";
 import { GuiOperation, GuiSession, GuiStatus } from "../../../src/gui/contract";
 import { GuiSkillSelection, GuiSkillUpdate, type GuiSkillCheck } from "../../../src/gui/contract/profile";
 import { useWorkspace } from "../workspace/store";
@@ -538,12 +539,17 @@ it("offers ticket recovery even when the first operation observation fails", asy
 it("labels the running sync command without suggesting a plan applies changes", async () => {
   const planReply = Promise.withResolvers<ServerResponse>();
   const applyReply = Promise.withResolvers<ServerResponse>();
+  const finalReply = Promise.withResolvers<ServerResponse>();
+  let firstPoll = true;
   const app = await fixture("/follower/sync", {
     ...sourceResponses(), "/api/tunnel": { lifecycle: "not-configured" },
     "/api/sync/plan": { id: "plan" }, "/api/sync/apply": { id: "apply" },
   }, (path, _method, _body, outgoing) => {
     if (path === "/api/operations/plan") planReply.resolve(outgoing);
-    else if (path === "/api/operations/apply") applyReply.resolve(outgoing);
+    else if (path === "/api/operations/apply") {
+      (firstPoll ? applyReply : finalReply).resolve(outgoing);
+      firstPoll = false;
+    }
     else return false;
     return true;
   });
@@ -569,8 +575,16 @@ it("labels the running sync command without suggesting a plan applies changes", 
     const applied = await applyReply.promise;
     assert.equal(check()?.textContent?.trim(), "Check for updates");
     assert.equal(apply()?.textContent?.trim(), "Applying…");
-    await act(async () => { applied.end(JSON.stringify({ id: "apply", state: "succeeded", journal: null, result: {} })); });
+    const progress = new SyncProgress();
+    progress.enter("applying");
+    progress.filesWritten = 37;
+    await act(async () => { applied.end(JSON.stringify({ id: "apply", state: "running", journal: { syncStats: progress.snapshot() } })); });
+    await until(() => app.container.textContent?.includes("37 files written") === true, "Missing live file count");
+    const final = await finalReply.promise;
+    progress.enter("finishing");
+    await act(async () => { final.end(JSON.stringify({ id: "apply", state: "succeeded", journal: null, result: { syncStats: progress.snapshot() } })); });
     await until(() => apply() === null, "Finished apply still showed its button");
+    assert.match(app.container.textContent ?? "", /ms before execution/);
   } finally { await app.close(); }
 });
 

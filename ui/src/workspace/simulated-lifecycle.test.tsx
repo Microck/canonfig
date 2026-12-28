@@ -337,6 +337,15 @@ it("plans local delivery again only for the harnesses restored on the Source", a
   } finally { await close(); }
 });
 
+it("counts the three skill files separately in the first sync receipt", async () => {
+  const close = await fixture("follower", { role: "follower", name: "Laptop", tunnel: false, schedule: false, excluded: [] });
+  try {
+    await act(async () => { ws.applyPlan(); });
+    await wait(3700);
+    assert.match(ws.demoSyncSummary ?? "", /Verified .*7 files written/);
+  } finally { await close(); }
+});
+
 it("keeps local delivery beside the revision's adoption and leaves held entries untouched", async () => {
   const close = await fixture("follower");
   try {

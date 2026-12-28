@@ -654,6 +654,7 @@ function SyncForm() {
                 {running ? ws.progress === undefined ? "Applying" : `${ws.progress}%` : `${steps.length} ${steps.length === 1 ? "change" : "changes"}`}
               </span>
             </div>
+            {ws.demoSyncSummary && <p className="mt-2 text-sm text-muted-foreground tabular-nums">{ws.demoSyncSummary}</p>}
             {ws.progress !== undefined && <DitherProgress value={ws.progress} running={running} label={localProjection ? "Applying local changes" : `Applying revision ${rev}`} className={cn("mt-3", !running && "invisible")} />}
           </div>
         </section>

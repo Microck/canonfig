@@ -57,6 +57,8 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 ### Sync
 
 - When a Follower lacks a tool an MCP server requires, only the config files that register that server wait for it, so instructions, skills and unrelated files still sync.
+- `canonfig sync --apply` and the browser show progress, file counts and time spent in each phase, including preparation before execution.
+- `canonfig restore` can restore a snapshot after an interrupted folder update without requiring another sync when the files still match what Canonfig wrote.
 
 ## v9.5.1 - 2026-12-27
 

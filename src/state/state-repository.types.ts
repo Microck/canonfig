@@ -1,4 +1,5 @@
 import { Schema } from "effect";
+import { SyncStats } from "../synchronization/sync-progress.ts";
 import {
   type CertificateFingerprint,
   type ContentDigest,
@@ -98,6 +99,7 @@ export const RunEvidenceSummarySchema = Schema.Struct({
   completedAt: Schema.String,
   totalActions: Schema.Int,
   mutatingActions: Schema.Int,
+  syncStats: Schema.optional(SyncStats),
   verifiedActions: Schema.Int,
   passedVerifications: Schema.Int,
   passedVerificationMethods: Schema.Array(Schema.String),
@@ -110,6 +112,7 @@ export interface RunEvidenceSummary {
   readonly completedAt: string;
   readonly totalActions: number;
   readonly mutatingActions: number;
+  readonly syncStats?: SyncStats | undefined;
   readonly verifiedActions: number;
   readonly passedVerifications: number;
   readonly passedVerificationMethods: ReadonlyArray<string>;

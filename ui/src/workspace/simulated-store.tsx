@@ -9,6 +9,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { effectiveSurfacesFor, isHarnessManaged } from "@/shared/machine-map/harnesses";
+import { describeFilesWritten } from "../../../src/synchronization/sync-progress";
 import { demoProjection } from "./demo-projection";
 import { effectiveRules, effectiveSettingsKeys } from "./local-collisions";
 import {
@@ -55,6 +56,8 @@ import { useSimulatedToolUpdates } from "./simulated-tools";
 import { useSimulatedBackups } from "./simulated-backups";
 
 const READY = { loading: false, error: null };
+const SYNC_TICK_MS = 140;
+const SYNC_TICKS = 25;
 const DEMO_PROFILE_SCHEDULE: Schedule = { cadence: "daily", days: [], time: "09:00" };
 const groupsKey = sharedKey<ScreenGroup[]>(profile.groups);
 
@@ -64,8 +67,8 @@ const groupsKey = sharedKey<ScreenGroup[]>(profile.groups);
  * AGENTS.md (installed since the last update) and one drifted skill.
  */
 export const FOLLOWER_PLAN: PlanItem[] = [
-  { resource: "rules/typescript", category: "rules", target: "~/.claude/rules/typescript.md", action: "write", reason: "Changed in revision 8. Writes it for each harness with rule files and links it from the others' instructions." },
-  { resource: "commands/ship", category: "commands", target: "~/.claude/commands/ship.md", action: "write", reason: "New in revision 8. Writes the command for Claude Code and OpenCode." },
+  { resource: "rules/typescript", category: "rules", target: "~/.claude/rules/typescript.md", action: "write", reason: "Changed in revision 8. Writes the rule file for Claude Code." },
+  { resource: "commands/ship", category: "commands", target: "~/.claude/commands/ship.md", action: "write", demoFileCount: 2, reason: "New in revision 8. Writes the command for Claude Code and OpenCode." },
   { resource: "settings/claude-code", category: "settings", target: "~/.claude/settings.json", action: "merge", reason: "Sets 2 keys. Every other key in the file stays as it is." },
   { resource: "resources/ruff", category: "resources", target: "~/.config/ruff/ruff.toml", action: "merge", reason: "New in revision 8. Sets 2 keys in the file; every other key stays. Canonfig backs up their values first." },
   { resource: "tools/gh", category: "tools", target: "gh", action: "install", reason: "Not installed yet. Runs brew install gh, then checks it starts." },
@@ -97,11 +100,11 @@ export const JOINED_PLAN: PlanItem[] = [
     category: "instructions",
     target: "~/.codex/AGENTS.md",
     action: "append",
-    reason: "Takes over each harness's instructions file, backing it up first. Canonfig adds its section at the top and keeps the whole file you have as your text.",
+    reason: "Backs up the Codex instructions file before taking it over. Canonfig adds its section at the top and keeps the whole file you have as your text.",
     adoption: { retained: "# My notes\n\nUse pnpm in every repository.\n" },
   },
-  { resource: "skills/code-review", category: "skills", target: "~/.agents/skills/code-review", action: "write", reason: "Not on this machine yet. Writes the skill's 3 files." },
-  { resource: "mcp/context7", category: "mcp", target: "~/.claude.json", action: "merge", reason: "Adds the server to each harness's MCP settings. Only those keys change; Canonfig backs up their values first." },
+  { resource: "skills/code-review", category: "skills", target: "~/.agents/skills/code-review", action: "write", demoFileCount: 3, reason: "Not on this machine yet. Writes the skill's 3 files." },
+  { resource: "mcp/context7", category: "mcp", target: "~/.claude.json", action: "merge", reason: "Adds the server to Claude Code's MCP settings. Only those keys change; Canonfig backs up their values first." },
   { resource: "settings/codex", category: "settings", target: "~/.codex/config.toml", action: "merge", reason: "Sets 2 keys and leaves the rest of the file as it is." },
   { resource: "resources/gitconfig", category: "resources", target: "~/.gitconfig", action: "write", reason: "Replaces the file with files/gitconfig. Canonfig backs up what's there first." },
   { resource: "tools/gh", category: "tools", target: "gh", action: "install", reason: "Not installed yet. Runs brew install gh, then checks it starts." },
@@ -477,6 +480,10 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     return steps;
   }, [completed, follower, localProjection, phase, role, sourceChanges]);
   const progress = follower.kind === "enrolled" && follower.run.kind === "applying" ? follower.run.progress : phase === "done" ? 100 : 0;
+  const seconds = progress / 100 * SYNC_TICKS * SYNC_TICK_MS / 1000;
+  const filesWritten = plan.reduce((count, item) =>
+    item.status === "done" && ["write", "append", "merge"].includes(item.action)
+      ? count + (item.demoFileCount ?? 1) : count, 0);
   const { appliedRevision, humanAction, runs, kept } = evidence;
   const [unenrollOpen, setUnenrollOpen] = useState(false);
   const unenrolled = follower.kind === "unenrolled";
@@ -548,7 +555,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     const id = started.run.id;
     let tick = 0;
     timer.current = window.setInterval(() => {
-      const value = Math.min(100, ++tick * 4);
+      const value = Math.min(100, ++tick * 100 / SYNC_TICKS);
       let next: SimulatedFollowerState;
       try { next = sendFollower({ kind: "advance", id, progress: value }); }
       catch (cause) {
@@ -577,7 +584,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
       const heldText = `${held} ${held === 1 ? "item" : "items"} held`;
       if (held) toast(`Revision ${targetRevision} applied, ${heldText}`, { description: `${held === 1 ? "It keeps" : "They keep"} your local edit.\nSee Sync for how to settle ${held === 1 ? "it" : "them"}.${next.evidence.humanAction ? "\nAlso sign in to the GitHub CLI." : ""}` });
       else toast.success(`Revision ${targetRevision} applied`, { description: next.evidence.humanAction ? "One step needs you: sign in to the GitHub CLI." : "This machine is up to date." });
-    }, 140);
+    }, SYNC_TICK_MS);
   }, [role, sourceChanges, targetRevision, followerCurrent, sendFollower, localProjection, plan]);
   useEffect(() => {
     if (role !== "source" || !watchEnabled || phase !== "plan" || !plan.length) return;
@@ -672,6 +679,7 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     targetRevision,
     phase,
     progress,
+    demoSyncSummary: phase === "plan" ? undefined : `${running ? "Applying changes" : "Verified"} · ${seconds.toFixed(1)} s · ${describeFilesWritten(filesWritten)}`,
     applyPlan,
     driftOpen: plan.some((p) => p.action === "skip-drift"),
     runs,
