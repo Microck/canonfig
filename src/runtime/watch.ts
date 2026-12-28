@@ -1,13 +1,16 @@
 import { type FSWatcher, lstatSync, statSync, watch } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { basename, dirname, extname, join } from "node:path";
 
 import { Effect, Option, Schema } from "effect";
 
-import { WatchPass } from "../gui/contract/synchronization.ts";
+import { BuildIdentitySchema } from "../domain/identity.ts";
+import { type GuiWatchStatus, WatchPass } from "../gui/contract/synchronization.ts";
 import type { MachinePlatform } from "../machine/machine-state.types.ts";
 import {
+  NativeServiceConfigurationError,
   type NativeServiceError,
+  NativeServiceManagerError,
   type NativeServiceManagerState,
   type NativeServiceMechanism,
   type NativeServiceName,
@@ -16,6 +19,8 @@ import {
   writeAtomically,
 } from "../machine/native-service.ts";
 import { AUTHORING_ENTRIES } from "../projection/folder.ts";
+import { runLockHolder, syncLockWaitMilliseconds, withRunLockAfterWaiting } from "../synchronization/run-lock.ts";
+import { type BuildIdentity, describeBuild } from "./build-identity.ts";
 
 /*
  * Automatic local sync. `canonfig watch` runs `sync --apply --no-input` on a
@@ -297,10 +302,12 @@ const watchServiceName: NativeServiceName = {
   drainsOnStop: true,
 };
 
-export type WatchServiceState = "not-installed" | "running" | "not-running" | "drifted";
+export type WatchServiceState = GuiWatchStatus["state"];
 
 export interface WatchServiceStatus {
   readonly state: WatchServiceState;
+  readonly installedBuild: BuildIdentity;
+  readonly runningBuild?: BuildIdentity | undefined;
   readonly platform: MachinePlatform;
   readonly mechanism: NativeServiceMechanism;
   readonly serviceName: string;
@@ -315,7 +322,7 @@ export interface WatchServiceStatus {
 }
 
 export interface WatchServiceOptions {
-  readonly stateDirectory: string;
+  readonly statePath: string;
   readonly platform?: MachinePlatform | undefined;
   readonly home?: string | undefined;
   readonly environment?: Readonly<Record<string, string | undefined>> | undefined;
@@ -323,34 +330,57 @@ export interface WatchServiceOptions {
   readonly readinessTimeoutMilliseconds?: number | undefined;
 }
 
-/**
- * The supervised watcher. Unlike the Source service it has nothing to probe
- * from outside, so healthy means the manager runs the current definition; the
- * recorded last pass says what that process has done.
- */
+// A long-lived GUI can also predate an in-place update. Reload the installed
+// identity only when the file changes, leaving the watcher's own import intact.
+const installedIdentity = Effect.tryPromise({
+  try: async () => {
+    const url = new URL(`./build-identity${extname(import.meta.url)}`, import.meta.url);
+    const file = await stat(url, { bigint: true });
+    url.search = `?${file.ino}-${file.ctimeNs}`;
+    return Schema.decodeUnknownSync(BuildIdentitySchema)((await import(url.href)).buildIdentity);
+  },
+  catch: cause => new NativeServiceConfigurationError({
+    operation: "identify the installed watcher",
+    message: `Cannot read the installed Canonfig build. Check the installation before restarting the watcher. ${String(cause)}`,
+  }),
+});
+
 export const watchService = (options: WatchServiceOptions) =>
   Effect.gen(function*() {
     const environment = options.environment ?? process.env;
+    const stateDirectory = dirname(options.statePath);
     const host = yield* nativeServiceHost({
       platform: options.platform,
       home: options.home,
       environment,
       executableSearchPath: environment.PATH,
       label: "watch service",
-      logPath: join(options.stateDirectory, "watch.log"),
+      logPath: join(stateDirectory, "watch.log"),
     });
     const render = (installing = false) => host.render(watchServiceName, ["watch"], installing);
     const readinessTimeout = options.readinessTimeoutMilliseconds ?? 10_000;
 
+    // A native stop can kill the entire process tree on Windows. Own the
+    // apply lock before stopping so no pass can start between check and stop.
+    const drain = <A>(change: Effect.Effect<A, NativeServiceError>) =>
+      withRunLockAfterWaiting(options.statePath,
+        "change the watch service", change, syncLockWaitMilliseconds);
+
     const status = Effect.fn("WatchService.status")(function*(): Effect.fn.Return<WatchServiceStatus, NativeServiceError> {
       const rendered = yield* render();
-      const [manager, modes, lastPass] = yield* Effect.all([
+      const [manager, modes, lastPass, installedBuild, owner] = yield* Effect.all([
         host.manager.inspect(rendered),
         host.manager.supportedModes,
-        readWatchPass(options.stateDirectory),
+        readWatchPass(stateDirectory),
+        installedIdentity,
+        runLockHolder(join(stateDirectory, "watch")),
       ], { concurrency: "unbounded" });
       const logs = host.manager.logs(rendered);
+      const runningBuild = manager.active && owner?.operation === "watch" && owner.pid === manager.pid
+        ? Option.getOrUndefined(Schema.decodeUnknownOption(BuildIdentitySchema)(owner.build))
+        : undefined;
       const base = {
+        installedBuild, runningBuild,
         platform: host.platform,
         mechanism: rendered.mechanism,
         serviceName: rendered.serviceName,
@@ -363,6 +393,13 @@ export const watchService = (options: WatchServiceOptions) =>
       if (!manager.installed) {
         return { ...base, state: "not-installed", detail: "changes apply when you run `canonfig sync --apply`; run `canonfig watch enable` to apply them automatically" };
       }
+      if (host.platform === "windows" && (!manager.matches || !manager.enabled)) {
+        const cause = !manager.matches ? "does not match this installation" : "is disabled";
+        return {
+          ...base, state: "drifted",
+          detail: `${rendered.serviceName} is ${manager.state} and ${cause}. Check its action, account and logon trigger in Task Scheduler. Have an administrator restore the expected task or remove it before enabling the watcher again.`,
+        };
+      }
       if (!manager.matches) {
         return {
           ...base,
@@ -373,28 +410,38 @@ export const watchService = (options: WatchServiceOptions) =>
       if (!manager.active) {
         return { ...base, state: "not-running", detail: `the ${rendered.mechanism} is ${manager.state}; folder changes are not being applied. Logs: ${logs}` };
       }
+      if (!runningBuild || runningBuild.packageVersion !== installedBuild.packageVersion || runningBuild.sourceDigest !== installedBuild.sourceDigest) {
+        const running = runningBuild ? `runs ${describeBuild(runningBuild)}` : "has not reported its build";
+        return {
+          ...base, state: "refresh-required",
+          detail: `The login watcher ${running}. Installed: ${describeBuild(installedBuild)}. Run \`canonfig watch enable\` to refresh it after the active sync finishes.`,
+        };
+      }
       return { ...base, state: "running", detail: `folder changes are applied automatically by the ${rendered.mechanism}; it ${modes.text}` };
     });
 
     const enable = Effect.fn("WatchService.enable")(function*() {
       const before = yield* status();
       if (before.state === "running") return { change: "unchanged" as const, status: before };
-      const rendered = yield* render(true);
-      yield* host.manager.install(rendered);
-      // Only the manager's view changes while the watcher starts, so poll that
-      // and build the full report once.
-      const deadline = Date.now() + readinessTimeout;
-      let manager = yield* host.manager.inspect(rendered);
-      while (!(manager.matches && manager.active) && Date.now() < deadline) {
-        yield* Effect.sleep(250);
-        manager = yield* host.manager.inspect(rendered);
+      if (before.platform === "windows" && before.state === "drifted") {
+        return yield* new NativeServiceManagerError({ operation: "start the watch service task", message: before.detail });
       }
-      const after = yield* status();
+      const rendered = yield* render(true);
+      const start = before.manager.installed && host.manager.startExisting
+        ? host.manager.startExisting(rendered, before.manager.active)
+        : host.manager.install(rendered);
+      yield* (before.manager.active ? drain(start) : start);
+      const deadline = Date.now() + readinessTimeout;
+      let after = yield* status();
+      while (after.state !== "running" && Date.now() < deadline) {
+        yield* Effect.sleep(250);
+        after = yield* status();
+      }
       if (after.state !== "running") {
         return yield* new NativeServiceVerificationError({
           operation: "start the watch service",
           state: after.state,
-          message: `the watch service was installed but is not running after ${readinessTimeout} ms: ${after.detail}. Inspect it with \`canonfig watch status\`, or remove it with \`canonfig watch disable\``,
+          message: `Could not verify the installed watcher after ${readinessTimeout} ms. ${after.serviceName} is ${after.manager.state}. Inspect ${after.logs} for startup failures.`,
         });
       }
       return { change: before.manager.installed ? "updated" as const : "installed" as const, status: after };
@@ -402,7 +449,7 @@ export const watchService = (options: WatchServiceOptions) =>
 
     const disable = Effect.fn("WatchService.disable")(function*() {
       const rendered = yield* render();
-      const removed = yield* host.manager.remove(rendered);
+      const removed = yield* drain(host.manager.remove(rendered));
       return { change: removed ? "removed" as const : "unchanged" as const, serviceName: rendered.serviceName };
     });
 

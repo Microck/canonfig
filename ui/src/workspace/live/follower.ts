@@ -163,7 +163,11 @@ export function useLiveFollower(backend: WorkspaceBackend, session: GuiSession, 
     }),
     removeSchedule: () => mutation("/api/schedule", "DELETE", {}),
     watch: watch.data, watchError: watch.error, refreshWatch,
-    setWatch: (enabled) => mutation("/api/watch", enabled ? "PUT" : "DELETE", {}),
+    setWatch: async (enabled) => {
+      const changed = await mutation("/api/watch", enabled ? "PUT" : "DELETE", {});
+      if (!changed) refreshWatch();
+      return changed;
+    },
     saveItems: (input) => run((signal) => backend.request("/api/local/items", GuiLocalItems, signal, { method: "PUT", body: input })),
     savePreferences,
     setSecret: (name, value) => run((signal) => backend.request("/api/secrets", GuiSecretSummary, signal, { method: "PUT", body: { name, value } })),

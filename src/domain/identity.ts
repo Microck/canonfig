@@ -9,6 +9,12 @@ import {
 } from "./brand.ts";
 import { TaggedError } from "./tagged-error.ts";
 
+export const BuildIdentitySchema = Schema.Struct({
+  packageVersion: Schema.NonEmptyString,
+  sourceDigest: Schema.NonEmptyString,
+  commit: Schema.NullOr(Schema.String),
+});
+
 /** Source Machine identity: an ed25519 signing key with a public fingerprint. */
 export const SourceIdentity = Schema.Struct({
   keyId: Schema.NonEmptyString,

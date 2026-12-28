@@ -72,6 +72,7 @@ import {
 } from "../synchronization/follower-sync-config.ts";
 import { runLockHolder, syncLockWaitMilliseconds, withRunLock, withRunLockAfterWaiting } from "../synchronization/run-lock.ts";
 import { followerConvergence } from "../synchronization/run-status.ts";
+import { buildIdentity } from "./build-identity.ts";
 import { runCancellablePromise } from "./cancellable-promise.ts";
 import {
   commandFailure,
@@ -128,11 +129,31 @@ export const makeFollowerCommands = (
     const repository = yield* StateRepository;
     const stateDirectory = dirname(statePath);
     const watcherLease = join(stateDirectory, "watch");
-    const watches = yield* watchService({ stateDirectory });
+    const watches = yield* watchService({ statePath });
     const watchMode = mapFailure(followerShieldWatch(statePath).pipe(
       Effect.provideService(StateRepository, repository),
       Effect.provideService(MachineState, machine),
     ));
+    const changeWatcher = (enable: boolean, policySaved = false) => Effect.gen(function*() {
+      const change = yield* Effect.result(enable ? watches.enable().pipe(Effect.map(payload)) : watches.disable().pipe(Effect.map(payload)));
+      if (Result.isSuccess(change)) return change.success;
+      // The manager can stop a task and then refuse deletion. Report what
+      // actually remains, without undoing a policy the user has just saved.
+      const watch = yield* watches.status().pipe(Effect.orElseSucceed(() => undefined));
+      const enabled = policySaved ? enable : yield* shieldStatus(statePath).pipe(
+        Effect.provideService(StateRepository, repository),
+        Effect.map(shield => shield.scope === "local" ? shield.enabled : undefined),
+        Effect.orElseSucceed(() => undefined),
+      );
+      const policy = enabled === undefined ? "" : `Shield is ${enabled ? "enabled" : "disabled"}${policySaved ? " (policy saved)" : ""}. `;
+      const task = watch ? `${watch.serviceName} is ${watch.manager.state}.` : "The login watcher state is unknown.";
+      const failure = commandFailure(change.failure);
+      return yield* new CliCommandFailure({
+        category: failure.category, code: failure.code,
+        message: `${policy}${task} ${failure.message}`,
+        details: payload({ shieldEnabled: enabled, policySaved, watch }),
+      });
+    });
     const withEnrollmentLock = <A>(operation: Effect.Effect<A, CliCommandFailure>) =>
       withRunLock(statePath, "change follower enrollment", operation).pipe(
         Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)),
@@ -927,11 +948,8 @@ export const makeFollowerCommands = (
           if (changesPolicy &&
             resolve(stateDirectory) === resolve(userInfo().homedir, ".canonfig") &&
             (yield* mapFailure(repository.getFollowerSynchronizationConfiguration()))) {
-            const change = yield* Effect.result(input.action === "enable" ? watches.enable().pipe(Effect.asVoid) : watches.disable().pipe(Effect.asVoid));
-            if (Result.isFailure(change)) return yield* new CliCommandFailure({
-              category: "usage-or-configuration",
-              message: `Shield policy saved, but the login watcher could not be changed: ${change.failure.message}. Retry with canonfig watch ${input.action}.`,
-            });
+            const watcher = yield* changeWatcher(input.action === "enable", true);
+            return payload({ ...result, watcher });
           }
           return payload(result);
         });
@@ -1370,7 +1388,7 @@ export const makeFollowerCommands = (
           if (stoppedBy !== undefined) return yield* stoppedBy;
           return payload({ stopped: true });
         });
-        return withRunLock(watcherLease, "watch", operation).pipe(
+        return withRunLock(watcherLease, "watch", operation, { build: buildIdentity }).pipe(
           Effect.mapError((error) => error instanceof CliCommandFailure ? error : commandFailure(error)),
         );
       },
@@ -1385,11 +1403,8 @@ export const makeFollowerCommands = (
             details: payload(status),
           }))
       )),
-      enableWatch: () => watchMode.pipe(
-        Effect.andThen(mapFailure(watches.enable())),
-        Effect.map(payload),
-      ),
-      disableWatch: () => mapFailure(watches.disable()).pipe(Effect.map(payload)),
+      enableWatch: () => watchMode.pipe(Effect.andThen(changeWatcher(true))),
+      disableWatch: () => changeWatcher(false),
       configureTunnel: (input) =>
         Effect.gen(function*() {
           const invitation = yield* mapFailure(readInvitationEnvelope({

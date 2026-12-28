@@ -45,6 +45,11 @@ Every Canonfig release, newest first. Each section is the GitHub release notes f
 - `canonfig backup inspect` now rejects snapshots with invalid recovery metadata.
 - The backup demo now matches root-level files with `**/` filters and rejects invalid inspection paths.
 
+### Automatic sync
+
+- `canonfig watch status` and the Sync page flag outdated watchers, and `canonfig watch enable` or **Refresh watcher** waits for an active sync to finish before restarting one.
+- On Windows, Canonfig can start a matching login task without replacing it and tells you which operation Task Scheduler refused if Shield saved its policy but could not change the watcher.
+
 ## v9.5.1 - 2026-12-27
 
 ### Sync

@@ -18,7 +18,7 @@ export type FollowerCommandState =
   | { kind: "SubmissionFailed"; command: FollowerCommand; name: string; error: GuiRequestError };
 
 export interface FolderWatch {
-  watch: (Pick<GuiWatchStatus, "state" | "logs" | "lastPass"> & { manager: Pick<GuiWatchStatus["manager"], "installed"> }) | null;
+  watch: (Pick<GuiWatchStatus, "state" | "logs" | "lastPass" | "installedBuild" | "runningBuild" | "platform" | "detail"> & { manager: Pick<GuiWatchStatus["manager"], "installed" | "state"> }) | null;
   watchError: GuiRequestError | null;
   /** Live status is refreshed because the native service runs outside the GUI. */
   refreshWatch?: () => void;

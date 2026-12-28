@@ -425,7 +425,11 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     }
     return { delivery, steps, afterApply };
   }, [delivered, local, localTargets]);
-  const [watchEnabled, setWatchEnabled] = useState(role === "follower");
+  const [update] = useSharedState(updateLifecycleKeys[role === "source" ? "source" : "follower"]);
+  const packageVersion = update.kind === "installed" ? update.checked.candidate : APP_VERSION;
+  const installedBuild = { packageVersion, sourceDigest: "demo", commit: null };
+  const [runningBuild, setRunningBuild] = useState(role === "follower" ? installedBuild : undefined);
+  const watchEnabled = runningBuild !== undefined;
   const [appliedSourceItems, setAppliedSourceItems] = useState(() => new Map<string, SourceProjectionItem>());
   const claude = harnessRows.find((harness) => harness.id === "claude-code");
   const sourceChanges = useMemo(() => {
@@ -589,9 +593,13 @@ function useWorkspaceState(route: WorkspaceRoute, navigate: Navigate, setup: Set
     ...navigation,
     demoProjection,
     demoWatch: {
-      watch: { state: watchEnabled ? "running" : "not-installed", manager: { installed: watchEnabled }, logs: "" },
+      watch: {
+        state: !runningBuild ? "not-installed" : runningBuild.packageVersion === packageVersion ? "running" : "refresh-required",
+        platform: role === "source" ? "linux" : "macos", installedBuild, runningBuild,
+        manager: { installed: watchEnabled, state: watchEnabled ? "running" : "absent" }, logs: "", detail: "",
+      },
       watchError: null,
-      setWatch: async (enabled) => { setWatchEnabled(enabled); return true; },
+      setWatch: async (enabled) => { setRunningBuild(enabled ? installedBuild : undefined); return true; },
     },
     folderPath: machine.folder,
     version: APP_VERSION,

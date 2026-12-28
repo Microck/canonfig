@@ -448,6 +448,9 @@ function WatchSetting({ control, installs = false }: { control: FolderWatch; ins
   }
   const on = watch.manager.installed;
   const healthy = watch.state === "running";
+  const refresh = watch.state === "refresh-required";
+  const refused = watch.platform === "windows" && watch.state === "drifted";
+  const buildLabel = (build: typeof watch.installedBuild) => `${build.packageVersion} (${build.sourceDigest.slice(0, 12)})`;
   const last = watch.lastPass;
   const change = async (enabled: boolean) => {
     setSaving(true);
@@ -467,11 +470,17 @@ function WatchSetting({ control, installs = false }: { control: FolderWatch; ins
         <Switch aria-label={label} checked={on} disabled={saving} onCheckedChange={(enabled) => { void change(enabled); }} />
         {on && <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
           <StatusMark kind={healthy ? "ok" : "bad"} />
-          {healthy ? watchingLabel : watch.state === "drifted" ? "Set up by another Canonfig installation" : "Not running"}
+          {healthy ? watchingLabel : refresh ? "Refresh required" : watch.state === "drifted" ? "Service definition changed" : "Not running"}
         </span>}
-        {on && !healthy && <Button variant="outline" size="sm" disabled={saving} onClick={() => { void change(true); }}>{saving ? "Starting…" : "Start watching"}</Button>}
+        {on && !healthy && !refused && <Button variant="outline" size="sm" disabled={saving} onClick={() => { void change(true); }}>
+          {refresh ? saving ? "Refreshing…" : "Refresh watcher" : saving ? "Starting…" : "Start watching"}
+        </Button>}
       </div>
-      {on && !healthy && <p className="text-sm text-muted-foreground">Logs: <Mono>{watch.logs}</Mono></p>}
+      {refresh && <p className="text-sm text-muted-foreground">
+        {watch.runningBuild ? `Running ${buildLabel(watch.runningBuild)}.` : "The watcher hasn't reported its build."} Installed {buildLabel(watch.installedBuild)}. Refresh waits for the current sync to finish.
+      </p>}
+      {refused && <p role="alert" className="text-sm text-bad">{watch.detail}</p>}
+      {on && !healthy && !refresh && <p className="text-sm text-muted-foreground">{watch.manager.state}. Logs: <Mono>{watch.logs}</Mono></p>}
       {last && <p className="text-sm text-muted-foreground">
         {last.outcome === "applied" ? `Last applied ${passTime(last.at)}.` : `A change ${passTime(last.at)} wasn't applied: ${last.message}`}
       </p>}
@@ -485,7 +494,7 @@ function LeftoverWatcher({ live }: { live: FollowerLive }) {
   return (
     <div className="space-y-2 border-t border-border px-[18px] py-5">
       <SectionLabel>Folder watcher</SectionLabel>
-      <p className="text-sm text-muted-foreground">Shield is off. Enable Shield to watch native installs or remove the unused watcher.</p>
+      <p className="text-sm text-muted-foreground">Shield is off. The login watcher is {live.watch.manager.state}. Enable Shield to watch native installs or remove the unused watcher.</p>
       <Button variant="outline" size="sm" disabled={removing} onClick={() => {
         setRemoving(true);
         void live.setWatch(false).finally(() => { setRemoving(false); });

@@ -1,5 +1,7 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -8,8 +10,12 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { installedSystemdCommand } from "../src/machine/installed-scheduler-command.ts";
 import { linuxMachineStateLayer } from "../src/machine/linux.layer.ts";
+import { nativeServiceHost } from "../src/machine/native-service.ts";
+import { windowsMachineStateLayer, windowsScheduleLauncher } from "../src/machine/windows.layer.ts";
 import { stableRuntimeExecutable } from "../src/schedule/schedule-command.ts";
 import type { WatchPass } from "../src/gui/contract/synchronization.ts";
+import { buildIdentity } from "../src/runtime/build-identity.ts";
+import { runLockPath, withRunLock } from "../src/synchronization/run-lock.ts";
 import { runCancellablePromise } from "../src/runtime/cancellable-promise.ts";
 import { recordWatchPass, watchFolder, watchService } from "../src/runtime/watch.ts";
 
@@ -315,7 +321,7 @@ describe.skipIf(process.platform === "win32")("systemd watch service", () => {
       program: (service: Effect.Success<ReturnType<typeof watchService>>) => Effect.Effect<Success, Failure>,
     ) =>
       Effect.runPromise(watchService({
-        stateDirectory,
+        statePath: join(stateDirectory, "state.sqlite"),
         platform: "linux",
         home: root,
         environment: { CANONFIG_SYSTEMCTL: systemctl, PATH: `:${harnessBin}:./bin:${harnessBin}` },
@@ -326,8 +332,11 @@ describe.skipIf(process.platform === "win32")("systemd watch service", () => {
 
   it("installs a unit that runs `canonfig watch`, reports it with the last pass, and removes it", async () => {
     const { root, stateDirectory, harnessBin, run } = await setup(
-      "case \"$2\" in show) printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nUnitFileState=enabled\\nMainPID=4242\\n';; esac\nexit 0",
+      "case \"$2\" in show) printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nUnitFileState=enabled\\nMainPID=" + process.pid + "\\n';; esac\nexit 0",
     );
+    const lease = runLockPath(join(stateDirectory, "watch"));
+    const owner = { pid: process.pid, operation: "watch", since: new Date().toISOString(), token: "fixture" };
+    await writeFile(lease, JSON.stringify({ ...owner, build: buildIdentity }));
     const before = await run((service) => service.status());
     expect(before.state).toBe("not-installed");
 
@@ -358,6 +367,43 @@ describe.skipIf(process.platform === "win32")("systemd watch service", () => {
     expect(await run((service) => service.disable())).toMatchObject({ change: "unchanged" });
   });
 
+  it("refreshes a stale process at the same path once, only after an active apply finishes", async () => {
+    const { run, stateDirectory, root } = await setup(`
+      case "$2" in
+        show) printf 'ActiveState=active\\nSubState=running\\nUnitFileState=enabled\\nMainPID=${process.pid}\\n';;
+        restart) cp "$(dirname "$0")/current" "$(dirname "$0")/.canonfig/watch.run-lock";;
+      esac`);
+    const current = { pid: process.pid, operation: "watch", since: new Date().toISOString(), token: "fixture", build: buildIdentity };
+    await writeFile(join(root, "current"), JSON.stringify(current));
+    await run(service => service.enable());
+    const stale = { ...buildIdentity, sourceDigest: "before-update" };
+    const lease = runLockPath(join(stateDirectory, "watch"));
+    await writeFile(lease, JSON.stringify({ ...current, build: stale }));
+    expect(await run(service => service.status())).toMatchObject({
+      state: "refresh-required", installedBuild: buildIdentity, runningBuild: stale, manager: { matches: true },
+    });
+
+    const applying = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const lock = runLockPath(join(stateDirectory, "state.sqlite"));
+    const restarts = async () => (await readFile(join(root, "systemctl.calls"), "utf8")).match(/--user restart/gu)?.length;
+    await writeFile(lock, JSON.stringify({ ...current, operation: "sync --apply", pid: applying.pid }));
+    const refresh = run(service => service.enable());
+    try {
+      await delay(350);
+      expect(await restarts()).toBe(1);
+    } finally {
+      const closed = once(applying, "close");
+      applying.kill();
+      await closed;
+    }
+    expect(await refresh).toMatchObject({ change: "updated", status: { state: "running", runningBuild: buildIdentity } });
+    expect(await run(service => service.enable())).toMatchObject({ change: "unchanged" });
+    expect(await restarts()).toBe(2);
+
+    await writeFile(lease, JSON.stringify({ ...current, pid: process.ppid }));
+    expect(await run(service => service.status())).toMatchObject({ state: "refresh-required", runningBuild: undefined });
+  });
+
   it("fails enable when the manager never runs the watcher", async () => {
     const { run } = await setup(
       "case \"$2\" in show) printf 'LoadState=loaded\\nActiveState=failed\\nSubState=failed\\nUnitFileState=enabled\\nMainPID=0\\n';; esac\nexit 0",
@@ -365,4 +411,58 @@ describe.skipIf(process.platform === "win32")("systemd watch service", () => {
     const failure = await run((service) => Effect.flip(service.enable()));
     expect(failure).toMatchObject({ _tag: "NativeServiceVerificationError", state: "not-running" });
   });
+});
+
+it.skipIf(process.platform === "win32")("starts only a matching, enabled Windows task and reports the exact denied operation", async () => {
+  const root = await temporary();
+  const cwd = process.cwd();
+  // Backslashes in a Windows launcher path are literal filename characters on this host.
+  process.chdir(root);
+  try {
+    const environment = { LOCALAPPDATA: "fixture", CANONFIG_SCHTASKS: join(root, "schtasks"), CANONFIG_POWERSHELL: join(root, "powershell") };
+    await writeFile(environment.CANONFIG_SCHTASKS, `#!/bin/sh
+echo "$1" >> calls
+case "$1" in
+  /Query) cat task.xml;;
+  /Run) if [ -f permit ]; then echo 'Running|True|${process.pid}' > state; else echo 'Access denied' >&2; exit 1; fi;;
+  *) echo 'Access denied' >&2; exit 1;;
+esac`, { mode: 0o700 });
+    await writeFile(environment.CANONFIG_POWERSHELL, `#!/bin/sh
+case "$4" in
+  *Get-ScheduledTask*) cat state;;
+  *) echo stop >> calls; echo 'Ready|True|0' > state;;
+esac`, { mode: 0o700 });
+    const layer = windowsMachineStateLayer({ credentialDirectory: join(root, "credentials") });
+    const options = { platform: "windows" as const, home: userInfo().homedir, environment, statePath: join(root, "state.sqlite") };
+    const task = await Effect.runPromise(nativeServiceHost({ ...options, label: "watch service", logPath: join(root, "watch.log") }).pipe(
+      Effect.flatMap(host => host.render({ stem: "canonfig-watch", launchdLabel: "dev.canonfig.watch", description: "Canonfig folder watcher" }, ["watch"])),
+      Effect.provide(layer),
+    ));
+    const service = await Effect.runPromise(watchService({ ...options, readinessTimeoutMilliseconds: 300 }).pipe(Effect.provide(layer)));
+    await writeFile(task.launcherPath!, windowsScheduleLauncher);
+    await writeFile("state", "Ready|True|0");
+    await writeFile("task.xml", task.definition.replace("<Command>", "<Command>other-"));
+    expect(await Effect.runPromise(Effect.flip(service.enable()))).toMatchObject({ message: expect.stringContaining("does not match") });
+    await writeFile("task.xml", task.definition);
+    await writeFile("state", "Ready|False|0");
+    expect(await Effect.runPromise(Effect.flip(service.enable()))).toMatchObject({ message: expect.stringContaining("does not match") });
+    await writeFile("state", "Disabled|True|0");
+    expect(await Effect.runPromise(Effect.flip(service.enable()))).toMatchObject({ message: expect.stringContaining("disabled") });
+    expect(await readFile("calls", "utf8")).not.toMatch(/\/Run|\/Create|stop/u);
+
+    await writeFile("state", "Ready|True|0");
+    expect(await Effect.runPromise(Effect.flip(service.enable()))).toMatchObject({ message: expect.stringMatching(/start the watch service task .*Access denied.*administrator/u) });
+    await writeFile("permit", "");
+    // Scheduler success alone does not establish that the watcher started.
+    expect(await Effect.runPromise(Effect.flip(service.enable()))).toMatchObject({ _tag: "NativeServiceVerificationError", state: "refresh-required" });
+    await writeFile("state", "Ready|True|0");
+    const enabled = await Effect.runPromise(withRunLock(join(root, "watch"), "watch", service.enable(), { build: buildIdentity }));
+    expect(enabled).toMatchObject({ change: "updated", status: { state: "running", manager: { state: "Running" } } });
+    expect(await readFile("calls", "utf8")).not.toMatch(/\/Create|stop/u);
+    expect(await Effect.runPromise(Effect.flip(service.disable()))).toMatchObject({ message: expect.stringMatching(/delete the watch service task .*Access denied/u) });
+    expect(await Effect.runPromise(service.status())).toMatchObject({ state: "not-running", manager: { state: "Ready" } });
+    expect((await readFile("calls", "utf8")).match(/\/Run/gu)).toHaveLength(3);
+  } finally {
+    process.chdir(cwd);
+  }
 });

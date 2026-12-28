@@ -546,6 +546,8 @@ export const helpGroups: ReadonlyArray<HelpGroup> = [
       "enable runs the watcher as a native user service (systemd user unit, launchd",
       "agent, or Task Scheduler logon task); disable removes it. Publishing to",
       "Followers stays a separate source publish.",
+      "status compares the running and installed builds. After an update, enable",
+      "waits for the active sync to finish and refreshes an outdated watcher.",
       "With Shield enabled on a Follower, watch checks native install paths and",
       "runs an unattended sync only when Shield finds new items to import.",
     ],

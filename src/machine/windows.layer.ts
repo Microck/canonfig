@@ -463,7 +463,7 @@ const decodeXml = (value: string): string =>
     .replaceAll("&lt;", "<")
     .replaceAll("&amp;", "&");
 
-const xmlElement = (xml: string, name: string): string | undefined => {
+export const xmlElement = (xml: string, name: string): string | undefined => {
   const match = new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`, "u")
     .exec(xml);
   return match === null ? undefined : decodeXml(match[1]!.trim());

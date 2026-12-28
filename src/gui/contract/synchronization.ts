@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 import { ContentDigest } from "../../domain/brand.ts";
+import { BuildIdentitySchema } from "../../domain/identity.ts";
 import { TARGET_IDS } from "../../projection/model.ts";
 import { SyncScheduleSchema } from "../../schedule/schedule-manager.types.ts";
 import { cliFailureCategories } from "../../cli/exit-codes.ts";
@@ -30,9 +31,11 @@ export const WatchPass = Schema.Union([
 export type WatchPass = typeof WatchPass.Type;
 // Both services run under the same native service manager, so they report it in one shape.
 const nativeService = GuiSourceServiceStatus.fields;
-/** `canonfig watch status`: the supervised folder watcher on a Source or unenrolled machine. */
+/** The installed build and the live watcher lease are independent of the last sync. */
 export const GuiWatchStatus = Schema.Struct({
-  state: Schema.Literals(["not-installed", "running", "not-running", "drifted"]),
+  state: Schema.Literals(["not-installed", "running", "not-running", "drifted", "refresh-required"]),
+  installedBuild: BuildIdentitySchema,
+  runningBuild: Schema.optionalKey(BuildIdentitySchema),
   platform: nativeService.platform,
   mechanism: nativeService.mechanism,
   serviceName: Schema.String,
