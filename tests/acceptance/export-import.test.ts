@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
+import { defaultBackupPolicy } from "../../src/backup/backup.types.ts";
 
 /**
  * `canonfig export` and `canonfig import` through the real entrypoint, each
@@ -390,6 +391,33 @@ describe("canonfig export and import", () => {
     ]);
   }, 180_000);
 
+  it("refuses an OpenCode junction at setup and again if substituted after preflight", () => {
+    const home = newHome();
+    const env = { XDG_DATA_HOME: join(home, "data"), LOCALAPPDATA: join(home, "data") };
+    const backup = (args: string[], input?: string) => invoke(home, ["backup", ...args], env, input);
+    const root = join(home, ".config", "opencode");
+    const redirected = join(home, "private-junction-target");
+    write(join(root, "AGENTS.md"), "ordinary instructions");
+    const policy = join(home, "policy.json");
+    write(policy, JSON.stringify({ ...defaultBackupPolicy({ kind: "local", path: join(home, "copies") }), folder: false,
+      passwordReference: "test", harnesses: { mode: "selected", targets: ["opencode"], categories: ["configuration"] } }));
+    expect(backup(["password", "test", "--stdin"], "fixture backup password").status).toBe(0);
+    const configure = ["configure", "daily", "--policy", policy];
+    expect(backup(configure).status).toBe(0);
+    expect(backup(["run", "daily"]).envelope.data.snapshot.files).toBe(1);
+    expect(backup(["check", "daily"]).status).toBe(0);
+    renameSync(root, redirected);
+    symlinkSync(redirected, root, posix ? "dir" : "junction");
+    for (const command of [["run", "daily", "--scheduled"], ["check", "daily"], configure]) {
+      const refused = backup(command);
+      expect(refused.status).toBe(2);
+      expect(refused.envelope.message).toMatch(/opencode.*configuration.*junction.*deselect/u);
+      expect(refused.stderr).not.toContain("private-junction-target");
+      expect(refused.stderr).not.toContain("ordinary instructions");
+    }
+    expect(backup(["list", "daily"]).envelope.data.snapshots).toHaveLength(1);
+  }, 180_000);
+
   it("backs up a Source's identity after an export journaled an append-only archive event", () => {
     const source = sourceHome();
     const credentials = { XDG_DATA_HOME: join(source, "data"), LOCALAPPDATA: join(source, "data") };
@@ -411,6 +439,19 @@ describe("canonfig export and import", () => {
     try { live.exec("INSERT INTO incomplete_runs VALUES ('old-machine', 'interrupted')"); }
     finally { live.close(); }
     expect(step(["backup", "run", "recovery"]).envelope.data.snapshot).toMatchObject({ encrypted: true });
+    const inspect = ["backup", "inspect", "recovery", "--path", "folder/AGENTS.md"];
+    const expected = readFileSync(join(source, ".canonfig", "AGENTS.md"));
+    const checked = invoke(source, [...inspect, "--path", "folder/not-captured.txt"], credentials);
+    expect(checked.status).toBe(7);
+    expect(checked.envelope).toMatchObject({ code: "BACKUP_MEMBER_MISSING", data: {
+      verified: true, signer: archiveEvents(source)[0]?.signer,
+      matches: [{ path: "folder/AGENTS.md", size: expected.length, sha256: sha256(expected) }], missing: ["folder/not-captured.txt"],
+    } });
+    expect(readFileSync(join(source, "command.log"), "utf8")).not.toContain("not-captured.txt");
+    const wrongSigner = invoke(source, [...inspect, "--expect-key", "0".repeat(64)], credentials);
+    expect(wrongSigner.status).toBe(7);
+    expect(wrongSigner.envelope.data).toBeUndefined();
+    expect(wrongSigner.stderr).not.toContain("AGENTS.md");
     const recovered = join(source, "recovered");
     step(["backup", "restore", "recovery", "--to", recovered, "--recover-credentials"]);
     const restored = new DatabaseSync(join(recovered, ".canonfig", "state.sqlite"), { readOnly: true });

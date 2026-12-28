@@ -1,5 +1,6 @@
 import { Schema, type Redacted } from "effect";
 import { CredentialReference } from "../domain/brand.ts";
+import { archivePathProblem } from "../domain/path-collision.ts";
 import { TARGET_IDS, type TargetId } from "../projection/model.ts";
 import { SyncScheduleSchema } from "../schedule/schedule-manager.types.ts";
 
@@ -60,9 +61,16 @@ export const BackupPolicy = Schema.Struct({
 export type BackupPolicy = typeof BackupPolicy.Type;
 export const BackupPolicies = Schema.Record(BackupName, BackupPolicy);
 export type BackupPolicies = typeof BackupPolicies.Type;
+/** Only a machine's own policy can authorize reading another directory. Source policies use BackupPolicy. */
+export const LocalBackupPolicy = Schema.Struct({
+  ...BackupPolicy.fields,
+  extraDirectory: Schema.optional(Schema.Struct({ name: BackupName, path: Schema.NonEmptyString })),
+});
+export type LocalBackupPolicy = typeof LocalBackupPolicy.Type;
+export const LocalBackupPolicies = Schema.Record(BackupName, LocalBackupPolicy);
 export const LocalBackups = Schema.Struct({
   version: Schema.Literal(1),
-  policies: BackupPolicies,
+  policies: LocalBackupPolicies,
   passwords: Schema.Record(BackupName, CredentialReference),
   disabled: Schema.Array(BackupName),
   /** Only this machine can authorize credential-inclusive capture, including Source policies. */
@@ -104,13 +112,44 @@ export type BackupOutcome = typeof BackupOutcome.Type;
 export const BackupRuns = Schema.Record(BackupName, Schema.Struct({ run: Schema.optional(BackupOutcome), drill: Schema.optional(BackupOutcome) }));
 export type BackupRuns = typeof BackupRuns.Type;
 
+export const BackupPreview = Schema.Struct({
+  roots: Schema.Array(Schema.Struct({ prefix: Schema.String, files: Count })),
+  include: Schema.Array(Schema.String),
+  exclude: Schema.Array(Schema.String),
+  unmatched: Schema.Array(Schema.String),
+  skippedLinks: Count,
+  warnings: Schema.Array(Schema.String),
+});
+export type BackupPreview = typeof BackupPreview.Type;
+
+export const BackupInspection = Schema.Struct({
+  snapshot: SnapshotId,
+  verified: Schema.Literal(true),
+  signer: Schema.optional(SnapshotId),
+  matches: Schema.Array(Schema.Struct({ path: Schema.String, size: Count, sha256: SnapshotId })),
+  missing: Schema.Array(Schema.String),
+});
+export type BackupInspection = typeof BackupInspection.Type;
+
+/** Recovery entries are never available to member inspection. */
+export const ordinaryBackupPath = (path: string) => {
+  if (path.startsWith("folder/") || path.startsWith("harnesses/")) return true;
+  const [kind, name, file] = path.split("/", 3);
+  return kind === "extra" && Schema.is(BackupName)(name) && !!file;
+};
+
+export const validInspectionPaths = (paths: readonly string[]) =>
+  paths.length > 0 && paths.every(path => ordinaryBackupPath(path) && archivePathProblem(path) === undefined);
+
 export type BackupRequest =
   | { readonly action: "status" }
   | { readonly action: "schedule" }
   /** `paused` saves the policy with its schedule off in the same write; otherwise saving turns it on. */
-  | { readonly action: "configure"; readonly name: string; readonly policy: BackupPolicy; readonly allowCredentials?: boolean; readonly paused?: boolean }
+  | { readonly action: "configure"; readonly name: string; readonly policy: LocalBackupPolicy; readonly allowCredentials?: boolean; readonly paused?: boolean }
   | { readonly action: "configure-file"; readonly name: string; readonly file: string; readonly paused?: boolean; readonly allowCredentials: boolean }
-  | { readonly action: "check"; readonly name: string; readonly policy?: BackupPolicy }
+  | { readonly action: "check"; readonly name: string; readonly policy?: LocalBackupPolicy }
+  | { readonly action: "preview"; readonly policy: LocalBackupPolicy }
+  | { readonly action: "preview-file"; readonly file: string }
   | { readonly action: "disable"; readonly name: string }
   | { readonly action: "enable"; readonly name: string }
   | { readonly action: "allow-credentials"; readonly name: string }
@@ -120,6 +159,7 @@ export type BackupRequest =
   | { readonly action: "prune"; readonly name: string; readonly apply: boolean; readonly expected?: ReadonlyArray<string> }
   | { readonly action: "run"; readonly name: string; readonly scheduled?: boolean }
   | { readonly action: "list"; readonly name: string; readonly owner?: string }
+  | { readonly action: "inspect"; readonly paths: readonly string[]; readonly name: string; readonly snapshot?: string; readonly owner?: string; readonly expectKey?: string }
   | { readonly action: "verify"; readonly name: string; readonly snapshot?: string; readonly owner?: string; readonly expectKey?: string }
   | { readonly action: "drill"; readonly name: string; readonly snapshot?: string; readonly owner?: string; readonly expectKey?: string; readonly scheduled?: boolean }
   | { readonly action: "restore"; readonly name: string; readonly snapshot?: string; readonly owner?: string; readonly expectKey?: string;
@@ -145,7 +185,7 @@ export const defaultBackupPolicy = (destination: BackupDestination): BackupPolic
 export const capturesCredentials = (policy: BackupPolicy) => policy.includeCredentials || policy.sourceIdentity || policy.sharedSecrets;
 
 /** Raw harness files can hold tokens under unknown names, so they need encryption like credentials do. */
-export const requiresEncryption = (policy: BackupPolicy) => capturesCredentials(policy) || policy.harnesses.mode === "selected" || policy.harnesses.mode === "full";
+export const requiresEncryption = (policy: LocalBackupPolicy) => policy.extraDirectory !== undefined || capturesCredentials(policy) || policy.harnesses.mode === "selected" || policy.harnesses.mode === "full";
 
 /** Keep the union of newest snapshots, newest per UTC day and newest per ISO week. */
 export const retainedSnapshots = (snapshots: ReadonlyArray<BackupSnapshot>, retention: BackupPolicy["retention"]): ReadonlySet<string> => {

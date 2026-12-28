@@ -741,7 +741,7 @@ function SimulatedWorkspace({ route, navigate, setup, children }: {
   const admin = useSimulatedAdministration(workspace);
   if (route.role === "unconfigured") throw new Error("The demo requires a Source or Follower workspace.");
   const shield = useSimulatedShield(route.role, workspace);
-  const backup = useSimulatedBackups(route.role, workspace.machineName);
+  const backup = useSimulatedBackups(route.role, `demo-${route.role}`);
   const { history, publish } = useSimulatedHistory(workspace);
   return <WorkspaceContext value={{ ...workspace, publish, admin, shield, backup, history }}><DemoScreenContext>{children}</DemoScreenContext></WorkspaceContext>;
 }

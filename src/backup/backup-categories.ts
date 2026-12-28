@@ -58,11 +58,7 @@ export function selectedRoots(policy: BackupPolicy, context: RootContext, layout
       const { id, target } = surface;
       if (surface.kind === "config") {
         for (const path of [target, ...surface.alternatives ?? []]) {
-          // These harnesses mix provider keys into their settings files.
-          if ((harness === "kimi" || harness === "grok-build") && id === "config") {
-            if (!policy.includeCredentials) continue;
-            add("credentials", path);
-          }
+          if (!policy.includeCredentials && layout.credentials?.includes(path)) continue;
           if (id !== "mcp") add("configuration", path);
           if (id === "mcp" || surface.keys.some(key => key.startsWith("mcp") || key === "amp\\.mcpServers")) add("mcp", path);
           if (surface.keys.includes("hooks")) add("plugins", path);

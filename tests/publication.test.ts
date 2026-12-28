@@ -568,6 +568,16 @@ describe("publishing the Canonical Folder", () => {
     maximumFiles: 20,
   });
 
+  it("rejects a machine-local extra directory in a Source backup policy before signing", async () => {
+    const fixture = workspace({ backupPolicies: { team: {
+      ...backupPolicy("/var/backups/team"), passwordReference: "vault", extraDirectory: { name: "notes", path: "/home/user/.agent" },
+    } } });
+    const signing = makeSigner();
+    const failure = await publishFailure(fixture, signing.signer);
+    expect(failure).toMatchObject({ reason: expect.stringContaining("extraDirectory") });
+    expect(signing.calls.signed).toBe(0);
+  });
+
   it.each([
     "/var/backups/team",
     "C:\\Team backups",

@@ -116,8 +116,8 @@ export interface HarnessLayout {
    */
   readonly neverTouch: ReadonlyArray<string>;
   /**
-   * The neverTouch entries that hold sign-in data, by absolute path, when their names are too generic for
-   * Canonfig's credential name pattern. Full backups leave them out unless the policy includes credentials.
+   * Absolute paths to sign-in stores and settings that can contain provider keys under generic names.
+   * Raw backups require credential consent. Managed backups can still collect only Canonfig's own keys.
    */
   readonly credentials?: ReadonlyArray<string>;
   /** Skills go to the shared `~/.agents/skills/` instead of a private surface. */

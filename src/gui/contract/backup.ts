@@ -1,10 +1,10 @@
 import { Schema } from "effect";
-import { BackupName, BackupPolicies, BackupPolicy, BackupRuns, BackupSnapshot, LocalBackups, SnapshotId } from "../../backup/backup.types.ts";
+import { BackupName, BackupPolicies, LocalBackupPolicies, LocalBackupPolicy, BackupRuns, BackupSnapshot, LocalBackups, SnapshotId } from "../../backup/backup.types.ts";
 
 export const GuiBackupStatus = Schema.Struct({
   local: LocalBackups,
   declared: BackupPolicies,
-  policies: BackupPolicies,
+  policies: LocalBackupPolicies,
   /** The latest run and restore drill of each policy on this machine. */
   runs: BackupRuns,
   /** This installation's writer identifier, once it has backed up or listed copies. Absent on a fresh installation. */
@@ -20,14 +20,16 @@ const selection = {
   expectKey: Schema.optional(SnapshotId),
 };
 export const GuiBackupRequest = Schema.Union([
-  Schema.Struct({ action: Schema.Literal("configure"), name: BackupName, policy: BackupPolicy, allowCredentials: Schema.Boolean, paused: Schema.Boolean }),
+  Schema.Struct({ action: Schema.Literal("configure"), name: BackupName, policy: LocalBackupPolicy, allowCredentials: Schema.Boolean, paused: Schema.Boolean }),
+  Schema.Struct({ action: Schema.Literal("preview"), policy: LocalBackupPolicy }),
   /** The save-time preflight on its own; without `policy` it checks the saved one. */
-  Schema.Struct({ action: Schema.Literal("check"), name: BackupName, policy: Schema.optional(BackupPolicy) }),
+  Schema.Struct({ action: Schema.Literal("check"), name: BackupName, policy: Schema.optional(LocalBackupPolicy) }),
   Schema.Struct({ action: Schema.Literal("password"), name: BackupName,
     password: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096), Schema.isPattern(/^[^\0]+$/u)) }),
   Schema.Struct({ action: Schema.Literal("schedule") }),
   Schema.Struct({ action: Schema.Literals(["run", "enable", "disable", "allow-credentials", "deny-credentials", "owners"]), name: BackupName }),
   Schema.Struct({ action: Schema.Literal("list"), name: BackupName, owner: Schema.optional(BackupName) }),
+  Schema.Struct({ action: Schema.Literal("inspect"), ...selection, paths: Schema.Array(Schema.NonEmptyString).check(Schema.isMinLength(1)) }),
   Schema.Struct({ action: Schema.Literals(["verify", "drill"]), ...selection }),
   Schema.Struct({ action: Schema.Literal("prune"), name: BackupName, apply: Schema.Boolean, expected: Schema.optional(Schema.Array(SnapshotId)) }),
   Schema.Struct({ action: Schema.Literal("restore"), ...selection, target: Schema.Union([

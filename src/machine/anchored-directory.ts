@@ -40,9 +40,14 @@ const componentsBelow = (anchor: string, directory: string): ReadonlyArray<strin
   return remainder === "" ? [] : remainder.split(sep);
 };
 
+export class AnchoredLinkError extends Error {
+  constructor() { super("Links are refused below the anchor"); }
+}
+
 const realDirectory = async (path: string): Promise<FileIdentity> => {
   const status = await lstat(path, { bigint: true });
-  if (status.isSymbolicLink() || !status.isDirectory()) {
+  if (status.isSymbolicLink()) throw new AnchoredLinkError();
+  if (!status.isDirectory()) {
     throw new Error(`${path} is not a directory; links are refused below the anchor`);
   }
   return status;
@@ -57,7 +62,15 @@ const descriptorDirectory = async (anchor: string, components: ReadonlyArray<str
   try {
     handles.push(await open(anchor, flags));
     for (const component of components) {
-      handles.push(await open(join(`/proc/self/fd/${handles.at(-1)!.fd}`, component), flags));
+      const path = join(`/proc/self/fd/${handles.at(-1)!.fd}`, component);
+      try { handles.push(await open(path, flags)); }
+      catch (error) {
+        // Linux reports ENOTDIR for both a regular file and a link opened with O_DIRECTORY | O_NOFOLLOW.
+        if (error instanceof Error && "code" in error && error.code === "ENOTDIR" && (await lstat(path)).isSymbolicLink()) {
+          throw new AnchoredLinkError();
+        }
+        throw error;
+      }
     }
   } catch (error) {
     await close();

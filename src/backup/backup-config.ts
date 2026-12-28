@@ -7,7 +7,7 @@ import { MachineState } from "../machine/machine-state.service.ts";
 import { decodeFolderConfig, isCrossPlatformAbsolutePath } from "../projection/folder.ts";
 import { BackupIoError } from "../git/tool-process.ts";
 import { readBackupMetadata } from "./backup-io.ts";
-import { BackupName, BackupPolicies, BackupPolicy, BackupRuns, LocalBackups, capturesCredentials, requiresEncryption, sessionStores, type BackupOutcome } from "./backup.types.ts";
+import { BackupName, BackupPolicies, type LocalBackupPolicy, BackupRuns, LocalBackups, capturesCredentials, requiresEncryption, sessionStores, type BackupOutcome } from "./backup.types.ts";
 
 export class BackupError extends TaggedError<BackupError>()("BackupError", {
   code: Schema.Literals(["BACKUP_INVALID", "BACKUP_TOOL_REQUIRED", "BACKUP_VERIFY_FAILED", "BACKUP_CONFLICT", "BACKUP_CREDENTIAL_REQUIRED"]),
@@ -84,10 +84,13 @@ export interface ValidateBackupPolicyOptions {
 
 /** Destination passwords are aliases, not credentials embedded in a published policy. */
 export const validateBackupPolicy = (
-  policy: BackupPolicy,
+  policy: LocalBackupPolicy,
   options: ValidateBackupPolicyOptions = {},
 ): string | undefined => {
-  if (!policy.folder && policy.harnesses.mode === "none" && !policy.sharedSecrets && !policy.sourceIdentity) return "Select the Canonical Folder, Target Harness files, Source identity or shared secrets";
+  if (policy.extraDirectory && (options.crossPlatform || !isAbsolute(policy.extraDirectory.path) || policy.extraDirectory.path.split(/[\\/]/u).includes(".."))) {
+    return "An extra directory needs a machine-local policy and an absolute path below HOME without .. segments";
+  }
+  if (!policy.extraDirectory && !policy.folder && policy.harnesses.mode === "none" && !policy.sharedSecrets && !policy.sourceIdentity) return "Select the Canonical Folder, Target Harness files, an extra directory, Source identity or shared secrets";
   if (policy.harnesses.mode !== "none" && policy.harnesses.targets.length === 0) return "Select at least one Target Harness";
   if (new Set(policy.harnesses.targets).size !== policy.harnesses.targets.length) return "A Target Harness may be selected only once";
   const { mode, categories = [] } = policy.harnesses;
@@ -99,13 +102,13 @@ export const validateBackupPolicy = (
     if (unsupported) return `Session backups are unavailable for ${unsupported}. Choose a supported harness or back up its entire folder.`;
   }
   if (policy.sourceIdentity && !policy.folder) return "Source identity recovery also needs the Canonical Folder";
-  if (requiresEncryption(policy) && policy.passwordReference === undefined) return "Source identity, shared secrets, selected categories and full harness histories require password encryption";
+  if (requiresEncryption(policy) && policy.passwordReference === undefined) return "Source identity, shared secrets, selected categories, full harness histories and extra directories require password encryption";
   const isAbsoluteDestination = options.crossPlatform ? isCrossPlatformAbsolutePath : isAbsolute;
   if (policy.destination.kind === "local" && !isAbsoluteDestination(policy.destination.path)) return "Local backup destination must be an absolute path";
   return undefined;
 };
 
-export const backupPassword = (policy: BackupPolicy, local: LocalBackups) => Effect.gen(function*() {
+export const backupPassword = (policy: LocalBackupPolicy, local: LocalBackups) => Effect.gen(function*() {
   if (policy.passwordReference === undefined) return undefined;
   // Own properties only: an alias named `constructor` must not read Object.prototype.
   const reference = Object.hasOwn(local.passwords, policy.passwordReference) ? local.passwords[policy.passwordReference] : undefined;
@@ -117,7 +120,7 @@ export const backupPassword = (policy: BackupPolicy, local: LocalBackups) => Eff
   })));
 });
 
-export const requireCapturePermission = (name: string, policy: BackupPolicy, local: LocalBackups) => {
+export const requireCapturePermission = (name: string, policy: LocalBackupPolicy, local: LocalBackups) => {
   const problem = validateBackupPolicy(policy);
   if (problem !== undefined) return Effect.fail(new BackupError({ code: "BACKUP_INVALID", message: problem }));
   return capturesCredentials(policy) && !local.allowCredentials.includes(name)

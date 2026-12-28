@@ -1,9 +1,9 @@
 import type { ShieldInput } from "./shield.ts";
 import type { HistoryRequest } from "../gui/contract/history.ts";
-import type { BackupRequest } from "../backup/backup.types.ts";
+import { BackupInspection, type BackupRequest } from "../backup/backup.types.ts";
 import { fileURLToPath } from "node:url";
 
-import { Effect, Match } from "effect";
+import { Effect, Match, Schema } from "effect";
 
 import type { FollowerId, GroupName, ProfileRevisionId } from "../domain/brand.ts";
 import type { AgentPolicy } from "../domain/identity.ts";
@@ -241,7 +241,7 @@ export const commandName = (value: CliCommand): string => {
       if (value.input.action === "decide-change") return `local.changes.${value.input.decision}`;
       return `shield.${value.input.action}`;
     case "History": return `history.${value.request.action}`;
-    case "Backup": return `backup.${value.request.action}`;
+    case "Backup": return value.request.action === "preview-file" ? "backup.preview" : `backup.${value.request.action}`;
     case "Import": return value.dryRun ? "import.dry-run" : "import";
     case "Harnesses": return value.change === undefined ? "harnesses" : `harnesses.${value.change.action}`;
     default: return staticCommandNames[value._tag];
@@ -300,7 +300,15 @@ const executeCommand = <Requirements = never>(
     Restore: ({ snapshot }) => follower.restore({ snapshot }),
     Shield: ({ input }) => follower.shield(input),
     History: ({ request }) => follower.history(request),
-    Backup: ({ request }) => follower.backup(request),
+    Backup: ({ request }) => follower.backup(request).pipe(Effect.flatMap(report => {
+      if (request.action === "inspect" && Schema.is(BackupInspection)(report) && report.missing.length) {
+        return Effect.fail(new CliCommandFailure({
+          category: "verification-or-apply-failure", code: "BACKUP_MEMBER_MISSING",
+          message: "The backup verified, but one or more requested files are missing.", details: report,
+        }));
+      }
+      return Effect.succeed(report);
+    })),
     Export: ({ output, includeHarnesses, force }) => follower.exportArchive({ output, includeHarnesses, force }),
     Import: ({ archive, dryRun, replace, expectKey }) =>
       follower.importArchive({ archive, dryRun, replace, expectKey }),

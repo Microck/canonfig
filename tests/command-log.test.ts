@@ -114,6 +114,8 @@ describe("command logging", () => {
         ["mcp run private-name", "mcp.run"],
         ["watch --no-input", "watch"],
         ["--json watch status", "watch.status"],
+        ["backup preview --policy private-name.json", "backup.preview"],
+        ["backup inspect private-name --path folder/private-name", "backup.inspect"],
         ["backup drill private-name", "backup.drill"],
         ["source service status", "source.service.status"],
         ["source import-skill private-name.json", "source.import-skill"],
