@@ -54,7 +54,7 @@ async function server(env: NodeJS.ProcessEnv) {
     let polled: typeof GuiOperation.Type;
     do {
       polled = Schema.decodeUnknownSync(GuiOperation)((await request(`/api/operations/${ticket.id}`)).value);
-      if (Date.now() > deadline) throw new Error("Skill operation did not finish");
+      if (Date.now() > deadline) throw new Error(`Operation at ${path} did not finish`);
     } while (polled.state === "running");
     return polled;
   }
@@ -256,10 +256,7 @@ describe("profile GUI endpoints", () => {
     const validate = async () => Schema.decodeUnknownSync(Schema.Struct({ valid: Schema.Literal(true), reviewDigest: Schema.String }))((await gui.request("/api/profile/validate", "POST", await validationInput())).value).reviewDigest;
     const reviewDigest = await validate();
     expect((await gui.request("/api/publications", "POST", { reviewer: "GUI test" })).value).toMatchObject({ category: "usage-or-configuration", exitCode: 2 });
-    const started = await gui.request("/api/publications", "POST", { reviewer: "GUI test", reviewDigest }); expect(started.status).toBe(202);
-    const ticket = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String }))(started.value);
-    let operation = Schema.decodeUnknownSync(GuiOperation)((await gui.request(`/api/operations/${ticket.id}`)).value);
-    for (let attempt = 0; operation.state === "running" && attempt < 100; attempt++) operation = Schema.decodeUnknownSync(GuiOperation)((await gui.request(`/api/operations/${ticket.id}`)).value);
+    const operation = await gui.operation("/api/publications", { reviewer: "GUI test", reviewDigest });
     expect(operation.state, formatResult(operation)).toBe("succeeded"); expect(operation.journal).not.toBeNull();
     const revisions = Schema.decodeUnknownSync(GuiRevisions)((await gui.request("/api/revisions")).value); expect(revisions.revisions).toHaveLength(1);
     const first = revisions.revisions[0]!;

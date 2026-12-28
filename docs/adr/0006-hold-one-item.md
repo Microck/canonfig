@@ -19,6 +19,8 @@ A held entry is left out of what the run wants, finds and verifies, so nothing c
 
 A resource that depends on a held one waits. A plugin is not switched on while its files are held, because the files on disk are not the ones that were reviewed. An old hook runtime is not removed while a harness file is held, because that file may still call it. Only the held file is listed: nobody can settle the runtime itself, and the next sync after the file is settled removes it. In the same way, new hooks wait for an edited hook script, which harnesses run from the mirror itself. Two orderings are not such dependencies. Any other edited file in a Follower's mirror holds up nothing, because projections come from the published revision. A rule that a harness links to is read where it is, so that harness sees the edit until it is settled. A leftover that was edited stays, and new items do not wait for it.
 
+On a Follower, an MCP server's required tools hold up only the config files that register that server. Other settings in the same file wait with it. A harness that skips the server or keeps its own MCP map can still receive its settings.
+
 A plugin that Shield cannot import is held, with one exception: a copy in a marketplace cache that sync never writes to, which stays switched off in its harness after the sync. It is in nobody's way and runs no code, so sync only warns about it.
 
 A failed write still stops the run, because the cause may be the machine itself. Import and restore still refuse as a whole: each is one deliberate step.

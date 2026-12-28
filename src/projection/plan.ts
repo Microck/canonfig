@@ -388,17 +388,15 @@ export const projectSurfaces = (
       }
       return Effect.void;
     };
-    const requiredMcpTools = new Set<string>();
+    const mcpToolsBySurface = new Map<ResourceIdType, ReadonlyArray<string>>();
     const requiredPluginTools = new Set<string>();
     for (const harness of model.harnesses) {
       const adapter = adapterFor(harness);
       const scoped = modelFor(model, harness);
-      let mcp = scoped.mcp.filter(([, server]) => server.harnesses?.includes(harness) ?? true);
-      for (const [, server] of mcp) {
-        for (const reference of server.requires ?? []) requiredMcpTools.add(itemResourceId(reference));
-      }
-      if (!loaded.local.preserveMcp.has(harness)
-        && mcp.some(([, server]) => server.transport !== "stdio" && server.proxy)) {
+      const scopedMcp = scoped.mcp.filter(([, server]) => server.harnesses?.includes(harness) ?? true);
+      const preserveMcp = loaded.local.preserveMcp.has(harness);
+      let mcp = scopedMcp;
+      if (!preserveMcp && mcp.some(([, server]) => server.transport !== "stdio" && server.proxy)) {
         const binding = yield* proxyBinding;
         if (binding === undefined) return yield* new CanonicalFolderError({
           path: configPath,
@@ -408,7 +406,7 @@ export const projectSurfaces = (
           name, server.transport !== "stdio" && server.proxy ? proxyMcpServer(name, server, binding) : server,
         ]);
       }
-      if (context.platform === "windows" && !loaded.local.preserveMcp.has(harness)) {
+      if (context.platform === "windows" && !preserveMcp) {
         mcp = mcp.map(([name, server]) => [name, projectWindowsNpmCommand(name, server, context.environment("PATH"))]);
       }
       // The command category controls translation independently of authored skills.
@@ -439,6 +437,17 @@ export const projectSurfaces = (
       yield* checkRoot(harness, layout.root);
       harnesses.push({ harness, layout });
       diagnostics.push(...projection.diagnostics);
+      // Adapters can omit servers, and proxy translation drops requires. Match the names
+      // actually registered to the original declarations before mixing in authored settings.
+      if (!preserveMcp) {
+        for (const content of projection.contents) {
+          if (content.kind !== "config") continue;
+          const registered = new Set(content.keys.flatMap(({ path, value }) => nativeMcpKeys.has(path) ? Object.keys(value) : []));
+          if (registered.size === 0) continue;
+          const tools = scopedMcp.flatMap(([name, server]) => registered.has(name) ? server.requires ?? [] : []);
+          if (tools.length > 0) mcpToolsBySurface.set(surfaceResourceId(harness, content.surface), tools.map(itemResourceId));
+        }
+      }
       const contents = yield* Effect.try({
         try: () => withSettings(harness, layout, projection.contents, scoped.settings[harness] ?? [], configPath),
         catch: (error) => error instanceof CanonicalFolderError
@@ -495,7 +504,7 @@ export const projectSurfaces = (
       );
       surfaces.push(resource);
     }
-    return { surfaces, harnesses, requiredMcpTools, requiredPluginTools, diagnostics, runtime, runtimeVersion };
+    return { surfaces, harnesses, mcpToolsBySurface, requiredPluginTools, diagnostics, runtime, runtimeVersion };
   });
 
 const localChangeDiagnostic = (change: AppliedLocalChange): Diagnostic => {
@@ -957,7 +966,7 @@ const runsHooks = (surface: OwnedSurface, content: SurfaceContent): boolean => c
 /** What a projection run writes: built resources plus the takeovers they perform. */
 export interface Projection {
   readonly built: ReadonlyArray<BuiltResource>;
-  readonly requiredMcpTools: ReadonlySet<string>;
+  readonly mcpToolsBySurface: ReadonlyMap<ResourceIdType, ReadonlyArray<string>>;
   readonly requiredPluginTools: ReadonlySet<string>;
   /** Surfaces (and config keys) this run takes over, not yet owned. */
   readonly takeovers: ReadonlyArray<TakeoverUnit>;
@@ -1181,7 +1190,7 @@ export const buildProjection = (
     }
     return {
       built,
-      requiredMcpTools: projected.requiredMcpTools,
+      mcpToolsBySurface: projected.mcpToolsBySurface,
       requiredPluginTools: projected.requiredPluginTools,
       takeovers: units,
       diagnostics,

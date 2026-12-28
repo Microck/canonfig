@@ -394,8 +394,8 @@ const captureEdits = Effect.fn("FollowerOrchestration.captureEdits")(function*(
  * 2. Tools and credentials, applied as published.
  * 3. The projection of the mirror (as this run writes it, read from memory)
  *    plus `local/` into the listed, installed and not excluded harnesses.
- *    Every projected resource depends on the mirror and on the tools its MCP
- *    servers require, so those apply first. Every retirement outside the
+ *    Projected resources follow the mirror. Each config file also waits for
+ *    the tools its MCP servers require. Every retirement outside the
  *    folder (a projected output or tool the revision no longer has) runs
  *    after the mirror too, so a failed mirror write stops the run before it.
  *    Retirements inside the folder stay first: a mirror path handed from one
@@ -518,7 +518,6 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   const projectionApplied = releaseExcludedSkillRecords(appliedResources, loaded.local.excludeSkills);
   const projection = yield* buildProjection(loaded, context, takeovers, projectionApplied, notInstalled, "local");
   const authorized = new Set<string>(built.map((item) => item.resource.id));
-  const requiredTools = [...projection.requiredMcpTools].filter((id) => authorized.has(id));
   const pluginTools = projection.requiredPluginTools;
   for (const id of pluginTools) if (!authorized.has(id)) return yield* configurationError("invalid-profile", `Native Plugin requires ${id}, which this follower is not authorized to receive`);
   // Harnesses run hook scripts from the mirror itself, so new hooks wait for an edited script. Everything else is
@@ -529,11 +528,15 @@ const planFollowerRun = Effect.fn("FollowerOrchestration.planRun")(function*(
   });
   const callsHooks = (item: BuiltResource) => item.resource.id.startsWith("runtime:") || item.resource.dependsOn.some((id) => id.startsWith("runtime:"));
   const published = mirrored.filter((id) => !hookScripts.includes(id));
-  const prerequisites = [...new Set([...published, ...[...requiredTools, ...pluginTools].map((id) => Schema.decodeUnknownSync(ResourceId)(id))])].sort();
-  built.push(...projection.built.map((item) => ({
-    ...item,
-    resource: { ...item.resource, dependsOn: [...new Set([...item.resource.dependsOn, ...prerequisites, ...callsHooks(item) ? hookScripts : []])] },
-  })));
+  const toolId = Schema.decodeUnknownSync(ResourceId);
+  const prerequisites = [...published, ...[...pluginTools].map((id) => toolId(id))].sort();
+  for (const item of projection.built) {
+    const mcpTools = projection.mcpToolsBySurface.get(item.resource.id) ?? [];
+    const dependsOn = new Set([...item.resource.dependsOn, ...prerequisites]);
+    for (const id of mcpTools) if (authorized.has(id)) dependsOn.add(toolId(id));
+    if (callsHooks(item)) for (const script of hookScripts) dependsOn.add(script);
+    built.push({ ...item, resource: { ...item.resource, dependsOn: [...dependsOn] } });
+  }
   const current = new Set(built.map((item) => item.resource.id));
   const heldConsumers = appliedResources.some((record) => parseSurfaceResourceId(record.resource) !== undefined && projection.isHeld(record));
   // Generated instructions link to rules; hook runners execute scripts in place.
